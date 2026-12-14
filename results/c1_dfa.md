@@ -1,5 +1,8 @@
 # BINN matched-architecture DFA recipe (C1-DFA)
 
+> **SUPERSEDED — 2026-08-25 by [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md).**
+> This archived run used `MATCHED_INPUT_SCALE = 0.5` on a forward pass that emitted zero spikes at every seed (`c1-dfa-c8c4fe0899908b84`, retired). See the post-repair 20-seed rerun (`c1-dfa-f79c01ea36fe27d7`) in [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md).
+
 **Does not reopen protocol-v2:** hash `c1-118207fbc3eaba53` and every G2 threshold remain unchanged. This is matched-arch protocol **v5** with a fresh `c1-dfa-*` hash (distinct from trial-isolation `c1-iso*` which also uses integer 5). Mechanism: **directional graded error × fixed-random DFA feedback** on the dense-LIF matched forward (feed-forward `wrec=0`, matching the NumPy DFA preview).
 
 - schedule: **SCIENTIFIC**

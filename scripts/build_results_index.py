@@ -94,8 +94,12 @@ GENERATED = "Experiment reports (generated)"
 #: followed by something that makes it a statement about this document: a date,
 #: `by`, `IN PART`, or a dash introducing the reason.
 RETIRED = re.compile(
-    r"^>?\s*(?:#{1,3}\s*)?(?:\*\*)?(WITHDRAWN|SUPERSEDED)\b"
+    r"^>?\s*(?:#{1,3}\s*)?(?:\*\*)?(WITHDRAWN|SUPERSEDED(?:\s+AND\s+WITHDRAWN)?|STALE)\b"
     r"(?=\s*(?:\d{4}-\d{2}-\d{2}|by\b|IN PART|[—–-]))(.*)$",
+    re.M | re.I,
+)
+DRAFT_STATUS = re.compile(
+    r"^>?\s*(?:#{1,3}\s+DRAFT\b|\*\*Status:?\s*\*?\*?\s*DRAFT\b|Status:\s*DRAFT\b)",
     re.M | re.I,
 )
 DATED = re.compile(r"(\d{4}-\d{2}-\d{2})")
@@ -104,14 +108,17 @@ DATED = re.compile(r"(\d{4}-\d{2}-\d{2})")
 def describe(path: Path) -> dict:
     text = path.read_text(errors="replace")
     lines = text.splitlines()
+    head = "\n".join(lines[:15])
     title = next((line.lstrip("# ").strip() for line in lines if line.startswith("# ")), path.stem)
-    banner = RETIRED.search("\n".join(lines[:15]))
+    banner = RETIRED.search(head)
+    draft = bool(path.name.startswith("PREREG_") and DRAFT_STATUS.search(head))
     date = DATED.search(path.name)
     return {
         "name": path.name,
         "title": title,
         "date": date.group(1) if date else "",
         "retired": bool(banner),
+        "draft": draft,
         # The reason, trimmed to the sentence that fits a table cell.
         "why": (banner.group(2).strip(" —-–:") if banner else "")[:110],
     }
@@ -179,7 +186,12 @@ def build() -> str:
         out.append("| date | document | title |")
         out.append("|---|---|---|")
         for doc in sorted(by_kind[section], key=lambda d: (d["date"], d["name"]), reverse=True):
-            mark = " **[retired]**" if doc["retired"] else ""
+            marks = []
+            if doc["retired"]:
+                marks.append("**[retired]**")
+            if doc.get("draft"):
+                marks.append("**[draft]**")
+            mark = (" " + " ".join(marks)) if marks else ""
             title = doc["title"].replace("|", "\\|")
             out.append(f"| {doc['date'] or '—'} | [{doc['name']}]({doc['name']}){mark} | {title} |")
         out.append("")

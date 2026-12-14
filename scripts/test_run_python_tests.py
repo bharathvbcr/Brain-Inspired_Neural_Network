@@ -513,7 +513,8 @@ class RunnerTest(RunnerBase):
 FAKE_CHECKS = [
     "check_record_links.py", "check_every_number.py", "check_section0_citations.py",
     "build_paper.py", "check_terminology.py", "check_verdicts_transcribed.py",
-    "build_results_index.py", "verify_published_numbers.py", "cross_isa_reproduction.py",
+    "build_results_index.py", "check_prereg_governance.py",
+    "verify_published_numbers.py", "cross_isa_reproduction.py",
     "aws/check_reproduction.py", "mechanism_coverage.py", "find_weak_checks.py",
 ]
 

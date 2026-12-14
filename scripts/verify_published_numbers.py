@@ -524,8 +524,8 @@ def main() -> int:
           f"computed {'/'.join(f'{g:+.4f}' for g in ladder)}")
     results.append(shape_ok)
 
-    # ---- the paper draft must not resurrect a withdrawn claim ---------------
-    print("\n  paper draft:")
+    # ---- the paper draft, README, and study notes must not resurrect a withdrawn claim ----
+    print("\n  paper draft, README, and study notes:")
     draft = (ROOT / "results/PAPER_DRAFT.md").read_text()
     forbidden = {
         "v130 PASS as a live claim": r"gap LCB `?0\.9988`?[^—]*PASS",
@@ -535,12 +535,6 @@ def main() -> int:
         "the pre-repair DFA and REINFORCE means as current":
             r"clear the matched gate \(`c1-dfa-c8c4fe0899908b84`",
     }
-    for label, pattern in forbidden.items():
-        hit = re.search(pattern, draft)
-        ok = hit is None
-        print(f"  [{'ok  ' if ok else 'FAIL'}] draft does not cite {label}")
-        results.append(ok)
-
     # A withdrawn number may still be *named* — saying what was withdrawn is how
     # a reader knows. What must never happen is it appearing as a live claim. So
     # this is not a ban on the string: every sentence containing it has to be a
@@ -550,21 +544,37 @@ def main() -> int:
     withdrawn_numbers = {
         "the EventProp FAIL against SuperSpike 0.9150":
             r"0\.5000 (?:vs|against) SuperSpike \*?\*?0\.9150",
+        "the retired n=12 96% order-dependence share":
+            r"(?:about\s+96%|96%\s+of\s+the\s+(?:intact\s+)?(?:advantage|gain)|n\s*=\s*12[^.\n]*96%)",
     }
-    for label, pattern in withdrawn_numbers.items():
-        unmarked = []
-        for match in re.finditer(pattern, draft):
-            start = draft.rfind(".", 0, max(match.start() - 400, 0)) + 1
-            end = draft.find("\n", match.end())
-            sentence = draft[start:end if end != -1 else len(draft)]
-            if "withdraw" not in sentence.lower():
-                unmarked.append(sentence.strip()[:70])
-        ok = not unmarked
-        print(f"  [{'ok  ' if ok else 'FAIL'}] draft cites {label} only as withdrawn")
-        if unmarked:
-            for line in unmarked:
-                print(f"           live citation: {line}")
-        results.append(ok)
+    guarded_docs = [
+        ("draft", ROOT / "results/PAPER_DRAFT.md"),
+        ("README.md", ROOT / "README.md"),
+        ("docs/STUDY_NOTES.md", ROOT / "docs/STUDY_NOTES.md"),
+    ]
+    for doc_label, doc_path in guarded_docs:
+        doc_text = draft if doc_label == "draft" else doc_path.read_text()
+        for label, pattern in forbidden.items():
+            hit = re.search(pattern, doc_text)
+            ok = hit is None
+            print(f"  [{'ok  ' if ok else 'FAIL'}] {doc_label} does not cite {label}")
+            results.append(ok)
+
+        for label, pattern in withdrawn_numbers.items():
+            unmarked = []
+            for match in re.finditer(pattern, doc_text, re.I):
+                start = doc_text.rfind(".", 0, max(match.start() - 400, 0)) + 1
+                end = doc_text.find("\n", match.end())
+                sentence = doc_text[start:end if end != -1 else len(doc_text)]
+                low = sentence.lower()
+                if not any(w in low for w in ("withdraw", "retire", "supersed", "no longer")):
+                    unmarked.append(sentence.strip()[:70])
+            ok = not unmarked
+            print(f"  [{'ok  ' if ok else 'FAIL'}] {doc_label} cites {label} only as withdrawn")
+            if unmarked:
+                for line in unmarked:
+                    print(f"           live citation: {line}")
+            results.append(ok)
     required = {
         "the A6 undertraining caveat": "The reference is undertrained, and the task saturates",
         "the saturation consequence": "learning speed",

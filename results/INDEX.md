@@ -2,15 +2,15 @@
 
 # Record index
 
-373 documents. **15 are retired** — withdrawn or superseded — and are listed here rather than removed, because a withdrawal that leaves no trace is indistinguishable from a claim that was never made.
+378 documents. **24 are retired** — withdrawn or superseded — and are listed here rather than removed, because a withdrawal that leaves no trace is indistinguishable from a claim that was never made.
 
 | section | live | retired |
 |---|---:|---:|
-| Preregistrations | 51 | 0 |
+| Preregistrations | 53 | 0 |
 | Results | 47 | 2 |
 | Findings | 14 | 0 |
-| Measurements | 14 | 0 |
-| Amendments | 22 | 1 |
+| Measurements | 15 | 0 |
+| Amendments | 23 | 1 |
 | Defects | 9 | 0 |
 | Hardening | 9 | 0 |
 | Audits | 8 | 0 |
@@ -29,8 +29,8 @@
 | Handoffs | 0 | 1 |
 | Claim registers | 0 | 1 |
 | Reproduction | 1 | 0 |
-| Experiment reports (generated) | 116 | 3 |
-| Other | 33 | 0 |
+| Experiment reports (generated) | 107 | 12 |
+| Other | 34 | 0 |
 
 ## Retired documents
 
@@ -50,8 +50,17 @@ Read these only through the document that retired them.
 | [RESULT_2026-08-19_SHD_ATTENTION_READOUT_PILOT.md](RESULT_2026-08-19_SHD_ATTENTION_READOUT_PILOT.md) | 2026-08-19 — the headline does not replicate at convergence |
 | [RESULT_2026-08-20_W4_RECURRENT_ARM_IS_UNUSABLE.md](RESULT_2026-08-20_W4_RECURRENT_ARM_IS_UNUSABLE.md) | 2026-08-22 — this result measured a protocol parameter, not the arm. |
 | [SUMMARY_2026-08-20_ATTENTION_CAMPAIGN.md](SUMMARY_2026-08-20_ATTENTION_CAMPAIGN.md) | 2026-08-22 by |
+| [c1_dfa.md](c1_dfa.md) | 2026-08-25 by [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md).** |
+| [c1_eventprop.md](c1_eventprop.md) | 2026-08-25 by [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md).** |
+| [c1_match.md](c1_match.md) | 2026-08-25 by [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md).** |
+| [c1_rl.md](c1_rl.md) | 2026-08-25 by [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md).** |
+| [deep_snn_results.md](deep_snn_results.md) | 2026-08-20.** The v134 re-run is on disk at |
 | [deep_snn_results_v134.md](deep_snn_results_v134.md) | BY v135 — 2026-08-21.** The measurements below are unchanged and |
+| [ei_inhibition_results.md](ei_inhibition_results.md) | this report is v133; the source is v135.** Exploratory, and nothing |
+| [live_transfer_rescue_v132.md](live_transfer_rescue_v132.md) | 2026-08-25 by [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md).** |
+| [live_transfer_results.md](live_transfer_results.md) | 2026-08-25 by [`live_transfer_rescue_v132.md`](live_transfer_rescue_v132.md) and [`RESULT_2026-08-25_MATCHED_A |
 | [shd_scientific_results.md](shd_scientific_results.md) | 2026-08-20. This report is not about SHD.** The binary that |
+| [track_b_results.md](track_b_results.md) | DO NOT CITE. This report is v130; the source is v131, and the |
 | [track_b_results_v132.md](track_b_results_v132.md) | 2026-08-23 by `RESULT_2026-08-23_TRACK_B_REREAD.md`. |
 
 ## Preregistrations
@@ -60,6 +69,8 @@ Read these only through the document that retired them.
 
 | date | document | title |
 |---|---|---|
+| 2026-11-11 | [PREREG_2026-11-11_FAST_NUMERICS_BRIDGE.md](PREREG_2026-11-11_FAST_NUMERICS_BRIDGE.md) **[draft]** | DRAFT preregistration: is the `--numerics blas` build equivalent to the exact build at the SHD anchor? |
+| 2026-11-08 | [PREREG_2026-11-08_ATTENTION_ON_THE_DELAY_SUBSTRATE.md](PREREG_2026-11-08_ATTENTION_ON_THE_DELAY_SUBSTRATE.md) **[draft]** | Preregistration: does the attention read-out add anything to a substrate that already has a temporal kernel? |
 | 2026-09-07 | [PREREG_2026-09-07_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md](PREREG_2026-09-07_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md) | Preregistration — wave 29: the asymmetry gets the bar it should have had |
 | 2026-09-07 | [PREREG_2026-09-07_THE_TRANSFER_GAP_DECOMPOSITION.md](PREREG_2026-09-07_THE_TRANSFER_GAP_DECOMPOSITION.md) | Preregistration — decomposing the matched-to-live transfer gap |
 | 2026-09-05 | [PREREG_2026-09-05_W28_THE_RATE_AT_WHICH_DROPOUT_BITES.md](PREREG_2026-09-05_W28_THE_RATE_AT_WHICH_DROPOUT_BITES.md) | Preregistration — the dropout rate at which the instrument can feel its own hand |
@@ -195,6 +206,7 @@ Read these only through the document that retired them.
 
 | date | document | title |
 |---|---|---|
+| 2026-11-11 | [MEASUREMENT_2026-11-11_FAST_NUMERICS_SPIKE.md](MEASUREMENT_2026-11-11_FAST_NUMERICS_SPIKE.md) | MEASUREMENT draft: the fast-numerics spike, measured against the pre-stated 2.0× bar |
 | 2026-09-12 | [MEASUREMENT_2026-09-12_THE_HOT_PATH_IS_MEASURED.md](MEASUREMENT_2026-09-12_THE_HOT_PATH_IS_MEASURED.md) | Measurement — the hot path, compiled, benchmarked and profiled |
 | 2026-09-07 | [MEASUREMENT_2026-09-07_THE_DECOMPOSITION_HAS_NO_TASK.md](MEASUREMENT_2026-09-07_THE_DECOMPOSITION_HAS_NO_TASK.md) | Measurement — the transfer-gap decomposition has no task to run on |
 | 2026-08-27 | [MEASUREMENT_2026-08-27_W20_THE_PLAIN_RECURRENT_ARM_IS_COMPLETE.md](MEASUREMENT_2026-08-27_W20_THE_PLAIN_RECURRENT_ARM_IS_COMPLETE.md) | Measurement — wave 20's plain recurrent arm is complete, and H20-2 is now decidable in advance |
@@ -216,6 +228,7 @@ Read these only through the document that retired them.
 
 | date | document | title |
 |---|---|---|
+| 2026-11-11 | [AMENDMENT_2026-11-11_THE_READ_OUT_SEES_THE_PADDED_BATCH.md](AMENDMENT_2026-11-11_THE_READ_OUT_SEES_THE_PADDED_BATCH.md) | Amendment 2026-11-11 — the read-out sees the padded batch |
 | 2026-09-29 | [AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md](AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md) | Amendment 2026-09-29 — the claim holds where there is a gain to lose |
 | 2026-09-07 | [AMENDMENT_2026-09-07_WAVE_29_RUNS_ON_THE_LOCAL_PLATFORM.md](AMENDMENT_2026-09-07_WAVE_29_RUNS_ON_THE_LOCAL_PLATFORM.md) | Amendment — wave 29 is produced on `aarch64-apple-darwin`, not on the fleet |
 | 2026-09-07 | [AMENDMENT_2026-09-07_THE_ENGINE_IS_ON_THE_G2_PATH.md](AMENDMENT_2026-09-07_THE_ENGINE_IS_ON_THE_G2_PATH.md) | Amendment — `binn-engine` is on the Gate G2 path, and the register says it is not |
@@ -454,7 +467,7 @@ Read these only through the document that retired them.
 | — | [track_b_results_v133_confirmatory.md](track_b_results_v133_confirmatory.md) | Track B Rescue Experiment Report |
 | — | [track_b_results_v132.md](track_b_results_v132.md) **[retired]** | Track B Rescue Experiment Report |
 | — | [track_b_results_v131.md](track_b_results_v131.md) | Track B Rescue Experiment Report |
-| — | [track_b_results.md](track_b_results.md) | Track B Rescue Experiment Report |
+| — | [track_b_results.md](track_b_results.md) **[retired]** | Track B Rescue Experiment Report |
 | — | [temporal_optimizer_control_v147.md](temporal_optimizer_control_v147.md) | v147 — temporal optimiser / budget control |
 | — | [temporal_eligibility_diagnostic_v147.md](temporal_eligibility_diagnostic_v147.md) | Temporal eligibility mechanism diagnostic |
 | — | [temporal_calibration_v144_quick.md](temporal_calibration_v144_quick.md) | Shortcut-resistant temporal task calibration |
@@ -469,16 +482,16 @@ Read these only through the document that retired them.
 | — | [r1_composition.md](r1_composition.md) | R1 / U16 — multi-area composition |
 | — | [multi_channel_results.md](multi_channel_results.md) | Multi-Channel Neuromodulation Report |
 | — | [multi_area_scaling_report.md](multi_area_scaling_report.md) | Multi-Area Structural Scaling Report |
-| — | [live_transfer_results.md](live_transfer_results.md) | Matched Online-FB Schedule Contrast Report |
-| — | [live_transfer_rescue_v132.md](live_transfer_rescue_v132.md) | Matched Online-FB Schedule Contrast Report |
+| — | [live_transfer_results.md](live_transfer_results.md) **[retired]** | Matched Online-FB Schedule Contrast Report |
+| — | [live_transfer_rescue_v132.md](live_transfer_rescue_v132.md) **[retired]** | Matched Online-FB Schedule Contrast Report |
 | — | [f1_f5_systems_quick.md](f1_f5_systems_quick.md) | Engine F1 / F5 systems (P2 engineering) |
 | — | [f1_f5_systems.md](f1_f5_systems.md) | Engine F1 / F5 systems (P2 engineering) |
 | — | [ei_inhibition_results_v135.md](ei_inhibition_results_v135.md) | Dynamic E-I Interneuron Sweeps Report |
-| — | [ei_inhibition_results.md](ei_inhibition_results.md) | Dynamic E-I Interneuron Sweeps Report |
+| — | [ei_inhibition_results.md](ei_inhibition_results.md) **[retired]** | Dynamic E-I Interneuron Sweeps Report |
 | — | [deep_snn_scaling_v136.md](deep_snn_scaling_v136.md) | Deep SNN Scaling Report |
 | — | [deep_snn_results_v135.md](deep_snn_results_v135.md) | Deep SNN Scaling Report |
 | — | [deep_snn_results_v134.md](deep_snn_results_v134.md) **[retired]** | Deep SNN Scaling Report |
-| — | [deep_snn_results.md](deep_snn_results.md) | Deep SNN Scaling Report |
+| — | [deep_snn_results.md](deep_snn_results.md) **[retired]** | Deep SNN Scaling Report |
 | — | [credit_eprop_true_quick.md](credit_eprop_true_quick.md) | BINN true surrogate e-prop on exact-forward C1 |
 | — | [credit_eprop_true.md](credit_eprop_true.md) | BINN true surrogate e-prop on exact-forward C1 |
 | — | [credit_dfa_spike_quick.md](credit_dfa_spike_quick.md) | BINN spiking-path DFA rescue (`c1x-dfa-spike-*`) |
@@ -531,7 +544,7 @@ Read these only through the document that retired them.
 | — | [c1_rl_v11_graded_primary.md](c1_rl_v11_graded_primary.md) | BINN matched-architecture in-family RL recipe (C1-RL) |
 | — | [c1_rl_quick.md](c1_rl_quick.md) | BINN matched-architecture in-family RL recipe (C1-RL) |
 | — | [c1_rl_product_neuromod_quick.md](c1_rl_product_neuromod_quick.md) | BINN matched-architecture in-family RL recipe (C1-RL) |
-| — | [c1_rl.md](c1_rl.md) | BINN matched-architecture in-family RL recipe (C1-RL) |
+| — | [c1_rl.md](c1_rl.md) **[retired]** | BINN matched-architecture in-family RL recipe (C1-RL) |
 | — | [c1_rfb_quick.md](c1_rfb_quick.md) | C1 / Gate G2 results note |
 | — | [c1_rfb_em_quick.md](c1_rfb_em_quick.md) | C1 / Gate G2 results note |
 | — | [c1_rfb_em.md](c1_rfb_em.md) | C1 / Gate G2 results note |
@@ -541,7 +554,7 @@ Read these only through the document that retired them.
 | — | [c1_match_replay.md](c1_match_replay.md) | BINN matched-architecture control (C1-MATCH) |
 | — | [c1_match_quick.md](c1_match_quick.md) | BINN matched-architecture control (C1-MATCH) |
 | — | [c1_match_ep4.md](c1_match_ep4.md) | BINN matched-architecture control (C1-MATCH) |
-| — | [c1_match.md](c1_match.md) | BINN matched-architecture control (C1-MATCH) |
+| — | [c1_match.md](c1_match.md) **[retired]** | BINN matched-architecture control (C1-MATCH) |
 | — | [c1_mac_probe.md](c1_mac_probe.md) | Mac/Micro isolate probe (`c1-micro-*`) |
 | — | [c1_iso_quick.md](c1_iso_quick.md) | C1 / Gate G2 results note |
 | — | [c1_iso.md](c1_iso.md) | C1 / Gate G2 results note |
@@ -551,14 +564,14 @@ Read these only through the document that retired them.
 | — | [c1_g2.md](c1_g2.md) | C1 / Gate G2 results note |
 | — | [c1_foundation_micro.md](c1_foundation_micro.md) | Foundation Microcircuit (~10⁶ syn) — pointer |
 | — | [c1_eventprop_quick.md](c1_eventprop_quick.md) | BINN matched-architecture EventProp H2H (C1-EVENTPROP) |
-| — | [c1_eventprop.md](c1_eventprop.md) | BINN matched-architecture EventProp H2H (C1-EVENTPROP) |
+| — | [c1_eventprop.md](c1_eventprop.md) **[retired]** | BINN matched-architecture EventProp H2H (C1-EVENTPROP) |
 | — | [c1_enhanced_report.md](c1_enhanced_report.md) | Enhanced Live Spiking Engine Report |
 | — | [c1_elig_rfb_quick.md](c1_elig_rfb_quick.md) | C1 / Gate G2 results note |
 | — | [c1_elig_rfb.md](c1_elig_rfb.md) | C1 / Gate G2 results note |
 | — | [c1_dfa_quick.md](c1_dfa_quick.md) | BINN matched-architecture DFA recipe (C1-DFA) |
 | — | [c1_dfa_live_size.md](c1_dfa_live_size.md) | H2 dfa-live size protocol — pointer |
 | — | [c1_dfa_live.md](c1_dfa_live.md) | C1 / Gate G2 results note |
-| — | [c1_dfa.md](c1_dfa.md) | BINN matched-architecture DFA recipe (C1-DFA) |
+| — | [c1_dfa.md](c1_dfa.md) **[retired]** | BINN matched-architecture DFA recipe (C1-DFA) |
 | — | [c1_credit_mech.md](c1_credit_mech.md) | BINN credit mechanism diagnostic (C1-MECH) |
 | — | [c1-micro-1e4.md](c1-micro-1e4.md) | Micro isolate N=1e4 stress note |
 
@@ -568,6 +581,7 @@ Read these only through the document that retired them.
 
 | date | document | title |
 |---|---|---|
+| 2026-11-11 | [PLAN_2026-11-11_FAST_NUMERICS_SERIES.md](PLAN_2026-11-11_FAST_NUMERICS_SERIES.md) | PLAN: an opt-in fast-numerics training mode, and the series that would license it |
 | 2026-11-02 | [PERF_AUDIT_2026-11-02_WAVES_1_3.md](PERF_AUDIT_2026-11-02_WAVES_1_3.md) | Performance Audit & Benchmark Report: Waves 1–4 Optimizations |
 | 2026-09-29 | [METHODS_TABLES_2026-09-29.md](METHODS_TABLES_2026-09-29.md) | Methods tables: SHD attention read-out (2026-09-29) |
 | 2026-09-29 | [DID_INTERVALS_2026-09-29.md](DID_INTERVALS_2026-09-29.md) | Bootstrap intervals on the gain and the difference-in-differences |

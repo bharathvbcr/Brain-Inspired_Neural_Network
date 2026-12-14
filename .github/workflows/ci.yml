@@ -7,6 +7,9 @@ on:
       - "**/Cargo.toml"
       - "Cargo.lock"
       - "scripts/**"
+      - "results/**"
+      - "README.md"
+      - "docs/**"
       - ".github/workflows/ci.yml"
   pull_request:
     paths:
@@ -14,9 +17,36 @@ on:
       - "**/Cargo.toml"
       - "Cargo.lock"
       - "scripts/**"
+      - "results/**"
+      - "README.md"
+      - "docs/**"
       - ".github/workflows/ci.yml"
 
 jobs:
+  record-integrity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Record index is current
+        run: python3 scripts/build_results_index.py --check
+
+      - name: Record links and local manifest paths resolve
+        run: python3 scripts/check_record_links.py
+
+      - name: Preregistration governance holds
+        run: python3 scripts/check_prereg_governance.py
+
+      - name: Record-integrity unit tests
+        run: |
+          python3 scripts/test_results_index.py
+          python3 scripts/test_check_record_links.py
+          python3 scripts/test_prereg_governance.py
+
   check:
     # arm64 macOS, not x86_64 Linux, because two tests pin exact float bit
     # patterns of kernel output and those patterns are a property of the ISA.

@@ -94,6 +94,9 @@ run "the lead matched FAIL is never widened to 'broadcast'" "$PY" scripts/check_
 run "published verdicts match their analyser" "$PY" scripts/check_verdicts_transcribed.py
 # A stale index reports a state that has moved, which is worse than none.
 run "the record index is current" "$PY" scripts/build_results_index.py --check
+# Every confirmatory RESULT_*.md must cite an attested non-draft PREREG_*.md
+# (or carry an explicit exploratory waiver), and unattested drafts may not be cited.
+run "preregistration governance holds" "$PY" scripts/check_prereg_governance.py
 run "published numbers reproduce from cells" "$PY" scripts/verify_published_numbers.py
 # The reproducibility claim was a hand-picked overlap of three configurations.
 # Derived instead, it is eight — and the four that were missed include the

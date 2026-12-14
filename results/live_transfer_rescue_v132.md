@@ -1,5 +1,8 @@
 # Matched Online-FB Schedule Contrast Report
 
+> **SUPERSEDED — 2026-08-25 by [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md).**
+> This v132 run is `INVALID_HARNESS` (ceiling inverted across 3/20 seeds) and ran on the pre-repair zero-spike matched forward documented in [`FINDING_2026-08-22_THE_MATCHED_ARCHITECTURE_CANNOT_SPIKE.md`](FINDING_2026-08-22_THE_MATCHED_ARCHITECTURE_CANNOT_SPIKE.md). Do not cite as a live matched result.
+
 **Protocol Version:** 132  
 **Experiment ID:** live-transfer-rescue (historical name; **matched-only**)  
 **Schedule:** FULL SCIENTIFIC (n=20)  
