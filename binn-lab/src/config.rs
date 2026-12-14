@@ -41,6 +41,14 @@ pub const C1_PROJECT_PROTOCOL_VERSION: u64 = 7;
 /// `c1-09442acdbdc0c752`. G2 accuracy/gap/PC thresholds unchanged.
 pub const C1_SPIKE_S_PROTOCOL_VERSION: u64 = 9;
 
+/// Dendritic plateau-gated + surrogate-weighted natural-spiking protocol
+/// with a bounded natural recurrent propagation window (protocol 30).
+///
+/// Mixed into hashes for `c1-spike-s-dend*` presets only. Keeps finite θ on the
+/// scientific learner path; does **not** alter `Config::c1_spike_s()` or hash
+/// `c1-c3e47b1e5f564df6`. G2 accuracy/gap/PC thresholds unchanged.
+pub const C1_SPIKE_DEND_PROTOCOL_VERSION: u64 = 30;
+
 /// Live C1 opt-in `ReinforceFeedback` neuromodulator (matched-arch v12 family).
 ///
 /// Mixed into hashes for `c1-rfb*` presets only (not `c1-rfb-em*`). Same k-WTA /
@@ -192,6 +200,10 @@ pub const C1_SPIKE_EXPERIMENT_PREFIX: &str = "c1-spike";
 
 /// Experiment-name prefix that marks a calibrated natural-spiking preset.
 pub const C1_SPIKE_S_EXPERIMENT_PREFIX: &str = "c1-spike-s";
+
+/// Experiment-name prefix that marks a dendritic plateau-gated natural-spiking
+/// preset with a bounded natural recurrent propagation window (protocol 30).
+pub const C1_SPIKE_DEND_EXPERIMENT_PREFIX: &str = "c1-spike-s-dend";
 
 /// Experiment-name prefix that marks an Assembly-Calculus `project` preset.
 pub const C1_PROJECT_EXPERIMENT_PREFIX: &str = "c1-project";
@@ -555,6 +567,35 @@ impl Config {
         c
     }
 
+    /// Protocol-v30 dendritic plateau-gated + surrogate-weighted natural-spiking
+    /// schedule with a bounded natural recurrent propagation window.
+    ///
+    /// Fresh experiment name + protocol version ⇒ new config hash. Does **not**
+    /// alter `Config::c1_spike_s()` (`c1-c3e47b1e5f564df6`) or protocol-v2
+    /// defaults (`c1-118207fbc3eaba53`). G2 accuracy / gap / PC floors unchanged.
+    pub fn c1_spike_dend() -> Self {
+        let mut c = Self::c1_spike_s();
+        c.experiment = C1_SPIKE_DEND_EXPERIMENT_PREFIX.into();
+        c.master_seed = 0xC15D_0000_0001;
+        c.init_w = 0.16;
+        c.eta = 0.8;
+        c
+    }
+
+    /// Quick/PILOT schedule for the dendritic plateau-gated natural-spiking protocol.
+    pub fn c1_spike_dend_quick() -> Self {
+        let mut c = Self::c1_spike_dend();
+        c.quick = true;
+        c.n_seeds = 5;
+        c.n_train = 24;
+        c.n_test = 16;
+        c.bptt_epochs = 40;
+        c.n_hidden = 64;
+        c.k_wta = 1;
+        c.matched_budget_repeat = false;
+        c
+    }
+
     /// Protocol-v7 Assembly-Calculus `project` schedule: hidden winners come from
     /// [`binn_areas::project`] (charge k-WTA + Hebbian imprint) instead of the
     /// inline membrane-score k-WTA path. Applies trial-isolation resets.
@@ -862,6 +903,13 @@ impl Config {
         self.experiment.starts_with(C1_SPIKE_S_EXPERIMENT_PREFIX)
     }
 
+    /// True when this config is the protocol-v30 dendritic plateau-gated
+    /// natural-spiking preset (`c1-spike-s-dend*`).
+    #[inline]
+    pub fn is_spike_dend_protocol(&self) -> bool {
+        self.experiment.starts_with(C1_SPIKE_DEND_EXPERIMENT_PREFIX)
+    }
+
     /// True when this config wires Assembly-Calculus `project` into C1.
     #[inline]
     pub fn is_project_protocol(&self) -> bool {
@@ -1110,6 +1158,8 @@ impl Config {
             C1_REINFORCE_FB_PROTOCOL_VERSION
         } else if self.is_project_protocol() {
             C1_PROJECT_PROTOCOL_VERSION
+        } else if self.is_spike_dend_protocol() {
+            C1_SPIKE_DEND_PROTOCOL_VERSION
         } else if self.is_spike_s_protocol() {
             C1_SPIKE_S_PROTOCOL_VERSION
         } else if self.is_spike_protocol() {
@@ -1151,6 +1201,8 @@ impl Config {
             Self::c1_spike_quick(),
             Self::c1_spike_s(),
             Self::c1_spike_s_quick(),
+            Self::c1_spike_dend(),
+            Self::c1_spike_dend_quick(),
             Self::c1_project(),
             Self::c1_project_quick(),
             Self::c1_reinforce_fb(),

@@ -5,9 +5,10 @@ use binn_engine::Engine;
 use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
     shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
-    ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    AttentionConfig, AttentionParams, DendriticSurrogateConfig, Learner, MatchedArm,
+    MatchedShdSample, Modulators, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout,
+    ShdArmWeights, ShdArmWorkspace, ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig,
+    ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -59,6 +60,24 @@ fn plasticity_update(c: &mut Criterion) {
             sparse_learner.update(&mut sparse_engine, Modulators::reward(1.0));
             tick += 5;
             black_box(sparse_engine.edge_w[0]);
+        });
+    });
+
+    // Sparse network dendritic plateau-gated + surrogate-weighted plasticity step.
+    let mut dend_engine = build_sparse_engine(1024, 64);
+    let mut dend_learner = ThreeFactor::new(0.05, 1e-4, 30.0)
+        .with_dendritic_surrogate(DendriticSurrogateConfig::default());
+    let mut dend_tick = 10u64;
+    group.bench_function("n1024_nnz64k_1pct_active_dendritic_surrogate", |b| {
+        b.iter(|| {
+            for k in 0..10u32 {
+                let cell = ((dend_tick as u32).wrapping_mul(37).wrapping_add(k * 97)) & 1023;
+                dend_engine.inject_weighted(cell, (k as u8) & 3, dend_tick, 2.0);
+            }
+            dend_engine.step_until(dend_tick + 2);
+            dend_learner.update(&mut dend_engine, Modulators::reward(1.0));
+            dend_tick += 5;
+            black_box(dend_engine.edge_w[0]);
         });
     });
     group.finish();

@@ -242,6 +242,15 @@ That two-class task has a 50% chance baseline; SHD has twenty classes and a 5% u
 
 Some earlier local-learning results were withdrawn after discovering an input scale that left the matched forward pass without spikes. That is analogous to interpreting a perturbation in a preparation that was not responding in the first place. The repaired results, and the limits of the now-easy task, are explained in the [rerun report](../results/RESULT_2026-08-25_MATCHED_ARCH_RERUN.md). Failure of one tested rule does not establish impossibility of biological local learning.
 
+### Dendritic plateau-gated natural-spiking C1 (`c1-spike-s-dend`, protocol v30)
+
+**Verified (20 seeds, `c1-0218b9adb850bf22`):** wiring `PlateauGatedEligibility` (`PLATEAU_THRESHOLD = 0.8`), `SurrogateEligibility`, and `DualEligibility` into opt-in `ThreeFactor` alongside a bounded natural recurrent propagation window (`>= max_synaptic_delay` ticks before hidden voltage zeroing and `close_inhibited_cycle()`) and structured fixed feedback `B` with graded readout errors resolves the harness and zero-recurrent-plasticity failures of the frozen `c1-spike-s` baseline:
+
+- **Harness validity & recurrent plasticity:** positive control mean accuracy reached **1.0000** (threshold `>= 0.900`), mean activity sparsity held at **0.0156** across all 20 seeds (valid band `[0.0050, 0.0300]`), and local three-factor plasticity modified **948.9 / 5,632.0** hidden→hidden recurrent synapses on average (**16.85%**; seed spread `min = 38`, `max = 5,632`, non-zero on all 20/20 seeds).
+- **Held-out accuracy & seed spread vs strongest baseline:** `local-assembly` reached **0.6525** mean held-out accuracy (`var = 0.019007`, seed spread `min = 0.5000`, `max = 0.9000`, `12/20` seeds `>= 0.65`) against `dense-local` (**0.5000 ± 0.000000**) and the strongest gradient baseline, same-architecture surrogate-LIF BPTT (**0.9075 ± 0.015401** paired; **0.9387** in frozen `c1-spike-s`).
+- **Gate G2 verdict (`FAIL` / U-NEG):** mean normalized gradient gap closed was **0.3400** (`var = 0.101737`) with 95% lower confidence bound **0.2002** (below the preregistered `> 0.500` LCB gate). While absolute accuracy (`0.6525 >= 0.650`), positive control (`1.0000`), sparsity (`0.0156`), and non-zero recurrent plasticity (`min = 38 > 0`) all clear their bars, per-seed variance keeps the normalized-gap LCB below 0.500. [Full 20-seed report](../results/c1_spike_dend.md).
+- **Superseded finding:** the frozen `c1-spike-s` (`c1-c3e47b1e5f564df6`) `INVALID_HARNESS` result (`0.4700` accuracy, `0.8413` positive control, `0 / 5,632` modified recurrent synapses) is **superseded** as the natural-spiking recurrent plasticity benchmark by `c1-spike-s-dend` (`c1-0218b9adb850bf22`), while `Config::c1_spike_s()` remains frozen and bit-identical for parity regression checks. [Frozen baseline](../results/c1_spike_s.md).
+
 ## 10. Reading the filenames and status labels
 
 | Label | Translation |

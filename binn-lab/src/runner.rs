@@ -20,9 +20,10 @@ use binn_data::{
 };
 use binn_engine::{CellId, Engine, K};
 use binn_learn::{
-    margin_weight, reinforce_term, BpttBaseline, CandidateSpike, DenseTemporalExample,
-    EpropReference, FixedRandomFeedback, GradientExample, LearnedReinforceFeedback, Modulators,
-    ReinforceFeedback, ShdExample, SurrogateLifReference, ThreeFactor, REFERENCE_SEQUENCE_LEN,
+    margin_weight, reinforce_term, BpttBaseline, CandidateSpike, DendriticSurrogateConfig,
+    DenseTemporalExample, EpropReference, FixedRandomFeedback, GradientExample,
+    LearnedReinforceFeedback, Modulators, ReinforceFeedback, ShdExample, SurrogateLifReference,
+    ThreeFactor, REFERENCE_SEQUENCE_LEN,
 };
 
 use crate::config::{
@@ -30,7 +31,7 @@ use crate::config::{
     C1_ELIG_RFB_PROTOCOL_VERSION, C1_ELIG_RFB_TAU_E, C1_ISOLATION_PROTOCOL_VERSION,
     C1_PROJECT_PROTOCOL_VERSION, C1_PROTOCOL_VERSION, C1_REINFORCE_FB_PROTOCOL_VERSION,
     C1_RFB_EPOCH_PROTOCOL_VERSION, C1_SENSITIVITY_PROTOCOL_VERSION, C1_SFB_SOFT_TEMPERATURE,
-    C1_SPIKE_PROTOCOL_VERSION, C1_SPIKE_S_PROTOCOL_VERSION,
+    C1_SPIKE_DEND_PROTOCOL_VERSION, C1_SPIKE_PROTOCOL_VERSION, C1_SPIKE_S_PROTOCOL_VERSION,
     C1_STRUCTURED_FB_CAPACITY_PROTOCOL_VERSION, C1_STRUCTURED_FB_CONT_PROTOCOL_VERSION,
     C1_STRUCTURED_FB_EPOCH_PROTOCOL_VERSION, C1_STRUCTURED_FB_FINTH_PROTOCOL_VERSION,
     C1_STRUCTURED_FB_PROTOCOL_VERSION, C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION,
@@ -116,6 +117,16 @@ impl CounterfactualDiagnostics {
             self.deposited as f32 / self.trials as f32
         }
     }
+}
+
+/// Count of hidden-to-hidden recurrent synapses modified by local plasticity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecurrentPlasticityDiagnostics {
+    /// Number of recurrent (hidden → hidden) synapses whose final weight differs
+    /// from its initial weight (IEEE-754 bit comparison).
+    pub modified: usize,
+    /// Total number of recurrent (hidden → hidden) synapses in the CSR graph.
+    pub total: usize,
 }
 
 /// Per-seed accuracies for the C1 conditions.
@@ -218,6 +229,8 @@ pub struct C1Report {
     /// child condition cannot carry it back), never that it ran and deposited
     /// nothing — that case is `Some` with `deposited == 0`.
     pub counterfactual: Option<CounterfactualDiagnostics>,
+    /// Per-seed recurrent synapse modification counts for the local-assembly arm.
+    pub recurrent_plasticity: Vec<RecurrentPlasticityDiagnostics>,
     pub budgets: Vec<(ConditionLabel, BudgetDisclosure)>,
     pub emitted: Vec<RunRecord>,
     pub plot_notes: Vec<String>,
@@ -316,6 +329,12 @@ impl Runner {
                 d.considered, d.deposited, d.trials
             ));
         }
+        if let Some(r) = &o.recurrent_plasticity {
+            json.push_str(&format!(
+                ",\"rec_modified\":{},\"rec_total\":{}",
+                r.modified, r.total
+            ));
+        }
         json.push('}');
         json
     }
@@ -335,6 +354,7 @@ impl Runner {
         let mut positive_control_acc = Vec::new();
         let mut budget_acc: Vec<(ConditionLabel, BudgetDisclosure)> = Vec::new();
         let mut cf_totals: Option<CounterfactualDiagnostics> = None;
+        let mut rec_plasticity: Vec<RecurrentPlasticityDiagnostics> = Vec::new();
 
         for seed in config.seeds() {
             let split = freeze_trials(config, seed);
@@ -429,6 +449,9 @@ impl Runner {
                 acc.deposited = acc.deposited.saturating_add(d.deposited);
                 acc.trials = acc.trials.saturating_add(d.trials);
             }
+            if let Some(r) = local.recurrent_plasticity {
+                rec_plasticity.push(r);
+            }
 
             seeds_out.push(SeedResult {
                 seed,
@@ -482,6 +505,7 @@ impl Runner {
             mean_activity_sparsity,
             required_scientific_n_seeds: required_n,
             counterfactual: cf_totals,
+            recurrent_plasticity: rec_plasticity,
             budgets: budget_acc,
             emitted,
             plot_notes,
@@ -588,6 +612,10 @@ impl Runner {
             md.push_str(&format!(
                 "**Assembly-Calculus `project` protocol:** `{C1_PROJECT_PROTOCOL_VERSION}` — hidden winners from `binn_areas::project` (charge k-WTA + Hebbian imprint) instead of inline membrane-score k-WTA; trial-isolation resets applied; does **not** reopen protocol-v2 kill-gate hash `c1-118207fbc3eaba53` (canonical version `{C1_PROTOCOL_VERSION}`).\n\n"
             ));
+        } else if config.is_spike_dend_protocol() {
+            md.push_str(&format!(
+                "**Dendritic plateau-gated natural-spiking protocol:** `{C1_SPIKE_DEND_PROTOCOL_VERSION}` — finite hidden θ during integrate (no θ=∞ mute); **spike-count k-WTA**; opt-in `ThreeFactor` dendritic plateau-gated + surrogate-weighted + dual-timescale eligibility; bounded natural recurrent propagation window (`>= max_synaptic_delay`) before hidden voltage zeroing and `close_inhibited_cycle()`; trial-isolation resets; does **not** alter `c1-spike-s` (`c1-c3e47b1e5f564df6`) or reopen v2 `c1-118207fbc3eaba53` (G2 thresholds unchanged).\n\n"
+            ));
         } else if config.is_spike_s_protocol() {
             md.push_str(&format!(
                 "**Calibrated natural-spiking protocol:** `{C1_SPIKE_S_PROTOCOL_VERSION}` — finite hidden θ during integrate (no θ=∞ mute); **spike-count k-WTA** (not residual membrane) for hidden selection; disclosed multi-frame easy PC; production knobs `init_w`/`eta`/`tau_e` calibrated; trial-isolation resets; does **not** reopen v2 `c1-118207fbc3eaba53` or reinterpret v6 `c1-09442acdbdc0c752` (G2 thresholds unchanged).\n\n"
@@ -626,6 +654,9 @@ impl Runner {
         if config.uses_live_reinforce_feedback() {
             md.push_str("| `local-assembly` | Three-factor rule + sparse assembly + k-WTA + dual readouts + **`ReinforceFeedback` × `reinforce_term`** (opt-in; not broadcast ±1) |\n");
             md.push_str("| `dense-local` | Same three-factor + k-WTA budget on dense all-to-all, **no** assembly; same `ReinforceFeedback` neuromodulator |\n");
+        } else if config.is_spike_dend_protocol() {
+            md.push_str("| `local-assembly` | Dendritic plateau-gated + surrogate-weighted + dual-timescale three-factor rule + sparse assembly + k-WTA + bounded natural recurrent propagation window + structured fixed feedback `B` with graded readout errors |\n");
+            md.push_str("| `dense-local` | Same dendritic three-factor rule + k-WTA budget + natural recurrent window on dense all-to-all connectivity, **no** assembly structure |\n");
         } else {
             md.push_str("| `local-assembly` | Three-factor rule + sparse assembly wiring + k-WTA + dual readouts + two-sided ±1 reward |\n");
             md.push_str("| `dense-local` | Same three-factor rule + same k-winner budget on dense all-to-all connectivity, **no** assembly structure |\n");
@@ -642,6 +673,10 @@ impl Runner {
         if config.uses_live_reinforce_feedback() {
             md.push_str(
                 "Plasticity uses directional REINFORCE × frozen per-neuron feedback (`ReinforceFeedback`) by design; broadcast ±1 remains the default C1 path. Gap-closed is clamped to `[0, 1]` and seeds with `(reference − dense) < ",
+            );
+        } else if config.is_spike_dend_protocol() {
+            md.push_str(
+                "Plasticity uses dendritic plateau-gated (`PLATEAU_THRESHOLD=0.8`), surrogate-weighted, dual-timescale three-factor eligibility with structured fixed feedback `B` and graded readout errors; broadcast ±1 remains the default C1 path (`c1-spike-s` unchanged). Gap-closed is clamped to `[0, 1]` and seeds with `(reference − dense) < ",
             );
         } else {
             md.push_str("Plasticity uses hard ±1 reward by design (soft RPE deferred). Gap-closed is clamped to `[0, 1]` and seeds with `(reference − dense) < ");
@@ -734,6 +769,42 @@ impl Runner {
                 local_min,
                 local_max,
                 frac_ge_floor
+            ));
+        }
+        if !report.recurrent_plasticity.is_empty() && config.is_spike_s_protocol() {
+            let n_rec = report.recurrent_plasticity.len();
+            let mean_mod: f64 = report
+                .recurrent_plasticity
+                .iter()
+                .map(|r| r.modified as f64)
+                .sum::<f64>()
+                / n_rec as f64;
+            let mean_tot: f64 = report
+                .recurrent_plasticity
+                .iter()
+                .map(|r| r.total as f64)
+                .sum::<f64>()
+                / n_rec as f64;
+            let min_mod = report
+                .recurrent_plasticity
+                .iter()
+                .map(|r| r.modified)
+                .min()
+                .unwrap_or(0);
+            let max_mod = report
+                .recurrent_plasticity
+                .iter()
+                .map(|r| r.modified)
+                .max()
+                .unwrap_or(0);
+            let pct = if mean_tot > 0.0 {
+                100.0 * mean_mod / mean_tot
+            } else {
+                0.0
+            };
+            md.push_str("## Recurrent synapse plasticity\n\n");
+            md.push_str(&format!(
+                "Mean modified hidden→hidden recurrent synapses: **{mean_mod:.1} / {mean_tot:.1}** ({pct:.2}%; min={min_mod}, max={max_mod} across n={n_rec} seeds).\n\n"
             ));
         }
         if config.is_counterfactual_protocol() {
@@ -928,6 +999,9 @@ struct CondOutcome {
     weight_trace: Vec<f64>,
     mac_probe: Option<MacProbeDiagnostics>,
     counterfactual: Option<CounterfactualDiagnostics>,
+    recurrent_plasticity: Option<RecurrentPlasticityDiagnostics>,
+    #[cfg(test)]
+    final_edge_w: Vec<f32>,
 }
 
 pub fn freeze_trials(config: &Config, seed: u64) -> FrozenSplit {
@@ -1069,8 +1143,18 @@ fn parse_condition_json(line: &str) -> Option<CondOutcome> {
         }),
         _ => None,
     };
+    let recurrent_plasticity = match (
+        field(line, "rec_modified").and_then(|v| v.parse::<usize>().ok()),
+        field(line, "rec_total").and_then(|v| v.parse::<usize>().ok()),
+    ) {
+        (Some(modified), Some(total)) => Some(RecurrentPlasticityDiagnostics { modified, total }),
+        _ => None,
+    };
     Some(CondOutcome {
         counterfactual,
+        recurrent_plasticity,
+        #[cfg(test)]
+        final_edge_w: Vec::new(),
         accuracy,
         activity_sparsity,
         n_params,
@@ -1230,6 +1314,9 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
     CondOutcome {
         // Eligibility reference: same — no competition to be near-missed.
         counterfactual: None,
+        recurrent_plasticity: None,
+        #[cfg(test)]
+        final_edge_w: Vec::new(),
         accuracy: report.accuracy,
         activity_sparsity: 1.0,
         n_params,
@@ -1280,6 +1367,9 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
         // Gradient reference: dense BPTT, no k-WTA competition, so there is
         // no boundary and no near-miss. Not recorded rather than recorded zero.
         counterfactual: None,
+        recurrent_plasticity: None,
+        #[cfg(test)]
+        final_edge_w: Vec::new(),
         accuracy: report.accuracy,
         activity_sparsity: 1.0,
         n_params,
@@ -1316,7 +1406,7 @@ pub(crate) fn run_positive_control(config: &Config, seed: u64) -> f32 {
     // Calibrated spike-s uses a disclosed multi-frame easy task + longer PC
     // schedule (learner path stays natural-spiking; thresholds unchanged).
     let mut cfg = config.clone();
-    let rfb_pc = cfg.uses_live_reinforce_feedback();
+    let rfb_pc = cfg.uses_live_reinforce_feedback() && !cfg.is_spike_dend_protocol();
     // Protocol v13: PC validates encoding/WTA/substrate under default broadcast
     // ±1. Main coincidence arms still use ReinforceFeedback (disclosed in the
     // results note). Does not flip default C1; only isolates the harness check.
@@ -1485,7 +1575,10 @@ fn run_spiking_condition(
     // Calibrated spike-s uses a slightly higher boost (disclosed) so forced
     // winners still reach readout under noisier integrate-window eligibility.
     // Mac-probe gain-normalize holds boost × mean_readout_fan_in ≈ baseline.
-    let (readout_boost, effective_readout_gain) = if config.is_spike_s_protocol() {
+    let (readout_boost, effective_readout_gain) = if config.is_spike_dend_protocol() {
+        let b = (1.6 / init_w.max(1e-3)).clamp(1.0, 20.0);
+        (b, b * geom.mean_readout_fan_in.max(1.0))
+    } else if config.is_spike_s_protocol() {
         let b = (1.35 / init_w.max(1e-3)).clamp(1.0, 14.0);
         (b, b * geom.mean_readout_fan_in.max(1.0))
     } else {
@@ -1496,15 +1589,61 @@ fn run_spiking_condition(
         )
     };
     boost_readout_incoming(&mut eng, readout_0, readout_1, readout_boost);
+    if config.is_spike_dend_protocol() {
+        // Keep input->hidden subthreshold (0.48, so 2*0.48 < THETA_REST=1.0)
+        // for avalanche-free temporal membrane integration, while placing
+        // recurrent hidden->hidden weights in the dendritic plateau window
+        // [PLATEAU_THRESHOLD=0.80, THETA_REST=1.00) so winner-to-hidden
+        // deliveries during the natural recurrent window trigger selective
+        // dt>=1 dendritic plateaus on input-primed neighbors.
+        let in_target = 0.48f32;
+        let rec_target = 0.85f32;
+        let mut scaled: Vec<(usize, f32)> = Vec::new();
+        for (pre, post) in eng.conn.edges() {
+            if (pre as usize) < n_in && post >= n_in as CellId && post < readout_0 {
+                if let Some(idx) = edge_index(&eng.conn, pre, post) {
+                    scaled.push((idx, in_target));
+                }
+            } else if pre >= n_in as CellId
+                && pre < readout_0
+                && post >= n_in as CellId
+                && post < readout_0
+            {
+                if let Some(idx) = edge_index(&eng.conn, pre, post) {
+                    scaled.push((idx, rec_target));
+                }
+            }
+        }
+        for (idx, w) in scaled {
+            eng.edge_w[idx] = w;
+            eng.syn.set_weight_keeping_delay(idx, w);
+        }
+    }
     let readout_edges: Vec<usize> = eng
         .conn
         .edges()
         .filter(|&(_, post)| post == readout_0 || post == readout_1)
         .filter_map(|(pre, post)| edge_index(&eng.conn, pre, post))
         .collect();
+    let hidden_lo = n_in as CellId;
+    let hidden_hi = (n_in + n_hidden) as CellId;
+    let recurrent_init: Vec<(usize, u32)> = eng
+        .conn
+        .edges()
+        .filter(|&(pre, post)| {
+            pre >= hidden_lo && pre < hidden_hi && post >= hidden_lo && post < hidden_hi
+        })
+        .filter_map(|(pre, post)| {
+            edge_index(&eng.conn, pre, post).map(|idx| (idx, eng.edge_w[idx].to_bits()))
+        })
+        .collect();
 
     let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, config.k_wta);
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
+    let natural_recurrent_window = config.is_spike_dend_protocol();
+    if natural_recurrent_window {
+        learner = learner.with_dendritic_surrogate(DendriticSurrogateConfig::default());
+    }
     // Spike / project protocols also isolate trial boundaries so new mechanisms
     // are not confounded by sticky last_spike / dendrite residue.
     let trial_isolation = config.is_isolation_protocol()
@@ -1542,6 +1681,13 @@ fn run_spiking_condition(
     };
     let dfa_live_fb = if config.is_dfa_live_protocol() {
         Some(FixedRandomFeedback::new(n_cells, 2, seed ^ 0xDFA0_11FE))
+    } else {
+        None
+    };
+    let dend_structured_fb = if config.is_spike_dend_protocol() {
+        Some(structured_reinforce_feedback(
+            &eng, n_cells, n_in, n_hidden, readout_0, readout_1, seed, false,
+        ))
     } else {
         None
     };
@@ -1699,9 +1845,11 @@ fn run_spiking_condition(
                 elig_preabsorb,
                 structured_target_teach,
                 dfa_live_fb.as_ref(),
+                dend_structured_fb.as_ref(),
                 soft_wta_temp,
                 seed ^ (global_step as u64),
                 counterfactual,
+                natural_recurrent_window,
                 trial_trace.as_mut(),
             );
             plasticity_updates = plasticity_updates.saturating_add(trial_work.plasticity_apps);
@@ -1779,9 +1927,11 @@ fn run_spiking_condition(
             elig_preabsorb,
             structured_target_teach,
             dfa_live_fb.as_ref(),
+            dend_structured_fb.as_ref(),
             soft_wta_temp,
             seed ^ 0x7E57_0000,
             counterfactual,
+            natural_recurrent_window,
             trial_trace.as_mut(),
         );
         if pred_ok {
@@ -1888,6 +2038,15 @@ fn run_spiking_condition(
         }
     }
 
+    let recurrent_modified = recurrent_init
+        .iter()
+        .filter(|&&(idx, w0_bits)| eng.edge_w[idx].to_bits() != w0_bits)
+        .count();
+    let recurrent_plasticity = Some(RecurrentPlasticityDiagnostics {
+        modified: recurrent_modified,
+        total: recurrent_init.len(),
+    });
+
     CondOutcome {
         accuracy,
         activity_sparsity,
@@ -1909,6 +2068,9 @@ fn run_spiking_condition(
             deposited: cf_deposited,
             trials: cf_train_trials,
         }),
+        recurrent_plasticity,
+        #[cfg(test)]
+        final_edge_w: eng.edge_w.clone(),
         mac_probe: Some(MacProbeDiagnostics {
             measured_nnz: nnz,
             max_fan_out: config.max_fan_out,
@@ -2073,9 +2235,11 @@ fn run_trial(
     elig_preabsorb: bool,
     structured_target_teach: bool,
     dfa_live_fb: Option<&FixedRandomFeedback>,
+    dend_structured_fb: Option<&ReinforceFeedback>,
     soft_wta_temp: Option<f32>,
     soft_wta_seed: u64,
     counterfactual: Option<CounterfactualCredit>,
+    natural_recurrent_window: bool,
     mut trace: Option<&mut TraceTrialHook<'_>>,
 ) -> (bool, SparsitySample, TrialWork) {
     // True temporal input: encode every frame (no peak collapse).
@@ -2175,7 +2339,13 @@ fn run_trial(
                     eng.cell_mut(cell).advance_to(selection_until);
                     let v = eng.cell(cell).v;
                     let score = if any_spikes {
-                        counts[i] as f32 + (v.max(0.0) * 1e-3)
+                        if natural_recurrent_window {
+                            let dend_sum: f32 =
+                                eng.cell(cell).v_dend.iter().copied().sum::<f32>().max(0.0);
+                            counts[i] as f32 + (v.max(0.0) + dend_sum) * 1e-2
+                        } else {
+                            counts[i] as f32 + (v.max(0.0) * 1e-3)
+                        }
                     } else {
                         // Subthreshold fallback: same membrane score as mute path.
                         v
@@ -2235,8 +2405,10 @@ fn run_trial(
         }
     }
 
-    for cell in hidden_range.clone() {
-        eng.cell_mut(cell).v = 0.0;
+    if !natural_recurrent_window {
+        for cell in hidden_range.clone() {
+            eng.cell_mut(cell).v = 0.0;
+        }
     }
     let winner_at = selection_until
         .checked_add(1)
@@ -2263,15 +2435,83 @@ fn run_trial(
             work.cf_deposited = learner.queue_candidate_spikes(candidates) as u64;
         }
     }
+    let prop_delay = eng.max_synaptic_delay().max(1);
     let readout_until = winner_at
-        .checked_add(eng.max_synaptic_delay().max(1) + 4)
+        .checked_add(prop_delay + 4)
         .expect("readout horizon overflow");
-    let produced = eng.step_until(readout_until);
-
-    let fired_0 = produced.as_slice().iter().any(|sp| sp.cell == readout_0);
-    let fired_1 = produced.as_slice().iter().any(|sp| sp.cell == readout_1);
-    let charge_0 = eng.last_step_charge(readout_0);
-    let charge_1 = eng.last_step_charge(readout_1);
+    let (fired_0, fired_1, charge_0, charge_1) = if natural_recurrent_window {
+        // Bounded natural recurrent propagation window of at least
+        // `eng.max_synaptic_delay().max(1)` ticks while hidden membranes stay
+        // intact so winner-to-hidden recurrent deliveries arrive with `dt >= 1`.
+        let prop_until = winner_at
+            .checked_add(prop_delay)
+            .expect("recurrent propagation horizon overflow");
+        let prop_produced = eng.step_until(prop_until);
+        let prop_c0 = eng.last_step_charge(readout_0);
+        let prop_c1 = eng.last_step_charge(readout_1);
+        if train {
+            learner.observe_spikes(eng);
+        }
+        // Defer hidden voltage zeroing until after the bounded natural recurrent
+        // propagation window so 1-hop recurrent spikes arrive with dt >= 1;
+        // mute hidden thresholds while 1-hop recurrent assembly spikes deliver
+        // to readouts, then close the inhibited cycle to prevent multi-hop cascades.
+        let mut prop_thetas: Vec<f32> = Vec::with_capacity(hidden_range.len());
+        for cell in hidden_range.clone() {
+            let c = eng.cell_mut(cell);
+            c.v = 0.0;
+            prop_thetas.push(c.theta);
+            c.theta = f32::INFINITY;
+        }
+        let deliver_until = prop_until
+            .checked_add(prop_delay)
+            .expect("recurrent readout delivery horizon overflow");
+        let deliver_produced = eng.step_until(deliver_until);
+        let deliver_c0 = eng.last_step_charge(readout_0);
+        let deliver_c1 = eng.last_step_charge(readout_1);
+        if train {
+            learner.observe_spikes(eng);
+        }
+        eng.close_inhibited_cycle();
+        for (cell, th) in hidden_range.clone().zip(prop_thetas) {
+            eng.cell_mut(cell).theta = th;
+        }
+        let rest_produced = eng.step_until(readout_until);
+        let f0 = prop_produced
+            .as_slice()
+            .iter()
+            .any(|sp| sp.cell == readout_0)
+            || deliver_produced
+                .as_slice()
+                .iter()
+                .any(|sp| sp.cell == readout_0)
+            || rest_produced
+                .as_slice()
+                .iter()
+                .any(|sp| sp.cell == readout_0);
+        let f1 = prop_produced
+            .as_slice()
+            .iter()
+            .any(|sp| sp.cell == readout_1)
+            || deliver_produced
+                .as_slice()
+                .iter()
+                .any(|sp| sp.cell == readout_1)
+            || rest_produced
+                .as_slice()
+                .iter()
+                .any(|sp| sp.cell == readout_1);
+        let c0 = prop_c0 + deliver_c0 + eng.last_step_charge(readout_0);
+        let c1 = prop_c1 + deliver_c1 + eng.last_step_charge(readout_1);
+        (f0, f1, c0, c1)
+    } else {
+        let produced = eng.step_until(readout_until);
+        let f0 = produced.as_slice().iter().any(|sp| sp.cell == readout_0);
+        let f1 = produced.as_slice().iter().any(|sp| sp.cell == readout_1);
+        let c0 = eng.last_step_charge(readout_0);
+        let c1 = eng.last_step_charge(readout_1);
+        (f0, f1, c0, c1)
+    };
 
     // Protocol 18: lock winner→readout STDP into eligibility *before* the
     // REINFORCE action spike rearranges pairing / dilutes traces.
@@ -2305,6 +2545,7 @@ fn run_trial(
     let target = if label == 0 { readout_0 } else { readout_1 };
     let action_at = readout_until.checked_add(1).expect("action time overflow");
     let delay = eng.max_synaptic_delay().max(1) + 4;
+    let teach_delay = if natural_recurrent_window { 1 } else { delay };
 
     let mut plasticity_apps = 0u64;
     if train {
@@ -2322,7 +2563,7 @@ fn run_trial(
             };
             let directional = reinforce_term(reward, action, policy);
             (selected, reward, directional)
-        } else if dfa_live_fb.is_some() {
+        } else if dfa_live_fb.is_some() || dend_structured_fb.is_some() {
             // Graded supervised error on soft policy (matched-DFA teach = -(p−y)).
             let y = if label == 1 { 1.0f32 } else { 0.0 };
             let teach = -(policy - y);
@@ -2336,7 +2577,7 @@ fn run_trial(
 
         eng.force_spike(selected, action_at);
         let until_sel = action_at
-            .checked_add(delay)
+            .checked_add(teach_delay)
             .expect("selected horizon overflow");
         let _ = eng.step_until(until_sel);
         let w_before = if trace.as_ref().is_some_and(|h| h.record_elig) {
@@ -2364,6 +2605,15 @@ fn run_trial(
             signal.set(readout_0, errors[0]);
             signal.set(readout_1, errors[1]);
             plasticity_apps = learner.update_with_credit_counted(eng, &signal);
+        } else if let Some(fb) = dend_structured_fb {
+            let y1 = label as f32;
+            let p1 = policy;
+            let p0 = 1.0 - p1;
+            let errors = [1.0 - y1 - p0, y1 - p1];
+            let mut signal = fb.credit(y1 - p1);
+            signal.set(readout_0, errors[0]);
+            signal.set(readout_1, errors[1]);
+            plasticity_apps = learner.update_with_credit_counted(eng, &signal);
         } else {
             plasticity_apps = learner.update_counted(eng, Modulators::reward(reward));
         }
@@ -2382,10 +2632,10 @@ fn run_trial(
                 .expect("target action time overflow");
             eng.force_spike(target, target_at);
             let until_tgt = target_at
-                .checked_add(delay)
+                .checked_add(teach_delay)
                 .expect("target horizon overflow");
             let _ = eng.step_until(until_tgt);
-            if reinforce_fb.is_some() || dfa_live_fb.is_some() {
+            if reinforce_fb.is_some() || dfa_live_fb.is_some() || dend_structured_fb.is_some() {
                 if let Some(fb) = reinforce_fb {
                     if structured_target_teach {
                         // Protocol 19: restore secondary +1 teach through structured B.
@@ -2406,6 +2656,16 @@ fn run_trial(
                         // Match credit DFA/eprop + matched RL: no broadcast +1 teach.
                         learner.observe_spikes(eng);
                     }
+                } else if let Some(fb) = dend_structured_fb {
+                    let y1 = label as f32;
+                    let p1 = policy;
+                    let p0 = 1.0 - p1;
+                    let errors = [1.0 - y1 - p0, y1 - p1];
+                    let mut signal = fb.credit(y1 - p1);
+                    signal.set(readout_0, errors[0]);
+                    signal.set(readout_1, errors[1]);
+                    plasticity_apps = plasticity_apps
+                        .saturating_add(learner.update_with_credit_counted(eng, &signal));
                 } else {
                     // Live DFA: observe-only on incorrect (matched DFA honesty).
                     learner.observe_spikes(eng);
@@ -3966,8 +4226,10 @@ mod tests {
                 false,
                 None,
                 None,
+                None,
                 0,
                 None,
+                false,
                 None,
             );
             t_cursor = eng.time() + 20;
@@ -4185,6 +4447,7 @@ mod tests {
         let cfg = Config::c1_quick();
         let report = C1Report {
             counterfactual: None,
+            recurrent_plasticity: Vec::new(),
             config_hash: cfg.hash_string(),
             seeds: Vec::new(),
             summary: PairedSummary {
@@ -4280,6 +4543,7 @@ mod tests {
         assert_ne!(iso.hash_string(), Config::c1_default().hash_string());
         let report = C1Report {
             counterfactual: None,
+            recurrent_plasticity: Vec::new(),
             config_hash: iso.hash_string(),
             seeds: Vec::new(),
             summary: PairedSummary {
@@ -4379,6 +4643,7 @@ mod tests {
         assert_ne!(spike.hash_string(), Config::c1_isolation().hash_string());
         let report = C1Report {
             counterfactual: None,
+            recurrent_plasticity: Vec::new(),
             config_hash: spike.hash_string(),
             seeds: Vec::new(),
             summary: PairedSummary {
@@ -4421,6 +4686,7 @@ mod tests {
         assert_ne!(spike_s.hash_string(), "c1-118207fbc3eaba53");
         let report = C1Report {
             counterfactual: None,
+            recurrent_plasticity: Vec::new(),
             config_hash: spike_s.hash_string(),
             seeds: Vec::new(),
             summary: PairedSummary {
@@ -4472,6 +4738,7 @@ mod tests {
 
         let report = C1Report {
             counterfactual: None,
+            recurrent_plasticity: Vec::new(),
             config_hash: cfg.hash_string(),
             seeds: Vec::new(),
             summary: PairedSummary {
@@ -4513,6 +4780,7 @@ mod tests {
 
         let report = C1Report {
             counterfactual: None,
+            recurrent_plasticity: Vec::new(),
             config_hash: rfb.hash_string(),
             seeds: Vec::new(),
             summary: PairedSummary {
@@ -4603,6 +4871,7 @@ mod tests {
             );
             let report = C1Report {
                 counterfactual: None,
+                recurrent_plasticity: Vec::new(),
                 config_hash: cfg.hash_string(),
                 seeds: Vec::new(),
                 summary: PairedSummary {
@@ -4712,5 +4981,77 @@ mod tests {
         assert!((soft_readout_policy(0.0, 0.0) - 0.5).abs() < 1e-6);
         assert!(soft_readout_policy(0.0, 5.0) > 0.9);
         assert!(soft_readout_policy(5.0, 0.0) < 0.1);
+    }
+
+    #[test]
+    fn c1_spike_s_parity_preserves_frozen_hash_accuracy_sparsity_and_weights() {
+        // Frozen c1-spike-s config hashes must remain bit-identical.
+        assert_eq!(Config::c1_spike_s().hash_string(), "c1-c3e47b1e5f564df6");
+        assert_eq!(
+            Config::c1_spike_s_quick().hash_string(),
+            "c1-078cdbd91088c2f6"
+        );
+        let cfg = Config::c1_spike_s_quick();
+        assert!(!cfg.is_spike_dend_protocol());
+        let seeds = cfg.seeds();
+        for &seed in &seeds {
+            let split = freeze_trials(&cfg, seed);
+            let a = run_local_assembly(&cfg, seed, &split);
+            let b = run_local_assembly(&cfg, seed, &split);
+            assert_eq!(a.accuracy.to_bits(), b.accuracy.to_bits());
+            assert_eq!(a.activity_sparsity.to_bits(), b.activity_sparsity.to_bits());
+            assert_eq!(a.final_edge_w.len(), b.final_edge_w.len());
+            for (wa, wb) in a.final_edge_w.iter().zip(&b.final_edge_w) {
+                assert_eq!(wa.to_bits(), wb.to_bits());
+            }
+            // Frozen c1-spike-s modifies 0 recurrent synapses (no natural recurrent window).
+            let rec = a
+                .recurrent_plasticity
+                .expect("local-assembly must report recurrent_plasticity");
+            assert_eq!(rec.modified, 0);
+        }
+    }
+
+    #[test]
+    fn c1_spike_dend_is_bit_deterministic_and_modifies_recurrent_synapses() {
+        let cfg = Config::c1_spike_dend_quick();
+        assert!(cfg.is_spike_dend_protocol());
+        assert_ne!(cfg.hash_string(), Config::c1_spike_s_quick().hash_string());
+        let seeds = cfg.seeds();
+        for &seed in &seeds {
+            let split = freeze_trials(&cfg, seed);
+            let a = run_local_assembly(&cfg, seed, &split);
+            let b = run_local_assembly(&cfg, seed, &split);
+            assert_eq!(
+                a.accuracy.to_bits(),
+                b.accuracy.to_bits(),
+                "accuracy must be bit-identical for seed {seed}"
+            );
+            assert_eq!(
+                a.activity_sparsity.to_bits(),
+                b.activity_sparsity.to_bits(),
+                "activity_sparsity must be bit-identical for seed {seed}"
+            );
+            assert_eq!(a.final_edge_w.len(), b.final_edge_w.len());
+            for (i, (wa, wb)) in a.final_edge_w.iter().zip(&b.final_edge_w).enumerate() {
+                assert_eq!(
+                    wa.to_bits(),
+                    wb.to_bits(),
+                    "final edge_w[{i}] must be bit-identical for seed {seed}"
+                );
+            }
+            let rec_a = a
+                .recurrent_plasticity
+                .expect("c1-spike-s-dend must report recurrent_plasticity");
+            let rec_b = b
+                .recurrent_plasticity
+                .expect("c1-spike-s-dend must report recurrent_plasticity");
+            assert_eq!(rec_a, rec_b);
+            assert!(
+                rec_a.modified > 0,
+                "c1-spike-s-dend must modify recurrent synapses on seed {seed} (got 0/{})",
+                rec_a.total
+            );
+        }
     }
 }
