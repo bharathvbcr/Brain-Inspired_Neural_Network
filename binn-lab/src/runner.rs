@@ -15,8 +15,9 @@ use binn_areas::{
 };
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
-    CoincidenceTask, Encoder, LatencyEncoder, Metrics, Sample, TemporalOrderExample, WorkCosts,
-    WorkCounters, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
+    CoincidenceTask, Encoder, EnergyModel, EnergyProxyReport, LatencyEncoder, Metrics, OpCounters,
+    PhasedWorkCounters, Sample, TemporalOrderExample, WorkCosts, WorkCounters, TEMPORAL_ORDER_N_IN,
+    TEMPORAL_ORDER_T,
 };
 use binn_engine::{CellId, Engine, K};
 use binn_learn::{
@@ -193,9 +194,13 @@ pub struct BudgetDisclosure {
     pub n_cells: usize,
     pub n_params: usize,
     pub work: WorkCounters,
+    pub phased_work: PhasedWorkCounters,
+    pub train_wall_secs: f64,
+    pub inference_wall_secs: f64,
     pub wall_secs: f64,
     pub peak_rss_bytes: u64,
     pub work_per_accuracy: f64,
+    pub energy_proxy: EnergyProxyReport,
 }
 
 /// Full C1 report (milestone = trustworthy verdict obtained).
@@ -316,6 +321,26 @@ impl Runner {
                 d.considered, d.deposited, d.trials
             ));
         }
+        // Appended phased AC/MAC and disclosed 45 nm energy-proxy fields so
+        // existing positional/key parsers remain backward compatible.
+        json.push_str(&format!(
+            ",\"train_ac_ops\":{},\"train_mac_ops\":{},\"train_routing_events\":{},\"train_cell_updates\":{},\"train_plasticity_updates\":{},\"inference_ac_ops\":{},\"inference_mac_ops\":{},\"inference_routing_events\":{},\"inference_cell_updates\":{},\"inference_plasticity_updates\":{},\"train_wall_secs\":{:.8},\"inference_wall_secs\":{:.8},\"train_energy_pj_45nm\":{:.6},\"inference_energy_pj_45nm\":{:.6},\"energy_model_disclosure\":\"{}\"",
+            o.budget.phased_work.train.ac_ops,
+            o.budget.phased_work.train.mac_ops,
+            o.budget.phased_work.train.routing_events,
+            o.budget.phased_work.train.cell_updates,
+            o.budget.phased_work.train.plasticity_updates,
+            o.budget.phased_work.inference.ac_ops,
+            o.budget.phased_work.inference.mac_ops,
+            o.budget.phased_work.inference.routing_events,
+            o.budget.phased_work.inference.cell_updates,
+            o.budget.phased_work.inference.plasticity_updates,
+            o.budget.train_wall_secs,
+            o.budget.inference_wall_secs,
+            o.budget.energy_proxy.train_energy_pj,
+            o.budget.energy_proxy.inference_energy_pj,
+            o.budget.energy_proxy.disclosure,
+        ));
         json.push('}');
         json
     }
@@ -1055,6 +1080,55 @@ fn parse_condition_json(line: &str) -> Option<CondOutcome> {
     let cell_updates: u64 = field(line, "cell_updates")?.parse().ok()?;
     let plasticity_updates: u64 = field(line, "plasticity_updates")?.parse().ok()?;
     let work_per_accuracy: f64 = field(line, "work_per_accuracy")?.parse().ok()?;
+    let train_wall_secs: f64 = field(line, "train_wall_secs")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(wall_secs);
+    let inference_wall_secs: f64 = field(line, "inference_wall_secs")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
+    let phased_work = PhasedWorkCounters {
+        train: OpCounters {
+            ac_ops: field(line, "train_ac_ops")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(synaptic_deliveries),
+            mac_ops: field(line, "train_mac_ops")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(cell_updates),
+            routing_events: field(line, "train_routing_events")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(source_spikes),
+            cell_updates: field(line, "train_cell_updates")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(cell_updates),
+            plasticity_updates: field(line, "train_plasticity_updates")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(plasticity_updates),
+        },
+        inference: OpCounters {
+            ac_ops: field(line, "inference_ac_ops")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            mac_ops: field(line, "inference_mac_ops")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            routing_events: field(line, "inference_routing_events")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            cell_updates: field(line, "inference_cell_updates")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            plasticity_updates: field(line, "inference_plasticity_updates")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+        },
+    };
+    let energy_proxy = Metrics::phased_energy_proxy(
+        phased_work,
+        &EnergyModel::horowitz_45nm_fp32(),
+        train_wall_secs,
+        inference_wall_secs,
+        peak_rss_bytes,
+    );
     // All three or none: a partial block would be a truncated line, and half a
     // coverage count is worse than an honest "not recorded".
     let counterfactual = match (
@@ -1083,9 +1157,13 @@ fn parse_condition_json(line: &str) -> Option<CondOutcome> {
                 cell_updates,
                 plasticity_updates,
             },
+            phased_work,
+            train_wall_secs,
+            inference_wall_secs,
             wall_secs,
             peak_rss_bytes,
             work_per_accuracy,
+            energy_proxy,
         },
         raster_t: Vec::new(),
         raster_cell: Vec::new(),
@@ -1198,35 +1276,82 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
     let test = samples_to_gradient_examples(&split.test);
     let wall = Instant::now();
     let rss0 = peak_rss_bytes();
-    let report = if config.use_surrogate_lif_reference {
+    let (report, train_wall_secs, inference_wall_secs) = if config.use_surrogate_lif_reference {
         let mut r = SurrogateLifReference::new(
             config.n_hidden,
             config.bptt_lr,
             config.surrogate_beta,
             seed,
         );
-        r.train_and_evaluate(config.bptt_epochs, &train, &test)
+        let t0 = Instant::now();
+        r.train(config.bptt_epochs, &train);
+        let train_secs = t0.elapsed().as_secs_f64();
+        let t1 = Instant::now();
+        let rep = r.evaluate(&test);
+        let infer_secs = t1.elapsed().as_secs_f64();
+        (rep, train_secs, infer_secs)
     } else {
         let mut r = BpttBaseline::new(config.bptt_lr, seed);
-        r.train_and_evaluate(config.bptt_epochs, &train, &test)
+        let t0 = Instant::now();
+        r.train(config.bptt_epochs, &train);
+        let train_secs = t0.elapsed().as_secs_f64();
+        let t1 = Instant::now();
+        let rep = r.evaluate(&test);
+        let infer_secs = t1.elapsed().as_secs_f64();
+        (rep, train_secs, infer_secs)
     };
     let wall_secs = wall.elapsed().as_secs_f64();
     let peak_rss = peak_rss_bytes().max(rss0);
-    let n_params = if config.use_surrogate_lif_reference {
-        // win + wrec + wout + bias
-        config.n_hidden * 2 + config.n_hidden * config.n_hidden + config.n_hidden + 1
+    let h = if config.use_surrogate_lif_reference {
+        config.n_hidden
     } else {
-        // tanh RNN: hard-coded H=4 in BpttBaseline
-        4 * 2 + 4 * 4 + 4 + 1
+        4
+    };
+    let n_params = h * 2 + h * h + h + 1;
+    let t_steps = config.sequence_len;
+    // Dense forward MACs per example: input (2*H) + recurrent (H*H) + LIF decay (H) per step + readout (H).
+    let decay_macs_per_step = if config.use_surrogate_lif_reference {
+        h
+    } else {
+        0
+    };
+    let fwd_macs_per_example = (t_steps * (2 * h + h * h + decay_macs_per_step) + h) as u64;
+    let train_examples = (config.bptt_epochs * train.len()) as u64;
+    let test_examples = test.len() as u64;
+    let train_plasticity = train_examples.saturating_mul(n_params as u64);
+    let phased_work = PhasedWorkCounters {
+        train: OpCounters {
+            ac_ops: 0,
+            // Forward + BPTT backward (~2x forward MACs) + parameter update MACs.
+            mac_ops: train_examples
+                .saturating_mul(fwd_macs_per_example.saturating_mul(2))
+                .saturating_add(train_plasticity),
+            routing_events: 0,
+            cell_updates: train_examples.saturating_mul((h * t_steps) as u64),
+            plasticity_updates: train_plasticity,
+        },
+        inference: OpCounters {
+            ac_ops: 0,
+            mac_ops: test_examples.saturating_mul(fwd_macs_per_example),
+            routing_events: 0,
+            cell_updates: test_examples.saturating_mul((h * t_steps) as u64),
+            plasticity_updates: 0,
+        },
     };
     let work = WorkCounters {
         source_spikes: 0,
-        synaptic_deliveries: (config.bptt_epochs * train.len() * config.sequence_len) as u64,
-        cell_updates: (config.bptt_epochs * train.len() * config.n_hidden * config.sequence_len)
-            as u64,
-        plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
+        synaptic_deliveries: (train_examples + test_examples).saturating_mul(t_steps as u64),
+        cell_updates: phased_work.total().cell_updates,
+        plasticity_updates: train_plasticity,
     };
     let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy.max(1e-6) as f64);
+    let energy_proxy = Metrics::phased_energy_proxy(
+        phased_work,
+        &EnergyModel::horowitz_45nm_fp32(),
+        train_wall_secs,
+        inference_wall_secs,
+        peak_rss,
+    );
     CondOutcome {
         // Eligibility reference: same — no competition to be near-missed.
         counterfactual: None,
@@ -1237,9 +1362,13 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
             n_cells: config.n_hidden + 2,
             n_params,
             work,
+            phased_work,
+            train_wall_secs,
+            inference_wall_secs,
             wall_secs,
             peak_rss_bytes: peak_rss,
             work_per_accuracy: wpa,
+            energy_proxy,
         },
         raster_t: Vec::new(),
         raster_cell: Vec::new(),
@@ -1264,18 +1393,56 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
         config.surrogate_beta,
         seed ^ 0xE700_4EF1,
     );
-    let report = r.train_and_evaluate(config.bptt_epochs, &train, &test);
+    let t0 = Instant::now();
+    r.train(config.bptt_epochs, &train);
+    let train_wall_secs = t0.elapsed().as_secs_f64();
+    let t1 = Instant::now();
+    let report = r.evaluate(&test);
+    let inference_wall_secs = t1.elapsed().as_secs_f64();
     let wall_secs = wall.elapsed().as_secs_f64();
     let peak_rss = peak_rss_bytes().max(rss0);
-    let n_params = config.n_hidden * 2 + config.n_hidden + 1;
+    let h = config.n_hidden;
+    let n_params = h * 2 + h + 1;
+    let t_steps = config.sequence_len;
+    // Feedforward LIF forward MACs: (2*H input + H decay) * T + H readout.
+    let fwd_macs_per_example = (t_steps * (2 * h + h) + h) as u64;
+    // Eligibility trace updates: 2*H MACs per step (alpha * e + surr * x).
+    let elig_macs_per_example = (t_steps * 2 * h) as u64;
+    let train_examples = (config.bptt_epochs * train.len()) as u64;
+    let test_examples = test.len() as u64;
+    let train_plasticity = train_examples.saturating_mul(n_params as u64);
+    let phased_work = PhasedWorkCounters {
+        train: OpCounters {
+            ac_ops: 0,
+            mac_ops: train_examples
+                .saturating_mul(fwd_macs_per_example.saturating_add(elig_macs_per_example))
+                .saturating_add(train_plasticity),
+            routing_events: 0,
+            cell_updates: train_examples.saturating_mul((h * t_steps) as u64),
+            plasticity_updates: train_plasticity,
+        },
+        inference: OpCounters {
+            ac_ops: 0,
+            mac_ops: test_examples.saturating_mul(fwd_macs_per_example),
+            routing_events: 0,
+            cell_updates: test_examples.saturating_mul((h * t_steps) as u64),
+            plasticity_updates: 0,
+        },
+    };
     let work = WorkCounters {
         source_spikes: 0,
-        synaptic_deliveries: (config.bptt_epochs * train.len() * config.sequence_len) as u64,
-        cell_updates: (config.bptt_epochs * train.len() * config.n_hidden * config.sequence_len)
-            as u64,
-        plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
+        synaptic_deliveries: (train_examples + test_examples).saturating_mul(t_steps as u64),
+        cell_updates: phased_work.total().cell_updates,
+        plasticity_updates: train_plasticity,
     };
     let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy.max(1e-6) as f64);
+    let energy_proxy = Metrics::phased_energy_proxy(
+        phased_work,
+        &EnergyModel::horowitz_45nm_fp32(),
+        train_wall_secs,
+        inference_wall_secs,
+        peak_rss,
+    );
     CondOutcome {
         // Gradient reference: dense BPTT, no k-WTA competition, so there is
         // no boundary and no near-miss. Not recorded rather than recorded zero.
@@ -1287,9 +1454,13 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
             n_cells: config.n_hidden + 2,
             n_params,
             work,
+            phased_work,
+            train_wall_secs,
+            inference_wall_secs,
             wall_secs,
             peak_rss_bytes: peak_rss,
             work_per_accuracy: wpa,
+            energy_proxy,
         },
         raster_t: Vec::new(),
         raster_cell: Vec::new(),
@@ -1655,6 +1826,7 @@ fn run_spiking_condition(
 
     let local_epochs = config.local_train_epochs();
     let mut global_step = 0usize;
+    let train_wall = Instant::now();
     for _epoch in 0..local_epochs {
         for (step, (seq, label)) in split.train.iter().enumerate() {
             let trial_t0 = t_cursor;
@@ -1726,6 +1898,9 @@ fn run_spiking_condition(
             global_step += 1;
         }
     }
+    let train_wall_secs = train_wall.elapsed().as_secs_f64();
+    let train_ew = eng.work();
+    eng.reset_work();
 
     if let Some(ref mut tr) = trace {
         let edges = collect_weight_frame_edges(&eng, n_in, n_hidden, readout_0, readout_1);
@@ -1744,6 +1919,7 @@ fn run_spiking_condition(
     let mut sparsity_trials = 0usize;
     let mut raster_t = Vec::new();
     let mut raster_cell = Vec::new();
+    let infer_wall = Instant::now();
 
     for (trial_i, (seq, label)) in split.test.iter().enumerate() {
         let trial_t0 = t_cursor;
@@ -1810,6 +1986,8 @@ fn run_spiking_condition(
         }
         t_cursor = eng.time() + 20;
     }
+    let inference_wall_secs = infer_wall.elapsed().as_secs_f64();
+    let infer_ew = eng.work();
 
     if let Some(ref mut tr) = trace {
         for (label, hits) in tr.assembly_hits.iter().enumerate() {
@@ -1839,11 +2017,30 @@ fn run_spiking_condition(
         Metrics::sparsity(active_total.min(pop_total), pop_total)
     };
 
-    let ew = eng.work();
+    let phased_work = PhasedWorkCounters {
+        train: OpCounters {
+            ac_ops: train_ew.synaptic_deliveries,
+            mac_ops: train_ew.cell_updates,
+            routing_events: train_ew.source_spikes,
+            cell_updates: train_ew.cell_updates,
+            plasticity_updates,
+        },
+        inference: OpCounters {
+            ac_ops: infer_ew.synaptic_deliveries,
+            mac_ops: infer_ew.cell_updates,
+            routing_events: infer_ew.source_spikes,
+            cell_updates: infer_ew.cell_updates,
+            plasticity_updates: 0,
+        },
+    };
     let mut work = WorkCounters {
-        source_spikes: ew.source_spikes,
-        synaptic_deliveries: ew.synaptic_deliveries,
-        cell_updates: ew.cell_updates,
+        source_spikes: train_ew
+            .source_spikes
+            .saturating_add(infer_ew.source_spikes),
+        synaptic_deliveries: train_ew
+            .synaptic_deliveries
+            .saturating_add(infer_ew.synaptic_deliveries),
+        cell_updates: train_ew.cell_updates.saturating_add(infer_ew.cell_updates),
         plasticity_updates,
     };
     // Ensure disclosure is non-empty even if a path produced zero events.
@@ -1853,6 +2050,13 @@ fn run_spiking_condition(
     let wall_secs = wall.elapsed().as_secs_f64();
     let peak_rss = peak_rss_bytes().max(rss0);
     let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), accuracy.max(1e-6) as f64);
+    let energy_proxy = Metrics::phased_energy_proxy(
+        phased_work,
+        &EnergyModel::horowitz_45nm_fp32(),
+        train_wall_secs,
+        inference_wall_secs,
+        peak_rss,
+    );
 
     if let Some(path) = replay_out {
         let groups = vec![
@@ -1896,9 +2100,13 @@ fn run_spiking_condition(
             n_cells,
             n_params: nnz,
             work,
+            phased_work,
+            train_wall_secs,
+            inference_wall_secs,
             wall_secs,
             peak_rss_bytes: peak_rss,
             work_per_accuracy: wpa,
+            energy_proxy,
         },
         raster_t,
         raster_cell,
@@ -3166,7 +3374,7 @@ fn decide_g2_verdict(
 }
 
 /// Best-effort peak resident set size in bytes (0 if unavailable).
-fn peak_rss_bytes() -> u64 {
+pub fn peak_rss_bytes() -> u64 {
     #[cfg(target_os = "linux")]
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
@@ -4712,5 +4920,73 @@ mod tests {
         assert!((soft_readout_policy(0.0, 0.0) - 0.5).abs() < 1e-6);
         assert!(soft_readout_policy(0.0, 5.0) > 0.9);
         assert!(soft_readout_policy(5.0, 0.0) < 0.1);
+    }
+
+    #[test]
+    fn phased_work_counters_are_disjoint_and_round_trip_condition_json() {
+        let cfg = Config::c1_quick();
+        let seed = cfg.seeds()[0];
+        let split = freeze_trials(&cfg, seed);
+
+        for label in [
+            ConditionLabel::LocalAssembly,
+            ConditionLabel::DenseLocal,
+            ConditionLabel::GradientReference,
+            ConditionLabel::EligibilityReference,
+        ] {
+            let direct = run_labeled_condition(&cfg, seed, label, &split, None);
+            let pw = direct.budget.phased_work;
+            assert!(
+                pw.train.total_arith_ops() > 0 && pw.train.cell_updates > 0,
+                "{}: train phased counters must be non-zero: {:?}",
+                label.as_str(),
+                pw.train
+            );
+            assert!(
+                pw.inference.total_arith_ops() > 0 && pw.inference.cell_updates > 0,
+                "{}: inference phased counters must be non-zero: {:?}",
+                label.as_str(),
+                pw.inference
+            );
+            assert_eq!(
+                pw.inference.plasticity_updates,
+                0,
+                "{}: inference must have zero plasticity updates",
+                label.as_str()
+            );
+            assert_eq!(
+                pw.total().cell_updates,
+                direct.budget.work.cell_updates,
+                "{}: train+inference cell updates must equal cumulative work",
+                label.as_str()
+            );
+            assert!(
+                direct.budget.energy_proxy.train_energy_pj > 0.0
+                    && direct.budget.energy_proxy.inference_energy_pj > 0.0,
+                "{}: phased energy proxy must be positive",
+                label.as_str()
+            );
+
+            let line = Runner::condition_json(&cfg, seed, label, None);
+            assert!(line.contains("\"train_ac_ops\":"));
+            assert!(line.contains("\"inference_ac_ops\":"));
+            assert!(line.contains("\"train_mac_ops\":"));
+            assert!(line.contains("\"inference_mac_ops\":"));
+            assert!(line.contains("\"inference_energy_pj_45nm\":"));
+            assert!(line.contains("\"energy_model_disclosure\":"));
+
+            let parsed = parse_condition_json(&line).expect("parse condition_json");
+            assert_eq!(parsed.budget.phased_work, direct.budget.phased_work);
+            assert!(
+                (parsed.budget.energy_proxy.inference_energy_pj
+                    - direct.budget.energy_proxy.inference_energy_pj)
+                    .abs()
+                    < 1e-6
+            );
+            assert_eq!(
+                parsed.budget.energy_proxy.disclosure,
+                direct.budget.energy_proxy.disclosure
+            );
+        }
     }
 }

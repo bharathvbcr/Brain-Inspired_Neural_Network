@@ -79,21 +79,19 @@ impl EpropReference {
         Self::new(hidden, lr, DEFAULT_EPROP_BETA, seed)
     }
 
-    /// Train and evaluate on caller-supplied splits (same contract as BPTT refs).
-    pub fn train_and_evaluate(
-        &mut self,
-        epochs: usize,
-        train: &[GradientExample],
-        test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    /// Train on caller-supplied split without running evaluation.
+    pub fn train(&mut self, epochs: usize, train: &[GradientExample]) {
         assert!(!train.is_empty(), "e-prop reference needs training data");
-        assert!(!test.is_empty(), "e-prop reference needs test data");
         for _ in 0..epochs {
             for (x1, x2, y) in train {
                 self.train_one(x1, x2, *y);
             }
         }
+    }
 
+    /// Evaluate on caller-supplied test split without updating weights.
+    pub fn evaluate(&self, test: &[GradientExample]) -> GradientReferenceReport {
+        assert!(!test.is_empty(), "e-prop reference needs test data");
         let mut correct = 0usize;
         let mut loss_sum = 0.0f32;
         for (x1, x2, y) in test {
@@ -110,6 +108,17 @@ impl EpropReference {
             accuracy: correct as f32 / test.len() as f32,
             loss: loss_sum / test.len() as f32,
         }
+    }
+
+    /// Train and evaluate on caller-supplied splits (same contract as BPTT refs).
+    pub fn train_and_evaluate(
+        &mut self,
+        epochs: usize,
+        train: &[GradientExample],
+        test: &[GradientExample],
+    ) -> GradientReferenceReport {
+        self.train(epochs, train);
+        self.evaluate(test)
     }
 
     fn train_one(&mut self, x1: &[f32; T], x2: &[f32; T], y: f32) {

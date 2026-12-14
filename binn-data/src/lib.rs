@@ -23,7 +23,10 @@ pub use credit_depth::{
 pub use datasets::{CoincidenceTask, TemporalClassification};
 pub use decoder::{Decoder, LatencyDecoder, PopulationDecoder, Prediction, SpikeLog};
 pub use encoder::{CellId, Encoder, LatencyEncoder, PopulationEncoder, Sample, SpikeEvent};
-pub use metrics::{ActivityComputeAccount, Metrics, WorkCosts, WorkCounters};
+pub use metrics::{
+    ActivityComputeAccount, EnergyModel, EnergyProxyReport, Metrics, OpCounters,
+    PhasedWorkCounters, WorkCosts, WorkCounters, HOROWITZ_45NM_FP32_DISCLOSURE,
+};
 pub use shd::{
     default_shd_dir, load_fixture, load_shd_split, load_shd_split_capped, synthesize_fixture,
     write_split, ShdSample, ShdSplit, SHD_CHANCE, SHD_DEFAULT_T, SHD_N_CLASSES, SHD_N_IN,
