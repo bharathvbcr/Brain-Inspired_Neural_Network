@@ -430,8 +430,12 @@ fn main() {
         let mut header = String::from("| Area count (M) | Total cells | nnz |");
         let mut sep = String::from("|---:|---:|---:|");
         for a in &arms {
-            header.push_str(&format!(" {} (ms/step) |", a.label()));
-            sep.push_str("---:|");
+            header.push_str(&format!(
+                " {} resident (ms/step) | {} SpmvBackend tracked (ms/step) |",
+                a.label(),
+                a.label()
+            ));
+            sep.push_str("---:|---:|");
         }
         report_lines.push(format!("{header}\n{sep}\n"));
 
@@ -447,6 +451,8 @@ fn main() {
             }
             let csr = Csr::from_adjacency(&adj);
             let weights = vec![0.1f32; csr.nnz()];
+            let tracked = binn_core::TrackedSparseMatrix::new(csr.clone(), weights.clone())
+                .expect("valid tracked matrix");
             let x = vec![1.0f32; total_cells];
             let iterations = if is_quick { 30 } else { 100 };
 
@@ -461,18 +467,28 @@ fn main() {
                     .expect("valid sparse plan");
                 let mut y = vec![0.0f32; total_cells];
                 op.spmv(&x, &mut y).expect("resident SpMV warmup");
+                backend.spmv_tracked(&tracked, &x, &mut y);
 
                 let mut y = vec![0.0f32; total_cells];
                 let start = Instant::now();
                 for _ in 0..iterations {
                     op.spmv(&x, &mut y).expect("resident SpMV");
                 }
-                let ms = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+                let ms_resident = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+
+                y.fill(0.0);
+                let start_tracked = Instant::now();
+                for _ in 0..iterations {
+                    backend.spmv_tracked(&tracked, &x, &mut y);
+                }
+                let ms_tracked = start_tracked.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+
                 println!(
-                    "M = {m:2} ({total_cells:5} cells): {} = {ms:.3} ms/step",
+                    "M = {m:2} ({total_cells:5} cells): {} resident = {ms_resident:.3} ms/step, \
+                     SpmvBackend tracked = {ms_tracked:.3} ms/step",
                     backend.label()
                 );
-                row.push_str(&format!(" {ms:.3} |"));
+                row.push_str(&format!(" {ms_resident:.3} | {ms_tracked:.3} |"));
             }
             report_lines.push(format!("{row}\n"));
         }

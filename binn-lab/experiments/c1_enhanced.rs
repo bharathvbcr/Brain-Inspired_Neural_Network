@@ -272,8 +272,12 @@ fn main() {
         let mut header = String::from("| Network size (N) | nnz |");
         let mut sep = String::from("|---:|---:|");
         for a in &arms {
-            header.push_str(&format!(" {} (ms/iter) |", a.label()));
-            sep.push_str("---:|");
+            header.push_str(&format!(
+                " {} resident (ms/iter) | {} SpmvBackend tracked (ms/iter) |",
+                a.label(),
+                a.label()
+            ));
+            sep.push_str("---:|---:|");
         }
         report_lines.push(format!("{header}\n{sep}\n"));
 
@@ -288,6 +292,8 @@ fn main() {
             }
             let csr = Csr::from_adjacency(&adj);
             let weights = vec![0.1f32; csr.nnz()];
+            let tracked = binn_core::TrackedSparseMatrix::new(csr.clone(), weights.clone())
+                .expect("valid tracked matrix");
             let x = vec![1.0f32; n];
             let iterations = if is_quick { 50 } else { 200 };
 
@@ -303,15 +309,28 @@ fn main() {
                 // Warm-up so the first arm does not absorb allocation costs.
                 let mut y = vec![0.0f32; n];
                 op.spmv(&x, &mut y).expect("resident SpMV warmup");
+                backend.spmv_tracked(&tracked, &x, &mut y);
 
                 let mut y = vec![0.0f32; n];
                 let start = Instant::now();
                 for _ in 0..iterations {
                     op.spmv(&x, &mut y).expect("resident SpMV");
                 }
-                let ms = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
-                println!("N = {n:5}: {} = {ms:.3} ms/iter", backend.label());
-                row.push_str(&format!(" {ms:.3} |"));
+                let ms_resident = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+
+                y.fill(0.0);
+                let start_tracked = Instant::now();
+                for _ in 0..iterations {
+                    backend.spmv_tracked(&tracked, &x, &mut y);
+                }
+                let ms_tracked = start_tracked.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+
+                println!(
+                    "N = {n:5}: {} resident = {ms_resident:.3} ms/iter, \
+                     SpmvBackend tracked = {ms_tracked:.3} ms/iter",
+                    backend.label()
+                );
+                row.push_str(&format!(" {ms_resident:.3} | {ms_tracked:.3} |"));
             }
             report_lines.push(format!("{row}\n"));
         }
