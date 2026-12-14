@@ -27,6 +27,11 @@ fn main() -> ExitCode {
         "BINN-Hybrid production diagnostic: {}",
         report.protocol_hash
     );
+    println!("verdict: {}", report.verdict.as_str());
+    println!(
+        "GC7 activity_sparsity_ratio={:.4} candidate_zero_extra_spikes={}",
+        report.max_activity_sparsity_ratio, report.candidate_spikes_zero_engine_spikes
+    );
     for (arm, depth) in &report.best_d_star {
         println!(
             "{} D*={}",

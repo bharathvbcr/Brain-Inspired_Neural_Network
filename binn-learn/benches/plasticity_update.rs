@@ -4,10 +4,11 @@ use binn_core::Csr;
 use binn_engine::Engine;
 use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
-    shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
-    ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    margin_weight, shd_matched_forward_arm_tau,
+    shd_matched_loss_only_and_gradient_arm_tau_with_workspace, AttentionConfig, AttentionParams,
+    CandidateSpike, Learner, MatchedArm, MatchedShdSample, Modulators, ShdAlifArm, ShdAlifConfig,
+    ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace, ShdDfa, ShdExample,
+    ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -59,6 +60,32 @@ fn plasticity_update(c: &mut Criterion) {
             sparse_learner.update(&mut sparse_engine, Modulators::reward(1.0));
             tick += 5;
             black_box(sparse_engine.edge_w[0]);
+        });
+    });
+
+    let mut cand_engine = build_sparse_engine(1024, 64);
+    let mut cand_learner = ThreeFactor::new(0.05, 1e-4, 30.0);
+    let mut cand_tick = 10u64;
+    group.bench_function("n1024_nnz64k_candidate_spike_absorb", |b| {
+        b.iter(|| {
+            for k in 0..10u32 {
+                let cell = ((cand_tick as u32).wrapping_mul(37).wrapping_add(k * 97)) & 1023;
+                cand_engine.inject_weighted(cell, 0, cand_tick, 2.0);
+            }
+            cand_engine.step_until(cand_tick + 2);
+            let candidates = (0..16u32).map(|k| {
+                let cell = ((cand_tick as u32).wrapping_mul(53).wrapping_add(k * 61)) & 1023;
+                let scale = margin_weight(0.45 - (k as f32) * 0.02, 0.5, 0.5) * 0.5;
+                CandidateSpike {
+                    cell,
+                    t: cand_tick + 2,
+                    scale,
+                }
+            });
+            let queued = cand_learner.queue_candidate_spikes(candidates);
+            cand_learner.update(&mut cand_engine, Modulators::reward(1.0));
+            cand_tick += 5;
+            black_box((queued, cand_engine.edge_w[0]));
         });
     });
     group.finish();
