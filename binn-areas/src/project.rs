@@ -21,6 +21,18 @@ const PROJECT_HEBB: f32 = 1.0;
 /// delivered charge. Plasticity changes weights on existing random synapses
 /// only: this function never creates an edge.
 pub fn project(engine: &mut Engine, src: &Assembly, dst: &mut Area) -> Assembly {
+    project_inner(engine, src, dst, true)
+}
+
+/// Read-only event-driven Assembly-Calculus projection for evaluation.
+///
+/// Runs the identical event-driven fan-out, k-WTA selection, activity logging,
+/// and cycle closure as [`project`], without potentiating synaptic weights.
+pub fn project_readonly(engine: &mut Engine, src: &Assembly, dst: &mut Area) -> Assembly {
+    project_inner(engine, src, dst, false)
+}
+
+fn project_inner(engine: &mut Engine, src: &Assembly, dst: &mut Area, plastic: bool) -> Assembly {
     validate(engine, dst);
     let fire_at = engine
         .time()
@@ -47,7 +59,9 @@ pub fn project(engine: &mut Engine, src: &Assembly, dst: &mut Area) -> Assembly 
     // The k-WTA cycle is an explicitly inhibited measurement window. Any
     // later recurrent activity belongs to a different cycle and is suppressed.
     engine.close_inhibited_cycle();
-    potentiate_existing(engine, src, &assembly, PROJECT_HEBB);
+    if plastic {
+        potentiate_existing(engine, src, &assembly, PROJECT_HEBB);
+    }
     assembly
 }
 
@@ -116,5 +130,50 @@ fn potentiate_existing(engine: &mut Engine, pre_set: &Assembly, post_set: &Assem
     }
     for edge in selected {
         engine.potentiate_edge(edge, boost);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wiring::{wire, AreaRole, Pos, WiringPrior};
+    use binn_core::Rng;
+
+    #[test]
+    fn project_readonly_preserves_weights_and_matches_project_winners() {
+        let n = 64usize;
+        let k = 4usize;
+        let build = || {
+            let mut eng = Engine::with_cells(n);
+            #[allow(clippy::single_range_in_vec_init)]
+            let prior = WiringPrior::new(0xA07_5EED, vec![0..n as CellId], 0.25, 0.0);
+            let conn = wire(AreaRole::Association, Pos::new(0), &prior);
+            let nnz = conn.nnz();
+            eng.set_connectivity(conn, vec![0.05; nnz]);
+            let area = Area::new(0..n as CellId, k);
+            (eng, area)
+        };
+
+        let (mut eng_ro, mut area_ro) = build();
+        let (mut eng_pl, mut area_pl) = build();
+        let mut rng = Rng::new(0xA07_1234);
+        let src = Assembly::random_in_area(&area_ro, k, &mut rng);
+
+        let before_ro = eng_ro.edge_w.clone();
+        let before_pl = eng_pl.edge_w.clone();
+
+        let winners_ro = project_readonly(&mut eng_ro, &src, &mut area_ro);
+        let winners_pl = project(&mut eng_pl, &src, &mut area_pl);
+
+        assert_eq!(winners_ro, winners_pl);
+        assert_eq!(area_ro.activity.len(), 1);
+        assert_eq!(
+            eng_ro.edge_w, before_ro,
+            "project_readonly must not mutate synaptic weights"
+        );
+        assert_ne!(
+            eng_pl.edge_w, before_pl,
+            "project must potentiate existing weights"
+        );
     }
 }

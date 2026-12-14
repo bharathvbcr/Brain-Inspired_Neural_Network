@@ -14,7 +14,7 @@ use binn_core::{Csr, Rng, Tick};
 use binn_data::{
     ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample,
 };
-use binn_engine::{CellId, Engine};
+use binn_engine::{CellId, Engine, K};
 use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL};
 
 use crate::c2_config::C2Config;
@@ -154,7 +154,7 @@ impl C2Runner {
 
         C2Report {
             config_hash: config.hash_string(),
-            protocol_version: crate::c2_config::C2_PROTOCOL_VERSION,
+            protocol_version: config.protocol_version(),
             kill_gate_override: config.kill_gate_override,
             baseline_label: C2_REPLAY_BASELINE_LABEL,
             seeds,
@@ -375,6 +375,7 @@ fn run_local_continual(
     let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, config.k_wta);
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
     let enc = LatencyEncoder::new(n_in, (config.stream.sequence_len as Tick).max(1), 0);
+    let trial_isolation = config.is_isolation_protocol();
 
     let mut class_assemblies: Vec<Vec<CellId>> = vec![Vec::new(); n_classes];
     let mut acc_after_learn = vec![0.0f32; n_classes];
@@ -409,6 +410,7 @@ fn run_local_continual(
                 t_cursor,
                 true,
                 reserved.as_ref(),
+                trial_isolation,
             );
             for &cell in &active {
                 let idx = cell as usize - n_in;
@@ -444,6 +446,7 @@ fn run_local_continual(
             readout0,
             n_classes,
             &mut t_cursor,
+            trial_isolation,
         );
 
         for (earlier, &initial) in acc_after_learn.iter().enumerate().take(class) {
@@ -457,6 +460,7 @@ fn run_local_continual(
                 readout0,
                 n_classes,
                 &mut t_cursor,
+                trial_isolation,
             );
             forgettings.push(Metrics::forgetting(initial as f64, after as f64) as f32);
         }
@@ -478,6 +482,7 @@ fn run_local_continual(
             readout0,
             n_classes,
             &mut t_cursor,
+            trial_isolation,
         );
     }
     final_acc /= n_classes.max(1) as f32;
@@ -550,6 +555,32 @@ enum ReservedPolicy {
     Exclude(Vec<CellId>),
 }
 
+fn reset_c2_dynamic_state(
+    eng: &mut Engine,
+    learner: &mut ThreeFactor,
+    hidden_cells: &[CellId],
+    saved_thresholds: Option<&[f32]>,
+) {
+    let now = eng.time();
+    let n = eng.num_cells();
+    for i in 0..n {
+        let cell = eng.cell_mut(i as CellId);
+        cell.v = 0.0;
+        cell.v_dend = [0.0; K];
+        cell.last = now;
+    }
+    if let Some(saved) = saved_thresholds {
+        for (&cell, &theta) in hidden_cells.iter().zip(saved.iter()) {
+            eng.cell_mut(cell).theta = theta;
+        }
+    } else {
+        for &cell in hidden_cells {
+            eng.cell_mut(cell).theta = binn_engine::THETA_REST;
+        }
+    }
+    learner.reset_pairing_state();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_local(
     eng: &mut Engine,
@@ -560,7 +591,12 @@ fn eval_local(
     readout0: CellId,
     n_classes: usize,
     t_cursor: &mut Tick,
+    trial_isolation: bool,
 ) -> f32 {
+    if trial_isolation {
+        let hidden_cells: Vec<CellId> = area.cells.clone().collect();
+        reset_c2_dynamic_state(eng, learner, &hidden_cells, None);
+    }
     if probe.is_empty() {
         return 0.0;
     }
@@ -578,6 +614,7 @@ fn eval_local(
             *t_cursor,
             false,
             None,
+            trial_isolation,
         );
         if correct {
             ok += 1;
@@ -600,6 +637,7 @@ fn run_multiclass_trial(
     t0: Tick,
     train: bool,
     reserved: Option<&ReservedPolicy>,
+    trial_isolation: bool,
 ) -> (Vec<CellId>, bool) {
     let frame_stride = enc.max_delay().saturating_add(1);
     let hidden_cells: Vec<CellId> = area.cells.clone().collect();
@@ -725,10 +763,14 @@ fn run_multiclass_trial(
         let _ = eng.step_until(until);
     }
 
-    for (&cell, &theta) in hidden_cells.iter().zip(saved_thresholds.iter()) {
-        let hidden = eng.cell_mut(cell);
-        hidden.theta = theta;
-        hidden.v = 0.0;
+    if trial_isolation {
+        reset_c2_dynamic_state(eng, learner, &hidden_cells, Some(&saved_thresholds));
+    } else {
+        for (&cell, &theta) in hidden_cells.iter().zip(saved_thresholds.iter()) {
+            let hidden = eng.cell_mut(cell);
+            hidden.theta = theta;
+            hidden.v = 0.0;
+        }
     }
     eng.close_inhibited_cycle();
 
@@ -922,5 +964,104 @@ mod tests {
             OverlapIntervention::ShuffleOverlap.as_str(),
             "shuffle-overlap"
         );
+    }
+
+    #[test]
+    fn c2_trial_isolation_clears_readouts_and_pairing_and_handles_empty_probe() {
+        let mut cfg = C2Config::c2_isolation_quick();
+        cfg.kill_gate_override = true;
+        cfg.stream = ClassIncConfig {
+            seed: 7,
+            n_classes: 3,
+            n_features: 3,
+            train_per_class: 6,
+            test_per_class: 3,
+            sequence_len: 2,
+            difficulty: 0.02,
+        };
+        cfg.n_seeds = 1;
+        cfg.n_hidden = 16;
+        cfg.k_wta = 1;
+        cfg.baseline_replay_capacity = 8;
+
+        let n_in = cfg.stream.n_features;
+        let n_hidden = cfg.n_hidden;
+        let n_classes = cfg.stream.n_classes;
+        let readout0 = (n_in + n_hidden) as CellId;
+        let n_cells = n_in + n_hidden + n_classes;
+        let seed = cfg.seeds()[0];
+
+        let mut eng = Engine::with_cells(n_cells);
+        let (conn, init_w) = build_multiclass_sparse(&cfg, seed, n_in, n_hidden, n_classes);
+        let nnz = conn.nnz();
+        eng.set_connectivity(conn, vec![init_w; nnz]);
+        let boost = (1.15 / init_w.max(1e-3)).clamp(1.0, 12.0);
+        boost_readouts(&mut eng, readout0, n_classes, boost);
+
+        let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, cfg.k_wta);
+        let mut learner = ThreeFactor::new(cfg.eta, cfg.lambda, cfg.tau_e);
+        let enc = LatencyEncoder::new(n_in, (cfg.stream.sequence_len as Tick).max(1), 0);
+        let mut stream = ClassIncrementalStream::new(cfg.stream.clone());
+        let batch = stream.drain_phase_train();
+        let ex = &batch[0];
+
+        let _ = run_multiclass_trial(
+            &mut eng,
+            &mut learner,
+            &mut area,
+            &enc,
+            &ex.sequence,
+            ex.label,
+            readout0,
+            n_classes,
+            0,
+            true,
+            None,
+            true,
+        );
+
+        let now = eng.time();
+        for cell_id in 0..n_cells {
+            let c = eng.cell(cell_id as CellId);
+            assert_eq!(c.v, 0.0, "cell {cell_id} soma v must be cleared");
+            assert_eq!(c.v_dend, [0.0; K], "cell {cell_id} v_dend must be cleared");
+            assert_eq!(c.last, now, "cell {cell_id} last tick must be stamped");
+            assert_eq!(
+                learner.last_spike_at(cell_id),
+                None,
+                "cell {cell_id} STDP pairing state must be cleared"
+            );
+        }
+
+        // Inject residual readout charge and verify eval_local clears it and handles empty probe.
+        eng.cell_mut(readout0).v = 0.75;
+        eng.cell_mut(readout0).v_dend[0] = 0.5;
+        let mut t_cursor = eng.time() + 20;
+        let empty_acc = eval_local(
+            &mut eng,
+            &mut learner,
+            &mut area,
+            &enc,
+            &[],
+            readout0,
+            n_classes,
+            &mut t_cursor,
+            true,
+        );
+        assert_eq!(empty_acc, 0.0);
+        assert_eq!(eng.cell(readout0).v, 0.0);
+        assert_eq!(eng.cell(readout0).v_dend, [0.0; K]);
+
+        // Full C2Runner smoke with isolated config.
+        let mut runner = C2Runner::new();
+        let report = runner.run_c2(&cfg);
+        assert_eq!(
+            report.protocol_version,
+            crate::c2_config::C2_ISOLATION_PROTOCOL_VERSION
+        );
+        assert!(report
+            .config_hash
+            .starts_with(crate::c2_config::C2_ISOLATION_HASH_PREFIX));
+        assert!(report.mean_forgetting_local.is_finite());
     }
 }

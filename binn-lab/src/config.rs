@@ -21,6 +21,11 @@ pub const C1_SENSITIVITY_PROTOCOL_VERSION: u64 = 3;
 /// reinterpret protocol-v2 hash `c1-118207fbc3eaba53`.
 pub const C1_ISOLATION_PROTOCOL_VERSION: u64 = 5;
 
+/// Added to [`Config::protocol_version`] when opt-in [`Config::trial_isolation`]
+/// is enabled, so isolated runs mint distinct hashes without altering any frozen
+/// historical hashes (v2–v29).
+pub const C1_TRIAL_ISOLATION_PROTOCOL_OFFSET: u64 = 100;
+
 /// Natural-hidden-spiking protocol (finite θ during integrate; no θ=∞ mute).
 ///
 /// Mixed into hashes for `c1-spike*` presets only (not `c1-spike-s*`). Does
@@ -339,6 +344,12 @@ pub struct Config {
     pub cf_sigma_frac: f32,
     /// Protocol 29 candidate budget as a multiple of `k_wta`.
     pub cf_candidate_multiple: usize,
+    /// Opt-in full trial and train-to-test dynamic state + STDP pairing reset.
+    ///
+    /// Default `false` preserves all frozen historical hashes and legacy reset
+    /// behavior. When `true`, [`Self::protocol_version`] adds
+    /// [`C1_TRIAL_ISOLATION_PROTOCOL_OFFSET`] so [`Self::hash`] diverges cleanly.
+    pub trial_isolation: bool,
 }
 
 impl Config {
@@ -381,6 +392,7 @@ impl Config {
             cf_lambda: 0.0,
             cf_sigma_frac: 0.0,
             cf_candidate_multiple: 0,
+            trial_isolation: false,
         }
     }
 
@@ -1080,7 +1092,7 @@ impl Config {
     /// Protocol version mixed into [`Self::hash`].
     #[inline]
     pub fn protocol_version(&self) -> u64 {
-        if self.is_k_anneal_protocol() {
+        let base = if self.is_k_anneal_protocol() {
             C1_K_ANNEAL_PROTOCOL_VERSION
         } else if self.is_reinforce_fb_learned_protocol() {
             C1_RFB_LEARNED_PROTOCOL_VERSION
@@ -1120,6 +1132,11 @@ impl Config {
             C1_SENSITIVITY_PROTOCOL_VERSION
         } else {
             C1_PROTOCOL_VERSION
+        };
+        if self.trial_isolation {
+            base + C1_TRIAL_ISOLATION_PROTOCOL_OFFSET
+        } else {
+            base
         }
     }
 
@@ -1853,6 +1870,29 @@ mod tests {
                 p.experiment,
                 p.quick
             );
+        }
+    }
+
+    #[test]
+    fn opt_in_trial_isolation_shifts_protocol_and_keeps_frozen_hashes() {
+        let families = [
+            Config::c1_default(),
+            Config::c1_reinforce_fb(),
+            Config::c1_dfa_live(),
+            Config::c1_counterfactual(),
+        ];
+        assert_eq!(Config::c1_default().hash_string(), "c1-118207fbc3eaba53");
+        assert_eq!(Config::c1_isolation().hash_string(), "c1-8ec031907a3426d0");
+
+        for base in families {
+            assert!(!base.trial_isolation);
+            let mut iso = base.clone();
+            iso.trial_isolation = true;
+            assert_eq!(
+                iso.protocol_version(),
+                base.protocol_version() + C1_TRIAL_ISOLATION_PROTOCOL_OFFSET
+            );
+            assert_ne!(iso.hash_string(), base.hash_string());
         }
     }
 }

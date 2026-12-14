@@ -11,7 +11,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use binn_areas::{
-    boundary_below, k_wta, project, soft_k_wta, wire, Area, AreaRole, Assembly, Pos, WiringPrior,
+    boundary_below, k_wta, project, project_readonly, soft_k_wta, wire, Area, AreaRole, Assembly,
+    Pos, WiringPrior,
 };
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
@@ -1507,7 +1508,8 @@ fn run_spiking_condition(
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
     // Spike / project protocols also isolate trial boundaries so new mechanisms
     // are not confounded by sticky last_spike / dendrite residue.
-    let trial_isolation = config.is_isolation_protocol()
+    let trial_isolation = config.trial_isolation
+        || config.is_isolation_protocol()
         || config.is_spike_protocol()
         || config.is_project_protocol()
         || config.is_structured_fb_finth_protocol();
@@ -1735,6 +1737,11 @@ fn run_spiking_condition(
 
     if config.is_k_anneal_protocol() {
         area.k = if config.quick { 1 } else { 2 };
+    }
+
+    if trial_isolation {
+        reset_c1_dynamic_state_range(&mut eng, area.cells.clone(), None);
+        learner.reset_pairing_state();
     }
 
     let mut correct = 0usize;
@@ -2112,7 +2119,11 @@ fn run_trial(
         }
         let src = Assembly::from_members(members);
         C1_PROJECT_INVOKE_COUNT.fetch_add(1, Ordering::Relaxed);
-        let winners_asm = project(eng, &src, area);
+        let winners_asm = if train {
+            project(eng, &src, area)
+        } else {
+            project_readonly(eng, &src, area)
+        };
         let active_cells = winners_asm.members;
         let scores: Vec<(CellId, f32)> = hidden_range
             .clone()
@@ -4712,5 +4723,180 @@ mod tests {
         assert!((soft_readout_policy(0.0, 0.0) - 0.5).abs() < 1e-6);
         assert!(soft_readout_policy(0.0, 5.0) > 0.9);
         assert!(soft_readout_policy(5.0, 0.0) < 0.1);
+    }
+
+    #[test]
+    fn project_test_trial_is_readonly_and_counts_invocations() {
+        let cfg = Config::c1_project_quick();
+        let n_in = 2usize;
+        let n_hidden = cfg.n_hidden;
+        let readout_0 = (n_in + n_hidden) as CellId;
+        let readout_1 = readout_0 + 1;
+        let n_cells = n_in + n_hidden + 2;
+        let seed = cfg.seeds()[0];
+
+        let mut eng = Engine::with_cells(n_cells);
+        let (conn, init_w) =
+            build_sparse_assembly(&cfg, seed, n_in, n_hidden, readout_0, readout_1);
+        let nnz = conn.nnz();
+        eng.set_connectivity(conn, vec![init_w; nnz]);
+        let boost = (1.15 / init_w.max(1e-3)).clamp(1.0, 12.0);
+        boost_readout_incoming(&mut eng, readout_0, readout_1, boost);
+
+        let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, cfg.k_wta);
+        let mut learner = ThreeFactor::new(cfg.eta, cfg.lambda, cfg.tau_e);
+        let enc = LatencyEncoder::new(2, (cfg.sequence_len as Tick).max(1), 0);
+        let split = freeze_trials(&cfg, seed);
+        let (seq, label) = &split.test[0];
+
+        let before_count = C1_PROJECT_INVOKE_COUNT.load(Ordering::Relaxed);
+        let before_weights = eng.edge_w.clone();
+        let _ = run_trial(
+            &mut eng,
+            &mut learner,
+            &mut area,
+            &enc,
+            seq,
+            *label,
+            readout_0,
+            readout_1,
+            0,
+            false,
+            true,
+            false,
+            false,
+            true,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            seed,
+            None,
+            None,
+        );
+        assert!(
+            C1_PROJECT_INVOKE_COUNT.load(Ordering::Relaxed) > before_count,
+            "test-time project_readonly must still increment C1_PROJECT_INVOKE_COUNT"
+        );
+        assert_eq!(
+            eng.edge_w, before_weights,
+            "protocol v7 test trial (train=false) must not mutate eng.edge_w"
+        );
+
+        let t_train = eng.time() + 20;
+        let _ = run_trial(
+            &mut eng,
+            &mut learner,
+            &mut area,
+            &enc,
+            seq,
+            *label,
+            readout_0,
+            readout_1,
+            t_train,
+            true,
+            true,
+            false,
+            false,
+            true,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            seed,
+            None,
+            None,
+        );
+        assert_ne!(
+            eng.edge_w, before_weights,
+            "protocol v7 train trial (train=true) must still update eng.edge_w"
+        );
+    }
+
+    #[test]
+    fn opt_in_c1_trial_isolation_clears_readouts_dendrites_and_pairing_state() {
+        let mut cfg = Config::c1_quick();
+        cfg.trial_isolation = true;
+        let n_in = 2usize;
+        let n_hidden = cfg.n_hidden;
+        let readout_0 = (n_in + n_hidden) as CellId;
+        let readout_1 = readout_0 + 1;
+        let n_cells = n_in + n_hidden + 2;
+        let seed = cfg.seeds()[0];
+
+        let mut eng = Engine::with_cells(n_cells);
+        let (conn, init_w) =
+            build_sparse_assembly(&cfg, seed, n_in, n_hidden, readout_0, readout_1);
+        let nnz = conn.nnz();
+        eng.set_connectivity(conn, vec![init_w; nnz]);
+        let boost = (1.15 / init_w.max(1e-3)).clamp(1.0, 12.0);
+        boost_readout_incoming(&mut eng, readout_0, readout_1, boost);
+
+        let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, cfg.k_wta);
+        let mut learner = ThreeFactor::new(cfg.eta, cfg.lambda, cfg.tau_e);
+        let enc = LatencyEncoder::new(2, (cfg.sequence_len as Tick).max(1), 0);
+        let split = freeze_trials(&cfg, seed);
+        let (seq, label) = &split.train[0];
+
+        let _ = run_trial(
+            &mut eng,
+            &mut learner,
+            &mut area,
+            &enc,
+            seq,
+            *label,
+            readout_0,
+            readout_1,
+            0,
+            true,
+            true,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            None,
+            seed,
+            None,
+            None,
+        );
+
+        let now = eng.time();
+        for cell_id in 0..n_cells {
+            let c = eng.cell(cell_id as CellId);
+            assert_eq!(c.v, 0.0, "cell {cell_id} soma v must be cleared");
+            assert_eq!(c.v_dend, [0.0; K], "cell {cell_id} v_dend must be cleared");
+            assert_eq!(c.last, now, "cell {cell_id} last tick must be stamped");
+            assert_eq!(
+                learner.last_spike_at(cell_id),
+                None,
+                "cell {cell_id} STDP pairing state must be cleared"
+            );
+        }
+
+        // End-to-end smoke across canonical, RFB, dfa_live, and counterfactual with opt-in isolation.
+        for mut c in [
+            Config::c1_quick(),
+            Config::c1_reinforce_fb_quick(),
+            Config::c1_dfa_live_quick(),
+            Config::c1_counterfactual_quick(),
+        ] {
+            c.trial_isolation = true;
+            c.n_train = 6;
+            c.n_test = 4;
+            let s = freeze_trials(&c, c.seeds()[0]);
+            let outcome = run_local_assembly(&c, c.seeds()[0], &s);
+            assert!(outcome.accuracy.is_finite());
+        }
     }
 }
