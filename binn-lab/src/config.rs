@@ -1,5 +1,8 @@
 //! Experiment config + stable config hashing (U13).
 
+use binn_areas::SelectionMode;
+use binn_data::{TemporalDifficulty, TEMPORAL_DIFFICULTIES};
+
 /// Prefix used when printing the default C1 config hash in docs / notes.
 pub const C1_DEFAULT_HASH_PREFIX: &str = "c1-";
 
@@ -238,6 +241,16 @@ pub const C1_K_ANNEAL_EXPERIMENT_PREFIX: &str = "c1-k-anneal";
 /// Experiment-name prefix that marks counterfactual eligibility × margin (v29).
 pub const C1_COUNTERFACTUAL_EXPERIMENT_PREFIX: &str = "c1-sfb-cf";
 
+/// Decoupled F1/F2/F3/F4 transfer-gap decomposition on 4-class rate-immune
+/// `TemporalOrderSplit` (protocol 30).
+///
+/// Opt-in only; leaves canonical `c1-118207fbc3eaba53` and all v2–v29 hashes
+/// bit-identical.
+pub const C1_TEMPORAL_DECOMP_PROTOCOL_VERSION: u64 = 30;
+
+/// Experiment-name prefix for the 16-rung temporal-order decomposition (v30).
+pub const C1_TEMPORAL_DECOMP_EXPERIMENT_PREFIX: &str = "c1-tdecomp";
+
 /// Resolved protocol-29 counterfactual-credit parameters.
 ///
 /// Produced by [`Config::counterfactual_credit`], which returns `None` whenever
@@ -339,6 +352,18 @@ pub struct Config {
     pub cf_sigma_frac: f32,
     /// Protocol 29 candidate budget as a multiple of `k_wta`.
     pub cf_candidate_multiple: usize,
+    /// F1 (opt-in): clear `ThreeFactor` STDP pairing residency (`last_spike`) at
+    /// each trial boundary independently of membrane reset.
+    pub reset_pairing_state: bool,
+    /// F2 (opt-in): apply C3-style full dynamic membrane reset (`v`, `v_dend`,
+    /// `last`, `theta`) at each trial boundary independently of pairing reset.
+    pub full_membrane_reset: bool,
+    /// F3 (opt-in): keep hidden thresholds finite during integrate (no θ = ∞ mute).
+    pub natural_spiking: bool,
+    /// F4 (opt-in): hidden area winner selection mode (`HardKwta` vs `AllUnits`).
+    pub selection_mode: SelectionMode,
+    /// Opt-in frozen `TemporalDifficulty` rung for 4-class `TemporalOrderSplit`.
+    pub temporal_difficulty: Option<TemporalDifficulty>,
 }
 
 impl Config {
@@ -381,6 +406,11 @@ impl Config {
             cf_lambda: 0.0,
             cf_sigma_frac: 0.0,
             cf_candidate_multiple: 0,
+            reset_pairing_state: false,
+            full_membrane_reset: false,
+            natural_spiking: false,
+            selection_mode: SelectionMode::HardKwta,
+            temporal_difficulty: None,
         }
     }
 
@@ -1077,10 +1107,119 @@ impl Config {
         }
     }
 
+    /// Opt-in 4-class rate-immune `TemporalOrderSplit` decomposition preset
+    /// (protocol 30, live pole by default: F1=false, F2=false, F3=false, F4=HardKwta).
+    pub fn c1_temporal_decomp() -> Self {
+        let mut c = Self::c1_default();
+        c.experiment = C1_TEMPORAL_DECOMP_EXPERIMENT_PREFIX.into();
+        c.master_seed = 0xC130_0000_0001;
+        c.n_seeds = 10;
+        c.scientific_n_seeds = 10;
+        c.n_hidden = 128;
+        c.k_wta = 8;
+        c.p_sparse = 0.30;
+        c.init_w = 0.12;
+        c.eta = 0.25;
+        c.lambda = 0.001;
+        c.tau_e = 40.0;
+        c.n_train = 80;
+        c.n_test = 40;
+        c.bptt_epochs = 20;
+        c.bptt_lr = 0.05;
+        c.activity_sparsity_min = 0.005;
+        c.activity_sparsity_max = 0.15;
+        c.matched_budget_repeat = false;
+        c.temporal_difficulty = Some(TEMPORAL_DIFFICULTIES[0]);
+        c
+    }
+
+    /// Short deterministic smoke preset for protocol 30 (unit tests / CI).
+    pub fn c1_temporal_decomp_quick() -> Self {
+        let mut c = Self::c1_temporal_decomp();
+        c.quick = true;
+        c.n_seeds = 2;
+        c.n_hidden = 32;
+        c.k_wta = 4;
+        c.n_train = 16;
+        c.n_test = 16;
+        c.bptt_epochs = 4;
+        c
+    }
+
+    /// Set F1 (`reset_pairing_state`) independently.
+    pub fn with_reset_pairing_state(mut self, enabled: bool) -> Self {
+        self.reset_pairing_state = enabled;
+        self
+    }
+
+    /// Set F2 (`full_membrane_reset`) independently.
+    pub fn with_full_membrane_reset(mut self, enabled: bool) -> Self {
+        self.full_membrane_reset = enabled;
+        self
+    }
+
+    /// Set F3 (`natural_spiking`) independently.
+    pub fn with_natural_spiking(mut self, enabled: bool) -> Self {
+        self.natural_spiking = enabled;
+        self
+    }
+
+    /// Set F4 (`selection_mode`: `HardKwta` vs `AllUnits`) independently.
+    pub fn with_selection_mode(mut self, mode: SelectionMode) -> Self {
+        self.selection_mode = mode;
+        self
+    }
+
+    /// Set the frozen [`TemporalDifficulty`] rung for protocol 30.
+    pub fn with_temporal_difficulty(mut self, difficulty: TemporalDifficulty) -> Self {
+        self.temporal_difficulty = Some(difficulty);
+        self
+    }
+
+    /// Configure all four decomposition factors `{F1, F2, F3, F4}` in one call.
+    pub fn with_factor_mask(
+        mut self,
+        f1_reset_pairing: bool,
+        f2_full_membrane_reset: bool,
+        f3_natural_spiking: bool,
+        f4_all_units: bool,
+    ) -> Self {
+        self.reset_pairing_state = f1_reset_pairing;
+        self.full_membrane_reset = f2_full_membrane_reset;
+        self.natural_spiking = f3_natural_spiking;
+        self.selection_mode = if f4_all_units {
+            SelectionMode::AllUnits
+        } else {
+            SelectionMode::HardKwta
+        };
+        self
+    }
+
+    /// True when this config uses the opt-in protocol-30 4-class temporal-order
+    /// transfer-gap decomposition path.
+    #[inline]
+    pub fn is_temporal_decomp_protocol(&self) -> bool {
+        self.experiment
+            .starts_with(C1_TEMPORAL_DECOMP_EXPERIMENT_PREFIX)
+    }
+
+    /// True when any decoupled F1/F2/F3/F4 or `TemporalDifficulty` opt-in field
+    /// is active (non-default).
+    #[inline]
+    pub fn has_decoupled_factor_overrides(&self) -> bool {
+        self.reset_pairing_state
+            || self.full_membrane_reset
+            || self.natural_spiking
+            || self.selection_mode != SelectionMode::HardKwta
+            || self.temporal_difficulty.is_some()
+    }
+
     /// Protocol version mixed into [`Self::hash`].
     #[inline]
     pub fn protocol_version(&self) -> u64 {
-        if self.is_k_anneal_protocol() {
+        if self.is_temporal_decomp_protocol() {
+            C1_TEMPORAL_DECOMP_PROTOCOL_VERSION
+        } else if self.is_k_anneal_protocol() {
             C1_K_ANNEAL_PROTOCOL_VERSION
         } else if self.is_reinforce_fb_learned_protocol() {
             C1_RFB_LEARNED_PROTOCOL_VERSION
@@ -1186,6 +1325,8 @@ impl Config {
             // the one run that could not be reproduced from its own note.
             Self::c1_counterfactual().with_cf_lambda(0.0),
             Self::c1_counterfactual_quick().with_cf_lambda(0.0),
+            Self::c1_temporal_decomp(),
+            Self::c1_temporal_decomp_quick(),
         ]
     }
 
@@ -1261,6 +1402,26 @@ impl Config {
             mix(&mut h, self.max_fan_out as u64);
             mix(&mut h, u64::from(self.init_w_rescale));
             mix(&mut h, u64::from(self.readout_gain_normalize));
+        }
+        // Decoupled F1/F2/F3/F4 + TemporalDifficulty knobs: mix ONLY when
+        // protocol 30 or an explicit opt-in switch is active so archived hashes
+        // (including canonical `c1-118207fbc3eaba53`) remain bit-identical.
+        if self.is_temporal_decomp_protocol() || self.has_decoupled_factor_overrides() {
+            mix(&mut h, u64::from(self.reset_pairing_state));
+            mix(&mut h, u64::from(self.full_membrane_reset));
+            mix(&mut h, u64::from(self.natural_spiking));
+            let sel_code: u64 = match self.selection_mode {
+                SelectionMode::HardKwta => 0,
+                SelectionMode::AllUnits => 1,
+            };
+            mix(&mut h, sel_code);
+            if let Some(diff) = self.temporal_difficulty {
+                mix(&mut h, 1);
+                mix(&mut h, diff.jitter_radius as u64);
+                mix(&mut h, diff.distractor_events as u64);
+            } else {
+                mix(&mut h, 0);
+            }
         }
         h
     }

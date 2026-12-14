@@ -49,6 +49,7 @@ pub mod runner_shd_cal;
 pub mod shd_cal_config;
 pub mod shd_dense;
 pub mod shd_sweep_runner;
+pub mod temporal_decomp;
 pub mod timestamp;
 pub mod transfer_harness;
 
@@ -73,7 +74,8 @@ pub use config::{
     C1_STRUCTURED_FB_FINTH_EXPERIMENT_PREFIX, C1_STRUCTURED_FB_FINTH_PROTOCOL_VERSION,
     C1_STRUCTURED_FB_PROTOCOL_VERSION, C1_STRUCTURED_FB_SOFT_EXPERIMENT_PREFIX,
     C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION, C1_STRUCTURED_FB_TEACH_EXPERIMENT_PREFIX,
-    C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION,
+    C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION, C1_TEMPORAL_DECOMP_EXPERIMENT_PREFIX,
+    C1_TEMPORAL_DECOMP_PROTOCOL_VERSION,
 };
 pub use credit_config::{
     CreditArm, CreditConfig, CREDIT_DFA_PROTOCOL_VERSION, CREDIT_EPROP_PROTOCOL_VERSION,
@@ -202,6 +204,13 @@ pub use shd_dense::{
     load_shd_dense_examples, majority_class_rate, shd_sample_to_example,
 };
 pub use shd_sweep_runner::{ShdSweepReport, ShdSweepResult};
+pub use temporal_decomp::{
+    calibrate_t4_difficulties, encode_temporal_order_spikes, evaluate_clauses,
+    run_16_rung_decomposition, run_temporal_order_rung_seed, shapley_attributions, DecompVerdict,
+    DifficultyCalibration, NotEvaluableReason, RungFactors, RungSeedOutcome, RungSummary,
+    TemporalDecompReport, T1_EFFECT_MIN, T2_ADDITIVITY_TOL, T4_BAND_MAX, T4_BAND_MIN,
+    TEMPORAL_FRAME_STRIDE,
+};
 pub use transfer_harness::{
     MicroTrace, Selection, ThresholdReset, Timing, TraceMode, TransferEval, TransferModel,
     TransferPole, MICRO_TOLERANCE, TRACE_TAU_E, TRANSFER_HASH_PREFIX, TRANSFER_K,
