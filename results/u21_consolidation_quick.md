@@ -1,3 +1,5 @@
+> **SUPERSEDED 2026-12-14 by [`u21_consolidation_spiking_quick.md`](u21_consolidation_spiking_quick.md) and [`u21_consolidation_spiking.md`](u21_consolidation_spiking.md)** — this PILOT report evaluated non-spiking linear learners with a FIFO buffer rather than `SpikingSleepConsolidator` on `binn_engine::Engine`. Preserved on disk as a historical record.
+
 # U21 — offline consolidation / replay
 
 **Exploratory post-G2 override.** `c1-118207fbc3eaba53` remains a FAIL.

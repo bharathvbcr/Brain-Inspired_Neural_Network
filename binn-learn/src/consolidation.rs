@@ -57,16 +57,24 @@ pub struct ConsolidationBudget {
 #[derive(Clone, Debug)]
 pub struct ExactReplayBuffer {
     capacity: usize,
-    cursor: usize,
-    items: Vec<ReplayItem>,
+    total_len: usize,
+    rng: Rng,
+    by_class: BTreeMap<u32, Vec<ReplayItem>>,
+    seen_per_class: BTreeMap<u32, u64>,
 }
 
 impl ExactReplayBuffer {
     pub fn new(capacity: usize) -> Self {
+        Self::with_seed(capacity, 0xE0AC_7B0F_0000_0001)
+    }
+
+    pub fn with_seed(capacity: usize, seed: u64) -> Self {
         Self {
             capacity,
-            cursor: 0,
-            items: Vec::with_capacity(capacity),
+            total_len: 0,
+            rng: Rng::new(seed),
+            by_class: BTreeMap::new(),
+            seen_per_class: BTreeMap::new(),
         }
     }
 
@@ -79,39 +87,101 @@ impl ExactReplayBuffer {
         if self.capacity == 0 {
             return;
         }
-        if self.items.len() < self.capacity {
-            self.items.push(item);
-        } else {
-            self.items[self.cursor % self.capacity] = item;
-            self.cursor = self.cursor.wrapping_add(1);
+        let label = item.label;
+        let seen = self.seen_per_class.entry(label).or_insert(0);
+        *seen += 1;
+        let n_seen = *seen;
+
+        if self.total_len < self.capacity {
+            self.by_class.entry(label).or_default().push(item);
+            self.total_len += 1;
+            return;
+        }
+
+        let cur_len = self.by_class.get(&label).map_or(0, Vec::len);
+        let largest = self
+            .by_class
+            .iter()
+            .filter(|(&cls, bucket)| cls != label && !bucket.is_empty())
+            .max_by(|(cls_a, a), (cls_b, b)| a.len().cmp(&b.len()).then_with(|| cls_b.cmp(cls_a)))
+            .map(|(&cls, bucket)| (cls, bucket.len()));
+
+        if let Some((max_cls, max_len)) = largest {
+            if max_len >= cur_len + 2 {
+                if let Some(bucket) = self.by_class.get_mut(&max_cls) {
+                    let evict_idx = self.rng.gen_index(bucket.len());
+                    bucket.swap_remove(evict_idx);
+                }
+                self.by_class.entry(label).or_default().push(item);
+                return;
+            }
+        }
+
+        if let Some(bucket) = self.by_class.get_mut(&label) {
+            if !bucket.is_empty() {
+                let slot = self.rng.gen_index(n_seen as usize);
+                if slot < bucket.len() {
+                    bucket[slot] = item;
+                }
+            }
         }
     }
 
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.total_len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.total_len == 0
     }
 
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
+    pub fn class_counts(&self) -> BTreeMap<u32, usize> {
+        self.by_class
+            .iter()
+            .map(|(&cls, bucket)| (cls, bucket.len()))
+            .collect()
+    }
+
     pub fn schedule(&self, count: usize, seed: u64) -> Vec<ReplayItem> {
-        if self.items.is_empty() || count == 0 {
+        if self.total_len == 0 || count == 0 {
             return Vec::new();
         }
-        let mut order: Vec<usize> = (0..self.items.len()).collect();
         let mut rng = Rng::new(seed ^ 0xEAC7_0E71_0000_0001);
-        for i in 0..order.len() {
-            let j = i + rng.gen_index(order.len() - i);
-            order.swap(i, j);
+        let mut class_orders: Vec<(u32, Vec<usize>)> = self
+            .by_class
+            .iter()
+            .filter(|(_, bucket)| !bucket.is_empty())
+            .map(|(&cls, bucket)| {
+                let mut order: Vec<usize> = (0..bucket.len()).collect();
+                for i in 0..order.len() {
+                    let j = i + rng.gen_index(order.len() - i);
+                    order.swap(i, j);
+                }
+                (cls, order)
+            })
+            .collect();
+        if class_orders.is_empty() {
+            return Vec::new();
         }
-        (0..count)
-            .map(|i| self.items[order[i % order.len()]].clone())
-            .collect()
+        // Shuffle class visiting order deterministically for round-robin balance.
+        for i in 0..class_orders.len() {
+            let j = i + rng.gen_index(class_orders.len() - i);
+            class_orders.swap(i, j);
+        }
+        let mut cursors = vec![0usize; class_orders.len()];
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let c_idx = i % class_orders.len();
+            let (cls, ref order) = class_orders[c_idx];
+            let pos = order[cursors[c_idx] % order.len()];
+            cursors[c_idx] += 1;
+            out.push(self.by_class[&cls][pos].clone());
+        }
+        out
     }
 }
 
@@ -750,6 +820,141 @@ pub struct SpikingEpisodicTrace {
     pub active_synapses: Vec<SpikingSynapseEvent>,
 }
 
+/// Class-balanced reservoir buffer for compressed [`SpikingEpisodicTrace`] episodes.
+///
+/// Enforces [`ReplaySource::Train`] so held-out test probes never enter episodic
+/// trace storage, and preserves balanced coverage across all seen tasks under a
+/// fixed capacity budget.
+#[derive(Clone, Debug)]
+pub struct SpikingTraceBuffer {
+    capacity: usize,
+    total_len: usize,
+    rng: Rng,
+    by_task: BTreeMap<usize, Vec<SpikingEpisodicTrace>>,
+    seen_per_task: BTreeMap<usize, u64>,
+}
+
+impl SpikingTraceBuffer {
+    pub fn new(capacity: usize) -> Self {
+        Self::with_seed(capacity, 0x571C_7ACE_0000_0001)
+    }
+
+    pub fn with_seed(capacity: usize, seed: u64) -> Self {
+        Self {
+            capacity,
+            total_len: 0,
+            rng: Rng::new(seed),
+            by_task: BTreeMap::new(),
+            seen_per_task: BTreeMap::new(),
+        }
+    }
+
+    pub fn observe(&mut self, trace: SpikingEpisodicTrace, source: ReplaySource) {
+        assert_eq!(
+            source,
+            ReplaySource::Train,
+            "spiking trace buffer accepts training episodes only"
+        );
+        if self.capacity == 0 {
+            return;
+        }
+        let task = trace.task_id;
+        let seen = self.seen_per_task.entry(task).or_insert(0);
+        *seen += 1;
+        let n_seen = *seen;
+
+        if self.total_len < self.capacity {
+            self.by_task.entry(task).or_default().push(trace);
+            self.total_len += 1;
+            return;
+        }
+
+        let cur_len = self.by_task.get(&task).map_or(0, Vec::len);
+        let largest = self
+            .by_task
+            .iter()
+            .filter(|(&t, bucket)| t != task && !bucket.is_empty())
+            .max_by(|(t_a, a), (t_b, b)| a.len().cmp(&b.len()).then_with(|| t_b.cmp(t_a)))
+            .map(|(&t, bucket)| (t, bucket.len()));
+
+        if let Some((max_task, max_len)) = largest {
+            if max_len >= cur_len + 2 {
+                if let Some(bucket) = self.by_task.get_mut(&max_task) {
+                    let evict_idx = self.rng.gen_index(bucket.len());
+                    bucket.swap_remove(evict_idx);
+                }
+                self.by_task.entry(task).or_default().push(trace);
+                return;
+            }
+        }
+
+        if let Some(bucket) = self.by_task.get_mut(&task) {
+            if !bucket.is_empty() {
+                let slot = self.rng.gen_index(n_seen as usize);
+                if slot < bucket.len() {
+                    bucket[slot] = trace;
+                }
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.total_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total_len == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn task_counts(&self) -> BTreeMap<usize, usize> {
+        self.by_task
+            .iter()
+            .map(|(&task, bucket)| (task, bucket.len()))
+            .collect()
+    }
+
+    pub fn schedule(&self, count: usize, seed: u64) -> Vec<SpikingEpisodicTrace> {
+        if self.total_len == 0 || count == 0 {
+            return Vec::new();
+        }
+        let mut rng = Rng::new(seed ^ 0x571C_5C4E_0000_0001);
+        let mut task_orders: Vec<(usize, Vec<usize>)> = self
+            .by_task
+            .iter()
+            .filter(|(_, bucket)| !bucket.is_empty())
+            .map(|(&task, bucket)| {
+                let mut order: Vec<usize> = (0..bucket.len()).collect();
+                for i in 0..order.len() {
+                    let j = i + rng.gen_index(order.len() - i);
+                    order.swap(i, j);
+                }
+                (task, order)
+            })
+            .collect();
+        if task_orders.is_empty() {
+            return Vec::new();
+        }
+        for i in 0..task_orders.len() {
+            let j = i + rng.gen_index(task_orders.len() - i);
+            task_orders.swap(i, j);
+        }
+        let mut cursors = vec![0usize; task_orders.len()];
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let t_idx = i % task_orders.len();
+            let (task, ref order) = task_orders[t_idx];
+            let pos = order[cursors[t_idx] % order.len()];
+            cursors[t_idx] += 1;
+            out.push(self.by_task[&task][pos].clone());
+        }
+        out
+    }
+}
+
 /// Spiking 3-factor / e-prop sleep consolidator operating directly on [`Engine`] CSR/CSC synapses.
 ///
 /// Couples [`ThreeFactor`] spike-timing eligibility traces with [`DecoupledConsolidationGate`],
@@ -761,6 +966,14 @@ pub struct SpikingSleepConsolidator {
     pub provenance: ProvenanceTable,
     pub eta_wake: f32,
     pub eta_sleep: f32,
+    pub gate_enabled: bool,
+    pub homeostasis_enabled: bool,
+    pub conflict_events: u64,
+    pub erase_gate_above_half: u64,
+    pub erase_gate_sum: f64,
+    pub max_erase_gate: f32,
+    pub gate_evaluations: u64,
+    pub total_weight_updates: u64,
     next_episode_id: u64,
 }
 
@@ -772,8 +985,66 @@ impl SpikingSleepConsolidator {
             provenance: ProvenanceTable::new(),
             eta_wake,
             eta_sleep,
+            gate_enabled: true,
+            homeostasis_enabled: true,
+            conflict_events: 0,
+            erase_gate_above_half: 0,
+            erase_gate_sum: 0.0,
+            max_erase_gate: 0.0,
+            gate_evaluations: 0,
+            total_weight_updates: 0,
             next_episode_id: 1,
         }
+    }
+
+    /// Mean `erase_gate` value across conflicting synapse evaluations (0.0 if none).
+    #[inline]
+    pub fn mean_conflict_erase_gate(&self) -> f32 {
+        if self.conflict_events == 0 {
+            0.0
+        } else {
+            (self.erase_gate_sum / self.conflict_events as f64) as f32
+        }
+    }
+
+    #[inline]
+    fn evaluate_delta(&mut self, w_cur: f32, eligibility: f32, modulator: f32, eta: f32) -> f32 {
+        let m = modulator.clamp(-1.0, 1.0);
+        if !self.gate_enabled {
+            return eta * eligibility * m;
+        }
+        self.gate_evaluations += 1;
+        let w_gate = self.gate.write_gate(eligibility, 1.0);
+        let b_gate = self.gate.erase_gate(w_cur, m);
+        let is_conflict = (w_cur > 0.0 && m < 0.0) || (w_cur < 0.0 && m > 0.0);
+        if is_conflict {
+            self.conflict_events += 1;
+            self.erase_gate_sum += b_gate as f64;
+            if b_gate >= 0.5 {
+                self.erase_gate_above_half += 1;
+            }
+            if b_gate > self.max_erase_gate {
+                self.max_erase_gate = b_gate;
+            }
+        }
+        w_gate * (eta * eligibility * m) - b_gate * (self.gate.alpha_erase * w_cur)
+    }
+
+    /// Checked wrapper enforcing [`ReplaySource::Train`] before capturing a wake episode.
+    pub fn capture_wake_episode_checked<S: CreditSignal>(
+        &mut self,
+        engine: &mut Engine,
+        learner: &mut ThreeFactor,
+        signal: &S,
+        task_id: usize,
+        source: ReplaySource,
+    ) -> SpikingEpisodicTrace {
+        assert_eq!(
+            source,
+            ReplaySource::Train,
+            "spiking sleep consolidator accepts training episodes only"
+        );
+        self.capture_wake_episode(engine, learner, signal, task_id)
     }
 
     /// Absorbs newly emitted spikes via [`ThreeFactor::observe_spikes`], updates homeostatic
@@ -794,9 +1065,11 @@ impl SpikingSleepConsolidator {
         let mut fired_cells: Vec<u32> = engine.spikes().as_slice().iter().map(|s| s.cell).collect();
         fired_cells.sort_unstable();
         fired_cells.dedup();
-        for &cell in &fired_cells {
-            if (cell as usize) < self.homeostasis.thresholds.len() {
-                self.homeostasis.step(cell as usize, now);
+        if self.homeostasis_enabled {
+            for &cell in &fired_cells {
+                if (cell as usize) < self.homeostasis.thresholds.len() {
+                    self.homeostasis.step(cell as usize, now);
+                }
             }
         }
 
@@ -806,6 +1079,7 @@ impl SpikingSleepConsolidator {
         let num_syns = syns.len();
         let assembly_hash = (task_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ now;
         let mut active_synapses = Vec::new();
+        let eta_wake = self.eta_wake;
 
         for (syn_idx, syn) in syns.iter_mut().enumerate() {
             elig_decay.decay_to(syn, now);
@@ -825,14 +1099,13 @@ impl SpikingSleepConsolidator {
                 continue;
             }
             let w_cur = syn.weight;
-            let delta = self
-                .gate
-                .delta_weight(w_cur, e, 1.0, gate.clamp(-1.0, 1.0), self.eta_wake);
+            let delta = self.evaluate_delta(w_cur, e, gate, eta_wake);
             let w_next = (w_cur + delta).clamp(-4.0, 4.0);
             let applied_delta = w_next - w_cur;
             if applied_delta.abs() > 1e-7 {
                 syn.weight = w_next;
                 engine.edge_w[syn_idx] = w_next;
+                self.total_weight_updates += 1;
                 self.provenance.record_update(ProvenanceRecord {
                     episode_id: ep_id,
                     task_id,
@@ -866,12 +1139,15 @@ impl SpikingSleepConsolidator {
         let mut updates = 0usize;
         let syns = engine.syn.as_mut_slice_keeping_delays();
         let num_syns = syns.len();
+        let eta_sleep = self.eta_sleep;
         for trace in traces {
             let sleep_ep_id = self.next_episode_id;
             self.next_episode_id = self.next_episode_id.wrapping_add(1);
-            for &cell in &trace.fired_cells {
-                if (cell as usize) < self.homeostasis.thresholds.len() {
-                    self.homeostasis.step(cell as usize, trace.tick);
+            if self.homeostasis_enabled {
+                for &cell in &trace.fired_cells {
+                    if (cell as usize) < self.homeostasis.thresholds.len() {
+                        self.homeostasis.step(cell as usize, trace.tick);
+                    }
                 }
             }
             let assembly_hash =
@@ -881,18 +1157,14 @@ impl SpikingSleepConsolidator {
                     continue;
                 }
                 let w_cur = syns[ev.syn_idx].weight;
-                let delta = self.gate.delta_weight(
-                    w_cur,
-                    ev.eligibility,
-                    1.0,
-                    ev.modulator_gate.clamp(-1.0, 1.0),
-                    self.eta_sleep,
-                );
+                let delta =
+                    self.evaluate_delta(w_cur, ev.eligibility, ev.modulator_gate, eta_sleep);
                 let w_next = (w_cur + delta).clamp(-4.0, 4.0);
                 let applied_delta = w_next - w_cur;
                 if applied_delta.abs() > 1e-7 {
                     syns[ev.syn_idx].weight = w_next;
                     engine.edge_w[ev.syn_idx] = w_next;
+                    self.total_weight_updates += 1;
                     self.provenance.record_update(ProvenanceRecord {
                         episode_id: sleep_ep_id,
                         task_id: trace.task_id,
@@ -1211,5 +1483,114 @@ mod tests {
             eng.syn.as_slice()[0].weight.to_bits(),
             eng.edge_w[0].to_bits()
         );
+    }
+
+    #[test]
+    fn exact_replay_buffer_preserves_balanced_class_coverage_exceeding_capacity() {
+        let mut buf = ExactReplayBuffer::new(64);
+        // 5 sequential phases x 80 items = 400 items >> capacity 64
+        for class in 0..5u32 {
+            for sample in 0..80usize {
+                buf.observe(train(class, &[class as f32, sample as f32 / 80.0]));
+            }
+        }
+        assert_eq!(buf.len(), 64);
+        let counts = buf.class_counts();
+        assert_eq!(counts.len(), 5, "all 5 classes must be retained");
+        let min_c = *counts.values().min().unwrap();
+        let max_c = *counts.values().max().unwrap();
+        assert!(
+            min_c >= 12 && max_c <= 13,
+            "expected balanced counts in [12, 13], got {counts:?}"
+        );
+        // Scheduled replay is also balanced across all classes.
+        let sched = buf.schedule(50, 77);
+        for class in 0..5u32 {
+            let n = sched.iter().filter(|it| it.label == class).count();
+            assert_eq!(
+                n, 10,
+                "class {class} should appear 10 times in 50-item schedule"
+            );
+        }
+    }
+
+    #[test]
+    fn spiking_trace_buffer_preserves_balanced_coverage_and_rejects_test() {
+        let mut buf = SpikingTraceBuffer::new(20);
+        for task in 0..4usize {
+            for ep in 0..40u64 {
+                buf.observe(
+                    SpikingEpisodicTrace {
+                        episode_id: task as u64 * 100 + ep,
+                        task_id: task,
+                        tick: ep,
+                        fired_cells: vec![task as u32],
+                        active_synapses: Vec::new(),
+                    },
+                    ReplaySource::Train,
+                );
+            }
+        }
+        assert_eq!(buf.len(), 20);
+        let counts = buf.task_counts();
+        for task in 0..4usize {
+            assert_eq!(counts[&task], 5, "task {task} should have exactly 5 slots");
+        }
+        let sched = buf.schedule(12, 99);
+        assert_eq!(sched.len(), 12);
+        for task in 0..4usize {
+            assert_eq!(sched.iter().filter(|t| t.task_id == task).count(), 3);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "training episodes only")]
+    fn test_data_cannot_enter_spiking_trace_buffer() {
+        let mut buf = SpikingTraceBuffer::new(4);
+        buf.observe(
+            SpikingEpisodicTrace {
+                episode_id: 1,
+                task_id: 0,
+                tick: 1,
+                fired_cells: vec![0],
+                active_synapses: Vec::new(),
+            },
+            ReplaySource::Test,
+        );
+    }
+
+    #[test]
+    fn spiking_consolidator_records_conflict_erase_gate_on_signed_credit() {
+        use crate::credit::PostSynapticCredit;
+        use binn_core::Csr;
+
+        let mut eng = Engine::with_cells(3);
+        let conn = Csr::from_parts(vec![0u32, 2, 2, 2], vec![1u32, 2]).unwrap();
+        eng.set_connectivity(conn, vec![0.8, 0.8]);
+
+        let mut tf = ThreeFactor::new(0.25, 0.0, 40.0);
+        let mut consolidator = SpikingSleepConsolidator::new(3, 0.25, 0.15);
+
+        eng.force_spike(0, 10);
+        let _ = eng.step_until(15);
+        eng.force_spike(1, 16);
+        eng.force_spike(2, 16);
+        let _ = eng.step_until(20);
+
+        let mut credit = PostSynapticCredit::zeros(3);
+        credit.set(1, 1.0);
+        credit.set(2, -1.0); // Opposes positive weight 0.8 -> conflict = 0.8 > theta_b (0.45)
+
+        let trace = consolidator.capture_wake_episode_checked(
+            &mut eng,
+            &mut tf,
+            &credit,
+            0,
+            ReplaySource::Train,
+        );
+        assert!(!trace.active_synapses.is_empty());
+        assert!(consolidator.conflict_events >= 1);
+        assert!(consolidator.erase_gate_above_half >= 1);
+        assert!(consolidator.mean_conflict_erase_gate() > 0.5);
     }
 }
