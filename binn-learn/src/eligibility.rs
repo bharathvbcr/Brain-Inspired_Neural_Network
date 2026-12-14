@@ -29,24 +29,37 @@ pub const TAU_MINUS: f32 = 20.0;
 /// - `dt == 0`: `0`
 #[inline]
 pub fn stdp(dt: f32) -> f32 {
-    if dt > 0.0 {
+    let out = if dt > 0.0 {
         A_PLUS * (-dt / TAU_PLUS).exp()
     } else if dt < 0.0 {
         // dt is negative ⇒ exp(dt/τ) = exp(−|dt|/τ)
         -A_MINUS * (dt / TAU_MINUS).exp()
     } else {
         0.0
+    };
+    if out.abs() < f32::MIN_POSITIVE {
+        0.0
+    } else {
+        out
     }
 }
 
 /// Closed-form eligibility decay over `dt` ticks: `e · exp(−dt/τ_e)`.
+///
+/// Positive-`dt` results in the subnormal range (`|out| < f32::MIN_POSITIVE`)
+/// are flushed to `+0.0` so traces do not stall in x86_64 subnormals or `-0.0`.
 #[inline]
 pub fn decay(e: f32, dt: f32, tau_e: f32) -> f32 {
     debug_assert!(tau_e > 0.0, "tau_e must be positive");
     if dt <= 0.0 || (e == 0.0 && dt.is_finite() && tau_e > 0.0 && tau_e.is_finite()) {
         return e;
     }
-    e * (-dt / tau_e).exp()
+    let out = e * (-dt / tau_e).exp();
+    if out.abs() < f32::MIN_POSITIVE {
+        0.0
+    } else {
+        out
+    }
 }
 
 /// One Euler / event step: decay then add an STDP contribution.
@@ -412,7 +425,18 @@ mod tests {
                     if cfg!(debug_assertions) && (tau.is_nan() || tau <= 0.0) {
                         continue;
                     }
-                    let reference = if dt <= 0.0 { e } else { e * (-dt / tau).exp() };
+                    let reference = if dt <= 0.0
+                        || (e == 0.0 && dt.is_finite() && tau > 0.0 && tau.is_finite())
+                    {
+                        e
+                    } else {
+                        let raw = e * (-dt / tau).exp();
+                        if raw.abs() < f32::MIN_POSITIVE {
+                            0.0
+                        } else {
+                            raw
+                        }
+                    };
                     let got = decay(e, dt, tau);
                     if reference.is_nan() {
                         assert!(
@@ -447,5 +471,36 @@ mod tests {
         assert_eq!(dsyn.eligibility.to_bits(), 0.0f32.to_bits());
         assert_eq!(dsyn.elig_slow.to_bits(), 0.0f32.to_bits());
         assert_eq!(dsyn.last_elig_update, 99);
+
+        // Positive and negative traces decaying into the subnormal range must flush to +0.0.
+        for &init in &[1.0f32, -1.0f32] {
+            let mut e = init;
+            for _ in 0..700 {
+                e = decay(e, 5.0, 30.0);
+            }
+            assert_eq!(
+                e.to_bits(),
+                0.0f32.to_bits(),
+                "repeated decay from {init} must flush to +0.0, got {e:?} (0x{:08x})",
+                e.to_bits()
+            );
+        }
+        assert_eq!(
+            decay(f32::MIN_POSITIVE, 1.0, 30.0).to_bits(),
+            0.0f32.to_bits()
+        );
+        assert_eq!(
+            decay(-f32::MIN_POSITIVE, 1.0, 30.0).to_bits(),
+            0.0f32.to_bits()
+        );
+
+        // Long spike gaps in `stdp` must flush subnormal / -0.0 outputs to +0.0.
+        for &gap in &[2000.0f32, -2000.0f32, 10_000.0f32, -10_000.0f32] {
+            assert_eq!(
+                stdp(gap).to_bits(),
+                0.0f32.to_bits(),
+                "stdp({gap}) must flush to +0.0"
+            );
+        }
     }
 }
