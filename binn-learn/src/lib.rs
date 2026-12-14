@@ -8,6 +8,7 @@ pub mod c2_replay_baseline;
 pub mod consolidation;
 pub mod contrastive;
 pub mod credit;
+pub mod dendritic_coincidence;
 pub mod eligibility;
 pub mod eprop_baseline;
 pub mod input_rate_control;
@@ -50,6 +51,10 @@ pub use credit::{
     margin_weight, reinforce_term, CreditSignal, FixedRandomFeedback, LearnedReinforceFeedback,
     LearnedRpeCritic, MarginScaledCredit, MultiChannelComponents, MultiChannelNeuromodulator,
     PostSynapticCredit, ReinforceFeedback, RunningMeanBaseline,
+};
+pub use dendritic_coincidence::{
+    DendriticCoincidenceConfig, DendriticCoincidenceNet, DendriticEvalSummary, BASE_TAU_D,
+    DENDRITIC_DEFAULT_HIDDEN, DENDRITIC_MATCHED_BPTT_WIDTH,
 };
 pub use eligibility::{
     decay, stdp, stdp_surrogate, DualEligibility, Eligibility, PlateauGatedEligibility,

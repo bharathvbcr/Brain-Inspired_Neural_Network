@@ -308,12 +308,154 @@ impl Cell {
     /// True when dendritic branch `branch` voltage crosses the plateau threshold.
     #[inline]
     pub fn branch_plateau(&self, branch: u8) -> bool {
+        self.branch_plateau_at(branch, PLATEAU_THRESHOLD)
+    }
+
+    /// True when dendritic branch `branch` voltage crosses a custom plateau threshold.
+    #[inline]
+    pub fn branch_plateau_at(&self, branch: u8, threshold: f32) -> bool {
         let b = branch as usize;
         if b < K {
-            self.v_dend[b] >= PLATEAU_THRESHOLD
+            self.v_dend[b] >= threshold
         } else {
             false
         }
+    }
+
+    /// Exact lazy integration of `K` dendritic compartments with heterogeneous
+    /// per-branch decay constants `tau_d_branches`, exact soma coupling, and
+    /// adaptive threshold relaxation from `self.last` to `t`.
+    ///
+    /// When all entries of `tau_d_branches` are equal to `self.tau_d`, this
+    /// matches [`Cell::advance_to`] up to floating-point rounding.
+    pub fn advance_to_heterogeneous(&mut self, t: Tick, tau_d_branches: &[f32; K]) {
+        assert!(
+            t >= self.last,
+            "Cell::advance_to_heterogeneous requires t >= last (t={t}, last={})",
+            self.last
+        );
+        let dt = t - self.last;
+        if dt == 0 {
+            return;
+        }
+        let dtf = dt as f32;
+
+        let mut decay_d = [0.0f32; K];
+        let mut dev0 = [0.0f32; K];
+        let mut sum_i = 0.0f32;
+        for i in 0..K {
+            let td = tau_d_branches[i];
+            debug_assert!(
+                td.is_finite() && td > 0.0,
+                "tau_d_branches[{i}] must be positive"
+            );
+            let d = (-dtf / td).exp();
+            decay_d[i] = d;
+            let i_branch = self.branches[i];
+            let vd0 = self.v_dend[i];
+            sum_i += i_branch;
+            dev0[i] = vd0 - i_branch;
+            self.v_dend[i] = i_branch + dev0[i] * d;
+        }
+
+        let g = self.g_c;
+        if g == 0.0 {
+            if self.v != 0.0 {
+                let decay_s = (-dtf / self.tau_m).exp();
+                self.v *= decay_s;
+            }
+        } else {
+            let k_g = (K as f32) * g;
+            let alpha = (1.0 + k_g) / self.tau_m;
+            let scale = g / self.tau_m;
+            let v0 = self.v;
+            let e_a = (-alpha * dtf).exp();
+            let particular_const = if alpha.abs() < 1e-12 {
+                scale * sum_i * dtf
+            } else {
+                scale * sum_i * (1.0 - e_a) / alpha
+            };
+            let mut particular_exp = 0.0f32;
+            for i in 0..K {
+                if dev0[i].abs() >= 1e-20 {
+                    let inv_td = 1.0 / tau_d_branches[i];
+                    let diff = alpha - inv_td;
+                    let integral = if diff.abs() < 1e-7 {
+                        dtf * e_a
+                    } else {
+                        (decay_d[i] - e_a) / diff
+                    };
+                    particular_exp += scale * dev0[i] * integral;
+                }
+            }
+            self.v = e_a * v0 + particular_const + particular_exp;
+        }
+
+        if self.theta != THETA_REST {
+            let decay_th = (-dtf / TAU_THETA).exp();
+            self.theta = THETA_REST + (self.theta - THETA_REST) * decay_th;
+        }
+
+        self.last = t;
+    }
+
+    /// Deposit an instantaneous voltage impulse into dendritic compartment
+    /// `branch` without directly firing the soma.
+    ///
+    /// Used by plateau-gated dendritic coincidence dynamics where somatic
+    /// spike generation is gated on local dendritic plateau detection rather
+    /// than linear passive summation alone.
+    #[inline]
+    pub fn deposit_compartment(&mut self, branch: u8, amount: f32) {
+        let b = branch as usize;
+        assert!(b < K, "branch index {branch} out of range (K={K})");
+        assert!(amount.is_finite(), "deposit amount must be finite");
+        self.v_dend[b] += amount;
+    }
+
+    /// Coupled dendritic compartment voltage for branch `branch`.
+    ///
+    /// Fast proximal coincidence compartments (`branch >= 2`) couple nonlinearly
+    /// with slower distal priming compartments:
+    /// - Branch 2 couples with distal slow priming `v_dend[0].max(0)`.
+    /// - Branch 3 couples with mid-distal medium priming `v_dend[1].max(0)`.
+    ///
+    /// Because direct fast-branch drive is attenuated (`0.15 * vd`), a single
+    /// unprimed motif cannot trigger a plateau; both priming and late
+    /// coincidence are required, making plateaus strictly order- and lag-sensitive.
+    #[inline]
+    pub fn coupled_compartment_voltage(&self, branch: u8, priming_gain: f32) -> f32 {
+        let b = branch as usize;
+        assert!(b < K, "branch index {branch} out of range (K={K})");
+        let vd = self.v_dend[b];
+        match b {
+            0 | 1 => vd,
+            2 => {
+                let priming = self.v_dend[0].max(0.0);
+                let fast = vd.max(0.0);
+                0.15 * vd + priming_gain * fast * priming
+            }
+            _ => {
+                let priming = self.v_dend[1].max(0.0);
+                let fast = vd.max(0.0);
+                0.15 * vd + priming_gain * fast * priming
+            }
+        }
+    }
+
+    /// Gate somatic spike generation on a local dendritic plateau event.
+    ///
+    /// When `plateau_active` is `true`, injects `plateau_drive` into the soma
+    /// and attempts to fire via [`Cell::try_fire`]. When `false`, no somatic
+    /// spike is emitted.
+    #[inline]
+    pub fn plateau_gated_fire(&mut self, plateau_active: bool, plateau_drive: f32) -> bool {
+        if !plateau_active {
+            return false;
+        }
+        assert!(plateau_drive.is_finite(), "plateau drive must be finite");
+        self.v += plateau_drive;
+        self.try_fire()
     }
 }
 
@@ -658,5 +800,65 @@ mod tests {
             }
         }
         assert_eq!(checked, templates.len() * dts.len());
+    }
+
+    #[test]
+    fn heterogeneous_advance_matches_uniform_advance_to() {
+        let mut uniform = Cell::new(DEFAULT_TAU_M);
+        uniform.tau_d = 12.0;
+        uniform.v = 0.25;
+        uniform.v_dend = [0.6, 0.3, -0.2, 0.45];
+        uniform.branches = [0.1, 0.0, 0.05, 0.0];
+        uniform.theta = 1.4;
+
+        let mut hetero = uniform.clone();
+        uniform.advance_to(15);
+        hetero.advance_to_heterogeneous(15, &[12.0; K]);
+
+        assert!((uniform.v - hetero.v).abs() <= ATOL);
+        assert!((uniform.theta - hetero.theta).abs() <= ATOL);
+        for b in 0..K {
+            assert!((uniform.v_dend[b] - hetero.v_dend[b]).abs() <= ATOL);
+        }
+        assert_eq!(uniform.last, hetero.last);
+    }
+
+    #[test]
+    fn heterogeneous_tau_d_and_plateau_gating_are_order_sensitive() {
+        let taus = [24.0, 6.0, 2.5, 1.5];
+        let priming_gain = 3.5;
+
+        // Forward order: early motif on slow branch 0 at t=5, late motif on fast branch 2 at t=11.
+        let mut fwd = Cell::new(DEFAULT_TAU_M);
+        fwd.g_c = 0.0;
+        fwd.advance_to_heterogeneous(5, &taus);
+        fwd.deposit_compartment(0, 0.6);
+        fwd.advance_to_heterogeneous(11, &taus);
+        fwd.deposit_compartment(2, 0.5);
+        let fwd_coupled = fwd.coupled_compartment_voltage(2, priming_gain);
+        let fwd_plateau = fwd_coupled >= PLATEAU_THRESHOLD;
+        let fwd_spike = fwd.plateau_gated_fire(fwd_plateau, 1.2);
+
+        // Reversed order: fast branch 2 at t=5, slow branch 0 at t=11.
+        let mut rev = Cell::new(DEFAULT_TAU_M);
+        rev.g_c = 0.0;
+        rev.advance_to_heterogeneous(5, &taus);
+        rev.deposit_compartment(2, 0.5);
+        let rev_early_coupled = rev.coupled_compartment_voltage(2, priming_gain);
+        rev.advance_to_heterogeneous(11, &taus);
+        rev.deposit_compartment(0, 0.6);
+        let rev_late_coupled = rev.coupled_compartment_voltage(2, priming_gain);
+        let rev_plateau =
+            rev_early_coupled >= PLATEAU_THRESHOLD || rev_late_coupled >= PLATEAU_THRESHOLD;
+        let rev_spike = rev.plateau_gated_fire(rev_plateau, 1.2);
+
+        assert!(
+            fwd_plateau && fwd_spike,
+            "forward order should trigger plateau ({fwd_coupled:.3}) and somatic spike"
+        );
+        assert!(
+            !rev_plateau && !rev_spike,
+            "reversed order must not trigger plateau ({rev_early_coupled:.3}, {rev_late_coupled:.3})"
+        );
     }
 }

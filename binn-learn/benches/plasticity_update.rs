@@ -5,9 +5,10 @@ use binn_engine::Engine;
 use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
     shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
-    ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    AttentionConfig, AttentionParams, DendriticCoincidenceConfig, DendriticCoincidenceNet,
+    DenseTemporalExample, Learner, MatchedArm, MatchedShdSample, Modulators, ShdAlifArm,
+    ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace, ShdDfa,
+    ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -167,6 +168,29 @@ fn plasticity_update(c: &mut Criterion) {
         });
     });
     alif_group.finish();
+
+    // Multi-compartment dendritic coincidence + local contrastive trace update (GC5).
+    let mut dend_group = c.benchmark_group("dendritic_contrastive_update");
+    let mut frames = vec![0.0f32; 32 * 32];
+    for off in 0..4usize {
+        frames[(7 + off) * 32 + off] = 1.0;
+        frames[(13 + off) * 32 + (4 + off)] = 1.0;
+    }
+    let dend_ex = DenseTemporalExample {
+        frames,
+        timesteps: 32,
+        n_in: 32,
+        label: 0,
+    };
+    let mut dend_net = DendriticCoincidenceNet::new(DendriticCoincidenceConfig::default(), 42);
+    dend_group.throughput(Throughput::Elements(dend_net.param_count() as u64));
+    dend_group.bench_function("37_cells_k4_contrastive_step", |b| {
+        b.iter(|| {
+            dend_net.train_step(black_box(&dend_ex));
+            black_box(dend_net.parameter_fingerprint());
+        });
+    });
+    dend_group.finish();
 }
 
 criterion_group!(benches, plasticity_update);
