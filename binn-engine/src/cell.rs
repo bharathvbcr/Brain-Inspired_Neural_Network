@@ -7,6 +7,8 @@
 //! leak toward its tonic branch current. The soma couples to compartments via
 //! conductance [`Cell::g_c`] and alone owns spike threshold / reset.
 
+use std::sync::OnceLock;
+
 use binn_core::time::Tick;
 
 /// Cell index into the engine's cell table.
@@ -36,6 +38,57 @@ pub const DEFAULT_G_C: f32 = 1.0;
 pub const INJECT_WEIGHT: f32 = 1.0;
 /// Voltage threshold for dendritic plateau detection.
 pub const PLATEAU_THRESHOLD: f32 = 0.8;
+
+/// Maximum integer `dt` covered by [`DECAY_LUT`].
+const DECAY_LUT_LEN: usize = 64;
+/// Default soma effective decay rate `(1 + K * g_c) / tau_m`.
+const DEFAULT_ALPHA: f32 = (1.0 + (K as f32) * DEFAULT_G_C) / DEFAULT_TAU_M;
+/// Default dendrite→soma coupling scale `g_c / tau_m`.
+const DEFAULT_SCALE: f32 = DEFAULT_G_C / DEFAULT_TAU_M;
+
+#[derive(Clone, Copy)]
+struct DecayLutEntry {
+    decay_d: f32,
+    e_a: f32,
+    integral: f32,
+    decay_th: f32,
+}
+
+static DECAY_LUT: OnceLock<[DecayLutEntry; DECAY_LUT_LEN]> = OnceLock::new();
+
+#[inline]
+fn decay_lut() -> &'static [DecayLutEntry; DECAY_LUT_LEN] {
+    DECAY_LUT.get_or_init(|| {
+        let mut table = [DecayLutEntry {
+            decay_d: 0.0,
+            e_a: 0.0,
+            integral: 0.0,
+            decay_th: 0.0,
+        }; DECAY_LUT_LEN];
+        let k_g = (K as f32) * DEFAULT_G_C;
+        let alpha = (1.0 + k_g) / DEFAULT_TAU_M;
+        let inv_td = 1.0 / DEFAULT_TAU_D;
+        let diff = alpha - inv_td;
+        for (idx, entry) in table.iter_mut().enumerate() {
+            let dtf = (idx + 1) as f32;
+            let decay_d = (-dtf / DEFAULT_TAU_D).exp();
+            let e_a = (-alpha * dtf).exp();
+            let integral = if diff.abs() < 1e-7 {
+                dtf * e_a
+            } else {
+                (decay_d - e_a) / diff
+            };
+            let decay_th = (-dtf / TAU_THETA).exp();
+            *entry = DecayLutEntry {
+                decay_d,
+                e_a,
+                integral,
+                decay_th,
+            };
+        }
+        table
+    })
+}
 
 /// Multi-compartment dendritic LIF cell with adaptive somatic threshold.
 ///
@@ -157,10 +210,24 @@ impl Cell {
             && self.tau_d.is_finite()
             && self.tau_d > 0.0;
 
+        let use_default_lut = dt <= DECAY_LUT_LEN as u64
+            && self.tau_m.to_bits() == DEFAULT_TAU_M.to_bits()
+            && self.tau_d.to_bits() == DEFAULT_TAU_D.to_bits()
+            && self.g_c.to_bits() == DEFAULT_G_C.to_bits();
+        let default_lut = if use_default_lut && (!dend_all_pos_zero || self.v.to_bits() != 0) {
+            Some(&decay_lut()[(dt - 1) as usize])
+        } else {
+            None
+        };
+
         let (decay_d, sum_i, sum_dev0) = if dend_all_pos_zero {
             (0.0f32, 0.0f32, 0.0f32)
         } else {
-            let decay_d = (-dtf / self.tau_d).exp();
+            let decay_d = if let Some(entry) = default_lut {
+                entry.decay_d
+            } else {
+                (-dtf / self.tau_d).exp()
+            };
             let mut sum_i = 0.0f32;
             let mut sum_dev0 = 0.0f32;
             for i in 0..K {
@@ -180,24 +247,43 @@ impl Cell {
                 let decay_s = (-dtf / self.tau_m).exp();
                 self.v *= decay_s;
             }
-        } else {
-            let k_g = (K as f32) * g;
-            let alpha = (1.0 + k_g) / self.tau_m;
-            let scale = g / self.tau_m;
-            if !(dend_all_pos_zero
-                && self.v.to_bits() == 0
-                && self.tau_m.is_finite()
-                && self.tau_m > 0.0
-                && g.is_finite()
-                && g >= 0.0
-                && alpha.is_finite()
-                && scale.is_finite())
-            {
-                // v_d[i](s) = I[i] + (vd0[i]−I[i]) e^{−s/τ_d}
-                // v' = −α v + scale · (Σ I + Σ(vd0−I) e^{−s/τ_d})
-                let v0 = self.v;
+        } else if !(dend_all_pos_zero
+            && self.v.to_bits() == 0
+            && self.tau_m.is_finite()
+            && self.tau_m >= 1e-18
+            && g > 0.0
+            && g <= 1e18)
+        {
+            // v_d[i](s) = I[i] + (vd0[i]−I[i]) e^{−s/τ_d}
+            // v' = −α v + scale · (Σ I + Σ(vd0−I) e^{−s/τ_d})
+            let v0 = self.v;
+            if let Some(entry) = default_lut {
+                let e_a = entry.e_a;
+                let particular_const = if sum_i.to_bits() == 0 {
+                    0.0
+                } else {
+                    DEFAULT_SCALE * sum_i * (1.0 - e_a) / DEFAULT_ALPHA
+                };
+                let particular_exp = if sum_dev0.abs() < 1e-20 {
+                    0.0
+                } else {
+                    DEFAULT_SCALE * sum_dev0 * entry.integral
+                };
+                self.v = e_a * v0 + particular_const + particular_exp;
+            } else {
+                let k_g = (K as f32) * g;
+                let alpha = (1.0 + k_g) / self.tau_m;
+                let scale = g / self.tau_m;
                 let e_a = (-alpha * dtf).exp();
-                let particular_const = if alpha.abs() < 1e-12 {
+                let particular_const = if sum_i.to_bits() == 0
+                    && scale.is_finite()
+                    && scale > 0.0
+                    && alpha.is_finite()
+                    && alpha > 0.0
+                    && e_a <= 1.0
+                {
+                    0.0
+                } else if alpha.abs() < 1e-12 {
                     scale * sum_i * dtf
                 } else {
                     scale * sum_i * (1.0 - e_a) / alpha
@@ -228,7 +314,13 @@ impl Cell {
                 // strictly positive and finite, so THETA_REST + (+INF - THETA_REST) * decay_th
                 // evaluates to +INF bit-identically without calling expf on muted silent cells.
             } else {
-                let decay_th = (-dtf / TAU_THETA).exp();
+                let decay_th = if let Some(entry) = default_lut {
+                    entry.decay_th
+                } else if dt <= DECAY_LUT_LEN as u64 {
+                    decay_lut()[(dt - 1) as usize].decay_th
+                } else {
+                    (-dtf / TAU_THETA).exp()
+                };
                 self.theta = THETA_REST + (self.theta - THETA_REST) * decay_th;
             }
         }
@@ -617,6 +709,17 @@ mod tests {
         neg_zero.v_dend[2] = -0.0;
         neg_zero.branches[1] = -0.0;
         templates.push(neg_zero);
+        let mut neg_zero_v_only = Cell::new(DEFAULT_TAU_M);
+        neg_zero_v_only.v = -0.0;
+        templates.push(neg_zero_v_only);
+        let mut neg_zero_branch_only = Cell::new(DEFAULT_TAU_M);
+        neg_zero_branch_only.branches[0] = -0.0;
+        templates.push(neg_zero_branch_only);
+        let mut cancelling_branches = Cell::new(DEFAULT_TAU_M);
+        cancelling_branches.v = 0.25;
+        cancelling_branches.v_dend = [0.3, -0.1, 0.0, 0.2];
+        cancelling_branches.branches = [0.5, -0.5, 0.0, 0.0];
+        templates.push(cancelling_branches);
         // 3. Sub-threshold active cell with theta == THETA_REST.
         let mut sub_th = Cell::new(DEFAULT_TAU_M);
         sub_th.v = 0.42;
@@ -627,30 +730,91 @@ mod tests {
         post_spk.theta = THETA_REST + DELTA_THETA;
         post_spk.v_dend[0] = 0.65;
         templates.push(post_spk);
-        // 5. Uncoupled resting & active cells (g_c == 0.0).
+        // 5. Non-zero tonic branches (both resting and elevated threshold).
+        let mut tonic = Cell::new(DEFAULT_TAU_M);
+        tonic.v = 0.31;
+        tonic.v_dend = [0.1, 0.25, -0.05, 0.4];
+        tonic.branches = [0.3, 0.0, -0.1, 0.2];
+        templates.push(tonic);
+        let mut tonic_post_spk = Cell::new(DEFAULT_TAU_M);
+        tonic_post_spk.theta = THETA_REST + 2.0 * DELTA_THETA;
+        tonic_post_spk.v_dend = [0.5, 0.1, 0.0, 0.2];
+        tonic_post_spk.branches = [0.15, 0.25, 0.0, 0.0];
+        templates.push(tonic_post_spk);
+        // 6. +INF muted thresholds (resting and active).
+        let mut muted_rest = Cell::new(DEFAULT_TAU_M);
+        muted_rest.theta = f32::INFINITY;
+        templates.push(muted_rest);
+        let mut muted_active = Cell::new(DEFAULT_TAU_M);
+        muted_active.v = 0.35;
+        muted_active.v_dend = [0.4, 0.2, 0.0, 0.1];
+        muted_active.branches = [0.1, 0.0, 0.0, 0.0];
+        muted_active.theta = f32::INFINITY;
+        templates.push(muted_active);
+        // 7. Uncoupled resting & active cells (g_c == 0.0).
         let mut uncoupled = Cell::new(DEFAULT_TAU_M);
         uncoupled.g_c = 0.0;
         templates.push(uncoupled);
+        let mut uncoupled_active = Cell::new(14.0);
+        uncoupled_active.g_c = 0.0;
+        uncoupled_active.v = 0.6;
+        uncoupled_active.v_dend[1] = 0.4;
+        uncoupled_active.theta = THETA_REST + DELTA_THETA;
+        templates.push(uncoupled_active);
+        // 8. Custom parameters (tau_m, tau_d, g_c, resonant alpha == 1/tau_d, tonic, subnormal).
+        let mut custom_tau_m = Cell::new(12.5);
+        custom_tau_m.v = 0.33;
+        custom_tau_m.v_dend = [0.4, 0.0, 0.2, 0.1];
+        custom_tau_m.theta = THETA_REST + DELTA_THETA;
+        templates.push(custom_tau_m);
+        let mut custom_tau_d = Cell::new(DEFAULT_TAU_M);
+        custom_tau_d.tau_d = 7.5;
+        custom_tau_d.v = 0.28;
+        custom_tau_d.v_dend = [0.1, 0.5, 0.0, 0.2];
+        custom_tau_d.branches = [0.2, 0.0, 0.1, 0.0];
+        templates.push(custom_tau_d);
+        let mut custom_gc = Cell::new(DEFAULT_TAU_M);
+        custom_gc.g_c = 0.5;
+        custom_gc.v = 0.5;
+        custom_gc.v_dend = [0.3, 0.2, 0.1, 0.0];
+        templates.push(custom_gc);
+        let mut resonant = Cell::new(DEFAULT_TAU_M);
+        resonant.tau_d = 2.0; // alpha = 0.5 == 1 / tau_d => diff == 0
+        resonant.v = 0.2;
+        resonant.v_dend = [0.6, 0.0, 0.3, 0.0];
+        templates.push(resonant);
+        let mut subnormal_tau_m = Cell::new(f32::from_bits(1));
+        subnormal_tau_m.theta = THETA_REST;
+        templates.push(subnormal_tau_m);
+        let tiny_normal_tau_m = Cell::new(1e-25);
+        templates.push(tiny_normal_tau_m);
+        let mut huge_gc = Cell::new(DEFAULT_TAU_M);
+        huge_gc.g_c = 1e38;
+        templates.push(huge_gc);
 
-        let dts = [1u64, 2, 17, 500, 100_000];
+        let dts: Vec<u64> = (1u64..=65).chain([500, 2_000, 2_001, 100_000]).collect();
         let mut checked = 0usize;
-        for base in &templates {
+        for (idx, base) in templates.iter().enumerate() {
             for &dt in &dts {
                 let mut got = base.clone();
                 let mut exp = base.clone();
                 got.advance_to(dt);
                 advance_to_unshortcircuited_reference(&mut exp, dt);
-                assert_eq!(got.v.to_bits(), exp.v.to_bits(), "v mismatch at dt={dt}");
+                assert_eq!(
+                    got.v.to_bits(),
+                    exp.v.to_bits(),
+                    "v mismatch for template {idx} at dt={dt}"
+                );
                 assert_eq!(
                     got.theta.to_bits(),
                     exp.theta.to_bits(),
-                    "theta mismatch at dt={dt}"
+                    "theta mismatch for template {idx} at dt={dt}"
                 );
                 for b in 0..K {
                     assert_eq!(
                         got.v_dend[b].to_bits(),
                         exp.v_dend[b].to_bits(),
-                        "v_dend[{b}] mismatch at dt={dt}"
+                        "v_dend[{b}] mismatch for template {idx} at dt={dt}"
                     );
                 }
                 assert_eq!(got.last, exp.last);
