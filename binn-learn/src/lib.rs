@@ -30,6 +30,7 @@ pub mod shd_matched;
 pub mod shd_matched_arms;
 pub mod shd_temporal;
 pub mod surrogate_lif_baseline;
+pub mod temporal_bptt_baseline;
 pub mod three_factor;
 
 pub use multi_area_learn::{winners_to_activity, MultiAreaLearner};
@@ -130,5 +131,11 @@ pub use shd_temporal::{
 };
 pub use surrogate_lif_baseline::{
     SurrogateLifReference, DEFAULT_SURROGATE_BETA, SURROGATE_LIF_REFERENCE_LABEL,
+};
+pub use temporal_bptt_baseline::{
+    build_dfa_feedback, train_temporal_arm, AlifAdam, AlifForwardOutput, AlifGradients,
+    RecurrentAlifConfig, RecurrentAlifNet, TemporalEvalReport, TemporalTrainingArm,
+    TEMPORAL_FULL_BPTT_LABEL, TEMPORAL_LOCAL_BROADCAST_LABEL, TEMPORAL_LOCAL_DFA_LABEL,
+    TEMPORAL_LOCAL_EPROP_LABEL, TEMPORAL_ONLINE_BPTT_LABEL, TEMPORAL_TBPTT_LABEL,
 };
 pub use three_factor::{CandidateSpike, Learner, ThreeFactor};
