@@ -55,6 +55,10 @@ fn run(args: Vec<String>) -> Result<(), String> {
             authorize_campaign(CampaignKind::Calibration)?;
             train_cell(&args[1..])
         }
+        "eval-test" => {
+            authorize_campaign(CampaignKind::Calibration)?;
+            eval_test(&args[1..])
+        }
         // Reads two files and prints counts. Trains nothing, claims nothing,
         // and exists so a plan can get its post-split `--n-train` from the data
         // rather than from arithmetic done by hand.
@@ -84,6 +88,7 @@ fn print_help() {
            parity --events FILE --index N --contract ID --geometry ID --weights FILE --out FILE\n\
            init --n-inputs N --hidden N --classes N --seed N --epochs N --n-train N \\\n+                --weights FILE --orders FILE\n\
            train-cell --train-events FILE --test-events FILE --contract ID --geometry ID \\\n+                --weights FILE --orders FILE --epochs N --out FILE\n\
+           eval-test --test-events FILE --contract ID --geometry ID --weights FILE --out FILE --eval-test\n\
            speaker-split --events FILE --speakers FILE [--val-speakers a,b]\n\n\
          Optional on parity/init/train-cell:\n\
            --arm ff+fixed|ff+alif|rec+fixed|rec+alif   (default ff+fixed)\n\
@@ -93,6 +98,7 @@ fn print_help() {
            --attn-dim N      attention width, even (default 32)\n\
            --attn-layers N   attention blocks (default 1)\n\
            --attn-readout V  default|no-position|qk-norm|no-position+qk-norm\n\
+                             |centered-position|centered-position+qk-norm\n\
                              (default: default). Anything but `default` is a\n\
                              different instrument at every width, not a lever;\n\
                              its cells cannot be paired against the corpus.\n\
@@ -630,7 +636,33 @@ const TRAIN_CELL_FLAGS: &[&str] = &[
     "--val-speakers",
     "--tau-m",
     "--numerics",
+    "--locked-test",
+    "--eval-test",
 ];
+
+/// Every flag `eval-test` accepts.
+const EVAL_TEST_FLAGS: &[&str] = &[
+    "--test-events",
+    "--contract",
+    "--geometry",
+    "--weights",
+    "--out",
+    "--arm",
+    "--temporal",
+    "--temporal-seed",
+    "--seed",
+    "--max-test",
+    "--tau-m",
+    "--numerics",
+    "--eval-test",
+];
+
+/// Boolean flags that take no following value.
+const BOOL_FLAGS: &[&str] = &["--locked-test", "--eval-test"];
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|arg| arg == flag)
+}
 
 /// `--numerics exact|blas`. Absent means `exact`; present without a value is an
 /// error rather than `exact`, because a launcher that asked for `blas` and lost
@@ -683,13 +715,18 @@ fn reject_unknown_flags(args: &[String], allowed: &[&str]) -> Result<(), String>
     while index < args.len() {
         let arg = &args[index];
         if let Some(stripped) = arg.strip_prefix("--") {
-            if !allowed.contains(&format!("--{stripped}").as_str()) {
+            let full = format!("--{stripped}");
+            if !allowed.contains(&full.as_str()) {
                 return Err(format!(
                     "unknown flag {arg}; this subcommand accepts: {}",
                     allowed.join(" ")
                 ));
             }
-            index += 2; // flag and its value
+            if BOOL_FLAGS.contains(&full.as_str()) {
+                index += 1;
+            } else {
+                index += 2; // flag and its value
+            }
         } else {
             index += 1;
         }
@@ -699,6 +736,14 @@ fn reject_unknown_flags(args: &[String], allowed: &[&str]) -> Result<(), String>
 
 fn train_cell(args: &[String]) -> Result<(), String> {
     reject_unknown_flags(args, TRAIN_CELL_FLAGS)?;
+    let locked_test = has_flag(args, "--locked-test");
+    if has_flag(args, "--eval-test") {
+        return Err(
+            "--eval-test is blocked during train-cell; finalize validation selection first and \
+             run `shd-instrument eval-test --eval-test ...` once on saved weights"
+                .into(),
+        );
+    }
     // Provenance label only — it does NOT touch the computation. The seed that
     // determines the run was consumed by `init`, and the weights format carries
     // no seed, so until now a cell recorded every parameter *except* which seed
@@ -716,7 +761,11 @@ fn train_cell(args: &[String]) -> Result<(), String> {
     let numerics = parse_numerics_flag(args)?;
     let numerics_fields = numerics_fields(numerics)?;
     let train_events = required_path(args, "--train-events")?;
-    let test_events = required_path(args, "--test-events")?;
+    let test_events = if locked_test {
+        optional_path(args, "--test-events")?
+    } else {
+        Some(required_path(args, "--test-events")?)
+    };
     let contract = parse_contract(&required(args, "--contract")?)?;
     let geometry = parse_geometry(&required(args, "--geometry")?)?;
     let epochs = require_positive(
@@ -821,10 +870,24 @@ fn train_cell(args: &[String]) -> Result<(), String> {
     let started = Instant::now();
 
     let train_raw = read_event_cache(&train_events, train_limit)?;
-    let test_raw = read_event_cache(&test_events, test_limit)?;
-    if train_raw.is_empty() || test_raw.is_empty() {
+    if train_raw.is_empty() {
         return Err("empty train/test event cache".into());
     }
+    let test_raw = if locked_test {
+        // Under --locked-test, never evaluate or probe &test.
+        Vec::new()
+    } else {
+        let raw = read_event_cache(
+            test_events
+                .as_ref()
+                .ok_or_else(|| "--test-events requires a value".to_string())?,
+            test_limit,
+        )?;
+        if raw.is_empty() {
+            return Err("empty train/test event cache".into());
+        }
+        raw
+    };
     let train: Vec<MatchedShdSample> = train_raw
         .iter()
         .map(|sample| to_matched(&frame_events(sample, contract, geometry)))
@@ -837,6 +900,13 @@ fn train_cell(args: &[String]) -> Result<(), String> {
     // sets structurally the same object right up to the point they are used
     // differently.
     let (train, validation) = partition_by_speaker(args, &train_events, train)?;
+    if locked_test && validation.is_empty() {
+        return Err(
+            "--locked-test requires --train-speakers and --val-speakers so validation can be \
+             evaluated and probed instead of test"
+                .into(),
+        );
+    }
     let test: Vec<MatchedShdSample> = test_raw
         .iter()
         .map(|sample| to_matched(&frame_events(sample, contract, geometry)))
@@ -1113,7 +1183,8 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         // value, so it cannot perturb the run it observes -- which
         // `probing_does_not_change_the_cell` asserts rather than assumes.
         if probe_epochs.contains(&(epoch_index + 1)) {
-            let probe = probe_readout(&weights, &test, probe_max_samples, tau_m)?;
+            let probe_set = if locked_test { &validation } else { &test };
+            let probe = probe_readout(&weights, probe_set, probe_max_samples, tau_m)?;
             probe_lines.push(probe_line(epoch_index + 1, &probe));
         }
     }
@@ -1157,15 +1228,24 @@ fn train_cell(args: &[String]) -> Result<(), String> {
     if let Some(path) = probe_out {
         atomic_write(&path, probe_lines.concat().as_bytes())?;
     }
-    let evaluation = evaluate(&weights, &test, tau_m)?;
-    // Reported beside the test number, never in place of it. The point of a
-    // speaker-held-out split is to have somewhere to select on that is not the
-    // test set; hiding the test number would make that impossible to check, and
-    // replacing it would silently redefine `accuracy` for every consumer.
-    let validation_accuracy = if validation.is_empty() {
-        None
+    let (evaluation, validation_accuracy) = if locked_test {
+        // Under --locked-test, skip evaluate(&weights, &test, tau_m) entirely
+        // and evaluate only &validation. Test accuracy is refused/omitted.
+        let val_eval = evaluate(&weights, &validation, tau_m)?;
+        let val_acc = val_eval.accuracy;
+        (val_eval, Some(val_acc))
     } else {
-        Some(evaluate(&weights, &validation, tau_m)?.accuracy)
+        let test_eval = evaluate(&weights, &test, tau_m)?;
+        // Reported beside the test number, never in place of it. The point of a
+        // speaker-held-out split is to have somewhere to select on that is not the
+        // test set; hiding the test number would make that impossible to check, and
+        // replacing it would silently redefine `accuracy` for every consumer.
+        let val_acc = if validation.is_empty() {
+            None
+        } else {
+            Some(evaluate(&weights, &validation, tau_m)?.accuracy)
+        };
+        (test_eval, val_acc)
     };
     let scientific = evaluation.accuracy >= 0.80
         && evaluation.classes_predicted == weights.base.n_classes
@@ -1195,6 +1275,20 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         ),
         None => String::new(),
     };
+    let locked_fields = if locked_test {
+        if !condition.is_identity() {
+            format!(",\"test_locked\":true,\"temporal_seed\":{temporal_seed}")
+        } else {
+            ",\"test_locked\":true".to_string()
+        }
+    } else {
+        String::new()
+    };
+    let accuracy_field = if locked_test {
+        String::new()
+    } else {
+        format!("\"accuracy\":{:.9},", evaluation.accuracy)
+    };
     let attention_fields = match weights.attention_config() {
         Some(config) => {
             // The variant is appended and is `"default"` for every recorded
@@ -1216,11 +1310,11 @@ fn train_cell(args: &[String]) -> Result<(), String> {
     let result = format!(
         "{{\"schema\":\"shd-cal-cell-v1\",\"backend\":\"rust\",\"arm\":\"{}\",\"contract\":\"{}\",\
          \"geometry\":\"{}\",\"hidden\":{},\"epochs\":{},\"n_train\":{},\"n_test\":{},\
-         \"accuracy\":{:.9},\"classes_predicted\":{},\"majority_prediction\":{:.9},\
+         {}\"classes_predicted\":{},\"majority_prediction\":{:.9},\
          \"mean_firing_rate\":{:.9},\"silent_fraction\":{:.9},\"saturated_fraction\":{:.9},\
          \"mean_loss\":{},\"mean_gradient_norm\":{},\"mean_update_rms\":{},\
          \"non_finite_events\":{},\"non_finite_forward\":{},\"surrogate_scale\":{:.9},\"clip_grad_norm\":{},\"clipped_steps\":{},\"unclippable_steps\":{},\"clip_sample_grad_norm\":{},\"clipped_samples\":{},\"temporal_condition\":\"{}\",\"temporal_audit\":{{\"samples\":{},\"counts_preserved\":{},\"relocated_fraction\":{:.9},\"mean_bin_displacement\":{:.9},\"occupied_bins_before\":{:.9},\"occupied_bins_after\":{:.9},\"max_bin_displacement\":{:.9},\"mean_steps\":{:.9},\"count_before\":{:.1},\"count_after\":{:.1},\"hidden_permutation_relocated\":{:.9}}},\"epoch_mean_loss\":{},\"epoch_mean_gradient_norm\":{},\"epoch_max_gradient_norm\":{},\"epoch_max_gradient_step\":{},\"tail_loss_improvement\":{},\"mechanical_status\":\"COMPLETE\",\
-         \"scientific_status\":\"{}\",\"wall_secs\":{:.6},\"emitted_unix_s\":{},\"emitted_utc\":\"{}\",\"tau_m\":{:.9}{}{}{}{}}}\n",
+         \"scientific_status\":\"{}\",\"wall_secs\":{:.6},\"emitted_unix_s\":{},\"emitted_utc\":\"{}\",\"tau_m\":{:.9}{}{}{}{}{}}}\n",
         weights.arm.label(),
         contract.id(),
         geometry.id(),
@@ -1228,7 +1322,7 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         epochs,
         train.len(),
         test.len(),
-        evaluation.accuracy,
+        accuracy_field,
         evaluation.classes_predicted,
         evaluation.majority_prediction,
         evaluation.mean_firing_rate,
@@ -1265,7 +1359,13 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         json_f64(&epoch_max_gradient_norm),
         json_f64(&epoch_max_gradient_step),
         tail_improvement,
-        if scientific { "CELL_PASS" } else { "CELL_FAIL" },
+        if locked_test {
+            "LOCKED_TEST"
+        } else if scientific {
+            "CELL_PASS"
+        } else {
+            "CELL_FAIL"
+        },
         started.elapsed().as_secs_f64(),
         // WHEN the cell was produced. `wall_secs` above is a duration and says
         // nothing about when, so until these two existed the ordering that
@@ -1288,6 +1388,135 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         // Appended after everything else and emitted unconditionally, so a
         // reader can tell an exact cell from one that predates the flag only by
         // the field being absent, and absent means exact.
+        numerics_fields,
+        locked_fields,
+    );
+    atomic_write(&out, result.as_bytes())
+}
+
+/// Single-pass locked test evaluation on persisted trained weights.
+///
+/// Requires explicit `--eval-test` sign-off and refuses to overwrite an
+/// existing `--out` file so `&test` can be scored at most once per finalized
+/// checkpoint.
+fn eval_test(args: &[String]) -> Result<(), String> {
+    reject_unknown_flags(args, EVAL_TEST_FLAGS)?;
+    if !has_flag(args, "--eval-test") {
+        return Err(
+            "eval-test requires explicit --eval-test confirmation after validation selection is \
+             finalized"
+                .into(),
+        );
+    }
+    let provenance_seed = optional_usize(args, "--seed")?;
+    let numerics = parse_numerics_flag(args)?;
+    let numerics_fields = numerics_fields(numerics)?;
+    let test_events = required_path(args, "--test-events")?;
+    let contract = parse_contract(&required(args, "--contract")?)?;
+    let geometry = parse_geometry(&required(args, "--geometry")?)?;
+    let weights_path = required_path(args, "--weights")?;
+    let out = required_path(args, "--out")?;
+    if out.exists() {
+        return Err(format!(
+            "refusing to score &test more than once: {} already exists",
+            out.display()
+        ));
+    }
+    let test_limit = optional_usize(args, "--max-test")?;
+    let tau_m = match optional_f32(args, "--tau-m")? {
+        None => binn_learn::MATCHED_PHYSICAL_TAU_MS,
+        Some(value) if value.is_finite() && value > 0.0 => value,
+        Some(value) => return Err(format!("--tau-m must be finite and positive, got {value}")),
+    };
+    let condition = optional_temporal(args)?.unwrap_or(TemporalCondition::Intact);
+    let temporal_seed = optional_u64(args, "--temporal-seed")?;
+    if !condition.is_identity() && temporal_seed.is_none() {
+        return Err(
+            "--temporal other than 'intact' requires --temporal-seed for reproducibility".into(),
+        );
+    }
+    let temporal_seed = temporal_seed.unwrap_or(0);
+    let started = Instant::now();
+
+    let test_raw = read_event_cache(&test_events, test_limit)?;
+    if test_raw.is_empty() {
+        return Err("empty test event cache".into());
+    }
+    let mut test: Vec<MatchedShdSample> = test_raw
+        .iter()
+        .map(|sample| to_matched(&frame_events(sample, contract, geometry)))
+        .collect();
+    let mut audit = TemporalAudit::default();
+    if !condition.is_identity() {
+        for (index, sample) in test.iter_mut().enumerate() {
+            let per_sample = apply_temporal(
+                sample,
+                condition,
+                temporal_seed ^ 0x2222_0000_0000_0000 ^ index as u64,
+            )?;
+            audit.merge(&per_sample);
+        }
+        condition.invariants().check(&condition.label(), &audit)?;
+    }
+
+    let mut weights = ShdArmWeights::load(&weights_path)?;
+    weights.set_numerics(numerics)?;
+    if let Some(arm) = optional_arm(args)? {
+        if arm != weights.arm {
+            return Err(format!(
+                "--arm {} disagrees with the weight file, which carries {}",
+                arm.label(),
+                weights.arm.label()
+            ));
+        }
+    }
+    let evaluation = evaluate(&weights, &test, tau_m)?;
+    let attention_fields = match weights.attention_config() {
+        Some(config) => format!(
+            ",\"attn_dim\":{},\"attn_layers\":{},\"attn_readout\":\"{}\"",
+            config.d_model,
+            config.layers,
+            readout_label(config.variant)
+        ),
+        None => String::new(),
+    };
+    let provenance_fields = match provenance_seed {
+        Some(seed) => format!(",\"seed\":{seed}"),
+        None => String::new(),
+    };
+    let temporal_seed_field = if !condition.is_identity() {
+        format!(",\"temporal_seed\":{temporal_seed}")
+    } else {
+        String::new()
+    };
+    let emitted = unix_seconds();
+    let result = format!(
+        "{{\"schema\":\"shd-eval-test-v1\",\"backend\":\"rust\",\"arm\":\"{}\",\"contract\":\"{}\",\
+         \"geometry\":\"{}\",\"hidden\":{},\"n_test\":{},\"accuracy\":{:.9},\
+         \"classes_predicted\":{},\"majority_prediction\":{:.9},\"mean_firing_rate\":{:.9},\
+         \"silent_fraction\":{:.9},\"saturated_fraction\":{:.9},\"non_finite_forward\":{},\
+         \"temporal_condition\":\"{}\",\"mechanical_status\":\"COMPLETE\",\
+         \"wall_secs\":{:.6},\"emitted_unix_s\":{},\"emitted_utc\":\"{}\",\"tau_m\":{:.9}{}{}{}{}}}\n",
+        weights.arm.label(),
+        contract.id(),
+        geometry.id(),
+        weights.base.hidden,
+        test.len(),
+        evaluation.accuracy,
+        evaluation.classes_predicted,
+        evaluation.majority_prediction,
+        evaluation.mean_firing_rate,
+        evaluation.silent_fraction,
+        evaluation.saturated_fraction,
+        evaluation.non_finite_forward,
+        condition.label(),
+        started.elapsed().as_secs_f64(),
+        emitted,
+        iso8601_utc(emitted),
+        tau_m,
+        attention_fields,
+        provenance_fields,
+        temporal_seed_field,
         numerics_fields,
     );
     atomic_write(&out, result.as_bytes())
@@ -1963,11 +2192,18 @@ fn to_matched(sample: &FramedShdSample) -> MatchedShdSample {
 /// a typo in a second flag would have produced a cell that ran one variant and
 /// was scored as another.
 fn readout_label(variant: ReadoutVariant) -> &'static str {
-    match (variant.no_position, variant.qk_norm) {
-        (false, false) => "default",
-        (true, false) => "no-position",
-        (false, true) => "qk-norm",
-        (true, true) => "no-position+qk-norm",
+    match (
+        variant.no_position,
+        variant.qk_norm,
+        variant.centered_position,
+    ) {
+        (false, false, false) => "default",
+        (true, false, false) => "no-position",
+        (false, true, false) => "qk-norm",
+        (true, true, false) => "no-position+qk-norm",
+        (false, false, true) => "centered-position",
+        (false, true, true) => "centered-position+qk-norm",
+        (true, _, true) => "invalid",
     }
 }
 
@@ -1983,18 +2219,31 @@ fn optional_readout(args: &[String]) -> Result<ReadoutVariant, String> {
         "no-position" => Ok(ReadoutVariant {
             no_position: true,
             qk_norm: false,
+            centered_position: false,
         }),
         "qk-norm" => Ok(ReadoutVariant {
             no_position: false,
             qk_norm: true,
+            centered_position: false,
         }),
         "no-position+qk-norm" => Ok(ReadoutVariant {
             no_position: true,
             qk_norm: true,
+            centered_position: false,
+        }),
+        "centered-position" => Ok(ReadoutVariant {
+            no_position: false,
+            qk_norm: false,
+            centered_position: true,
+        }),
+        "centered-position+qk-norm" => Ok(ReadoutVariant {
+            no_position: false,
+            qk_norm: true,
+            centered_position: true,
         }),
         other => Err(format!(
             "unknown --attn-readout {other:?}; expected default, no-position, \
-             qk-norm or no-position+qk-norm"
+             qk-norm, no-position+qk-norm, centered-position or centered-position+qk-norm"
         )),
     }
 }
@@ -3740,5 +3989,211 @@ mod tests {
                 arm.label()
             );
         }
+    }
+
+    #[test]
+    fn locked_test_omits_test_accuracy_and_probes_validation_only() {
+        let directory = std::env::temp_dir().join("shd-instrument-locked-test");
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let train = directory.join("train.bin");
+        let test = directory.join("test.bin");
+        let speakers_path = directory.join("train.speakers");
+        write_event_cache(&train, 24);
+        write_event_cache(&test, 12);
+        // 16 training samples (speaker 0), 8 validation samples (speaker 1)
+        let speakers: Vec<u16> = (0..24).map(|i| if i < 16 { 0 } else { 1 }).collect();
+        write_speaker_sidecar(&speakers_path, &speakers);
+
+        let weights = directory.join("w.bin");
+        let orders = directory.join("o.bin");
+        let final_weights = directory.join("final.bin");
+        let out = directory.join("cell.json");
+        let probe_out = directory.join("probe.jsonl");
+
+        init(&owned(&[
+            "--n-inputs",
+            "140",
+            "--hidden",
+            "8",
+            "--classes",
+            "4",
+            "--seed",
+            "5400001",
+            "--epochs",
+            "2",
+            "--n-train",
+            "16",
+            "--weights",
+            weights.to_str().unwrap(),
+            "--orders",
+            orders.to_str().unwrap(),
+            "--arm",
+            "ff+fixed+attn",
+            "--attn-dim",
+            "8",
+            "--attn-layers",
+            "2",
+            "--attn-readout",
+            "centered-position",
+        ]))
+        .unwrap();
+
+        // Refused without --val-speakers.
+        let no_val = train_cell(&owned(&[
+            "--train-events",
+            train.to_str().unwrap(),
+            "--contract",
+            "fixed-t124",
+            "--geometry",
+            "adjacent-sum-5",
+            "--epochs",
+            "2",
+            "--weights",
+            weights.to_str().unwrap(),
+            "--orders",
+            orders.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--locked-test",
+        ]));
+        assert!(no_val.is_err(), "locked-test must require --val-speakers");
+
+        // Refused if --eval-test is passed during train-cell.
+        let with_eval_flag = train_cell(&owned(&[
+            "--train-events",
+            train.to_str().unwrap(),
+            "--contract",
+            "fixed-t124",
+            "--geometry",
+            "adjacent-sum-5",
+            "--epochs",
+            "2",
+            "--weights",
+            weights.to_str().unwrap(),
+            "--orders",
+            orders.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--train-speakers",
+            speakers_path.to_str().unwrap(),
+            "--val-speakers",
+            "1",
+            "--locked-test",
+            "--eval-test",
+        ]));
+        assert!(with_eval_flag.is_err(), "train-cell must block --eval-test");
+
+        // Valid --locked-test run with --probe-epochs and --save-final-weights.
+        train_cell(&owned(&[
+            "--train-events",
+            train.to_str().unwrap(),
+            "--contract",
+            "fixed-t124",
+            "--geometry",
+            "adjacent-sum-5",
+            "--epochs",
+            "2",
+            "--weights",
+            weights.to_str().unwrap(),
+            "--orders",
+            orders.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--arm",
+            "ff+fixed+attn",
+            "--train-speakers",
+            speakers_path.to_str().unwrap(),
+            "--val-speakers",
+            "1",
+            "--probe-epochs",
+            "1,2",
+            "--probe-out",
+            probe_out.to_str().unwrap(),
+            "--save-final-weights",
+            final_weights.to_str().unwrap(),
+            "--locked-test",
+        ]))
+        .unwrap();
+
+        let cell = fs::read_to_string(&out).unwrap();
+        assert!(cell.contains("\"test_locked\":true"), "{cell}");
+        assert!(cell.contains("\"val_accuracy\":"), "{cell}");
+        assert!(
+            cell.contains("\"attn_readout\":\"centered-position\""),
+            "{cell}"
+        );
+        assert!(cell.contains("\"contract\":\"fixed-t124\""), "{cell}");
+        assert!(
+            !cell.contains("\"accuracy\":"),
+            "locked-test cell must not emit test accuracy: {cell}"
+        );
+        // Probe ran on &validation (8 samples), not &test (12 samples).
+        let probes = fs::read_to_string(&probe_out).unwrap();
+        assert_eq!(probes.lines().count(), 2);
+        for line in probes.lines() {
+            assert!(
+                line.contains("\"samples\":8,"),
+                "expected probe over 8 validation samples, got: {line}"
+            );
+        }
+
+        // eval-test refuses without explicit --eval-test flag.
+        let test_out = directory.join("test_eval.json");
+        let missing_flag = eval_test(&owned(&[
+            "--test-events",
+            test.to_str().unwrap(),
+            "--contract",
+            "fixed-t124",
+            "--geometry",
+            "adjacent-sum-5",
+            "--weights",
+            final_weights.to_str().unwrap(),
+            "--out",
+            test_out.to_str().unwrap(),
+        ]));
+        assert!(missing_flag.is_err());
+
+        // Single locked test pass succeeds with --eval-test.
+        eval_test(&owned(&[
+            "--test-events",
+            test.to_str().unwrap(),
+            "--contract",
+            "fixed-t124",
+            "--geometry",
+            "adjacent-sum-5",
+            "--weights",
+            final_weights.to_str().unwrap(),
+            "--out",
+            test_out.to_str().unwrap(),
+            "--eval-test",
+        ]))
+        .unwrap();
+        let test_json = fs::read_to_string(&test_out).unwrap();
+        assert!(
+            test_json.contains("\"schema\":\"shd-eval-test-v1\""),
+            "{test_json}"
+        );
+        assert!(test_json.contains("\"accuracy\":"), "{test_json}");
+        assert!(test_json.contains("\"n_test\":12"), "{test_json}");
+
+        // Second pass to the same output is refused.
+        let second_pass = eval_test(&owned(&[
+            "--test-events",
+            test.to_str().unwrap(),
+            "--contract",
+            "fixed-t124",
+            "--geometry",
+            "adjacent-sum-5",
+            "--weights",
+            final_weights.to_str().unwrap(),
+            "--out",
+            test_out.to_str().unwrap(),
+            "--eval-test",
+        ]));
+        assert!(
+            second_pass.is_err(),
+            "second eval-test pass must be refused"
+        );
     }
 }

@@ -59,11 +59,14 @@ deterministic.
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import dataclasses
 import importlib.util
+import json
 import math
 import random
+import re
 import statistics
 import sys
 from pathlib import Path
@@ -72,6 +75,8 @@ ROOT = Path(__file__).resolve().parents[1]
 V1 = ROOT / "results/shd_attention_campaign_v1/cells"
 V2 = ROOT / "results/shd_attention_campaign_v2"
 V3 = ROOT / "results/shd_attention_campaign_v3"
+V4 = ROOT / "results/shd_attention_campaign_v4"
+W29_LOCAL = ROOT / "results/shd_attention_wave29_local"
 
 RESAMPLES = 10_000
 RNG_SEED = 20260929
@@ -100,6 +105,7 @@ W22 = _module("analyse_wave22", "scripts/aws/analyse_wave22.py")
 W24 = _module("analyse_wave24", "scripts/aws/analyse_wave24.py")
 W25 = _module("analyse_wave25", "scripts/aws/analyse_wave25.py")
 W27 = _module("analyse_wave27", "scripts/aws/analyse_wave27.py")
+W29 = _module("analyse_wave29", "scripts/aws/analyse_wave29.py")
 
 from cell_validity import validity_problems  # noqa: E402  (path set by W8)
 
@@ -124,6 +130,8 @@ class Row:
     condition: str = SHUF
     #: seed -> (gain intact, gain shuffled, DiD); empty when unpaired.
     quads: dict = dataclasses.field(default_factory=dict)
+    #: (temporal_seed, seed) -> (gain intact, gain treated, DiD) for two-way bootstrap.
+    crossed_quads: dict = dataclasses.field(default_factory=dict)
     reason: str = ""
     stats: dict = dataclasses.field(default_factory=dict)
     note: str = ""
@@ -167,6 +175,77 @@ def bootstrap(quads, rng, resamples=RESAMPLES, alpha=0.05):
             draws[k].append(sum(col[i] for i in idx) / n)
     names = ("gain_intact", "gain_shuffled", "did")
     out = {"n": n, "positive": sum(1 for r in rows if r[2] > 0)}
+    for k, name in enumerate(names):
+        out[name] = means[k]
+        out[name + "_ci"] = percentile_interval(draws[k], alpha)
+    return out
+
+
+def two_way_clustered_bootstrap(crossed_quads, rng, resamples=RESAMPLES, alpha=0.05):
+    """Two-way clustered percentile bootstrap over `(temporal_seed, seed)`.
+
+    Resamples the mask-replicate clusters (`temporal_seed`) and training-seed
+    clusters (`seed`) independently with replacement so variance from both
+    stochastic corruption masks and network initialization/ordering enters the
+    interval. When only one mask replicate is present (`n_masks == 1`), sets
+    `single_mask=True` and resamples over training seeds only.
+    """
+    if not crossed_quads:
+        raise ValueError("two_way_clustered_bootstrap requires at least one (temporal_seed, seed) cell")
+    keys = sorted(crossed_quads)
+    masks = sorted({m for m, _ in keys})
+    seeds = sorted({s for _, s in keys})
+    nm, ns = len(masks), len(seeds)
+    m_to_i = {m: i for i, m in enumerate(masks)}
+    s_to_j = {s: j for j, s in enumerate(seeds)}
+    entries = [(m_to_i[m], s_to_j[s], *crossed_quads[(m, s)]) for m, s in keys]
+    n = len(entries)
+    means = [
+        statistics.fmean(e[2] for e in entries),
+        statistics.fmean(e[3] for e in entries),
+        statistics.fmean(e[4] for e in entries),
+    ]
+    draws = [[], [], []]
+    m_pop = range(nm)
+    s_pop = range(ns)
+    for _ in range(resamples):
+        if nm == 1:
+            mc = [1]
+        else:
+            mc = [0] * nm
+            for mi in rng.choices(m_pop, k=nm):
+                mc[mi] += 1
+        sc = [0] * ns
+        for si in rng.choices(s_pop, k=ns):
+            sc[si] += 1
+        total_w = 0
+        s0 = s1 = s2 = 0.0
+        for mi, si, g0, g1, g2 in entries:
+            w = mc[mi] * sc[si]
+            if w:
+                total_w += w
+                s0 += w * g0
+                s1 += w * g1
+                s2 += w * g2
+        if total_w == 0:
+            # Sparse grid draw with zero overlap; fall back to unweighted point mean.
+            draws[0].append(means[0])
+            draws[1].append(means[1])
+            draws[2].append(means[2])
+        else:
+            inv = 1.0 / total_w
+            draws[0].append(s0 * inv)
+            draws[1].append(s1 * inv)
+            draws[2].append(s2 * inv)
+    names = ("gain_intact", "gain_shuffled", "did")
+    out = {
+        "n": n,
+        "n_masks": nm,
+        "n_seeds": ns,
+        "positive": sum(1 for e in entries if e[4] > 0),
+        "cluster_method": "two-way",
+        "single_mask": nm == 1,
+    }
     for k, name in enumerate(names):
         out[name] = means[k]
         out[name + "_ci"] = percentile_interval(draws[k], alpha)
@@ -371,6 +450,205 @@ def hidden_shuffled_row():
     return row
 
 
+_V4_TS_RE = re.compile(r"__ts(\d+)__")
+_V4_DEPTH_RE = re.compile(r"__(d\d+l\d+)__")
+
+
+def wave29_row(results_dir=W29_LOCAL, percent=W29.PRIMARY_PERCENT):
+    """Wave 29 count-deletion contrast on the published-2ms contract.
+
+    Explicitly marked `single_mask=True` (all 12 seeds share one mask stream)
+    and labeled `published-2ms` so it is never subtracted against `fixed-tN`
+    v4 rows.
+    """
+    condition = f"spike-dropout-p{percent}"
+    row = Row(
+        hidden=W29.ANCHOR_HIDDEN,
+        contract="published-2ms",
+        geometry="adjacent-sum-5",
+        depth="d32l4",
+        budget=400,
+        source=f"W29 w29asy ({Path(results_dir).name})",
+        condition=condition,
+    )
+    if not Path(results_dir).is_dir():
+        row.reason = f"Wave 29 directory not found: {results_dir}"
+        return row
+    with _quiet():
+        cells, _voided = W29.index(results_dir)
+    ai = cells.get(W29.arm_key(True), {})
+    ax = cells.get(W29.arm_key(True, condition), {})
+    ri = cells.get(W29.arm_key(False), {})
+    rx = cells.get(W29.arm_key(False, condition), {})
+    row.quads = quadruples(ai, ax, ri, rx)
+    if not row.quads:
+        row.reason = f"no complete Wave 29 quadruples for {condition}"
+        return row
+    row.crossed_quads = {(0, s): v for s, v in row.quads.items()}
+    row.note = ("published-2ms variable-length contract; single mask replicate "
+                "(single_mask=True); do not compare by subtraction against fixed-tN v4")
+    return row
+
+
+def load_v4_factorial(v4_dir=V4):
+    """Ingest v4 fixed-length multi-mask factorial cells from `v4_dir`.
+
+    Cells are strictly grouped by `(contract, geometry, hidden, depth, budget,
+    readout)` so `fixed-t124` (or any `fixed-tN`) cells can never be paired
+    with `published-2ms` cells. Locked-test cells that omit `accuracy` are
+    ignored until final unlocked evaluation.
+    """
+    root = Path(v4_dir)
+    if not root.is_dir():
+        return []
+    # Bucket cells by (contract, geometry, hidden, budget) for rate arms and
+    # (contract, geometry, hidden, depth, budget, readout) for attention arms.
+    attn_cells = collections.defaultdict(dict)  # (group, condition) -> {(ts, s): acc}
+    rate_cells = collections.defaultdict(dict)  # (rate_group, condition) -> {(ts, s): acc}
+    attn_groups = set()
+    conditions = collections.defaultdict(set)
+
+    for path in sorted(root.glob("*.json")):
+        try:
+            cell = json.loads(path.read_text())
+        except ValueError:
+            continue
+        if not isinstance(cell, dict) or "accuracy" not in cell:
+            continue
+        if validity_problems(cell):
+            continue
+        contract = cell.get("contract")
+        geometry = cell.get("geometry")
+        hidden = cell.get("hidden")
+        budget = cell.get("epochs")
+        arm = cell.get("arm")
+        seed = cell.get("seed")
+        if None in (contract, geometry, hidden, budget, arm, seed):
+            continue
+        seed = int(seed)
+        cond = cell.get("temporal_condition") or "intact"
+        ts = cell.get("temporal_seed")
+        if ts is None:
+            m = _V4_TS_RE.search(path.name)
+            ts = int(m.group(1)) if m else (None if cond == "intact" else 0)
+        else:
+            ts = int(ts)
+        rate_group = (contract, geometry, int(hidden), int(budget))
+        if arm == ATTN:
+            depth = cell.get("depth")
+            if depth is None:
+                m = _V4_DEPTH_RE.search(path.name)
+                if m:
+                    depth = m.group(1)
+                elif cell.get("attn_dim") and cell.get("attn_layers"):
+                    depth = f"d{int(cell['attn_dim'])}l{int(cell['attn_layers'])}"
+                else:
+                    continue
+            readout = cell.get("attn_readout") or "default"
+            group = (contract, geometry, int(hidden), depth, int(budget), readout)
+            attn_groups.add(group)
+            key = (ts, seed)
+            if key in attn_cells[(group, cond)]:
+                raise SystemExit(f"v4 index collision for {group} {cond} {key}: {path.name}")
+            attn_cells[(group, cond)][key] = float(cell["accuracy"])
+            if cond != "intact":
+                conditions[group].add(cond)
+        elif arm == RATE:
+            key = (ts, seed)
+            if key in rate_cells[(rate_group, cond)]:
+                raise SystemExit(f"v4 index collision for {rate_group} {cond} {key}: {path.name}")
+            rate_cells[(rate_group, cond)][key] = float(cell["accuracy"])
+
+    rows = []
+    for group in sorted(attn_groups):
+        contract, geometry, hidden, depth, budget, readout = group
+        rate_group = (contract, geometry, hidden, budget)
+        ai_map = attn_cells.get((group, "intact"), {})
+        ri_map = rate_cells.get((rate_group, "intact"), {})
+        # Build seed-level fallbacks for intact cells (intact has no mask stream).
+        ai_by_seed = {s: v for (ts, s), v in ai_map.items() if ts is None}
+        ri_by_seed = {s: v for (ts, s), v in ri_map.items() if ts is None}
+        for (ts, s), v in ai_map.items():
+            ai_by_seed.setdefault(s, v)
+        for (ts, s), v in ri_map.items():
+            ri_by_seed.setdefault(s, v)
+
+        for cond in sorted(conditions[group]):
+            ax_map = attn_cells.get((group, cond), {})
+            rx_map = rate_cells.get((rate_group, cond), {})
+            crossed = {}
+            for ts, s in sorted(set(ax_map) & set(rx_map)):
+                ai_val = ai_map.get((ts, s), ai_by_seed.get(s))
+                ri_val = ri_map.get((ts, s), ri_by_seed.get(s))
+                if ai_val is None or ri_val is None:
+                    continue
+                g_int = ai_val - ri_val
+                g_x = ax_map[(ts, s)] - rx_map[(ts, s)]
+                crossed[(0 if ts is None else ts, s)] = (g_int, g_x, g_int - g_x)
+            row = Row(
+                hidden=hidden,
+                contract=contract,
+                geometry=geometry,
+                depth=depth,
+                budget=budget,
+                source=f"v4 ({readout})",
+                condition=cond,
+                crossed_quads=crossed,
+                note=f"contract={contract}; readout={readout}",
+            )
+            if not crossed:
+                row.reason = "no complete (temporal_seed, seed) quadruples"
+            rows.append(row)
+    return rows
+
+
+def build_v4_rows(v4_dir=V4, wave29_dir=W29_LOCAL):
+    """Build the v4 confirmatory + Wave 29 rows with strict contract labels."""
+    return [wave29_row(wave29_dir)] + load_v4_factorial(v4_dir)
+
+
+def compute_v4(rows, rng_seed=RNG_SEED, resamples=RESAMPLES):
+    """Compute two-way clustered bootstrap 95% CIs over `(temporal_seed, seed)`."""
+    rng = random.Random(rng_seed)
+    for row in rows:
+        if row.crossed_quads:
+            row.stats = two_way_clustered_bootstrap(row.crossed_quads, rng, resamples)
+    return rows
+
+
+V4_HEADER = ("| width | contract | geometry | read-out | budget | destruction | source "
+             "| masks | seeds | n | cluster | gain intact [95% CI] "
+             "| gain destroyed [95% CI] | DiD [95% CI] | DiD > 0 | flag |")
+
+
+def render_v4(rows):
+    """Render v4 factorial + Wave 29 rows with explicit contract and cluster labels."""
+    out = [V4_HEADER, "|---:|---|---|---|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---|"]
+    notes = []
+    for row in rows:
+        lead = (f"| {row.hidden} | `{row.contract}` | `{row.geometry}` | {row.depth} "
+                f"| e{row.budget} | {row.condition} | {row.source or '—'} ")
+        if not row.stats:
+            out.append(lead + f"| — | — | — | — | not paired: {row.reason} | — | — | — | |")
+            continue
+        s = row.stats
+        cluster_label = ("two-way (single-mask)" if s.get("single_mask")
+                         else s.get("cluster_method", "two-way"))
+        flag = ("**gain interval reaches below the bar**"
+                if s["gain_intact_ci"][0] < NO_GAIN_BAR else "")
+        if row.note:
+            notes.append(len(notes) + 1)
+            flag = (flag + f" [{notes[-1]}]").strip()
+        out.append(
+            lead + f"| {s['n_masks']} | {s['n_seeds']} | {s['n']} | {cluster_label} "
+            f"| {_ci(s, 'gain_intact')} | {_ci(s, 'gain_shuffled')} | {_ci(s, 'did')} "
+            f"| {s['positive']}/{s['n']} | {flag} |"
+        )
+    footnotes = [f"[{i}] h{r.hidden} `{r.contract}` {r.depth} e{r.budget} {r.condition}: {r.note}"
+                 for i, r in enumerate((r for r in rows if r.stats and r.note), 1)]
+    return out, footnotes
+
+
 def compute(rows, rng_seed=RNG_SEED, resamples=RESAMPLES):
     rng = random.Random(rng_seed)
     for row in rows:
@@ -540,7 +818,33 @@ def main(argv=None) -> int:
     parser.add_argument("--familywise", action="store_true",
                         help="print Bonferroni-corrected intervals over the "
                              "paper's bin-shuffled contrasts, and their counts")
+    parser.add_argument("--v4", action="store_true",
+                        help="print two-way clustered bootstrap intervals for "
+                             "Wave 29 and v4 fixed-length multi-mask factorial cells")
+    parser.add_argument("--v4-dir", default=str(V4),
+                        help="directory holding v4 factorial result JSONs")
+    parser.add_argument("--wave29-dir", default=str(W29_LOCAL),
+                        help="directory holding Wave 29 result JSONs")
     args = parser.parse_args(argv)
+    if args.v4:
+        v4_rows = compute_v4(build_v4_rows(v4_dir=Path(args.v4_dir),
+                                           wave29_dir=Path(args.wave29_dir)))
+        table, footnotes = render_v4(v4_rows)
+        print("\n".join(table))
+        if footnotes:
+            print("\n" + "\n".join(footnotes))
+        if args.markdown:
+            head = [
+                "# Two-way clustered bootstrap intervals (Wave 29 & SHD v4)",
+                "",
+                "Each row explicitly labels its framing contract (`published-2ms` vs "
+                "`fixed-tN`). Do not subtract or pool accuracies across contracts.",
+                "",
+            ]
+            tail = [""] + footnotes if footnotes else []
+            Path(args.markdown).write_text("\n".join(head + table + tail) + "\n")
+            print(f"\nwrote {args.markdown}", file=sys.stderr)
+        return 0
     rows = compute(build_rows())
     if args.familywise:
         text = familywise_document(*familywise(rows))

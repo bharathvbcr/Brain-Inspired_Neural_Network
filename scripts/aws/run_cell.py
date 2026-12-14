@@ -106,6 +106,12 @@ def train_command(binary: str, spec: dict, weights: Path, orders: Path,
         raise SystemExit(f"{cell_id}: numerics={numerics!r} is not exact or blas")
     if numerics == "blas":
         train += ["--numerics", "blas"]
+    if spec.get("locked_test"):
+        if not val_speakers:
+            raise SystemExit(f"{cell_id}: locked_test requires val_speakers")
+        train += ["--locked-test", "--save-final-weights", str(work / "final.weights")]
+    elif spec.get("save_final_weights"):
+        train += ["--save-final-weights", str(work / "final.weights")]
     return train
 
 

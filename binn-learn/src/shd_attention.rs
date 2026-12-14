@@ -146,16 +146,24 @@ pub struct ReadoutVariant {
     /// is anything else, this changes nothing at h1024 and the hypothesis is
     /// wrong.
     pub qk_norm: bool,
+    /// Use centered, zero-mean sinusoidal positional encoding.
+    ///
+    /// Replaces inclusive endpoints `u = t / (T - 1)` (whose `cos` terms have a
+    /// `1 / T` mean residual that leaks utterance length into mean pooling) with
+    /// midpoint `u = (t + 0.5) / T` and explicit per-dimension temporal mean
+    /// subtraction so `mean_t pos(t, j) == 0` for all `T >= 1`.
+    pub centered_position: bool,
 }
 
 impl ReadoutVariant {
     pub const DEFAULT: Self = Self {
         no_position: false,
         qk_norm: false,
+        centered_position: false,
     };
 
     pub const fn is_default(self) -> bool {
-        !self.no_position && !self.qk_norm
+        !self.no_position && !self.qk_norm && !self.centered_position
     }
 
     /// Suffix appended to the arm label in a cell record. Empty for the default,
@@ -165,29 +173,41 @@ impl ReadoutVariant {
         if self.no_position {
             suffix.push_str("+nopos");
         }
+        if self.centered_position {
+            suffix.push_str("+centeredpos");
+        }
         if self.qk_norm {
             suffix.push_str("+qknorm");
         }
         suffix
     }
 
-    /// One word in the `SHDWGT4` container. Bit 0 is position, bit 1 is
-    /// QK-norm; code 0 is the default and is never written, because a default
-    /// arm writes `SHDWGT3` instead.
+    /// One word in the `SHDWGT4` container. Bit 0 is no-position, bit 1 is
+    /// QK-norm, bit 2 is centered-position; code 0 is the default and is never
+    /// written, because a default arm writes `SHDWGT3` instead.
     pub const fn code(self) -> u32 {
-        (self.no_position as u32) | ((self.qk_norm as u32) << 1)
+        (self.no_position as u32)
+            | ((self.qk_norm as u32) << 1)
+            | ((self.centered_position as u32) << 2)
     }
 
     pub fn from_code(code: u32) -> Result<Self, String> {
-        if code > 0b11 {
+        if code > 0b111 {
             return Err(format!(
                 "unknown read-out variant code {code} in weight file"
             ));
         }
-        Ok(Self {
+        let variant = Self {
             no_position: code & 1 != 0,
             qk_norm: code & 2 != 0,
-        })
+            centered_position: code & 4 != 0,
+        };
+        if variant.no_position && variant.centered_position {
+            return Err(format!(
+                "invalid read-out variant code {code}: no_position and centered_position are mutually exclusive"
+            ));
+        }
+        Ok(variant)
     }
 }
 
@@ -271,6 +291,9 @@ impl AttentionConfig {
         }
         if self.layers == 0 {
             return Err("attention layers must be >= 1".into());
+        }
+        if self.variant.no_position && self.variant.centered_position {
+            return Err("no_position and centered_position are mutually exclusive".into());
         }
         Ok(())
     }
@@ -566,6 +589,55 @@ pub fn positional_code(t: usize, t_steps: usize, out: &mut [f32]) {
         out[2 * pair] = phase.sin();
         out[2 * pair + 1] = phase.cos();
     }
+}
+
+/// Centered, zero-mean sinusoidal position table, flat `[t_steps * d_model]`.
+///
+/// Uses midpoint normalised time `u = (t + 0.5) / t_steps` in `(0, 1)` rather
+/// than inclusive endpoints `t / (t_steps - 1)`, and subtracts each dimension's
+/// temporal mean across `t = 0..t_steps`. That guarantees `mean_t pos(t, j) == 0`
+/// (up to float32 rounding) for every dimension and every `t_steps >= 1`,
+/// preventing utterance length `T` from leaking into mean-pooled attention.
+pub fn positional_code_centered(t_steps: usize, d_model: usize) -> Vec<f32> {
+    let mut table = vec![0.0_f32; t_steps * d_model];
+    if t_steps == 0 || d_model == 0 {
+        return table;
+    }
+    let pairs = d_model / 2;
+    let ratio = ATTENTION_MAX_CYCLES / ATTENTION_MIN_CYCLES;
+    let mut tau_cycles = Vec::with_capacity(pairs);
+    for pair in 0..pairs {
+        let exponent = if pairs > 1 {
+            pair as f32 / (pairs - 1) as f32
+        } else {
+            0.0
+        };
+        let cycles = ATTENTION_MIN_CYCLES * ratio.powf(exponent);
+        tau_cycles.push(std::f32::consts::TAU * cycles);
+    }
+    let mut means = vec![0.0_f32; d_model];
+    let inv_t = 1.0 / t_steps as f32;
+    for t in 0..t_steps {
+        let u = (t as f32 + 0.5) / t_steps as f32;
+        let row = &mut table[t * d_model..(t + 1) * d_model];
+        for (pair, &tc) in tau_cycles.iter().enumerate() {
+            let (s, c) = sincos_pair(tc * u);
+            row[2 * pair] = s;
+            row[2 * pair + 1] = c;
+            means[2 * pair] += s;
+            means[2 * pair + 1] += c;
+        }
+    }
+    for m in &mut means {
+        *m *= inv_t;
+    }
+    for t in 0..t_steps {
+        let row = &mut table[t * d_model..(t + 1) * d_model];
+        for j in 0..d_model {
+            row[j] -= means[j];
+        }
+    }
+    table
 }
 
 /// Everything the gradient pass needs from the forward pass.
@@ -925,19 +997,24 @@ pub fn attention_forward_presented(
     let mut z0 = vec![0.0_f32; t_steps * d];
     let pairs = d / 2;
     let mut tau_cycles = Vec::new();
-    if !variant.no_position {
-        tau_cycles.reserve_exact(pairs);
-        let ratio = ATTENTION_MAX_CYCLES / ATTENTION_MIN_CYCLES;
-        for pair in 0..pairs {
-            let exponent = if pairs > 1 {
-                pair as f32 / (pairs - 1) as f32
-            } else {
-                0.0
-            };
-            let cycles = ATTENTION_MIN_CYCLES * ratio.powf(exponent);
-            tau_cycles.push(std::f32::consts::TAU * cycles);
+    let centered_pos = if variant.centered_position {
+        positional_code_centered(t_steps, d)
+    } else {
+        if !variant.no_position {
+            tau_cycles.reserve_exact(pairs);
+            let ratio = ATTENTION_MAX_CYCLES / ATTENTION_MIN_CYCLES;
+            for pair in 0..pairs {
+                let exponent = if pairs > 1 {
+                    pair as f32 / (pairs - 1) as f32
+                } else {
+                    0.0
+                };
+                let cycles = ATTENTION_MIN_CYCLES * ratio.powf(exponent);
+                tau_cycles.push(std::f32::consts::TAU * cycles);
+            }
         }
-    }
+        Vec::new()
+    };
     // `(unit, value)`. Spikes are exactly 0.0 or 1.0 on every real trace, so
     // skipping silent units is exact; the value is carried rather than assumed
     // so that the embedding is genuinely linear in `spikes` — which is what
@@ -956,6 +1033,8 @@ pub fn attention_forward_presented(
         let stream = &mut z0[t * d..(t + 1) * d];
         if variant.no_position {
             stream.fill(0.0);
+        } else if variant.centered_position {
+            stream.copy_from_slice(&centered_pos[t * d..(t + 1) * d]);
         } else {
             let u = if t_steps > 1 {
                 t as f32 / (t_steps - 1) as f32
@@ -2698,14 +2777,27 @@ mod tests {
             ReadoutVariant {
                 no_position: true,
                 qk_norm: false,
+                centered_position: false,
             },
             ReadoutVariant {
                 no_position: false,
                 qk_norm: true,
+                centered_position: false,
             },
             ReadoutVariant {
                 no_position: true,
                 qk_norm: true,
+                centered_position: false,
+            },
+            ReadoutVariant {
+                no_position: false,
+                qk_norm: false,
+                centered_position: true,
+            },
+            ReadoutVariant {
+                no_position: false,
+                qk_norm: true,
+                centered_position: true,
             },
         ];
         for variant in variants {
@@ -2826,6 +2918,7 @@ mod tests {
         let (normalised_along, normalised_scale) = radial(ReadoutVariant {
             no_position: false,
             qk_norm: true,
+            centered_position: false,
         });
         let (plain_along, _) = radial(ReadoutVariant::DEFAULT);
 
@@ -2895,6 +2988,7 @@ mod tests {
         let without = moved(ReadoutVariant {
             no_position: true,
             qk_norm: false,
+            centered_position: false,
         });
         assert!(
             with_position > 1e-3,
@@ -2923,14 +3017,22 @@ mod tests {
             ReadoutVariant {
                 no_position: true,
                 qk_norm: false,
+                centered_position: false,
             },
             ReadoutVariant {
                 no_position: false,
                 qk_norm: true,
+                centered_position: false,
             },
             ReadoutVariant {
                 no_position: true,
                 qk_norm: true,
+                centered_position: false,
+            },
+            ReadoutVariant {
+                no_position: false,
+                qk_norm: false,
+                centered_position: true,
             },
         ] {
             let config = AttentionConfig::with_variant(
@@ -2963,6 +3065,7 @@ mod tests {
         let variant = ReadoutVariant {
             no_position: true,
             qk_norm: true,
+            centered_position: false,
         };
         let params = variant_params(hidden, n_classes, d_model, 1, variant);
         // No position and no spikes: `z0` is exactly zero, so `q` and `k` are
@@ -2995,6 +3098,7 @@ mod tests {
         let variant = ReadoutVariant {
             no_position: false,
             qk_norm: true,
+            centered_position: false,
         };
         for (label, variant) in [("default", ReadoutVariant::DEFAULT), ("qk-norm", variant)] {
             let params = variant_params(hidden, n_classes, d_model, 1, variant);
@@ -3215,19 +3319,24 @@ mod tests {
         let mut z0 = vec![0.0_f32; t_steps * d];
         let pairs = d / 2;
         let mut tau_cycles = Vec::new();
-        if !variant.no_position {
-            tau_cycles.reserve_exact(pairs);
-            let ratio = ATTENTION_MAX_CYCLES / ATTENTION_MIN_CYCLES;
-            for pair in 0..pairs {
-                let exponent = if pairs > 1 {
-                    pair as f32 / (pairs - 1) as f32
-                } else {
-                    0.0
-                };
-                let cycles = ATTENTION_MIN_CYCLES * ratio.powf(exponent);
-                tau_cycles.push(std::f32::consts::TAU * cycles);
+        let centered_pos = if variant.centered_position {
+            positional_code_centered(t_steps, d)
+        } else {
+            if !variant.no_position {
+                tau_cycles.reserve_exact(pairs);
+                let ratio = ATTENTION_MAX_CYCLES / ATTENTION_MIN_CYCLES;
+                for pair in 0..pairs {
+                    let exponent = if pairs > 1 {
+                        pair as f32 / (pairs - 1) as f32
+                    } else {
+                        0.0
+                    };
+                    let cycles = ATTENTION_MIN_CYCLES * ratio.powf(exponent);
+                    tau_cycles.push(std::f32::consts::TAU * cycles);
+                }
             }
-        }
+            Vec::new()
+        };
         // `(unit, value)`. Spikes are exactly 0.0 or 1.0 on every real trace, so
         // skipping silent units is exact; the value is carried rather than assumed
         // so that the embedding is genuinely linear in `spikes` — which is what
@@ -3246,6 +3355,8 @@ mod tests {
             let stream = &mut z0[t * d..(t + 1) * d];
             if variant.no_position {
                 stream.fill(0.0);
+            } else if variant.centered_position {
+                stream.copy_from_slice(&centered_pos[t * d..(t + 1) * d]);
             } else {
                 let u = if t_steps > 1 {
                     t as f32 / (t_steps - 1) as f32
@@ -3773,6 +3884,7 @@ mod tests {
                 ReadoutVariant {
                     no_position: false,
                     qk_norm: true,
+                    centered_position: false,
                 },
                 1.0,
                 false,
@@ -3784,6 +3896,7 @@ mod tests {
                 ReadoutVariant {
                     no_position: true,
                     qk_norm: false,
+                    centered_position: false,
                 },
                 60.0,
                 true,
@@ -3930,6 +4043,7 @@ mod tests {
             ReadoutVariant {
                 no_position: false,
                 qk_norm: true,
+                centered_position: false,
             },
         ];
         let order = presentation(t_steps);
@@ -4070,5 +4184,55 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(first, run());
         }
+    }
+
+    #[test]
+    fn centered_positional_code_has_zero_mean_across_all_lengths() {
+        for t_steps in [1_usize, 2, 7, 37, 100, 124, 250] {
+            let d = 32;
+            let table = positional_code_centered(t_steps, d);
+            assert_eq!(table.len(), t_steps * d);
+            for j in 0..d {
+                let mean: f32 =
+                    (0..t_steps).map(|t| table[t * d + j]).sum::<f32>() / t_steps as f32;
+                assert!(
+                    mean.abs() < 1e-6,
+                    "centered pos mean at T={t_steps}, dim={j} was {mean:e}"
+                );
+            }
+        }
+        // On a silent trace at W_o = 0, centered_position yields zero pooled output
+        // independent of utterance length T (no 1/T duration leak).
+        let variant = ReadoutVariant {
+            no_position: false,
+            qk_norm: false,
+            centered_position: true,
+        };
+        let config = AttentionConfig::with_variant(32, 2, variant).unwrap();
+        let params = AttentionParams::deterministic(8, 4, config, 123).unwrap();
+        for t_steps in [15_usize, 65, 124] {
+            let silent = vec![0.0_f32; t_steps * 8];
+            let cache = attention_forward(&params, &silent, t_steps).unwrap();
+            let max_abs = cache.pooled.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+            assert!(
+                max_abs < 1e-6,
+                "centered silent pooled leaked duration at T={t_steps}: max_abs={max_abs:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn centered_and_no_position_are_mutually_exclusive() {
+        let invalid = ReadoutVariant {
+            no_position: true,
+            qk_norm: false,
+            centered_position: true,
+        };
+        assert!(AttentionConfig::with_variant(32, 1, invalid).is_err());
+        assert!(ReadoutVariant::from_code(0b101).is_err());
+        assert!(ReadoutVariant::from_code(0b111).is_err());
+        let valid = ReadoutVariant::from_code(0b100).unwrap();
+        assert!(valid.centered_position && !valid.no_position && !valid.qk_norm);
+        assert_eq!(valid.code(), 0b100);
     }
 }

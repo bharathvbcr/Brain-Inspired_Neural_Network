@@ -12,8 +12,10 @@ Run: python3 scripts/test_did_confidence_intervals.py
 from __future__ import annotations
 
 import importlib.util
+import json
 import random
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -331,6 +333,136 @@ class TheManuscriptCarriesThisTable(unittest.TestCase):
                          source="test", reason="no cells")
         with self.assertRaises(ValueError):
             DCI.paper_table([broken])
+
+
+class TwoWayClusteredBootstrapAndV4(unittest.TestCase):
+    """Tests for two-way `(temporal_seed, seed)` bootstrap, Wave 29, and v4 ingestion."""
+
+    def test_two_way_bootstrap_is_deterministic_and_zero_width_on_constant(self):
+        crossed = {(m, s): (0.12, 0.02, 0.10) for m in (1, 2, 3, 4) for s in range(6)}
+        a = DCI.two_way_clustered_bootstrap(crossed, random.Random(7), resamples=400)
+        b = DCI.two_way_clustered_bootstrap(crossed, random.Random(7), resamples=400)
+        self.assertEqual(a, b)
+        self.assertEqual(a["n"], 24)
+        self.assertEqual(a["n_masks"], 4)
+        self.assertEqual(a["n_seeds"], 6)
+        self.assertEqual(a["cluster_method"], "two-way")
+        self.assertFalse(a["single_mask"])
+        for name, val in (("gain_intact", 0.12), ("gain_shuffled", 0.02), ("did", 0.10)):
+            lo, hi = a[name + "_ci"]
+            self.assertAlmostEqual(a[name], val, delta=1e-12)
+            self.assertAlmostEqual(lo, val, delta=1e-12)
+            self.assertAlmostEqual(hi, val, delta=1e-12)
+
+    def test_two_way_bootstrap_reflects_mask_variance(self):
+        # Pure mask-level variation across 4 masks, zero seed-level variation within a mask.
+        mask_effects = {10: 0.02, 20: 0.06, 30: 0.14, 40: 0.18}
+        crossed = {(m, s): (0.15, 0.15 - eff, eff)
+                   for m, eff in mask_effects.items() for s in range(8)}
+        stats = DCI.two_way_clustered_bootstrap(crossed, random.Random(42), resamples=2000)
+        self.assertAlmostEqual(stats["did"], 0.10, delta=1e-12)
+        lo, hi = stats["did_ci"]
+        # Seed-only bootstrap over identical seeds would have zero width; two-way must be wide.
+        self.assertGreater(hi - lo, 0.05)
+        self.assertLess(lo, stats["did"])
+        self.assertLess(stats["did"], hi)
+
+    def test_single_mask_flag_is_set_when_one_mask_exists(self):
+        crossed = {(0, s): (0.10 + 0.01 * s, 0.02, 0.08 + 0.01 * s) for s in range(12)}
+        stats = DCI.two_way_clustered_bootstrap(crossed, random.Random(3), resamples=500)
+        self.assertTrue(stats["single_mask"])
+        self.assertEqual(stats["n_masks"], 1)
+        self.assertEqual(stats["n_seeds"], 12)
+
+    def test_wave29_row_matches_analyse_wave29_and_flags_single_mask(self):
+        row = DCI.wave29_row()
+        self.assertEqual(row.contract, "published-2ms")
+        self.assertEqual(row.condition, "spike-dropout-p90")
+        cells, _ = DCI.W29.index(DCI.W29_LOCAL)
+        mean_did, _below_plus, _below_minus, n = DCI.W29.did(cells, DCI.W29.PRIMARY_PERCENT)
+        self.assertEqual(len(row.quads), n)
+        stats = DCI.two_way_clustered_bootstrap(row.crossed_quads, random.Random(0), resamples=500)
+        self.assertTrue(stats["single_mask"])
+        self.assertEqual(stats["n"], n)
+        self.assertAlmostEqual(stats["did"], mean_did, delta=1e-12)
+        lo, hi = stats["did_ci"]
+        self.assertLessEqual(lo, stats["did"])
+        self.assertLessEqual(stats["did"], hi)
+
+    def test_v4_factorial_ingestion_and_strict_contract_isolation(self):
+        def make_cell(arm, contract, cond, seed, acc, ts=None, depth=None, readout="centered-position"):
+            payload = {
+                "mechanical_status": "COMPLETE",
+                "non_finite_events": 0,
+                "classes_predicted": 20,
+                "majority_prediction": 0.10,
+                "silent_fraction": 0.01,
+                "saturated_fraction": 0.0,
+                "accuracy": acc,
+                "arm": arm,
+                "contract": contract,
+                "geometry": "adjacent-sum-5",
+                "hidden": 128,
+                "epochs": 400,
+                "seed": seed,
+                "temporal_condition": cond,
+            }
+            if ts is not None:
+                payload["temporal_seed"] = ts
+            if cond != "intact":
+                payload["temporal_audit"] = {
+                    "samples": 100,
+                    "relocated_fraction": 0.99,
+                    "counts_preserved": True,
+                }
+            if arm == DCI.ATTN:
+                payload["depth"] = depth or "d32l4"
+                payload["attn_readout"] = readout
+            return payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seeds = [5400001, 5400002, 5400003]
+            masks = [6400001, 6400002]
+            for s in seeds:
+                # Intact arms on fixed-t124
+                (root / f"v4__attn__intact__s{s}.json").write_text(
+                    json.dumps(make_cell(DCI.ATTN, "fixed-t124", "intact", s, 0.85)))
+                (root / f"v4__rate__intact__s{s}.json").write_text(
+                    json.dumps(make_cell(DCI.RATE, "fixed-t124", "intact", s, 0.72)))
+                # A rogue published-2ms intact cell at the same seed must NEVER cross-pair
+                (root / f"v4__rate__pub__intact__s{s}.json").write_text(
+                    json.dumps(make_cell(DCI.RATE, "published-2ms", "intact", s, 0.10)))
+                # Locked-test cell without accuracy must be skipped cleanly
+                locked = make_cell(DCI.ATTN, "fixed-t124", "bin-shuffled", s, 0.50, ts=9999999)
+                del locked["accuracy"]
+                locked["test_locked"] = True
+                (root / f"v4__attn__locked__ts9999999__s{s}.json").write_text(json.dumps(locked))
+                for m_idx, ts in enumerate(masks):
+                    # Treated arms on fixed-t124
+                    (root / f"v4__attn__shuf__ts{ts}__s{s}.json").write_text(
+                        json.dumps(make_cell(DCI.ATTN, "fixed-t124", "bin-shuffled", s,
+                                             0.70 + 0.01 * m_idx, ts=ts)))
+                    (root / f"v4__rate__shuf__ts{ts}__s{s}.json").write_text(
+                        json.dumps(make_cell(DCI.RATE, "fixed-t124", "bin-shuffled", s,
+                                             0.68, ts=ts)))
+            rows = DCI.compute_v4(DCI.load_v4_factorial(root), resamples=400)
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row.contract, "fixed-t124")
+            self.assertEqual(row.condition, "bin-shuffled")
+            self.assertEqual(row.stats["n_masks"], 2)
+            self.assertEqual(row.stats["n_seeds"], 3)
+            self.assertEqual(row.stats["n"], 6)
+            self.assertFalse(row.stats["single_mask"])
+            # gain_intact = 0.85 - 0.72 = 0.13 (proves published-2ms 0.10 did NOT leak in)
+            self.assertAlmostEqual(row.stats["gain_intact"], 0.13, delta=1e-12)
+            # gain_shuffled = mean(0.02, 0.03) = 0.025 -> DiD = 0.105
+            self.assertAlmostEqual(row.stats["did"], 0.105, delta=1e-12)
+            table, footnotes = DCI.render_v4(rows)
+            self.assertIn("`fixed-t124`", "\n".join(table))
+            self.assertIn("two-way", "\n".join(table))
+            self.assertTrue(footnotes)
 
 
 if __name__ == "__main__":

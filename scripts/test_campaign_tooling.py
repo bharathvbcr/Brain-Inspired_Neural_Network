@@ -3484,5 +3484,75 @@ class NumericsPlanAndLauncherTest(unittest.TestCase):
                             (wanted, problems))
 
 
+class V4FactorialPlannerTest(unittest.TestCase):
+    """Tests for the SHD v4 fixed-length, multi-mask factorial planner and locked-test CLI."""
+
+    def test_v4_wave_is_registered_and_isolated_from_earlier_waves(self):
+        self.assertIn("v4", plan_cells.WAVES)
+        cells = plan_cells.WAVES["v4"]()
+        self.assertTrue(cells)
+        ids = [c["id"] for c in cells]
+        self.assertEqual(len(ids), len(set(ids)), "duplicate v4 cell ids")
+        for c in cells:
+            self.assertEqual(c["contract"], "fixed-t124")
+            self.assertTrue(c.get("val_speakers"), f"missing val_speakers in {c['id']}")
+            self.assertTrue(c.get("locked_test"), f"missing locked_test in {c['id']}")
+            self.assertTrue(c.get("save_final_weights"), f"missing save_final_weights in {c['id']}")
+            if c["arm"] == "ff+fixed+attn":
+                self.assertEqual(c.get("attn_readout"), "centered-position")
+
+    def test_plan_v4_factorial_crosses_masks_and_seeds_with_distinct_temporal_seeds(self):
+        cells = plan_cells.plan_v4_factorial(
+            n_seeds=3,
+            m_masks=2,
+            seed_start=5400001,
+            mask_seed_start=6400001,
+            conditions=("bin-shuffled", "spike-dropout-p90"),
+            val_speakers=(2, 3),
+        )
+        # Intact: 2 arms * 3 seeds = 6; Treated: 2 conditions * 2 masks * 2 arms * 3 seeds = 24 -> 30 total.
+        self.assertEqual(len(cells), 30)
+        intact = [c for c in cells if c["temporal"] == "intact"]
+        treated = [c for c in cells if c["temporal"] != "intact"]
+        self.assertEqual(len(intact), 6)
+        self.assertEqual(len(treated), 24)
+        for cond_idx, cond in enumerate(("bin-shuffled", "spike-dropout-p90")):
+            cond_cells = [c for c in treated if c["temporal"] == cond]
+            expected_masks = {6400001 + cond_idx * 1000 + m for m in range(2)}
+            self.assertEqual({c["temporal_seed"] for c in cond_cells}, expected_masks)
+            self.assertEqual({c["seed"] for c in cond_cells}, {5400001, 5400002, 5400003})
+            # Every (mask, seed, arm) triple appears once.
+            triples = [(c["temporal_seed"], c["seed"], c["arm"]) for c in cond_cells]
+            self.assertEqual(len(triples), len(set(triples)))
+
+    def test_plan_v4_factorial_requires_val_speakers_and_multi_mask_fixed_contract(self):
+        with self.assertRaises(ValueError):
+            plan_cells.plan_v4_factorial(n_seeds=1, m_masks=2, val_speakers=())
+        with self.assertRaises(ValueError):
+            plan_cells.plan_v4_factorial(n_seeds=1, m_masks=1, val_speakers=(2,))
+        with self.assertRaises(ValueError):
+            plan_cells.plan_v4_factorial(n_seeds=1, m_masks=2, contract="published-2ms",
+                                         val_speakers=(2,))
+
+    def test_run_cell_wires_locked_test_and_save_final_weights(self):
+        import run_cell
+        c = plan_cells.plan_v4_factorial(
+            n_seeds=1, m_masks=2, conditions=("bin-shuffled",),
+            val_speakers=(2, 3))[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            events = Path(tmp) / "events"
+            events.mkdir()
+            (events / "train.speakers").write_text("0\n1\n2\n3\n")
+            work = Path(tmp) / "work"
+            cmd = run_cell.train_command(
+                "/bin/shd-instrument", c, work / "w.bin", work / "o.bin",
+                work, str(events), c["id"],
+            )
+        self.assertIn("--locked-test", cmd)
+        self.assertIn("--val-speakers", cmd)
+        self.assertIn("--save-final-weights", cmd)
+        self.assertIn(str(work / "final.weights"), cmd)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
