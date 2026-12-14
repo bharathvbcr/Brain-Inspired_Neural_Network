@@ -14,6 +14,7 @@ use std::time::Instant;
 use binn_core::Csr;
 use binn_data::{Metrics, WorkCosts};
 use binn_engine::{Engine, ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
+use binn_lab::guards::ReadoutAudit;
 use binn_lab::{ConditionLabel, Config, Runner};
 use binn_learn::forward_scan_training;
 
@@ -86,7 +87,21 @@ fn main() -> ExitCode {
     let work_better = matched
         .map(|budget| local.work_per_accuracy < budget.work_per_accuracy)
         .unwrap_or_else(|| local.work_per_accuracy < dense.work_per_accuracy);
-    let g5_pass = !quick && accuracy_matched && work_better;
+    let local_n_correct =
+        (report.summary.mean_local * (config.n_test * config.n_seeds) as f32).round() as usize;
+    let local_audit = ReadoutAudit::from_summary(
+        local_n_correct,
+        config.n_test * config.n_seeds,
+        0.5,
+        if report.summary.mean_local > 0.0 {
+            2
+        } else {
+            1
+        },
+        0.5,
+        None,
+    );
+    let g5_pass = !quick && accuracy_matched && work_better && !local_audit.is_degenerate();
 
     let local_f5 = Metrics::activity_compute_account(
         local.work,

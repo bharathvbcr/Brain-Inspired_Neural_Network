@@ -13,7 +13,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use binn_lab::guards::{gap_closed_clamped, gap_closed_exceeds_ceiling, CeilingHealth, Verdict};
+use binn_lab::guards::{
+    gap_closed_clamped, gap_closed_exceeds_ceiling, CeilingHealth, ReadoutAudit, SeedAuditSummary,
+    Verdict,
+};
 use binn_lab::{freeze_trials, mean, samples_to_gradient_examples, std_error, Config};
 use binn_learn::{
     MatchedGradient, MatchedRlFlat, MatchedRlGraded, MatchedRlLearnedFb, MatchedRlReinforceFb,
@@ -85,6 +88,12 @@ struct TrackBResult {
     rpe_acc: f32,
     learned_fb_acc: f32,
     gradient_acc: f32,
+    flat_audit: ReadoutAudit,
+    graded_audit: ReadoutAudit,
+    fb_audit: ReadoutAudit,
+    rpe_audit: ReadoutAudit,
+    lfb_audit: ReadoutAudit,
+    grad_audit: ReadoutAudit,
 }
 
 fn main() -> ExitCode {
@@ -173,23 +182,31 @@ fn main() -> ExitCode {
         let train_data = samples_to_gradient_examples(&split.train);
         let test_data = samples_to_gradient_examples(&split.test);
 
+        let labels: Vec<bool> = test_data.iter().map(|e| e.2 > 0.5).collect();
+
         let mut flat = MatchedRlFlat::new(hidden, 0.05, 0.0, DEFAULT_MATCHED_BETA, seed);
         let r_flat = flat.train_and_evaluate(epochs, &train_data, &test_data);
+        let flat_audit = ReadoutAudit::new(&flat.predictions(&test_data), &labels, None);
 
         let mut graded = MatchedRlGraded::new(hidden, 0.05, 0.0, DEFAULT_MATCHED_BETA, seed);
         let r_graded = graded.train_and_evaluate(epochs, &train_data, &test_data);
+        let graded_audit = ReadoutAudit::new(&graded.predictions(&test_data), &labels, None);
 
         let mut fb = MatchedRlReinforceFb::new(hidden, 0.05, 0.0, DEFAULT_MATCHED_BETA, seed);
         let r_fb = fb.train_and_evaluate(epochs, &train_data, &test_data);
+        let fb_audit = ReadoutAudit::new(&fb.predictions(&test_data), &labels, None);
 
         let mut rpe = MatchedRlRpe::new(hidden, 0.05, 0.0, 0.02, DEFAULT_MATCHED_BETA, seed);
         let r_rpe = rpe.train_and_evaluate(epochs, &train_data, &test_data);
+        let rpe_audit = ReadoutAudit::new(&rpe.predictions(&test_data), &labels, None);
 
         let mut lfb = MatchedRlLearnedFb::new(hidden, 0.05, 0.0, 0.01, DEFAULT_MATCHED_BETA, seed);
         let r_lfb = lfb.train_and_evaluate(epochs, &train_data, &test_data);
+        let lfb_audit = ReadoutAudit::new(&lfb.predictions(&test_data), &labels, None);
 
         let mut grad = MatchedGradient::new_feedforward(hidden, 0.05, DEFAULT_MATCHED_BETA, seed);
         let r_grad = grad.train_and_evaluate(epochs, &train_data, &test_data);
+        let grad_audit = ReadoutAudit::new(&grad.predictions(&test_data), &labels, None);
 
         results.push(TrackBResult {
             seed,
@@ -199,6 +216,12 @@ fn main() -> ExitCode {
             rpe_acc: r_rpe.accuracy,
             learned_fb_acc: r_lfb.accuracy,
             gradient_acc: r_grad.accuracy,
+            flat_audit,
+            graded_audit,
+            fb_audit,
+            rpe_audit,
+            lfb_audit,
+            grad_audit,
         });
 
         println!("Seed {:2}/{}: Flat={:.4} | Graded={:.4} | RFB={:.4} | RPE={:.4} | LearnedFB={:.4} | Grad={:.4}",
@@ -251,51 +274,88 @@ fn main() -> ExitCode {
     // though a gap had been measured and found wanting. `CeilingHealth` tests the
     // reference against chance first, so a dead reference invalidates the harness
     // instead of silently failing the arm.
+    let flat_summary = SeedAuditSummary::from_audits(
+        &results
+            .iter()
+            .map(|r| r.flat_audit.clone())
+            .collect::<Vec<_>>(),
+    );
+    let graded_summary = SeedAuditSummary::from_audits(
+        &results
+            .iter()
+            .map(|r| r.graded_audit.clone())
+            .collect::<Vec<_>>(),
+    );
+    let fb_summary = SeedAuditSummary::from_audits(
+        &results
+            .iter()
+            .map(|r| r.fb_audit.clone())
+            .collect::<Vec<_>>(),
+    );
+    let rpe_summary = SeedAuditSummary::from_audits(
+        &results
+            .iter()
+            .map(|r| r.rpe_audit.clone())
+            .collect::<Vec<_>>(),
+    );
+    let lfb_summary = SeedAuditSummary::from_audits(
+        &results
+            .iter()
+            .map(|r| r.lfb_audit.clone())
+            .collect::<Vec<_>>(),
+    );
+    let grad_summary = SeedAuditSummary::from_audits(
+        &results
+            .iter()
+            .map(|r| r.grad_audit.clone())
+            .collect::<Vec<_>>(),
+    );
+
     let health_rpe = CeilingHealth::evaluate(m_grad, m_rpe, DENSE_CHANCE);
     let health_lfb = CeilingHealth::evaluate(m_grad, m_lfb, DENSE_CHANCE);
     let ceiling_inverted = gap_rpe.exceeded_ceiling > 0 || gap_lfb.exceeded_ceiling > 0;
-    let harness_valid = !ceiling_inverted && health_rpe.is_usable() && health_lfb.is_usable();
+    let harness_valid = !ceiling_inverted
+        && health_rpe.is_usable()
+        && health_lfb.is_usable()
+        && !grad_summary.is_degenerate();
 
-    let v_flat = Verdict::evaluate_mean(
-        m_flat,
+    let v_flat = Verdict::evaluate_audited_seeds(
+        &flat_summary,
         ACCURACY_FLOOR,
-        n_seeds,
         REQUIRED_SEEDS,
         harness_valid,
     );
-    let v_graded = Verdict::evaluate_mean(
-        m_graded,
+    let v_graded = Verdict::evaluate_audited_seeds(
+        &graded_summary,
         ACCURACY_FLOOR,
-        n_seeds,
         REQUIRED_SEEDS,
         harness_valid,
     );
-    let v_fb = Verdict::evaluate_mean(m_fb, ACCURACY_FLOOR, n_seeds, REQUIRED_SEEDS, harness_valid);
-    let v_rpe_floor = Verdict::evaluate_mean(
-        m_rpe,
+    let v_fb =
+        Verdict::evaluate_audited_seeds(&fb_summary, ACCURACY_FLOOR, REQUIRED_SEEDS, harness_valid);
+    let v_rpe_floor = Verdict::evaluate_audited_seeds(
+        &rpe_summary,
         ACCURACY_FLOOR,
-        n_seeds,
         REQUIRED_SEEDS,
         harness_valid,
     );
-    let v_rpe_gap = Verdict::evaluate_mean(
+    let v_rpe_gap = Verdict::evaluate_audited_metric(
+        &rpe_summary,
         gap_rpe_lcb,
         GAP_LCB_THRESHOLD + f32::EPSILON,
-        n_seeds,
         REQUIRED_SEEDS,
         harness_valid,
     );
-    let v_lfb_floor = Verdict::evaluate_mean(
-        m_lfb,
+    let v_lfb_floor = Verdict::evaluate_audited_seeds(
+        &lfb_summary,
         ACCURACY_FLOOR,
-        n_seeds,
         REQUIRED_SEEDS,
         harness_valid,
     );
-    let v_lfb_gap = Verdict::evaluate_mean(
+    let v_lfb_gap = Verdict::evaluate_audited_metric(
+        &lfb_summary,
         gap_lfb_lcb,
         GAP_LCB_THRESHOLD + f32::EPSILON,
-        n_seeds,
         REQUIRED_SEEDS,
         harness_valid,
     );

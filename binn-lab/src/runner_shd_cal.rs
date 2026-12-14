@@ -14,6 +14,7 @@ use binn_learn::{
     SHD_SUPERSPIKE_CEILING_LABEL,
 };
 
+use crate::guards::{ReadoutAudit, SeedAuditSummary};
 use crate::shd_cal_config::{
     ShdCalConfig, C1_SHD_FULL_PROTOCOL_VERSION, C1_SHD_FULL_SCIENTIFIC_HASH,
 };
@@ -65,6 +66,12 @@ pub struct ShdCalReport {
     pub modulator_rms_ratio: f32,
     /// True when a ceiling arm scored below the DFA treatment it is meant to bound.
     pub ceiling_inverted: bool,
+    /// Aggregated multi-class readout audit for the broadcast ±1 arm.
+    pub broadcast_pm1_audit: SeedAuditSummary,
+    /// Aggregated multi-class readout audit for the DFA arm.
+    pub dfa_audit: SeedAuditSummary,
+    /// Aggregated multi-class readout audit for the ceiling arm.
+    pub ceiling_audit: SeedAuditSummary,
 }
 
 #[derive(Default)]
@@ -120,7 +127,11 @@ impl ShdCalRunner {
             epochs: config.shd_epochs,
         };
 
+        let truths: Vec<u32> = test.iter().map(|ex| ex.label).collect();
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
+        let mut pm1_audits = Vec::with_capacity(config.base.n_seeds);
+        let mut dfa_audits = Vec::with_capacity(config.base.n_seeds);
+        let mut ceiling_audits = Vec::with_capacity(config.base.n_seeds);
         let mut dfa_modulator = ModulatorScale::new();
         let mut eprop_modulator = ModulatorScale::new();
         for seed in config.seeds() {
@@ -128,22 +139,43 @@ impl ShdCalRunner {
             let mut dfa = ShdDfa::new(&train[0], cfg, seed ^ 0xDFA);
             let r_pm1 = pm1.train_and_evaluate(cfg.epochs, &train, &test);
             let r_dfa = dfa.train_and_evaluate(cfg.epochs, &train, &test);
+            pm1_audits.push(ReadoutAudit::new_multiclass_u32(
+                &pm1.predictions(&test),
+                &truths,
+                None,
+            ));
+            dfa_audits.push(ReadoutAudit::new_multiclass_u32(
+                &dfa.predictions(&test),
+                &truths,
+                None,
+            ));
             dfa_modulator.merge(&dfa.modulator_scale());
             let r_rlb = if config.include_rl_fb {
                 let mut rlb = ShdRlReinforceFb::new(&train[0], cfg, seed ^ 0xF1B0);
-                rlb.train_and_evaluate(cfg.epochs, &train, &test).accuracy
+                let res = rlb.train_and_evaluate(cfg.epochs, &train, &test);
+                let _audit =
+                    ReadoutAudit::new_multiclass_u32(&rlb.predictions(&test), &truths, None);
+                res.accuracy
             } else {
                 f32::NAN
             };
             let (r_ep, r_ss) = if config.include_superspike {
                 let mut ss = ShdSuperSpikeCeiling::new(&train[0], cfg, seed ^ 0x5055);
-                (
-                    f32::NAN,
-                    ss.train_and_evaluate(cfg.epochs, &train, &test).accuracy,
-                )
+                let acc = ss.train_and_evaluate(cfg.epochs, &train, &test).accuracy;
+                ceiling_audits.push(ReadoutAudit::new_multiclass_u32(
+                    &ss.predictions(&test),
+                    &truths,
+                    None,
+                ));
+                (f32::NAN, acc)
             } else {
                 let mut eprop = ShdEpropCeiling::new(&train[0], cfg, seed ^ 0xE940);
                 let acc = eprop.train_and_evaluate(cfg.epochs, &train, &test).accuracy;
+                ceiling_audits.push(ReadoutAudit::new_multiclass_u32(
+                    &eprop.predictions(&test),
+                    &truths,
+                    None,
+                ));
                 eprop_modulator.merge(&eprop.modulator_scale());
                 (acc, f32::NAN)
             };
@@ -156,6 +188,9 @@ impl ShdCalRunner {
                 superspike_ceiling: r_ss,
             });
         }
+        let broadcast_pm1_audit = SeedAuditSummary::from_audits(&pm1_audits);
+        let dfa_audit = SeedAuditSummary::from_audits(&dfa_audits);
+        let ceiling_audit = SeedAuditSummary::from_audits(&ceiling_audits);
 
         let mean_broadcast_pm1 = mean(seeds.iter().map(|s| s.broadcast_pm1));
         let mean_dfa = mean(seeds.iter().map(|s| s.dfa));
@@ -246,6 +281,9 @@ impl ShdCalRunner {
             eprop_modulator_rms: eprop_modulator.rms(),
             modulator_rms_ratio: ModulatorScale::ratio(&dfa_modulator, &eprop_modulator),
             ceiling_inverted,
+            broadcast_pm1_audit,
+            dfa_audit,
+            ceiling_audit,
         })
     }
 

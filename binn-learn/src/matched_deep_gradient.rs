@@ -488,6 +488,12 @@ impl MatchedDeepGradient {
             loss: 0.0,
         }
     }
+
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        test.iter()
+            .map(|(x1, x2, _)| self.forward(x1, x2).3 >= 0.0)
+            .collect()
+    }
 }
 
 #[cfg(test)]

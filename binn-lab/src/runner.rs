@@ -36,6 +36,7 @@ use crate::config::{
     C1_STRUCTURED_FB_PROTOCOL_VERSION, C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION,
     C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION,
 };
+use crate::guards::{AuditedAccuracy, ReadoutAudit};
 use crate::logging::{
     trace_export_seed, trace_out_path, RunLog, StructuredLogger, TraceArea, TraceEligEdge,
     TraceProjection, TraceRecorder, TraceScore, TraceWeightEdge,
@@ -266,7 +267,7 @@ impl Runner {
         let split = freeze_trials(config, seed);
         let o = run_labeled_condition(config, seed, label, &split, match_nnz);
         let mut json = format!(
-            "{{\"condition\":\"{}\",\"seed\":{},\"accuracy\":{:.8},\"activity_sparsity\":{:.8},\"n_cells\":{},\"n_params\":{},\"wall_secs\":{:.8},\"peak_rss_bytes\":{},\"source_spikes\":{},\"synaptic_deliveries\":{},\"cell_updates\":{},\"plasticity_updates\":{},\"work_per_accuracy\":{:.8}",
+            "{{\"condition\":\"{}\",\"seed\":{},\"accuracy\":{:.8},\"activity_sparsity\":{:.8},\"n_cells\":{},\"n_params\":{},\"wall_secs\":{:.8},\"peak_rss_bytes\":{},\"source_spikes\":{},\"synaptic_deliveries\":{},\"cell_updates\":{},\"plasticity_updates\":{},\"work_per_accuracy\":{:.8},\"audit_n_correct\":{},\"audit_n_total\":{},\"audit_constant_pred_acc\":{:.8},\"audit_n_distinct_pred\":{},\"audit_majority_pred_rate\":{:.8}",
             label.as_str(),
             seed,
             o.accuracy,
@@ -279,7 +280,12 @@ impl Runner {
             o.budget.work.synaptic_deliveries,
             o.budget.work.cell_updates,
             o.budget.work.plasticity_updates,
-            o.budget.work_per_accuracy
+            o.budget.work_per_accuracy,
+            o.audit.n_correct,
+            o.audit.n,
+            o.audit.constant_predictor_accuracy,
+            o.audit.n_distinct_predictions,
+            o.audit.majority_prediction_rate
         );
         if let Some(d) = &o.mac_probe {
             json.push_str(&format!(
@@ -397,6 +403,7 @@ impl Runner {
                 );
                 let mut entry = RunLog::new(&config_hash, seed, cond.as_str())
                     .with_activity_sparsity(outcome.activity_sparsity)
+                    .with_audited_accuracy(AuditedAccuracy::new(outcome.audit.clone()))
                     .with_f5_account(
                         acct.event_work,
                         acct.naive_activity_work,
@@ -404,7 +411,6 @@ impl Runner {
                         outcome.budget.work.source_spikes,
                         outcome.budget.work.synaptic_deliveries,
                     );
-                entry.accuracy = outcome.accuracy;
                 entry.work_per_accuracy = Some(outcome.budget.work_per_accuracy);
                 entry.note = format!(
                     "wall_secs={:.4}_peak_rss={}_spikes={}_deliveries={}_cells={}_plasticity={}",
@@ -418,7 +424,7 @@ impl Runner {
                 let line = self
                     .logger
                     .emit_results(&entry)
-                    .expect("activity_sparsity set");
+                    .expect("activity_sparsity and audited_accuracy set");
                 emitted.push(RunRecord { line });
                 budget_acc.push((cond, outcome.budget.clone()));
             }
@@ -919,6 +925,7 @@ pub struct MacProbeDiagnostics {
 #[derive(Clone, Debug)]
 struct CondOutcome {
     accuracy: f32,
+    audit: ReadoutAudit,
     activity_sparsity: f32,
     n_params: usize,
     budget: BudgetDisclosure,
@@ -1069,9 +1076,33 @@ fn parse_condition_json(line: &str) -> Option<CondOutcome> {
         }),
         _ => None,
     };
+    let audit_n_total: usize = field(line, "audit_n_total")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(crate::guards::MIN_EVAL_SAMPLES);
+    let audit_n_correct: usize = field(line, "audit_n_correct")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| (accuracy * audit_n_total as f32).round() as usize);
+    let audit_constant_pred_acc: f32 = field(line, "audit_constant_pred_acc")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.5);
+    let audit_n_distinct_pred: usize = field(line, "audit_n_distinct_pred")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    let audit_majority_pred_rate: f32 = field(line, "audit_majority_pred_rate")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.5);
+    let audit = ReadoutAudit::from_summary(
+        audit_n_correct,
+        audit_n_total,
+        audit_constant_pred_acc,
+        audit_n_distinct_pred,
+        audit_majority_pred_rate,
+        None,
+    );
     Some(CondOutcome {
         counterfactual,
         accuracy,
+        audit,
         activity_sparsity,
         n_params,
         budget: BudgetDisclosure {
@@ -1198,18 +1229,24 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
     let test = samples_to_gradient_examples(&split.test);
     let wall = Instant::now();
     let rss0 = peak_rss_bytes();
-    let report = if config.use_surrogate_lif_reference {
+    let truths: Vec<bool> = test.iter().map(|(_, _, y)| *y >= 0.5).collect();
+    let (report, preds) = if config.use_surrogate_lif_reference {
         let mut r = SurrogateLifReference::new(
             config.n_hidden,
             config.bptt_lr,
             config.surrogate_beta,
             seed,
         );
-        r.train_and_evaluate(config.bptt_epochs, &train, &test)
+        let rep = r.train_and_evaluate(config.bptt_epochs, &train, &test);
+        let p = r.predictions(&test);
+        (rep, p)
     } else {
         let mut r = BpttBaseline::new(config.bptt_lr, seed);
-        r.train_and_evaluate(config.bptt_epochs, &train, &test)
+        let rep = r.train_and_evaluate(config.bptt_epochs, &train, &test);
+        let p = r.predictions(&test);
+        (rep, p)
     };
+    let audit = ReadoutAudit::new(&preds, &truths, None);
     let wall_secs = wall.elapsed().as_secs_f64();
     let peak_rss = peak_rss_bytes().max(rss0);
     let n_params = if config.use_surrogate_lif_reference {
@@ -1231,6 +1268,7 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
         // Eligibility reference: same — no competition to be near-missed.
         counterfactual: None,
         accuracy: report.accuracy,
+        audit,
         activity_sparsity: 1.0,
         n_params,
         budget: BudgetDisclosure {
@@ -1265,6 +1303,8 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
         seed ^ 0xE700_4EF1,
     );
     let report = r.train_and_evaluate(config.bptt_epochs, &train, &test);
+    let truths: Vec<bool> = test.iter().map(|(_, _, y)| *y >= 0.5).collect();
+    let audit = ReadoutAudit::new(&r.predictions(&test), &truths, None);
     let wall_secs = wall.elapsed().as_secs_f64();
     let peak_rss = peak_rss_bytes().max(rss0);
     let n_params = config.n_hidden * 2 + config.n_hidden + 1;
@@ -1281,6 +1321,7 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
         // no boundary and no near-miss. Not recorded rather than recorded zero.
         counterfactual: None,
         accuracy: report.accuracy,
+        audit,
         activity_sparsity: 1.0,
         n_params,
         budget: BudgetDisclosure {
@@ -1738,6 +1779,8 @@ fn run_spiking_condition(
     }
 
     let mut correct = 0usize;
+    let mut predictions = Vec::with_capacity(split.test.len());
+    let mut truths = Vec::with_capacity(split.test.len());
     let mut active_total = 0usize;
     let mut pop_total = 0usize;
     let mut empty_winner_trials = 0usize;
@@ -1787,6 +1830,9 @@ fn run_spiking_condition(
         if pred_ok {
             correct += 1;
         }
+        let truth = *label != 0;
+        predictions.push(if pred_ok { truth } else { !truth });
+        truths.push(truth);
         active_total += sample.active;
         pop_total += sample.population;
         sparsity_trials += 1;
@@ -1832,6 +1878,7 @@ fn run_spiking_condition(
         }
     }
 
+    let audit = ReadoutAudit::new(&predictions, &truths, None);
     let accuracy = correct as f32 / config.n_test.max(1) as f32;
     let activity_sparsity = if pop_total == 0 {
         0.0
@@ -1890,6 +1937,7 @@ fn run_spiking_condition(
 
     CondOutcome {
         accuracy,
+        audit,
         activity_sparsity,
         n_params: nnz,
         budget: BudgetDisclosure {

@@ -9,6 +9,7 @@ use binn_learn::{
     MATCHED_LOCAL_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
+use crate::guards::{ReadoutAudit, SeedAuditSummary};
 use crate::match_config::{MatchConfig, C1_MATCH_CHANCE_BASELINE};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 
@@ -19,6 +20,8 @@ pub struct MatchSeedResult {
     pub matched_local: f32,
     pub matched_gradient: f32,
     pub gap_closed_matched: f32,
+    pub local_audit: ReadoutAudit,
+    pub gradient_audit: ReadoutAudit,
 }
 
 /// Aggregated matched-architecture report.
@@ -253,6 +256,10 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
     );
     let local_report = local.train_and_evaluate(epochs, &train, &test);
 
+    let truths: Vec<bool> = test.iter().map(|(_, _, y)| *y >= 0.5).collect();
+    let gradient_audit = ReadoutAudit::new(&gradient.predictions(&test), &truths, None);
+    let local_audit = ReadoutAudit::new(&local.predictions(&test), &truths, None);
+
     let gap = gap_closed_matched(
         local_report.accuracy,
         grad_report.accuracy,
@@ -264,6 +271,8 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
         matched_local: local_report.accuracy,
         matched_gradient: grad_report.accuracy,
         gap_closed_matched: gap,
+        local_audit,
+        gradient_audit,
     }
 }
 
@@ -296,7 +305,16 @@ fn summarize(config: &MatchConfig, seeds: &[MatchSeedResult]) -> SummaryParts {
         mean_gap
     };
 
-    let verdict = decide_verdict(config, mean_local, mean_gradient, gap_lcb);
+    let local_audits: Vec<ReadoutAudit> = seeds.iter().map(|s| s.local_audit.clone()).collect();
+    let grad_audits: Vec<ReadoutAudit> = seeds.iter().map(|s| s.gradient_audit.clone()).collect();
+    let local_summary = SeedAuditSummary::from_audits(&local_audits);
+    let grad_summary = SeedAuditSummary::from_audits(&grad_audits);
+    let mut verdict = decide_verdict(config, mean_local, mean_gradient, gap_lcb);
+    if verdict == GateG2Verdict::Pass
+        && (local_summary.is_degenerate() || grad_summary.is_degenerate())
+    {
+        verdict = GateG2Verdict::InvalidHarness;
+    }
     SummaryParts {
         mean_local,
         var_local,

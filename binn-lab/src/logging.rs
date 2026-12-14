@@ -8,13 +8,22 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use crate::guards::AuditedAccuracy;
+
 /// Write a finished report to `path`, creating its parent directory.
 ///
-/// The canonical report sink for the experiment binaries. Both the `mkdir -p`
+/// The canonical report sink for the experiment binaries. Accuracy-bearing
+/// reports must supply at least one [`AuditedAccuracy`] so unaudited accuracy
+/// numbers cannot be written through the report sink. Both the `mkdir -p`
 /// and the write surface their `io::Error` as the `String` the binaries'
 /// `main` already returns, so a report that could not be written aborts the
 /// run instead of leaving a run whose result exists only in stdout.
-pub fn write_report(path: &Path, report: &str) -> Result<(), String> {
+pub fn write_report(path: &Path, report: &str, audits: &[AuditedAccuracy]) -> Result<(), String> {
+    if audits.is_empty() && report.to_ascii_lowercase().contains("accuracy") {
+        return Err(
+            "refuse write_report: report mentions accuracy without any AuditedAccuracy".to_string(),
+        );
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -26,6 +35,8 @@ pub fn write_report(path: &Path, report: &str) -> Result<(), String> {
 pub enum EmitError {
     /// GC7: results emission requires a recorded activity-sparsity value.
     MissingActivitySparsity,
+    /// Mandatory readout audit: results emission requires an attached [`AuditedAccuracy`].
+    MissingReadoutAudit,
 }
 
 impl std::fmt::Display for EmitError {
@@ -35,6 +46,12 @@ impl std::fmt::Display for EmitError {
                 write!(
                     f,
                     "GC7: refuse emit_results without activity_sparsity / activity-sparsity"
+                )
+            }
+            EmitError::MissingReadoutAudit => {
+                write!(
+                    f,
+                    "readout-audit: refuse emit_results without an attached AuditedAccuracy"
                 )
             }
         }
@@ -54,6 +71,9 @@ pub struct RunLog {
     pub condition: String,
     /// Held-out accuracy in `[0, 1]`.
     pub accuracy: f32,
+    /// Mandatory readout audit paired with `accuracy`. Must be `Some` before
+    /// [`StructuredLogger::emit_results`].
+    pub audited_accuracy: Option<AuditedAccuracy>,
     /// GC7 field. Must be `Some` before [`StructuredLogger::emit_results`].
     ///
     /// Serialized under both `activity_sparsity` and `activity-sparsity`.
@@ -82,6 +102,7 @@ impl RunLog {
             seed,
             condition: condition.into(),
             accuracy: 0.0,
+            audited_accuracy: None,
             activity_sparsity: None,
             work_per_accuracy: None,
             event_work: None,
@@ -110,6 +131,14 @@ impl RunLog {
         self
     }
 
+    /// Attach mandatory [`AuditedAccuracy`] (also populates `self.accuracy`).
+    #[inline]
+    pub fn with_audited_accuracy(mut self, audited: AuditedAccuracy) -> Self {
+        self.accuracy = audited.accuracy();
+        self.audited_accuracy = Some(audited);
+        self
+    }
+
     /// Attach GC7 activity-sparsity (`active / N`).
     #[inline]
     pub fn with_activity_sparsity(mut self, sparsity: f32) -> Self {
@@ -118,7 +147,7 @@ impl RunLog {
     }
 }
 
-/// Structured logger that gates emission on GC7.
+/// Structured logger that gates emission on GC7 and mandatory readout audits.
 #[derive(Clone, Debug, Default)]
 pub struct StructuredLogger {
     lines: Vec<String>,
@@ -137,16 +166,28 @@ impl StructuredLogger {
         &self.lines
     }
 
-    /// Emit one results line. **Refuses** when `activity_sparsity` is missing (GC7).
+    /// Emit one results line. **Refuses** when `activity_sparsity` is missing (GC7)
+    /// or when `audited_accuracy` is missing.
     pub fn emit_results(&mut self, log: &RunLog) -> Result<String, EmitError> {
         let sparsity = log
             .activity_sparsity
             .ok_or(EmitError::MissingActivitySparsity)?;
+        let audited = log
+            .audited_accuracy
+            .as_ref()
+            .ok_or(EmitError::MissingReadoutAudit)?;
         let mut line = String::new();
         let _ = write!(
             &mut line,
-            "config_hash={} seed={} condition={} accuracy={:.6} activity_sparsity={:.6} activity-sparsity={:.6}",
-            log.config_hash, log.seed, log.condition, log.accuracy, sparsity, sparsity
+            "config_hash={} seed={} condition={} accuracy={:.6} accuracy_lcb95={:.6} audit_degenerate={} activity_sparsity={:.6} activity-sparsity={:.6}",
+            log.config_hash,
+            log.seed,
+            log.condition,
+            audited.accuracy(),
+            audited.audit().accuracy_lcb95,
+            audited.is_degenerate(),
+            sparsity,
+            sparsity
         );
         if let Some(wpa) = log.work_per_accuracy {
             let _ = write!(&mut line, " work_per_accuracy={wpa:.6}");
@@ -576,24 +617,46 @@ mod tests {
         line.contains(&format!("\"{key}\""))
     }
 
+    fn sample_audited_accuracy() -> AuditedAccuracy {
+        use crate::guards::ReadoutAudit;
+        let truths: Vec<bool> = (0..100).map(|i| i % 2 == 0).collect();
+        let preds: Vec<bool> = truths
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| if i % 4 == 0 { !t } else { t })
+            .collect();
+        AuditedAccuracy::new(ReadoutAudit::new(&preds, &truths, None))
+    }
+
     #[test]
     fn gc7_refuses_emit_without_activity_sparsity() {
         let mut log = StructuredLogger::new();
-        let entry = RunLog::new("c1-deadbeef", 1, "local-assembly");
+        let entry = RunLog::new("c1-deadbeef", 1, "local-assembly")
+            .with_audited_accuracy(sample_audited_accuracy());
         let err = log.emit_results(&entry).unwrap_err();
         assert_eq!(err, EmitError::MissingActivitySparsity);
         assert!(log.lines().is_empty());
     }
 
     #[test]
-    fn gc7_emits_when_activity_sparsity_present() {
+    fn refuses_emit_without_readout_audit() {
         let mut log = StructuredLogger::new();
         let entry = RunLog::new("c1-deadbeef", 1, "local-assembly").with_activity_sparsity(0.02);
-        let mut with_acc = entry;
-        with_acc.accuracy = 0.75;
-        let line = log.emit_results(&with_acc).unwrap();
+        let err = log.emit_results(&entry).unwrap_err();
+        assert_eq!(err, EmitError::MissingReadoutAudit);
+        assert!(log.lines().is_empty());
+    }
+
+    #[test]
+    fn gc7_emits_when_activity_sparsity_and_audit_present() {
+        let mut log = StructuredLogger::new();
+        let entry = RunLog::new("c1-deadbeef", 1, "local-assembly")
+            .with_activity_sparsity(0.02)
+            .with_audited_accuracy(sample_audited_accuracy());
+        let line = log.emit_results(&entry).unwrap();
         assert!(line.contains("activity_sparsity=0.020000"));
         assert!(line.contains("activity-sparsity=0.020000"));
+        assert!(line.contains("accuracy=0.750000"));
         assert_eq!(log.lines().len(), 1);
     }
 
@@ -602,6 +665,7 @@ mod tests {
         let mut log = StructuredLogger::new();
         let entry = RunLog::new("c1-deadbeef", 1, "local-assembly")
             .with_activity_sparsity(0.02)
+            .with_audited_accuracy(sample_audited_accuracy())
             .with_f5_account(1700.0, 200.0, 8.5, 100, 800);
         let line = log.emit_results(&entry).unwrap();
         assert!(line.contains("event_work=1700.000000"));
@@ -609,6 +673,13 @@ mod tests {
         assert!(line.contains("work_vs_activity_ratio=8.500000"));
         assert!(line.contains("source_spikes=100"));
         assert!(line.contains("synaptic_deliveries=800"));
+    }
+
+    #[test]
+    fn write_report_refuses_accuracy_report_without_audits() {
+        let path = std::env::temp_dir().join("binn_unaudited_report_test.md");
+        let err = write_report(&path, "# Report\n\nTest accuracy: 0.90\n", &[]).unwrap_err();
+        assert!(err.contains("AuditedAccuracy"));
     }
 
     #[test]

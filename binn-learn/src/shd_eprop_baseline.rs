@@ -258,6 +258,10 @@ impl ShdBroadcastPm1 {
         }
     }
 
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
+    }
+
     fn step(&mut self, ex: &ShdExample) {
         let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
         let probs = softmax(&logits);
@@ -351,6 +355,10 @@ impl ShdDfa {
         }
     }
 
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
+    }
+
     fn step(&mut self, ex: &ShdExample) {
         let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
         let y = ex.label as usize;
@@ -431,6 +439,10 @@ impl ShdRlReinforceFb {
         &self.feedback
     }
 
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
+    }
+
     fn step(&mut self, ex: &ShdExample) {
         let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
         let probs = softmax(&logits);
@@ -507,6 +519,10 @@ impl ShdRlLearnedFb {
     /// that says it learns its feedback.
     pub fn feedback_weights(&self) -> &[f32] {
         self.feedback.weights()
+    }
+
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
     }
 
     fn step(&mut self, ex: &ShdExample) {
@@ -605,6 +621,10 @@ impl ShdEpropCeiling {
             accuracy,
             loss,
         }
+    }
+
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
     }
 
     fn step(&mut self, ex: &ShdExample) {

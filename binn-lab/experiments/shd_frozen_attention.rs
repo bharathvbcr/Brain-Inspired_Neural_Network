@@ -71,6 +71,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use binn_data::{default_shd_dir, load_fixture, load_shd_split_capped, SHD_CHANCE};
+use binn_lab::guards::ReadoutAudit;
 use binn_lab::{mean_or_nan, shd_sample_to_example};
 use binn_learn::shd_attention::AttentionConfig;
 use binn_learn::{AlifEval, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdExample};
@@ -98,6 +99,7 @@ struct Cell {
     rule: ShdAlifRule,
     attention: bool,
     evals: Vec<AlifEval>,
+    audits: Vec<ReadoutAudit>,
     wall_secs: f64,
 }
 
@@ -109,7 +111,11 @@ impl Cell {
         mean_or_nan(&self.accuracies())
     }
     fn degenerate(&self) -> usize {
-        self.evals.iter().filter(|e| e.is_degenerate()).count()
+        self.evals
+            .iter()
+            .zip(&self.audits)
+            .filter(|(e, a)| e.is_degenerate() || a.is_degenerate())
+            .count()
     }
     fn label(&self) -> String {
         format!(
@@ -295,17 +301,25 @@ fn main() -> ExitCode {
             let cfg = ShdAlifConfig::feedforward_fixed(hidden, n_classes, DEFAULT_LR, epochs)
                 .with_frozen_attention(if use_attention { Some(attention) } else { None });
             let mut evals = Vec::with_capacity(seeds);
+            let mut audits = Vec::with_capacity(seeds);
+            let test_labels: Vec<u32> = test.iter().map(|e| e.label).collect();
             for seed_index in 0..seeds {
                 // Seeds are shared between the two arms of a pair, so the
                 // contrast is paired rather than merely matched in distribution.
                 let seed = 5_170_001 + seed_index as u64;
                 let mut arm = ShdAlifArm::new(&train[0], &cfg, rule, seed);
                 evals.push(arm.train_and_evaluate_detailed(epochs, &train, &test));
+                audits.push(ReadoutAudit::new_multiclass_u32(
+                    &arm.predictions(&test),
+                    &test_labels,
+                    None,
+                ));
             }
             let cell = Cell {
                 rule,
                 attention: use_attention,
                 evals,
+                audits,
                 wall_secs: started.elapsed().as_secs_f64(),
             };
             println!(

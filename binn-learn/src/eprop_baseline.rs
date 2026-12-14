@@ -112,6 +112,12 @@ impl EpropReference {
         }
     }
 
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        test.iter()
+            .map(|(x1, x2, _)| sigmoid(self.forward_rates(x1, x2).0) >= 0.5)
+            .collect()
+    }
+
     fn train_one(&mut self, x1: &[f32; T], x2: &[f32; T], y: f32) {
         let h = self.hidden;
         let mut u = vec![0.0f32; h];

@@ -9,6 +9,7 @@
 
 use std::process::ExitCode;
 
+use binn_lab::guards::ReadoutAudit;
 use binn_lab::{freeze_trials, samples_to_gradient_examples, Config};
 use binn_learn::{MatchedGradient, MatchedRlLearnedFb, DEFAULT_MATCHED_BETA};
 
@@ -44,14 +45,19 @@ fn main() -> ExitCode {
         let train_data = samples_to_gradient_examples(&splits[t_idx].train);
         let test_data = samples_to_gradient_examples(&splits[t_idx].test);
 
+        let labels: Vec<bool> = test_data.iter().map(|e| e.2 > 0.5).collect();
         let r_fb = learned_fb.train_and_evaluate(epochs_per_task, &train_data, &test_data);
         let r_bptt = bptt.train_and_evaluate(epochs_per_task, &train_data, &test_data);
+        let fb_audit = ReadoutAudit::new(&learned_fb.predictions(&test_data), &labels, None);
+        let bptt_audit = ReadoutAudit::new(&bptt.predictions(&test_data), &labels, None);
 
         println!(
-            "Task {}: Train Acc -> LearnedFB={:.4} | BPTT={:.4}",
+            "Task {}: Train Acc -> LearnedFB={:.4} (fatal={}) | BPTT={:.4} (fatal={})",
             t_idx + 1,
             r_fb.accuracy,
-            r_bptt.accuracy
+            fb_audit.is_degenerate(),
+            r_bptt.accuracy,
+            bptt_audit.is_degenerate(),
         );
 
         // Evaluate retention on previous tasks

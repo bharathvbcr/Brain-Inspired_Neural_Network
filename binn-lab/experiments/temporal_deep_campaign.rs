@@ -9,14 +9,20 @@ use binn_data::{
     time_shuffle, TemporalDifficulty, TemporalOrderSplit, TEMPORAL_DIFFICULTIES,
     TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
-use binn_lab::guards::CeilingHealth;
+use binn_lab::guards::{AuditedAccuracy, CeilingHealth, ReadoutAudit};
 use binn_lab::{
     mean_or_nan, temporal_order_to_dense_examples, temporal_order_to_shd_examples, write_report,
 };
 use binn_learn::{
-    random_feedback, train_bptt, train_feedback, train_learned_feedback, InputRateClassifier,
-    InputRateConfig, SharedTemporalNet,
+    random_feedback, train_bptt, train_feedback, train_learned_feedback, DenseTemporalExample,
+    InputRateClassifier, InputRateConfig, SharedTemporalNet,
 };
+
+fn audit_model(model: &SharedTemporalNet, test: &[DenseTemporalExample]) -> ReadoutAudit {
+    let preds: Vec<u32> = test.iter().map(|ex| model.forward(ex).prediction).collect();
+    let labels: Vec<u32> = test.iter().map(|ex| ex.label).collect();
+    ReadoutAudit::new_multiclass_u32(&preds, &labels, None)
+}
 
 const CALIBRATION_PROTOCOL: u64 = 144;
 const DEPTH_PROTOCOL: u64 = 145;
@@ -95,6 +101,7 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
     let epochs = if quick { 3 } else { 20 };
     let hidden = if quick { 16 } else { 64 };
     let mut results = Vec::new();
+    let mut audits = Vec::new();
     for difficulty in TEMPORAL_DIFFICULTIES {
         let mut rfb = Vec::new();
         let mut bptt = Vec::new();
@@ -126,8 +133,12 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
             let feedback = random_feedback(&initial, seed);
             train_feedback(&mut treatment, &feedback, &train, epochs, 0.005);
             train_bptt(&mut ceiling, &train, epochs);
-            rfb.push(treatment.accuracy(&test));
-            bptt.push(ceiling.accuracy(&test));
+            let rfb_audit = audit_model(&treatment, &test);
+            let bptt_audit = audit_model(&ceiling, &test);
+            rfb.push(rfb_audit.accuracy);
+            bptt.push(bptt_audit.accuracy);
+            audits.push(AuditedAccuracy::new(rfb_audit));
+            audits.push(AuditedAccuracy::new(bptt_audit));
 
             let raw_train = temporal_order_to_shd_examples(&split.train);
             let raw_test = temporal_order_to_shd_examples(&split.test);
@@ -207,7 +218,7 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
             "calibration-only seed family"
         },
     );
-    write_report(&out, &report)?;
+    write_report(&out, &report, &audits)?;
     if !quick {
         match selected {
             Some(result) => {
@@ -244,6 +255,7 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
     let epochs = if quick { 3 } else { 40 };
     let width = if quick { 16 } else { 128 };
     let mut rows = String::new();
+    let mut audits = Vec::new();
     let mut any_inversion = false;
     for depth in 1..=4 {
         let mut treatment_acc = Vec::new();
@@ -269,8 +281,12 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
             let mut feedback = random_feedback(&initial, seed);
             train_learned_feedback(&mut treatment, &mut feedback, &train, epochs, 0.005, 0.01);
             train_bptt(&mut ceiling, &train, epochs);
-            treatment_acc.push(treatment.accuracy(&test));
-            ceiling_acc.push(ceiling.accuracy(&test));
+            let t_audit = audit_model(&treatment, &test);
+            let c_audit = audit_model(&ceiling, &test);
+            treatment_acc.push(t_audit.accuracy);
+            ceiling_acc.push(c_audit.accuracy);
+            audits.push(AuditedAccuracy::new(t_audit));
+            audits.push(AuditedAccuracy::new(c_audit));
         }
         let treatment = mean_or_nan(&treatment_acc);
         let ceiling = mean_or_nan(&ceiling_acc);
@@ -305,7 +321,7 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
             "10 fresh seeds, 40 epochs"
         }
     );
-    write_report(&out, &report)?;
+    write_report(&out, &report, &audits)?;
     println!("{report}");
     Ok(())
 }

@@ -102,8 +102,9 @@ pub use eventprop_match_config::{
     C1_EVENTPROP_HASH_PREFIX, C1_EVENTPROP_PROTOCOL_VERSION,
 };
 pub use guards::{
-    gap_closed_clamped, gap_closed_exceeds_ceiling, wilson_interval, Degeneracy, ReadoutAudit,
-    StimulusProbe, Verdict, CONSTANT_PREDICTOR_EPS, MIN_EVAL_SAMPLES, Z_95,
+    gap_closed_clamped, gap_closed_exceeds_ceiling, wilson_interval, AuditedAccuracy, Degeneracy,
+    ReadoutAudit, SeedAuditSummary, StimulusProbe, Verdict, CONSTANT_PREDICTOR_EPS,
+    DEFAULT_MIN_STATE_DIVERSITY, MAJORITY_PRED_MAX, MIN_EVAL_SAMPLES, Z_95,
 };
 pub use instrument_status::{
     authorize_campaign, CampaignKind, InstrumentState, SHD_INSTRUMENT_STATE,

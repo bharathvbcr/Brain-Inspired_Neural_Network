@@ -14,6 +14,7 @@ use binn_lab::{authorize_campaign, CampaignKind};
 use rayon::prelude::*;
 
 use binn_lab::gradient_clip::{clip_by_global_norm, ClipOutcome};
+use binn_lab::guards::ReadoutAudit;
 use binn_lab::timestamp::{iso8601_utc, unix_seconds};
 use binn_learn::shd_attention::{AttentionConfig, AttentionParams, AttentionProbe, ReadoutVariant};
 use binn_learn::shd_matched_arms::ArmAdam;
@@ -1881,6 +1882,8 @@ fn evaluate(
 ) -> Result<Evaluation, String> {
     let mut correct = 0usize;
     let mut predictions = vec![0usize; weights.base.n_classes];
+    let mut pred_vec = Vec::with_capacity(samples.len());
+    let mut label_vec = Vec::with_capacity(samples.len());
     let mut unit_rate = vec![0.0_f64; weights.base.hidden];
     let weight_layout = ShdArmWeightLayout::prepare(weights);
     // Same discipline as the training loop: evaluate in parallel, accumulate in
@@ -1913,6 +1916,8 @@ fn evaluate(
             }
             correct += usize::from(prediction == sample.label as usize);
             predictions[prediction] += 1;
+            pred_vec.push(prediction);
+            label_vec.push(sample.label as usize);
             for (unit, rate) in unit_rate.iter_mut().zip(rates) {
                 *unit += f64::from(rate);
             }
@@ -1921,7 +1926,8 @@ fn evaluate(
     for rate in &mut unit_rate {
         *rate /= samples.len() as f64;
     }
-    let classes_predicted = predictions.iter().filter(|&&count| count > 0).count();
+    let audit = ReadoutAudit::new_multiclass(&pred_vec, &label_vec, None);
+    let classes_predicted = audit.n_distinct_predictions;
     let majority_prediction =
         predictions.iter().copied().max().unwrap_or(0) as f64 / samples.len() as f64;
     let mean_firing_rate = unit_rate.iter().sum::<f64>() / weights.base.hidden.max(1) as f64;

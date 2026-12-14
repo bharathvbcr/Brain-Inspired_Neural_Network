@@ -12,6 +12,7 @@ use binn_learn::{
 };
 
 use crate::eventprop_match_config::{EventPropMatchConfig, C1_EVENTPROP_CHANCE_BASELINE};
+use crate::guards::{ReadoutAudit, SeedAuditSummary};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
 
@@ -22,6 +23,8 @@ pub struct EventPropMatchSeedResult {
     pub matched_eventprop: f32,
     pub matched_gradient: f32,
     pub gap_closed_eventprop: f32,
+    pub eventprop_audit: ReadoutAudit,
+    pub gradient_audit: ReadoutAudit,
 }
 
 /// Aggregated matched-EventProp report.
@@ -260,6 +263,10 @@ fn run_seed(config: &EventPropMatchConfig, seed: u64) -> EventPropMatchSeedResul
     );
     let ep_report = eventprop.train_and_evaluate(epochs, &train, &test);
 
+    let truths: Vec<bool> = test.iter().map(|(_, _, y)| *y >= 0.5).collect();
+    let gradient_audit = ReadoutAudit::new(&gradient.predictions(&test), &truths, None);
+    let eventprop_audit = ReadoutAudit::new(&eventprop.predictions(&test), &truths, None);
+
     let gap = gap_closed_matched(
         ep_report.accuracy,
         grad_report.accuracy,
@@ -271,6 +278,8 @@ fn run_seed(config: &EventPropMatchConfig, seed: u64) -> EventPropMatchSeedResul
         matched_eventprop: ep_report.accuracy,
         matched_gradient: grad_report.accuracy,
         gap_closed_eventprop: gap,
+        eventprop_audit,
+        gradient_audit,
     }
 }
 
@@ -288,7 +297,16 @@ fn summarize(config: &EventPropMatchConfig, seeds: &[EventPropMatchSeedResult]) 
         mean_gap
     };
 
-    let verdict = decide_verdict(config, mean_eventprop, mean_gradient, gap_lcb);
+    let ep_audits: Vec<ReadoutAudit> = seeds.iter().map(|s| s.eventprop_audit.clone()).collect();
+    let grad_audits: Vec<ReadoutAudit> = seeds.iter().map(|s| s.gradient_audit.clone()).collect();
+    let ep_summary = SeedAuditSummary::from_audits(&ep_audits);
+    let grad_summary = SeedAuditSummary::from_audits(&grad_audits);
+    let mut verdict = decide_verdict(config, mean_eventprop, mean_gradient, gap_lcb);
+    if verdict == GateG2Verdict::Pass
+        && (ep_summary.is_degenerate() || grad_summary.is_degenerate())
+    {
+        verdict = GateG2Verdict::InvalidHarness;
+    }
     SummaryParts {
         mean_eventprop,
         var_eventprop,

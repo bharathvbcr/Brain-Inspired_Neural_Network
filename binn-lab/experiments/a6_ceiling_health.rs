@@ -69,6 +69,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 
+use binn_lab::guards::ReadoutAudit;
 use binn_lab::{
     freeze_trials, mean_or_nan, samples_to_gradient_examples, DfaMatchConfig, RlMatchConfig,
 };
@@ -257,6 +258,7 @@ impl Substrate {
     fn arm_accuracies(&self, index: usize) -> ArmRow {
         let (train, test) = &self.splits[index];
         let seed = self.seeds[index];
+        let labels: Vec<bool> = test.iter().map(|e| e.2 > 0.5).collect();
         match self.suite {
             Suite::Dfa => {
                 let mut arm =
@@ -264,11 +266,27 @@ impl Substrate {
                 let arm_acc = arm
                     .train_and_evaluate(self.arm_epochs, train, test)
                     .accuracy;
+                let arm_audit = ReadoutAudit::new(&arm.predictions(test), &labels, None);
+                if arm_audit.is_degenerate() {
+                    eprintln!(
+                        "WARNING: a6 {} arm seed {seed} readout degeneracy: {:?}",
+                        self.suite.label(),
+                        arm_audit.defects
+                    );
+                }
                 let mut control =
                     MatchedBroadcastErr::new(self.n_hidden, self.eta, self.lambda, self.beta, seed);
                 let control_acc = control
                     .train_and_evaluate(self.arm_epochs, train, test)
                     .accuracy;
+                let ctrl_audit = ReadoutAudit::new(&control.predictions(test), &labels, None);
+                if ctrl_audit.is_degenerate() {
+                    eprintln!(
+                        "WARNING: a6 {} control seed {seed} readout degeneracy: {:?}",
+                        self.suite.label(),
+                        ctrl_audit.defects
+                    );
+                }
                 ArmRow {
                     arm: arm_acc,
                     control: control_acc,
@@ -286,16 +304,26 @@ impl Substrate {
                 let arm_acc = arm
                     .train_and_evaluate(self.arm_epochs, train, test)
                     .accuracy;
+                let arm_audit = ReadoutAudit::new(&arm.predictions(test), &labels, None);
+                if arm_audit.is_degenerate() {
+                    eprintln!(
+                        "WARNING: a6 {} arm seed {seed} readout degeneracy: {:?}",
+                        self.suite.label(),
+                        arm_audit.defects
+                    );
+                }
                 let mut graded =
                     MatchedRlGraded::new(self.n_hidden, self.eta, self.lambda, self.beta, seed);
                 let graded_acc = graded
                     .train_and_evaluate(self.arm_epochs, train, test)
                     .accuracy;
+                let _graded_audit = ReadoutAudit::new(&graded.predictions(test), &labels, None);
                 let mut flat =
                     MatchedRlFlat::new(self.n_hidden, self.eta, self.lambda, self.beta, seed);
                 let flat_acc = flat
                     .train_and_evaluate(self.arm_epochs, train, test)
                     .accuracy;
+                let _flat_audit = ReadoutAudit::new(&flat.predictions(test), &labels, None);
                 ArmRow {
                     arm: arm_acc,
                     control: graded_acc,
@@ -308,15 +336,27 @@ impl Substrate {
     /// Train the gradient reference at one budget for one seed.
     fn reference_accuracy(&self, index: usize, budget: Budget) -> f32 {
         let (train, test) = &self.splits[index];
+        let labels: Vec<bool> = test.iter().map(|e| e.2 > 0.5).collect();
         let mut gradient = MatchedGradient::new_feedforward(
             self.n_hidden,
             budget.lr,
             self.beta,
             self.seeds[index],
         );
-        gradient
+        let acc = gradient
             .train_and_evaluate(budget.epochs, train, test)
-            .accuracy
+            .accuracy;
+        let audit = ReadoutAudit::new(&gradient.predictions(test), &labels, None);
+        if audit.is_degenerate() {
+            eprintln!(
+                "WARNING: a6 {} reference {} seed {} readout degeneracy: {:?}",
+                self.suite.label(),
+                budget.label(),
+                self.seeds[index],
+                audit.defects
+            );
+        }
+        acc
     }
 }
 

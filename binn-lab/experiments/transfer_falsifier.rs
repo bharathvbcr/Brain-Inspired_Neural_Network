@@ -10,7 +10,7 @@ use binn_data::{
     time_shuffle, TransferBundle, TEMPORAL_DIFFICULTIES, TEMPORAL_ORDER_CHANCE,
     TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
-use binn_lab::guards::Z_95;
+use binn_lab::guards::{ReadoutAudit, SeedAuditSummary, Z_95};
 use binn_lab::{
     mean_or_nan, std_error, temporal_order_to_dense_examples, temporal_order_to_shd_examples,
     MicroTrace, TransferModel, TransferPole, TRANSFER_PROTOCOL_VERSION,
@@ -36,6 +36,7 @@ struct SeedOutcome {
     time_shuffle: f32,
     shuffled_label: f32,
     bptt: f32,
+    bptt_audit: ReadoutAudit,
 }
 
 fn main() -> ExitCode {
@@ -202,7 +203,13 @@ fn run() -> Result<(), String> {
             seed,
         );
         train_bptt(&mut bptt, &deep_train, bptt_epochs);
-        let bptt_accuracy = bptt.accuracy(&deep_test);
+        let bptt_preds: Vec<u32> = deep_test
+            .iter()
+            .map(|ex| bptt.forward(ex).prediction)
+            .collect();
+        let bptt_labels: Vec<u32> = deep_test.iter().map(|ex| ex.label).collect();
+        let bptt_audit = ReadoutAudit::new_multiclass_u32(&bptt_preds, &bptt_labels, None);
+        let bptt_accuracy = bptt_audit.accuracy;
 
         outcomes.push(SeedOutcome {
             rust_matched: matched_eval.accuracy,
@@ -213,6 +220,7 @@ fn run() -> Result<(), String> {
             time_shuffle: time_shuffle_accuracy,
             shuffled_label,
             bptt: bptt_accuracy,
+            bptt_audit,
         });
     }
 
@@ -239,12 +247,19 @@ fn run() -> Result<(), String> {
     let matched_lcb = lower_95(&rust_matched);
     let rust_gap_mean = mean_or_nan(&rust_gap);
     let rust_gap_lcb = lower_95(&rust_gap);
+    let bptt_summary = SeedAuditSummary::from_audits(
+        &outcomes
+            .iter()
+            .map(|o| o.bptt_audit.clone())
+            .collect::<Vec<_>>(),
+    );
     let matched_valid = (0.40..=0.85).contains(&matched_mean)
         && matched_lcb > TEMPORAL_ORDER_CHANCE + 0.10
         && mean_or_nan(&raw) <= 0.28
         && mean_or_nan(&time) <= 0.28
         && mean_or_nan(&labels) <= 0.28
-        && mean_or_nan(&bptt) + 0.05 >= matched_mean;
+        && mean_or_nan(&bptt) + 0.05 >= matched_mean
+        && !bptt_summary.is_degenerate();
     let phenomenon = rust_gap_mean >= 0.10 && rust_gap_lcb > 0.05;
     let reproduction = (mean_or_nan(&numpy_matched) - matched_mean).abs() <= 0.05
         && (mean_or_nan(&numpy_live) - mean_or_nan(&rust_live)).abs() <= 0.05

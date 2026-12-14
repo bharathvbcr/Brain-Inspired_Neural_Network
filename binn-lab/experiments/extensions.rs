@@ -13,6 +13,7 @@ use binn_data::{ClassIncConfig, ClassIncrementalStream, Metrics};
 use binn_engine::{
     characterize, matched_null, simulate_resting, Engine, RestingConfig, RestingNull, RestingRaster,
 };
+use binn_lab::guards::ReadoutAudit;
 use binn_lab::mean;
 use binn_learn::{
     prune, replay_schedule, ConsolidationBudget, ConsolidationMode, ExactReplayBuffer,
@@ -222,16 +223,31 @@ fn consolidation_note(quick: bool) -> String {
             }
             let mut final_acc = Vec::new();
             let mut forgetting = Vec::new();
+            let mut all_preds = Vec::new();
+            let mut all_labels = Vec::new();
             for (class, &initial_accuracy) in learned_accuracy.iter().enumerate() {
                 let probes = probe_items(&stream, class as u32);
                 let accuracy = if mode == ConsolidationMode::SleepProvenance {
                     sleep_learner.accuracy(&probes)
                 } else {
+                    for item in &probes {
+                        all_preds.push(learner.predict(&item.features));
+                        all_labels.push(item.label);
+                    }
                     learner.accuracy(&probes)
                 };
                 final_acc.push(accuracy);
                 forgetting
                     .push(Metrics::forgetting(initial_accuracy as f64, accuracy as f64) as f32);
+            }
+            if !all_preds.is_empty() {
+                let audit = ReadoutAudit::new_multiclass_u32(&all_preds, &all_labels, None);
+                if audit.is_degenerate() {
+                    eprintln!(
+                        "WARNING: extensions {:?} seed {seed_index} readout degeneracy: {:?}",
+                        mode, audit.defects
+                    );
+                }
             }
             accuracies.push(mean(&final_acc));
             forgettings.push(mean(&forgetting));

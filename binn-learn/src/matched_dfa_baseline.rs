@@ -108,6 +108,10 @@ impl MatchedBroadcastErr {
             loss,
         }
     }
+
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        self.arch.predictions(test)
+    }
 }
 
 /// DFA graded-error arm: fixed-random per-neuron feedback × supervised error.
@@ -179,6 +183,10 @@ impl MatchedDfa {
     /// Immutable feedback weights (preregistration / determinism checks).
     pub fn feedback_weights(&self) -> &[f32] {
         &self.feedback
+    }
+
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        self.arch.predictions(test)
     }
 }
 

@@ -1,5 +1,6 @@
 //! Protocol-v147 local temporal-eligibility mechanism diagnostic.
 
+use binn_lab::guards::{AuditedAccuracy, ReadoutAudit};
 use binn_lab::{mean_or_nan, temporal_order_to_dense_examples, write_report};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -38,14 +39,15 @@ struct ScaleSummary {
     readout_step_rms: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct PredictionHealth {
     accuracy: f32,
     classes: usize,
     majority: f32,
+    audit: ReadoutAudit,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct SeedResult {
     seed: u64,
     rfb_train: f32,
@@ -246,7 +248,16 @@ fn run() -> Result<(), String> {
         OVERFIT_FLOOR,
         yes_no(overfit_gate),
     );
-    write_report(&out, &report)?;
+    let audits: Vec<AuditedAccuracy> = results
+        .iter()
+        .flat_map(|r| {
+            [
+                AuditedAccuracy::new(r.rfb_test.audit.clone()),
+                AuditedAccuracy::new(r.bptt_test.audit.clone()),
+            ]
+        })
+        .collect();
+    write_report(&out, &report, &audits)?;
     let decision = if learns {
         "# v147 decision\n\n**ADVANCE.** The corrected matched-feedback treatment learned \
          under the frozen mechanism gate. Register a fresh v148 calibration and \
@@ -259,6 +270,7 @@ fn run() -> Result<(), String> {
     write_report(
         Path::new("results/TEMPORAL_ELIGIBILITY_V147_DECISION.md"),
         decision,
+        &audits,
     )?;
     println!("{report}");
     Ok(())
@@ -288,18 +300,18 @@ fn prediction_health(
     examples: &[DenseTemporalExample],
 ) -> PredictionHealth {
     let before = model.parameter_fingerprint();
-    let mut counts = [0usize; TEMPORAL_ORDER_N_CLASSES];
-    let mut correct = 0usize;
-    for example in examples {
-        let prediction = model.forward(example).prediction as usize;
-        counts[prediction] += 1;
-        correct += usize::from(prediction == example.label as usize);
-    }
+    let preds: Vec<u32> = examples
+        .iter()
+        .map(|ex| model.forward(ex).prediction)
+        .collect();
+    let labels: Vec<u32> = examples.iter().map(|ex| ex.label).collect();
     assert_eq!(before, model.parameter_fingerprint());
+    let audit = ReadoutAudit::new_multiclass_u32(&preds, &labels, None);
     PredictionHealth {
-        accuracy: correct as f32 / examples.len() as f32,
-        classes: counts.iter().filter(|&&count| count > 0).count(),
-        majority: counts.iter().copied().max().unwrap_or(0) as f32 / examples.len() as f32,
+        accuracy: audit.accuracy,
+        classes: audit.n_distinct_predictions,
+        majority: audit.majority_prediction_rate,
+        audit,
     }
 }
 

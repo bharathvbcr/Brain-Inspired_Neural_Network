@@ -58,7 +58,7 @@ use binn_data::{
     RateAccessibility, TemporalDifficulty, TemporalOrderSplit, TEMPORAL_ORDER_CHANCE,
     TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
-use binn_lab::guards::{wilson_interval, Z_95};
+use binn_lab::guards::{wilson_interval, ReadoutAudit, SeedAuditSummary, Z_95};
 use binn_lab::{mean, std_error, temporal_order_to_dense_examples};
 use binn_learn::{
     mean_step_rms, random_feedback, train_bptt, train_bptt_sgd, train_feedback, SharedTemporalNet,
@@ -109,6 +109,7 @@ struct Cell {
     budget: Budget,
     lr: f32,
     accs: Vec<f32>,
+    audits: Vec<ReadoutAudit>,
     curve: Vec<f32>,
     step_rms: f32,
     modulator_rms: f32,
@@ -120,7 +121,8 @@ impl Cell {
         mean(&self.accs)
     }
     fn learns(&self) -> bool {
-        self.mean_acc() >= TEMPORAL_ORDER_CHANCE + LEARNS_MARGIN
+        let summary = SeedAuditSummary::from_audits(&self.audits);
+        !summary.is_degenerate() && self.mean_acc() >= TEMPORAL_ORDER_CHANCE + LEARNS_MARGIN
     }
 }
 
@@ -257,6 +259,7 @@ fn main() -> ExitCode {
                 for &lr in &arm_lrs {
                     let t0 = Instant::now();
                     let mut accs = Vec::with_capacity(n_seeds);
+                    let mut audits = Vec::with_capacity(n_seeds);
                     // Fixed length (`CHECKPOINTS` is a const) and only ever indexed
                     // and iterated, so an array is a drop-in with identical arithmetic.
                     let mut curve_acc = [0.0f32; CHECKPOINTS];
@@ -309,7 +312,12 @@ fn main() -> ExitCode {
                             curve_acc[c] += model.accuracy(&test);
                         }
 
-                        accs.push(model.accuracy(&test));
+                        let preds: Vec<u32> =
+                            test.iter().map(|ex| model.forward(ex).prediction).collect();
+                        let labels: Vec<u32> = test.iter().map(|ex| ex.label).collect();
+                        let audit = ReadoutAudit::new_multiclass_u32(&preds, &labels, None);
+                        accs.push(audit.accuracy);
+                        audits.push(audit);
                         step_total += mean_step_rms(&diagnostics);
                         mod_total += mean(&model.feedback_modulator_rms(&test, &feedback));
                     }
@@ -321,6 +329,7 @@ fn main() -> ExitCode {
                         budget: *budget,
                         lr,
                         accs,
+                        audits,
                         curve: curve_acc.iter().map(|v| v / n).collect(),
                         step_rms: step_total / n,
                         modulator_rms: mod_total / n,

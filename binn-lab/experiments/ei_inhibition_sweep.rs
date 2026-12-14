@@ -195,14 +195,15 @@ fn main() -> ExitCode {
         .iter()
         .all(|p| p.competition_spread >= COMPETITION_MIN_SPREAD);
 
-    let v1 = Verdict::evaluate_mean(f32::from(c1_ok), 1.0, N_SEEDS, N_SEEDS, true);
-    let v2 = Verdict::evaluate_mean(f32::from(c2_ok), 1.0, N_SEEDS, N_SEEDS, true);
-    let v3 = Verdict::evaluate_mean(f32::from(c3_ok), 1.0, N_SEEDS, N_SEEDS, true);
+    let v1 = if c1_ok { Verdict::Pass } else { Verdict::Fail };
+    let v2 = if c2_ok { Verdict::Pass } else { Verdict::Fail };
+    let v3 = if c3_ok { Verdict::Pass } else { Verdict::Fail };
 
     let rows = points
         .iter()
         .map(|p| {
             let ok = p.competition_spread >= COMPETITION_MIN_SPREAD;
+            let pv = if ok { Verdict::Pass } else { Verdict::Fail };
             format!(
                 "| {}:1 | {:.1} | {:.4} | {:.6} | {:.4} | {} |",
                 p.e_ratio,
@@ -210,7 +211,7 @@ fn main() -> ExitCode {
                 p.mean_inhibition,
                 p.competition_spread,
                 p.temporal_cv,
-                Verdict::evaluate_mean(f32::from(ok), 1.0, N_SEEDS, N_SEEDS, true).label(),
+                pv.label(),
             )
         })
         .collect::<Vec<_>>()
