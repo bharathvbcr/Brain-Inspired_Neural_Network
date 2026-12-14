@@ -7,9 +7,10 @@
 
 #![allow(clippy::needless_range_loop)]
 
+use binn_core::Rng;
 use binn_data::{
-    TemporalOrderExample, TransferBundle, TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN,
-    TEMPORAL_ORDER_T,
+    rasterize_split, RasterizedSplit, TemporalOrderExample, TemporalStreamSplit, TransferBundle,
+    DEFAULT_RASTER_DT_MS, TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
 use binn_engine::{Event, TimingWheel};
 
@@ -490,6 +491,254 @@ const fn trace_code(value: TraceMode) -> u64 {
     }
 }
 
+/// Transfer-gap decomposition model operating on frozen continuous-time
+/// [`TemporalStreamSplit`] / [`RasterizedSplit`] benchmarks (`dms`, `cue`, `xor`).
+///
+/// Shares the exact four [`TransferPole`] axes (`Selection`, `Timing`,
+/// `ThresholdReset`, `TraceMode`) without altering archived `TemporalOrderSplit`
+/// or `CoincidenceTask` paths.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EventTransferModel {
+    pub n_in: usize,
+    pub hidden: usize,
+    pub n_classes: usize,
+    pub input_weights: Vec<f32>,
+    pub feedback: Vec<f32>,
+    pub readout: Vec<f32>,
+    pub readout_bias: Vec<f32>,
+    pub delays: Vec<u32>,
+}
+
+impl EventTransferModel {
+    /// Deterministic initialization for an arbitrary `(n_in, hidden, n_classes)` stream.
+    pub fn new(n_in: usize, hidden: usize, n_classes: usize, seed: u64) -> Self {
+        assert!(n_in > 0 && hidden > 0 && n_classes >= 2);
+        let mut rng = Rng::new(seed);
+        let scale_in = (1.0 / n_in as f32).sqrt();
+        let scale_out = (1.0 / hidden as f32).sqrt();
+        let input_weights = (0..hidden * n_in)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * scale_in)
+            .collect();
+        let feedback = (0..hidden * n_classes)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * scale_out)
+            .collect();
+        let readout = (0..n_classes * hidden)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * scale_out)
+            .collect();
+        let readout_bias = vec![0.0; n_classes];
+        let delays = (0..hidden * n_in)
+            .map(|_| 1 + rng.gen_index(3) as u32)
+            .collect();
+        Self {
+            n_in,
+            hidden,
+            n_classes,
+            input_weights,
+            feedback,
+            readout,
+            readout_bias,
+            delays,
+        }
+    }
+
+    /// Train and evaluate a [`TransferPole`] directly on a frozen [`TemporalStreamSplit`].
+    pub fn train_and_evaluate_stream(
+        &mut self,
+        split: &TemporalStreamSplit,
+        dt_ms: Option<u32>,
+        pole: TransferPole,
+        epochs: usize,
+        lr: f32,
+    ) -> TransferEval {
+        let raster = rasterize_split(split, dt_ms.unwrap_or(DEFAULT_RASTER_DT_MS));
+        self.train_and_evaluate_raster(&raster, pole, epochs, lr)
+    }
+
+    /// Train and evaluate a [`TransferPole`] on a pre-rasterized [`RasterizedSplit`].
+    pub fn train_and_evaluate_raster(
+        &mut self,
+        raster: &RasterizedSplit,
+        pole: TransferPole,
+        epochs: usize,
+        lr: f32,
+    ) -> TransferEval {
+        assert_eq!(raster.n_channels, self.n_in);
+        assert_eq!(raster.n_classes, self.n_classes);
+        assert!(!raster.train.is_empty() && !raster.test.is_empty() && lr > 0.0);
+
+        for _ in 0..epochs {
+            for trial in &raster.train {
+                let (rates, logits, eligibility) =
+                    self.forward_frames(&trial.frames, trial.n_steps, pole);
+                let mut delta = softmax(&logits);
+                delta[trial.label as usize] -= 1.0;
+                for c in 0..self.n_classes {
+                    for u in 0..self.hidden {
+                        self.readout[c * self.hidden + u] -= lr * delta[c] * rates[u];
+                    }
+                    self.readout_bias[c] -= lr * delta[c];
+                }
+                for u in 0..self.hidden {
+                    let mut modulator = 0.0f32;
+                    for c in 0..self.n_classes {
+                        modulator += self.feedback[u * self.n_classes + c] * (-delta[c]);
+                    }
+                    for i in 0..self.n_in {
+                        let edge = u * self.n_in + i;
+                        self.input_weights[edge] += lr * modulator * eligibility[edge];
+                    }
+                }
+            }
+        }
+
+        let before = self.parameter_fingerprint();
+        let mut predictions = Vec::with_capacity(raster.test.len());
+        let mut counts = vec![0usize; self.n_classes];
+        let mut correct = 0usize;
+        for trial in &raster.test {
+            let (_, logits, _) = self.forward_frames(&trial.frames, trial.n_steps, pole);
+            let pred = argmax(&logits);
+            predictions.push(pred as u32);
+            counts[pred] += 1;
+            correct += usize::from(pred == trial.label as usize);
+        }
+        let after = self.parameter_fingerprint();
+        TransferEval {
+            accuracy: correct as f32 / raster.test.len() as f32,
+            predictions,
+            n_distinct_predicted: counts.iter().filter(|&&c| c > 0).count(),
+            majority_pred_frac: counts.iter().copied().max().unwrap_or(0) as f32
+                / raster.test.len() as f32,
+            no_test_update: before == after,
+        }
+    }
+
+    pub fn parameter_fingerprint(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &v in self
+            .input_weights
+            .iter()
+            .chain(&self.readout)
+            .chain(&self.readout_bias)
+        {
+            hash ^= v.to_bits() as u64;
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        hash
+    }
+
+    fn forward_frames(
+        &self,
+        frames: &[f32],
+        n_steps: usize,
+        pole: TransferPole,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let max_delay = match pole.timing {
+            Timing::SynchronousFrames => 0,
+            Timing::EventQueueDelays => self.delays.iter().copied().max().unwrap_or(0) as usize,
+        };
+        let total_ticks = n_steps + max_delay;
+        let mut wheel = TimingWheel::new();
+        if matches!(pole.timing, Timing::EventQueueDelays) {
+            for t in 0..n_steps {
+                for input in 0..self.n_in {
+                    let count = frames[t * self.n_in + input];
+                    if count == 0.0 {
+                        continue;
+                    }
+                    let reps = count.round().max(0.0) as usize;
+                    for unit in 0..self.hidden {
+                        let edge = unit * self.n_in + input;
+                        let at = t as u64 + self.delays[edge] as u64;
+                        for _ in 0..reps {
+                            wheel.insert(
+                                at,
+                                Event::with_amount(edge as u64, self.input_weights[edge]),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut membrane = vec![0.0f32; self.hidden];
+        let mut thresholds = vec![1.0f32; self.hidden];
+        let mut rates = vec![0.0f32; self.hidden];
+        let mut eligibility = vec![0.0f32; self.hidden * self.n_in];
+        let alpha = (-1.0f32 / 10.0).exp();
+        let threshold_decay = (-1.0f32 / 20.0).exp();
+
+        for tick in 0..total_ticks {
+            if let Some(tau_e) = pole.trace.tau_e() {
+                let decay = (-1.0 / tau_e).exp();
+                for v in &mut eligibility {
+                    *v *= decay;
+                }
+            }
+            let mut current = vec![0.0f32; self.hidden];
+            let mut pre = vec![0.0f32; self.hidden * self.n_in];
+            match pole.timing {
+                Timing::SynchronousFrames if tick < n_steps => {
+                    for unit in 0..self.hidden {
+                        for input in 0..self.n_in {
+                            let count = frames[tick * self.n_in + input];
+                            if count != 0.0 {
+                                let edge = unit * self.n_in + input;
+                                current[unit] += self.input_weights[edge] * count;
+                                pre[edge] += count;
+                            }
+                        }
+                    }
+                }
+                Timing::EventQueueDelays => {
+                    while wheel.peek_earliest_tick() == Some(tick as u64) {
+                        let (_, ev) = wheel.pop_earliest().expect("peeked event exists");
+                        let edge = ev.id as usize;
+                        let unit = edge / self.n_in;
+                        current[unit] += ev.amount();
+                        pre[edge] += 1.0;
+                    }
+                }
+                _ => {}
+            }
+            for unit in 0..self.hidden {
+                if matches!(pole.threshold_reset, ThresholdReset::AdaptiveHardReset) {
+                    thresholds[unit] = 1.0 + (thresholds[unit] - 1.0) * threshold_decay;
+                }
+                membrane[unit] = alpha * membrane[unit] + current[unit];
+            }
+            let spikes = select_spikes(&membrane, &thresholds, pole.selection);
+            for unit in 0..self.hidden {
+                rates[unit] += spikes[unit] / total_ticks as f32;
+                match pole.threshold_reset {
+                    ThresholdReset::FixedSoftReset => {
+                        membrane[unit] -= thresholds[unit] * spikes[unit];
+                    }
+                    ThresholdReset::AdaptiveHardReset if spikes[unit] > 0.5 => {
+                        membrane[unit] = 0.0;
+                        thresholds[unit] += 0.2;
+                    }
+                    ThresholdReset::AdaptiveHardReset => {}
+                }
+                let sig = sigmoid(5.0 * (membrane[unit] - thresholds[unit]));
+                let deriv = 5.0 * sig * (1.0 - sig);
+                for input in 0..self.n_in {
+                    let edge = unit * self.n_in + input;
+                    eligibility[edge] += pre[edge] * deriv;
+                }
+            }
+        }
+
+        let mut logits = self.readout_bias.clone();
+        for c in 0..self.n_classes {
+            for u in 0..self.hidden {
+                logits[c] += self.readout[c * self.hidden + u] * rates[u];
+            }
+        }
+        (rates, logits, eligibility)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,5 +825,18 @@ mod tests {
         let eval = a.evaluate(&bundle.test, TransferPole::matched());
         assert!(eval.no_test_update);
         assert_eq!(before, a.parameter_fingerprint());
+    }
+
+    #[test]
+    fn event_transfer_model_consumes_frozen_dms_stream_deterministically() {
+        use binn_data::{DmsStream, TemporalBenchmarkStream};
+        let split = DmsStream::new(200).generate_split(16, 8, 42);
+        let mut a = EventTransferModel::new(split.n_channels, 12, split.n_classes, 7);
+        let mut b = EventTransferModel::new(split.n_channels, 12, split.n_classes, 7);
+        let eval_a = a.train_and_evaluate_stream(&split, None, TransferPole::matched(), 2, 0.01);
+        let eval_b = b.train_and_evaluate_stream(&split, None, TransferPole::matched(), 2, 0.01);
+        assert_eq!(eval_a, eval_b);
+        assert!(eval_a.no_test_update);
+        assert!(eval_a.accuracy.is_finite());
     }
 }
