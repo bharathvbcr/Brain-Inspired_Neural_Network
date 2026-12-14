@@ -12,17 +12,21 @@
 
 use std::collections::BTreeMap;
 
-use binn_areas::k_wta;
+use binn_areas::{boundary_below, k_wta, soft_k_wta, WtaAnnealer};
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{draw_example, true_transition, CreditDepthExample};
 use binn_engine::{Cell, CellId, Engine, K};
 use binn_hybrid_learn::fnv1a64;
-use binn_learn::{Eligibility, PostSynapticCredit, ThreeFactor};
+use binn_learn::{
+    margin_weight, stdp_surrogate, CandidateSpike, Eligibility, PostSynapticCredit, ThreeFactor,
+};
 
 use crate::benchmark::seeds;
 
-pub const PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION: u32 = 3;
-const PRODUCTION_DIAGNOSTIC_SEED_MASTER: u64 = 0x4842_5052_4f44_0001;
+pub const PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION: u32 = 4;
+const PRODUCTION_DIAGNOSTIC_SEED_MASTER: u64 = 0x4842_5052_4f44_0004;
+const KILL_MIN_D_STAR: usize = 6;
+const KILL_MIN_ELIG_SUPPORT_DEPTH6: f32 = 0.15;
 const TEST_SEED_XOR: u64 = 0x5052_4f44_5445_5354;
 const MECHANISM_SEED_XOR: u64 = 0x5052_4f44_4d45_4348;
 const GRAPH_SEED_XOR: u64 = 0x5052_4f44_4752_4150;
@@ -44,6 +48,11 @@ pub struct ProductionDiagnosticConfig {
     pub mechanism_examples: usize,
     pub init_weight: f32,
     pub eligibility_tau: f32,
+    pub t_start: f32,
+    pub t_end: f32,
+    pub hard_final_stage_fraction: f32,
+    pub margin_sigma: f32,
+    pub candidate_scale: f32,
 }
 
 impl ProductionDiagnosticConfig {
@@ -57,6 +66,11 @@ impl ProductionDiagnosticConfig {
             mechanism_examples: 16,
             init_weight: 0.0,
             eligibility_tau: 40.0,
+            t_start: 2.0,
+            t_end: 0.0,
+            hard_final_stage_fraction: 0.20,
+            margin_sigma: 0.5,
+            candidate_scale: 0.5,
         }
     }
 
@@ -70,6 +84,11 @@ impl ProductionDiagnosticConfig {
             mechanism_examples: 128,
             init_weight: 0.0,
             eligibility_tau: 40.0,
+            t_start: 2.0,
+            t_end: 0.0,
+            hard_final_stage_fraction: 0.20,
+            margin_sigma: 0.5,
+            candidate_scale: 0.5,
         }
     }
 
@@ -88,8 +107,17 @@ impl ProductionDiagnosticConfig {
         ] {
             bytes.extend_from_slice(&(value as u64).to_le_bytes());
         }
-        bytes.extend_from_slice(&self.init_weight.to_bits().to_le_bytes());
-        bytes.extend_from_slice(&self.eligibility_tau.to_bits().to_le_bytes());
+        for value in [
+            self.init_weight,
+            self.eligibility_tau,
+            self.t_start,
+            self.t_end,
+            self.hard_final_stage_fraction,
+            self.margin_sigma,
+            self.candidate_scale,
+        ] {
+            bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+        }
         for &budget in &self.budgets {
             bytes.extend_from_slice(&(budget as u64).to_le_bytes());
         }
@@ -114,6 +142,7 @@ impl ProductionDiagnosticConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProductionDiagnosticArm {
+    AnnealedSubthresholdPostSynaptic,
     ExistingPostSynaptic,
     OraclePostSynaptic,
     DirectTerminal,
@@ -122,13 +151,15 @@ pub enum ProductionDiagnosticArm {
 }
 
 impl ProductionDiagnosticArm {
-    pub const MAIN: [Self; 3] = [
+    pub const MAIN: [Self; 4] = [
+        Self::AnnealedSubthresholdPostSynaptic,
         Self::ExistingPostSynaptic,
         Self::OraclePostSynaptic,
         Self::DirectTerminal,
     ];
     pub const CONTROLS: [Self; 2] = [Self::PrivilegedIntermediate, Self::ShuffledLabel];
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::AnnealedSubthresholdPostSynaptic,
         Self::ExistingPostSynaptic,
         Self::OraclePostSynaptic,
         Self::DirectTerminal,
@@ -138,11 +169,31 @@ impl ProductionDiagnosticArm {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::AnnealedSubthresholdPostSynaptic => {
+                "production-annealed-subthreshold-post-synaptic"
+            }
             Self::ExistingPostSynaptic => "production-existing-post-synaptic",
             Self::OraclePostSynaptic => "production-least-squares-post-synaptic",
             Self::DirectTerminal => "production-direct-terminal",
             Self::PrivilegedIntermediate => "production-privileged-intermediate-target",
             Self::ShuffledLabel => "production-shuffled-label",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProductionDiagnosticVerdict {
+    Pilot,
+    Pass,
+    Kill,
+}
+
+impl ProductionDiagnosticVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pilot => "PILOT",
+            Self::Pass => "PASS",
+            Self::Kill => "KILL",
         }
     }
 }
@@ -156,6 +207,8 @@ pub struct ProductionSweepRow {
     pub arm: ProductionDiagnosticArm,
     pub accuracy: f32,
     pub test_weights_unchanged: bool,
+    pub activity_sparsity_ratio: f32,
+    pub candidate_spikes_zero_engine_spikes: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -197,8 +250,12 @@ pub struct ProductionDiagnosticReport {
     pub summaries: Vec<ProductionSweepSummary>,
     pub mechanisms: Vec<ProductionMechanismRow>,
     pub best_d_star: Vec<(ProductionDiagnosticArm, Option<usize>)>,
+    pub verdict: ProductionDiagnosticVerdict,
+    pub kill_reason: Option<String>,
     pub all_test_weights_unchanged: bool,
     pub production_forward_contract_passed: bool,
+    pub candidate_spikes_zero_engine_spikes: bool,
+    pub max_activity_sparsity_ratio: f32,
 }
 
 impl ProductionDiagnosticReport {
@@ -207,29 +264,40 @@ impl ProductionDiagnosticReport {
             "# BINN-Hybrid terminal-credit hierarchy on the production event engine\n\n\
              - protocol: `{}`\n\
              - schedule: **{}**\n\
+             - verdict: **{}**\n\
              - seeds: {}\n\
              - depths: {} through {}\n\
              - budgets: {:?}\n\
              - learning rates: {:?}\n\
+             - annealing schedule: `t_start={:.2} -> t_end={:.2}` (hard k-WTA on final {:.0}% of training and all test)\n\
+             - subthreshold eligibility: `margin_sigma={:.2}`, `candidate_scale={:.2}`\n\
              - frozen test examples per cell: {}\n\
              - event-forward contract: **{}**\n\
              - all test weights unchanged: **{}**\n\
+             - GC7 max firing activity ratio: {:.4} (bound `k/N = {:.4}`)\n\
+             - GC7 zero extra engine spikes from `CandidateSpike`: **{}**\n\
              - scientific gate effect: **none**\n\n\
              > Development-only successor diagnostic. Canonical C1 protocol v2 \
-             remains a G2 failure and frozen H0 remains `HYBRID_NO_GO`. These \
-             seeds are disjoint from H0, the smooth diagnostic, and the unused \
-             held-out family. H1-H3 remain stopped.\n\n",
+             remains a G2 failure and frozen H0 (`binn-hybrid-h0-v3-caedeec1a47475a5`) \
+             remains `HYBRID_NO_GO`. These seeds are disjoint from H0, production v3, \
+             the smooth diagnostic, and the unused held-out family. H1-H3 remain stopped.\n\n",
             self.protocol_hash,
             if self.config.quick {
                 "PILOT"
             } else {
                 "FULL DEVELOPMENT DIAGNOSTIC"
             },
+            self.verdict.as_str(),
             self.seeds.len(),
             MIN_DEPTH,
             MAX_DEPTH,
             self.config.budgets,
             self.config.learning_rates,
+            self.config.t_start,
+            self.config.t_end,
+            self.config.hard_final_stage_fraction * 100.0,
+            self.config.margin_sigma,
+            self.config.candidate_scale,
             self.config.test_examples,
             if self.production_forward_contract_passed {
                 "PASS"
@@ -237,6 +305,20 @@ impl ProductionDiagnosticReport {
                 "FAIL"
             },
             self.all_test_weights_unchanged,
+            self.max_activity_sparsity_ratio,
+            1.0 / N_STATES as f32,
+            self.candidate_spikes_zero_engine_spikes,
+        );
+        if let Some(reason) = &self.kill_reason {
+            output.push_str(&format!(
+                "> Automated kill criterion triggered: {reason}\n\n"
+            ));
+        }
+        output.push_str(
+            "## Zero-weight parity baseline disclosure\n\n\
+             With zero-initialized weights and identity residual on the 4-state modular task, \
+             the zero-weight parity baseline scores **0.0000** on odd depths and **0.5000** \
+             on even depths (uniform chance is `0.2500`).\n\n",
         );
         output.push_str(
             "## Mechanism contract\n\n\
@@ -525,7 +607,7 @@ pub fn run_production_diagnostics(
 
     let summaries = summarize_rows(&rows);
     let mechanisms = run_mechanisms(config, &diagnostic_seeds);
-    let best_d_star = ProductionDiagnosticArm::ALL
+    let best_d_star: Vec<(ProductionDiagnosticArm, Option<usize>)> = ProductionDiagnosticArm::ALL
         .into_iter()
         .map(|arm| {
             let depth = (MIN_DEPTH..=MAX_DEPTH)
@@ -540,6 +622,22 @@ pub fn run_production_diagnostics(
         })
         .collect();
     let all_test_weights_unchanged = rows.iter().all(|row| row.test_weights_unchanged);
+    let candidate_spikes_zero_engine_spikes = rows
+        .iter()
+        .all(|row| row.candidate_spikes_zero_engine_spikes);
+    let max_activity_sparsity_ratio = rows
+        .iter()
+        .map(|row| row.activity_sparsity_ratio)
+        .fold(0.0f32, f32::max);
+    assert!(
+        candidate_spikes_zero_engine_spikes,
+        "GC7 violation: CandidateSpike emitted extra spikes into engine spike log"
+    );
+    assert!(
+        max_activity_sparsity_ratio <= 1.0 / N_STATES as f32 + 1e-6,
+        "GC7 violation: activity ratio {max_activity_sparsity_ratio} exceeded k/N"
+    );
+    let (verdict, kill_reason) = evaluate_kill_verdict(config, &best_d_star, &mechanisms);
     ProductionDiagnosticReport {
         protocol_hash,
         config: config.clone(),
@@ -548,9 +646,57 @@ pub fn run_production_diagnostics(
         summaries,
         mechanisms,
         best_d_star,
+        verdict,
+        kill_reason,
         all_test_weights_unchanged,
         production_forward_contract_passed,
+        candidate_spikes_zero_engine_spikes,
+        max_activity_sparsity_ratio,
     }
+}
+
+fn evaluate_kill_verdict(
+    config: &ProductionDiagnosticConfig,
+    best_d_star: &[(ProductionDiagnosticArm, Option<usize>)],
+    mechanisms: &[ProductionMechanismRow],
+) -> (ProductionDiagnosticVerdict, Option<String>) {
+    if config.quick || config.n_seeds < 20 {
+        return (ProductionDiagnosticVerdict::Pilot, None);
+    }
+    let annealed_d_star = best_d_star
+        .iter()
+        .find(|(arm, _)| *arm == ProductionDiagnosticArm::AnnealedSubthresholdPostSynaptic)
+        .and_then(|(_, depth)| *depth)
+        .unwrap_or(0);
+    if annealed_d_star < KILL_MIN_D_STAR {
+        return (
+            ProductionDiagnosticVerdict::Kill,
+            Some(format!(
+                "20-seed annealed-subthreshold D* = {} < {} (at lower-95 >= {:.3})",
+                if annealed_d_star == 0 {
+                    "none".to_string()
+                } else {
+                    annealed_d_star.to_string()
+                },
+                KILL_MIN_D_STAR,
+                ACCURACY_FLOOR
+            )),
+        );
+    }
+    let depth6_rows: Vec<&ProductionMechanismRow> =
+        mechanisms.iter().filter(|row| row.depth == 6).collect();
+    if !depth6_rows.is_empty() {
+        let depth6_elig = mean_refs(&depth6_rows, |row| row.eligibility_nonzero_fraction);
+        if depth6_elig < KILL_MIN_ELIG_SUPPORT_DEPTH6 {
+            return (
+                ProductionDiagnosticVerdict::Kill,
+                Some(format!(
+                    "depth-6 eligibility_nonzero_fraction = {depth6_elig:.4} < {KILL_MIN_ELIG_SUPPORT_DEPTH6:.2}"
+                )),
+            );
+        }
+    }
+    (ProductionDiagnosticVerdict::Pass, None)
 }
 
 #[derive(Clone)]
@@ -584,15 +730,44 @@ fn run_cell(
     arm: ProductionDiagnosticArm,
 ) -> ProductionSweepRow {
     let mut graph = ProductionGraph::new(config, seed, depth);
-    for example in &split.train {
-        graph.train(example, arm, learning_rate);
+    let total_steps = split.train.len();
+    let hard_start = ((1.0 - config.hard_final_stage_fraction.clamp(0.0, 1.0)) * total_steps as f32)
+        .round()
+        .max(1.0) as usize;
+    let annealer = WtaAnnealer::new(config.t_start, config.t_end, hard_start);
+    let uses_annealing = arm == ProductionDiagnosticArm::AnnealedSubthresholdPostSynaptic;
+
+    let mut zero_extra_spikes = true;
+    let mut activity_sum = 0.0f32;
+    let mut activity_count = 0usize;
+
+    for (step, example) in split.train.iter().enumerate() {
+        let temperature = if uses_annealing && step < hard_start {
+            annealer.temperature_at(step)
+        } else {
+            0.0
+        };
+        let trial_seed = seed ^ (step as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+        let (activity_ratio, zero_spikes) = graph.train_with_schedule(
+            example,
+            arm,
+            learning_rate,
+            temperature,
+            trial_seed,
+            uses_annealing,
+        );
+        zero_extra_spikes &= zero_spikes;
+        activity_sum += activity_ratio;
+        activity_count += 1;
     }
     let before_test = fingerprint_weights(&graph.engine.edge_w);
-    let correct = split
-        .test
-        .iter()
-        .filter(|example| graph.predict(example) == example.target)
-        .count();
+    let mut correct = 0usize;
+    for example in &split.test {
+        let (prediction, activity_ratio) = graph.predict_with_activity(example);
+        activity_sum += activity_ratio;
+        activity_count += 1;
+        correct += usize::from(prediction == example.target);
+    }
     let after_test = fingerprint_weights(&graph.engine.edge_w);
     ProductionSweepRow {
         seed,
@@ -602,6 +777,8 @@ fn run_cell(
         arm,
         accuracy: correct as f32 / split.test.len().max(1) as f32,
         test_weights_unchanged: before_test == after_test,
+        activity_sparsity_ratio: activity_sum / activity_count.max(1) as f32,
+        candidate_spikes_zero_engine_spikes: zero_extra_spikes,
     }
 }
 
@@ -611,6 +788,8 @@ struct ProductionGraph {
     depth: usize,
     t_cursor: Tick,
     eligibility_tau: f32,
+    margin_sigma: f32,
+    candidate_scale: f32,
 }
 
 impl ProductionGraph {
@@ -637,6 +816,8 @@ impl ProductionGraph {
             depth,
             t_cursor: 1,
             eligibility_tau: config.eligibility_tau,
+            margin_sigma: config.margin_sigma,
+            candidate_scale: config.candidate_scale,
         }
     }
 
@@ -658,6 +839,16 @@ impl ProductionGraph {
     }
 
     fn forward(&mut self, example: &CreditDepthExample) -> EventTrace {
+        self.forward_with_schedule(example, 0.0, 0, false)
+    }
+
+    fn forward_with_schedule(
+        &mut self,
+        example: &CreditDepthExample,
+        temperature: f32,
+        trial_seed: u64,
+        queue_candidates: bool,
+    ) -> EventTrace {
         assert_eq!(example.operations.len(), self.depth);
         clear_eligibility(&mut self.engine);
         self.learner.reset_pairing_state();
@@ -665,7 +856,11 @@ impl ProductionGraph {
         let mut state = example.start;
         let mut layers = Vec::with_capacity(self.depth);
         let mut at = self.t_cursor;
-        for &operation in &example.operations {
+        let mut zero_extra_spikes = true;
+        let mut total_winners = 0usize;
+        let mut total_competitors = 0usize;
+
+        for (layer_idx, &operation) in example.operations.iter().enumerate() {
             let source = self.source(state, operation);
             let outputs = (0..N_STATES)
                 .map(|next| self.output(next))
@@ -690,7 +885,16 @@ impl ProductionGraph {
                 .copied()
                 .zip(scores.iter().copied())
                 .collect::<Vec<_>>();
-            let winner = k_wta(&scored, 1)[0];
+            let winners = if temperature > 0.0 {
+                let layer_seed =
+                    trial_seed ^ ((layer_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                soft_k_wta(&scored, 1, temperature, layer_seed)
+            } else {
+                k_wta(&scored, 1)
+            };
+            let winner = winners[0];
+            total_winners += winners.len();
+            total_competitors += scored.len();
             let predicted_next = winner as usize - N_STATES * N_OPERATIONS;
             let true_next = true_transition(state, operation, N_STATES);
             for &output in &outputs {
@@ -699,6 +903,34 @@ impl ProductionGraph {
             let winner_at = score_at + 1;
             self.engine.force_spike(winner, winner_at);
             let _ = self.engine.step_until(winner_at + 1);
+
+            if queue_candidates {
+                let v_boundary = boundary_below(&scored, &winners);
+                let spikes_before = self.engine.spikes().len();
+                let dt = (winner_at - at) as f32;
+                let candidates: Vec<CandidateSpike> = scored
+                    .iter()
+                    .filter(|&&(cell, _)| cell != winner)
+                    .map(|&(cell, score)| {
+                        let m_weight = margin_weight(score, v_boundary, self.margin_sigma);
+                        let surr = stdp_surrogate(dt, score, v_boundary, 1.0);
+                        let scale = if m_weight > 0.0 {
+                            self.candidate_scale * m_weight
+                        } else {
+                            self.candidate_scale * surr.abs()
+                        };
+                        CandidateSpike {
+                            cell,
+                            t: winner_at,
+                            scale,
+                        }
+                    })
+                    .collect();
+                let _ = self.learner.queue_candidate_spikes(candidates);
+                let spikes_after = self.engine.spikes().len();
+                zero_extra_spikes &= spikes_before == spikes_after;
+            }
+
             layers.push(EventLayerTrace {
                 source,
                 scores,
@@ -713,6 +945,8 @@ impl ProductionGraph {
             prediction: state,
             layers,
             saved_cells,
+            activity_sparsity_ratio: total_winners as f32 / total_competitors.max(1) as f32,
+            candidate_spikes_zero_engine_spikes: zero_extra_spikes,
         }
     }
 
@@ -852,16 +1086,22 @@ impl ProductionGraph {
         }
     }
 
-    fn train(
+    fn train_with_schedule(
         &mut self,
         example: &CreditDepthExample,
         arm: ProductionDiagnosticArm,
         learning_rate: f32,
-    ) {
-        let trace = self.forward(example);
+        temperature: f32,
+        trial_seed: u64,
+        queue_candidates: bool,
+    ) -> (f32, bool) {
+        let trace = self.forward_with_schedule(example, temperature, trial_seed, queue_candidates);
+        let activity_ratio = trace.activity_sparsity_ratio;
+        let zero_spikes = trace.candidate_spikes_zero_engine_spikes;
         let eligibility = self.capture_production_eligibility();
         match arm {
-            ProductionDiagnosticArm::ExistingPostSynaptic
+            ProductionDiagnosticArm::AnnealedSubthresholdPostSynaptic
+            | ProductionDiagnosticArm::ExistingPostSynaptic
             | ProductionDiagnosticArm::OraclePostSynaptic
             | ProductionDiagnosticArm::DirectTerminal
             | ProductionDiagnosticArm::ShuffledLabel => {
@@ -874,7 +1114,8 @@ impl ProductionGraph {
                 let factorization =
                     production_factorization(&targets, &eligibility, &self.engine.conn.col);
                 match arm {
-                    ProductionDiagnosticArm::ExistingPostSynaptic => {
+                    ProductionDiagnosticArm::AnnealedSubthresholdPostSynaptic
+                    | ProductionDiagnosticArm::ExistingPostSynaptic => {
                         self.apply_post_credit(&targets.post_credits);
                     }
                     ProductionDiagnosticArm::OraclePostSynaptic => {
@@ -893,14 +1134,17 @@ impl ProductionGraph {
             }
         }
         self.finish_trial(&trace);
+        (activity_ratio, zero_spikes)
     }
 
-    fn predict(&mut self, example: &CreditDepthExample) -> usize {
-        let trace = self.forward(example);
+    fn predict_with_activity(&mut self, example: &CreditDepthExample) -> (usize, f32) {
+        // Test evaluation ALWAYS enforces hard deterministic k_wta (T = 0.0) and no candidates.
+        let trace = self.forward_with_schedule(example, 0.0, 0, false);
         let prediction = trace.prediction;
+        let activity_ratio = trace.activity_sparsity_ratio;
         let _ = self.capture_production_eligibility();
         self.finish_trial(&trace);
-        prediction
+        (prediction, activity_ratio)
     }
 
     fn event_loss(trace: &EventTrace, label: usize) -> f32 {
@@ -922,6 +1166,8 @@ struct EventTrace {
     prediction: usize,
     layers: Vec<EventLayerTrace>,
     saved_cells: Vec<Cell>,
+    activity_sparsity_ratio: f32,
+    candidate_spikes_zero_engine_spikes: bool,
 }
 
 #[derive(Clone)]
@@ -1023,12 +1269,18 @@ fn run_mechanisms(
                 seed ^ MECHANISM_SEED_XOR ^ (depth as u64).wrapping_mul(0x94d0_49bb_1331_11eb),
             );
             let mut values = MechanismAccumulator::default();
+            let annealer = WtaAnnealer::new(
+                config.t_start,
+                config.t_end,
+                config.mechanism_examples.max(1),
+            );
             for index in 0..config.mechanism_examples {
                 let example = draw_example(&mut rng, depth, N_STATES);
                 let graph_seed =
                     seed ^ MECHANISM_SEED_XOR ^ (index as u64).wrapping_mul(0x9e37_79b9);
                 let mut direct = ProductionGraph::new(config, graph_seed, depth);
-                let trace = direct.forward(&example);
+                let temp = annealer.temperature_at(index);
+                let trace = direct.forward_with_schedule(&example, temp, graph_seed, true);
                 let event_loss_before = ProductionGraph::event_loss(&trace, example.target);
                 let eligibility = direct.capture_production_eligibility();
                 let targets = direct.terminal_teacher(&example, example.target, 0.001);
@@ -1176,6 +1428,15 @@ fn verify_forward_contract(config: &ProductionDiagnosticConfig, diagnostic_seeds
             let first_trace = first.forward(original);
             let second_trace = second.forward(&altered);
             if event_signature(&first_trace) != event_signature(&second_trace) {
+                return false;
+            }
+            let mut first_soft = ProductionGraph::new(config, seed, depth);
+            let mut second_soft = ProductionGraph::new(config, seed, depth);
+            let first_soft_trace =
+                first_soft.forward_with_schedule(original, config.t_start, seed, true);
+            let second_soft_trace =
+                second_soft.forward_with_schedule(&altered, config.t_start, seed, true);
+            if event_signature(&first_soft_trace) != event_signature(&second_soft_trace) {
                 return false;
             }
         }
@@ -1368,12 +1629,20 @@ mod tests {
         let frozen_v3_pilot = seeds(0x4842_5049_4c4f_5402, 3);
         let frozen_v3_held_out = seeds(0x4842_4652_4553_4802, 20);
         let smooth_diagnostic = seeds(0x4842_4449_4147_0001, 20);
+        let production_v3 = seeds(0x4842_5052_4f44_0001, 20);
         assert!(production.iter().all(|seed| {
             !frozen_v3_development.contains(seed)
                 && !frozen_v3_pilot.contains(seed)
                 && !frozen_v3_held_out.contains(seed)
                 && !smooth_diagnostic.contains(seed)
+                && !production_v3.contains(seed)
         }));
+        assert_eq!(PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION, 4);
+        // Verify frozen H0 v3 pilot hash remains untouched.
+        assert_eq!(
+            crate::HybridProtocol::quick().hash_string(),
+            "binn-hybrid-h0-v3-caedeec1a47475a5"
+        );
     }
 
     #[test]
@@ -1540,7 +1809,73 @@ mod tests {
         assert_eq!(first.mechanisms, second.mechanisms);
         assert!(first.all_test_weights_unchanged);
         assert!(first.production_forward_contract_passed);
+        assert!(first.candidate_spikes_zero_engine_spikes);
+        assert!(first.max_activity_sparsity_ratio <= 1.0 / N_STATES as f32 + 1e-6);
         assert_eq!(first.render_sweep_csv(), second.render_sweep_csv());
         assert_eq!(first.render_mechanism_csv(), second.render_mechanism_csv());
+    }
+
+    #[test]
+    fn annealed_subthreshold_eligibility_raises_support_and_energy_with_zero_extra_spikes() {
+        let config = tiny_config();
+        let seed = config.diagnostic_seeds()[0];
+        let n_probe = 16usize;
+        let examples = FrozenSplit::new(seed, 6, n_probe, 1).train;
+        let annealer = WtaAnnealer::new(config.t_start, config.t_end, n_probe);
+
+        let mut hard_support_sum = 0.0f32;
+        let mut annealed_support_sum = 0.0f32;
+        let mut hard_energy_sum = 0.0f32;
+        let mut annealed_energy_sum = 0.0f32;
+
+        for (idx, example) in examples.iter().enumerate() {
+            let ex_seed = seed ^ (idx as u64).wrapping_mul(0x9e37_79b9);
+            let mut hard_graph = ProductionGraph::new(&config, ex_seed, 6);
+            let hard_trace = hard_graph.forward(example);
+            let hard_elig = hard_graph.capture_production_eligibility();
+            let hard_targets = hard_graph.terminal_teacher(example, example.target, 0.001);
+            let hard_fact =
+                production_factorization(&hard_targets, &hard_elig, &hard_graph.engine.conn.col);
+            hard_graph.finish_trial(&hard_trace);
+            hard_support_sum += hard_fact.eligibility_nonzero_fraction;
+            hard_energy_sum += hard_fact.target_energy_on_eligible_edges;
+
+            let mut annealed_graph = ProductionGraph::new(&config, ex_seed, 6);
+            let temp = annealer.temperature_at(idx);
+            let annealed_trace = annealed_graph.forward_with_schedule(example, temp, ex_seed, true);
+            assert!(annealed_trace.candidate_spikes_zero_engine_spikes);
+            let annealed_elig = annealed_graph.capture_production_eligibility();
+            let annealed_targets = annealed_graph.terminal_teacher(example, example.target, 0.001);
+            let annealed_fact = production_factorization(
+                &annealed_targets,
+                &annealed_elig,
+                &annealed_graph.engine.conn.col,
+            );
+            annealed_graph.finish_trial(&annealed_trace);
+            annealed_support_sum += annealed_fact.eligibility_nonzero_fraction;
+            annealed_energy_sum += annealed_fact.target_energy_on_eligible_edges;
+        }
+
+        let hard_support = hard_support_sum / n_probe as f32;
+        let annealed_support = annealed_support_sum / n_probe as f32;
+        let hard_energy = hard_energy_sum / n_probe as f32;
+        let annealed_energy = annealed_energy_sum / n_probe as f32;
+
+        assert!(
+            annealed_support > hard_support,
+            "annealed={annealed_support} hard={hard_support}"
+        );
+        assert!(
+            annealed_support >= 0.25,
+            "annealed support={annealed_support}"
+        );
+        assert!(
+            annealed_energy > hard_energy,
+            "annealed energy={annealed_energy} hard energy={hard_energy}"
+        );
+        assert!(
+            annealed_energy >= 0.70,
+            "annealed target energy={annealed_energy}"
+        );
     }
 }

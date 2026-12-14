@@ -311,13 +311,21 @@ impl WtaAnnealer {
     }
 
     /// Calculate temperature at epoch index `epoch` (0-indexed).
+    ///
+    /// When both `t_start > 0` and `t_end > 0`, interpolates geometrically.
+    /// When `t_start > 0` and `t_end <= 0`, linearly anneals to `0.0` so
+    /// soft-to-hard schedules (`t_start = 2.0 -> t_end = 0.0`) smoothly reach
+    /// deterministic hard `k_wta` at the end of the schedule.
     pub fn temperature_at(&self, epoch: usize) -> f32 {
         if self.max_epochs <= 1 {
-            return self.t_end;
+            return self.t_end.max(0.0);
         }
         let progress = (epoch as f32 / (self.max_epochs - 1) as f32).clamp(0.0, 1.0);
-        if self.t_start <= 0.0 || self.t_end <= 0.0 {
-            return self.t_end;
+        if self.t_start <= 0.0 {
+            return self.t_end.max(0.0);
+        }
+        if self.t_end <= 0.0 {
+            return (self.t_start * (1.0 - progress)).max(0.0);
         }
         self.t_start * (self.t_end / self.t_start).powf(progress)
     }
@@ -499,5 +507,26 @@ mod tests {
             }
         }
         assert!(soft_entries_checked > 0);
+    }
+
+    #[test]
+    fn wta_annealer_anneals_smoothly_to_zero_and_preserves_geometric_schedule() {
+        let to_hard = WtaAnnealer::new(2.0, 0.0, 5);
+        assert!((to_hard.temperature_at(0) - 2.0).abs() < 1e-6);
+        assert!((to_hard.temperature_at(1) - 1.5).abs() < 1e-6);
+        assert!((to_hard.temperature_at(2) - 1.0).abs() < 1e-6);
+        assert!((to_hard.temperature_at(3) - 0.5).abs() < 1e-6);
+        assert_eq!(to_hard.temperature_at(4), 0.0);
+        assert_eq!(to_hard.temperature_at(10), 0.0);
+
+        let geom = WtaAnnealer::new(2.0, 0.1, 5);
+        assert!((geom.temperature_at(0) - 2.0).abs() < 1e-6);
+        assert!((geom.temperature_at(4) - 0.1).abs() < 1e-6);
+        for epoch in 0..4 {
+            assert!(geom.temperature_at(epoch) > geom.temperature_at(epoch + 1));
+        }
+
+        let single = WtaAnnealer::new(2.0, 0.0, 1);
+        assert_eq!(single.temperature_at(0), 0.0);
     }
 }

@@ -22,7 +22,8 @@ pub use distill::{distill_linear_head, DistillationConfig, DistillationExample};
 pub use factorization::{factorization_audit, FactorizationAudit};
 pub use production_diagnostics::{
     run_production_diagnostics, ProductionDiagnosticArm, ProductionDiagnosticConfig,
-    ProductionDiagnosticReport, PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION,
+    ProductionDiagnosticReport, ProductionDiagnosticVerdict,
+    PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION,
 };
 pub use protocol::{HybridProtocol, HYBRID_PROTOCOL_VERSION};
 pub use teacher::{
