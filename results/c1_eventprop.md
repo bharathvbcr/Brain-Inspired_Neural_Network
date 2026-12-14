@@ -1,5 +1,8 @@
 # BINN matched-architecture EventProp H2H (C1-EVENTPROP)
 
+> **SUPERSEDED — 2026-08-25 by [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md).**
+> This archived run used `MATCHED_INPUT_SCALE = 0.5` on a forward pass that emitted zero spikes at every seed (`c1-eventprop-5bb083d5e88d0ad2`, FAIL withdrawn). On the repaired spiking forward, EventProp PASSes on both graphs; see [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md).
+
 **Does not reopen protocol-v2:** hash `c1-118207fbc3eaba53` and every G2 threshold remain unchanged. Does **not** mutate frozen `c1-match-5dc6822e71229e9e`, `c1-dfa-*`, or `c1-rl-*`. This is protocol **v28** with a fresh `c1-eventprop-*` hash. Mechanism: **discrete EventProp-style spike-triggered adjoint** vs SuperSpike BPTT on the recurrent dense-LIF matched coincidence forward (rule-only; same architecture).
 
 - schedule: **SCIENTIFIC**

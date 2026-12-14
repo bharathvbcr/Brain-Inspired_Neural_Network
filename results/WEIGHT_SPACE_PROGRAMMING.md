@@ -1,8 +1,14 @@
 # Weight-Space Programming on Event-Driven Neuromorphic Substrates
 
+> **EXPLORATORY — NOT PREREGISTERED.** This report documents post-hoc weight-space
+> diagnostics and zero-gradient intervention probes without an attested `PREREG_*.md`
+> or frozen analyser. Treat all figures below as exploratory findings rather than
+> preregistered confirmatory claims; confirmatory waves must follow
+> [`docs/PREREG_GOVERNANCE_NEXT_WAVE.md`](../docs/PREREG_GOVERNANCE_NEXT_WAVE.md).
+
 **Investigation:** Direct Weight-Space Reading, Diagnosis, and Zero-Gradient Surgery on BINN  
 **Foundation:** *Weight-Space Programming* (Rikiya Takehi, Alex Teoh, Shengtu Zhang, & Omar Khattab; MIT CSAIL, Nov 2, 2026; [blog post](https://rikiyat.github.io/blog/weight-space-programming/))  
-**Harness Probe:** `scratch/binn_wsp_probe` (`src/main.rs` Pass 1; `src/bin/pass2.rs` Pass 2)  
+**Harness Probe (external, archived):** out-of-tree `scratch/binn_wsp_probe` (`src/main.rs` Pass 1; `src/bin/pass2.rs` Pass 2 — external archived probe crate, not committed in this repository)  
 **Parity:** Exact 0-ULP verification against `binn-lab` and `binn-learn` reference implementations  
 **Evidence Labels:** **verified** (checked against running Rust harnesses, on-disk binary artifacts, or mathematical identities); **inferred** (mechanistic diagnosis derived from verified data); **unverified** (explicitly delimited open frontiers).
 
@@ -144,16 +150,16 @@ In `shd_attention.rs` ([shd_attention.rs#L317](../binn-learn/src/shd_attention.r
 
 ---
 
-## 5. Verification Commands
+## 5. Verification Commands (External / Archived Probe Crate)
 
-All results in this document are mechanically reproducible via the standalone probe crate:
+The original exploratory probe crate (`scratch/binn_wsp_probe/Cargo.toml`) was run out-of-tree and is archived externally (not committed in this repository):
 
 ```bash
-# 1. Typecheck and verify strict clippy lints
-cargo clippy --manifest-path scratch/binn_wsp_probe/Cargo.toml --bin pass2 -- -D warnings
+# 1. Typecheck and verify strict clippy lints (external, archived probe crate)
+cargo clippy --manifest-path scratch/binn_wsp_probe/Cargo.toml --bin pass2 -- -D warnings  # external/archived
 
-# 2. Run full 4-frontier verification suite in release mode
-cargo run --release --manifest-path scratch/binn_wsp_probe/Cargo.toml --bin pass2
+# 2. Run full 4-frontier verification suite in release mode (external, archived probe crate)
+cargo run --release --manifest-path scratch/binn_wsp_probe/Cargo.toml --bin pass2  # external/archived
 
 # 3. Verify target repository cleanliness
 git -C /Users/bharath/Code/research/BINN status --short

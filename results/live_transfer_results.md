@@ -1,5 +1,8 @@
 # Matched Online-FB Schedule Contrast Report
 
+> **SUPERSEDED — 2026-08-25 by [`live_transfer_rescue_v132.md`](live_transfer_rescue_v132.md) and [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md).**
+> Protocol v131 reported unclamped `Gap Closed Mean = 1.0244` (ceiling inverted) on the pre-repair zero-spike matched forward; v132 re-classified the run as `INVALID_HARNESS`, and the repaired matched-architecture rerun is in [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md). Do not cite as a live result.
+
 **Protocol Version:** 131  
 **Experiment ID:** `live-transfer-rescue` (historical name; **matched-only**)  
 **Schedule:** FULL SCIENTIFIC (n=20)  

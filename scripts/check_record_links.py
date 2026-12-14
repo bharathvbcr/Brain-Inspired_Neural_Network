@@ -30,44 +30,94 @@ RESULTS = ROOT / "results"
 
 #: `[text](target)`. Anchors, mail and web links are somebody else's problem.
 LINK = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
+FENCED_CODE = re.compile(r"```.*?```", re.S)
+INLINE_MATH = re.compile(r"(?<!\\)\$[^$\n]+\$")
 EXTERNAL = ("http://", "https://", "mailto:", "#")
+
+#: `--manifest-path <path>` or `--manifest-path=<path>` in markdown commands.
+MANIFEST_PATH = re.compile(r"--manifest-path(?:=|\s+)(?:\"([^\"]+)\"|'([^']+)'|([^\s`\"']+))")
+EXTERNAL_MARKER = re.compile(r"\b(?:external|archived|out-of-tree)\b", re.I)
+
+
+def _strip_non_prose_for_links(text: str) -> str:
+    text = FENCED_CODE.sub("", text)
+    return INLINE_MATH.sub("", text)
+
+
+def check_corpus(root: Path) -> tuple[int, int, list[tuple[str, str, str]], list[tuple[str, int, str]]]:
+    """Return (checked_links, checked_manifests, broken_links, missing_manifests)."""
+    results_dir = root / "results"
+    documents = sorted(results_dir.rglob("*.md"))
+    readme = root / "README.md"
+    if readme.is_file():
+        documents.append(readme)
+
+    broken_links: list[tuple[str, str, str]] = []
+    missing_manifests: list[tuple[str, int, str]] = []
+    checked_links = 0
+    checked_manifests = 0
+
+    for doc in documents:
+        rel_doc = str(doc.relative_to(root))
+        text = doc.read_text(errors="replace")
+        for match in LINK.finditer(_strip_non_prose_for_links(text)):
+            label, target = match.group(1), match.group(2)
+            if target.startswith(EXTERNAL):
+                continue
+            checked_links += 1
+            # Strip an anchor: `FILE.md#section` resolves to `FILE.md`.
+            path = (doc.parent / target.split("#", 1)[0]).resolve()
+            if not path.exists():
+                broken_links.append((rel_doc, label, target))
+
+        lines = text.splitlines()
+        for idx, line in enumerate(lines, start=1):
+            for match in MANIFEST_PATH.finditer(line):
+                raw_target = match.group(1) or match.group(2) or match.group(3)
+                # Skip absolute paths, shell variables, or placeholder templates.
+                if raw_target.startswith(("/", "~", "$", "<")) or "${" in raw_target:
+                    continue
+                checked_manifests += 1
+                prev_line = lines[idx - 2] if idx >= 2 else ""
+                if EXTERNAL_MARKER.search(line) or EXTERNAL_MARKER.search(prev_line):
+                    continue
+                if not (root / raw_target).exists():
+                    missing_manifests.append((rel_doc, idx, raw_target))
+
+    return checked_links, checked_manifests, broken_links, missing_manifests
 
 
 def main() -> int:
-    broken: list[tuple[str, str, str]] = []
-    checked = 0
-    # Recursive. This was `*.md` — 300 of the 495 markdown files under results/,
-    # so everything in shd_attention_campaign_v2/, including all four
-    # VERDICTS_W*.md that the transcription check reads, went unchecked while
-    # the script printed "all resolve".
     documents = sorted(RESULTS.rglob("*.md"))
     if len(documents) < 100:
         print(f"only {len(documents)} documents found in results/; the scan is "
               "not looking where it thinks it is", file=sys.stderr)
         return 1
 
-    for doc in documents:
-        for match in LINK.finditer(doc.read_text(errors="replace")):
-            label, target = match.group(1), match.group(2)
-            if target.startswith(EXTERNAL):
-                continue
-            checked += 1
-            # Strip an anchor: `FILE.md#section` resolves to `FILE.md`.
-            path = (doc.parent / target.split("#", 1)[0]).resolve()
-            if not path.exists():
-                broken.append((doc.name, label, target))
+    checked_links, checked_manifests, broken_links, missing_manifests = check_corpus(ROOT)
 
-    if checked < 500:
-        print(f"only {checked} internal links found; the pattern has stopped "
+    if checked_links < 500:
+        print(f"only {checked_links} internal links found; the pattern has stopped "
               "matching and this check is not evidence", file=sys.stderr)
         return 1
 
-    print(f"{checked} internal links checked across {len(documents)} documents")
-    if broken:
-        print(f"\n{len(broken)} broken:\n")
-        for name, label, target in broken:
+    doc_count = len(documents) + (1 if (ROOT / "README.md").is_file() else 0)
+    print(f"{checked_links} internal links and {checked_manifests} --manifest-path "
+          f"references checked across {doc_count} documents")
+    failed = False
+    if broken_links:
+        failed = True
+        print(f"\n{len(broken_links)} broken internal links:\n")
+        for name, label, target in broken_links:
             print(f"  {name}")
             print(f"      [{label}] -> {target}")
+    if missing_manifests:
+        failed = True
+        print(f"\n{len(missing_manifests)} missing local --manifest-path targets:\n")
+        for name, lineno, target in missing_manifests:
+            print(f"  {name}:{lineno}")
+            print(f"      --manifest-path {target}")
+    if failed:
         return 1
     print("all resolve")
     return 0

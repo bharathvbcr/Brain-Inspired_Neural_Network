@@ -31,9 +31,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import build_results_index as index  # noqa: E402
 
 
-def describe(text: str) -> dict:
+def describe(text: str, name: str = "RESULT_2026-01-01_PROBE.md") -> dict:
     with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "RESULT_2026-01-01_PROBE.md"
+        path = Path(tmp) / name
         path.write_text(text)
         return index.describe(path)
 
@@ -49,6 +49,10 @@ class RetirementBannerTest(unittest.TestCase):
          "# T\n\n> ## SUPERSEDED IN PART, 2026-08-03 / 2026-08-04 — read this first\n"),
         ("bold with a dash",
          "# T\n\n**WITHDRAWN — the arm was never measured.**\n"),
+        ("superseded and withdrawn",
+         "# Deep SNN Scaling Report\n\n> **SUPERSEDED AND WITHDRAWN — 2026-08-20.** The v134 re-run removes the basis.\n"),
+        ("stale banner",
+         "# Track B Rescue Experiment Report\n\n> **STALE — DO NOT CITE. This report is v130; the source is v131.**\n"),
     ]
 
     NOT_BANNERS = [
@@ -60,6 +64,8 @@ class RetirementBannerTest(unittest.TestCase):
          "# T\n\n**Withdraws:** `OTHER.md`\n\nIts title claim is false.\n"),
         ("the word inside a sentence",
          "# T\n\nThe claim was withdrawn on 2026-08-22 by a later measurement.\n"),
+        ("stale word inside ordinary prose",
+         "# T\n\nA stale cache entry was cleared before the run began.\n"),
         ("a banner far below the header block",
          "# T\n\n" + "filler\n" * 20 + "> ## WITHDRAWN 2026-08-22 — too late to count\n"),
     ]
@@ -80,8 +86,39 @@ class RetirementBannerTest(unittest.TestCase):
         self.assertIn("protocol parameter", doc["why"])
 
 
+class DraftPreregTest(unittest.TestCase):
+    def test_draft_status_headers_are_detected(self):
+        cases = [
+            ("bold status draft", "# Prereg\n\n**Status: DRAFT. Not yet attested.**\n"),
+            ("heading draft", "# DRAFT preregistration: bridge\n\n**Status: DRAFT, 2026-11-11.**\n"),
+            ("plain status draft", "# Prereg\n\nStatus: DRAFT\n"),
+        ]
+        for label, text in cases:
+            with self.subTest(label=label):
+                self.assertTrue(
+                    describe(text, name="PREREG_2026-11-08_SAMPLE.md")["draft"],
+                    f"missed draft header: {label}",
+                )
+
+    def test_ordinary_draft_prose_is_not_flagged(self):
+        text = (
+            "# Preregistration — Azure scope\n\n"
+            "**Registered:** 2026-08-20T19:20:33Z.\n\n"
+            "The matrix below supersedes that unrun 480-cell draft.\n"
+        )
+        self.assertFalse(describe(text, name="PREREG_2026-08-20_SAMPLE.md")["draft"])
+
+    def test_draft_header_below_first_15_lines_is_ignored(self):
+        text = "# Prereg\n\n" + "filler\n" * 16 + "**Status: DRAFT.**\n"
+        self.assertFalse(describe(text, name="PREREG_2026-11-08_SAMPLE.md")["draft"])
+
+    def test_non_prereg_files_are_not_marked_draft(self):
+        text = "# Notes\n\n**Status: DRAFT.**\n"
+        self.assertFalse(describe(text, name="RESULT_2026-11-08_SAMPLE.md")["draft"])
+
+
 class CorpusTest(unittest.TestCase):
-    """The two documents that produced the original errors, in the real corpus."""
+    """The real corpus checks for retired reports and draft preregistrations."""
 
     def doc(self, name: str) -> dict:
         return index.describe(ROOT / "results" / name)
@@ -98,6 +135,29 @@ class CorpusTest(unittest.TestCase):
 
     def test_the_withdrawn_wave_4_result_is(self):
         self.assertTrue(self.doc("RESULT_2026-08-20_W4_RECURRENT_ARM_IS_UNUSABLE.md")["retired"])
+
+    def test_eight_newly_guarded_retired_reports_are_marked_retired(self):
+        for name in (
+            "deep_snn_results.md",
+            "track_b_results.md",
+            "c1_match.md",
+            "c1_dfa.md",
+            "c1_rl.md",
+            "c1_eventprop.md",
+            "live_transfer_results.md",
+            "live_transfer_rescue_v132.md",
+        ):
+            with self.subTest(name=name):
+                self.assertTrue(self.doc(name)["retired"], f"{name} should be marked retired")
+
+    def test_november_draft_preregistrations_are_marked_draft(self):
+        for name in (
+            "PREREG_2026-11-08_ATTENTION_ON_THE_DELAY_SUBSTRATE.md",
+            "PREREG_2026-11-11_FAST_NUMERICS_BRIDGE.md",
+        ):
+            with self.subTest(name=name):
+                self.assertTrue(self.doc(name)["draft"], f"{name} should be marked draft")
+        self.assertFalse(self.doc("PREREG_2026-08-20_AZURE_D32L4_SCOPE.md")["draft"])
 
     def test_generated_reports_are_separated_from_authored_records(self):
         """A generated report carries no registration and is not a claim on its own."""

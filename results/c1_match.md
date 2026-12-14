@@ -1,5 +1,8 @@
 # BINN matched-architecture control (C1-MATCH)
 
+> **SUPERSEDED — 2026-08-25 by [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md).**
+> This archived run used `MATCHED_INPUT_SCALE = 0.5` on a forward pass that emitted zero spikes at every seed (`c1-match-5dc6822e71229e9e`, retired). See the post-repair 20-seed rerun (`c1-match-6f6000f148f7d30c`) in [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md).
+
 **Does not reopen protocol-v2:** hash `c1-118207fbc3eaba53` and every G2 threshold remain unchanged. This is protocol **v4** with a fresh `c1-match-*` hash. Mechanism label: **broadcast three-factor on dense-LIF** (not a BINN substrate rescue).
 
 - schedule: **SCIENTIFIC**
