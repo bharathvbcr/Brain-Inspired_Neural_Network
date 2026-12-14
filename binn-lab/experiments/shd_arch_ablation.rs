@@ -41,6 +41,7 @@ use std::time::Instant;
 
 use binn_data::{default_shd_dir, load_fixture, load_shd_split_capped, SHD_CHANCE};
 use binn_lab::guards::{wilson_interval, CeilingHealth, Verdict, Z_95};
+use binn_lab::logging::{Alignment, ReportBuilder};
 use binn_lab::{mean, shd_sample_to_example, std_error};
 use binn_learn::{
     shuffle_labels, AlifEval, ModulatorScale, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdExample,
@@ -120,7 +121,7 @@ impl Cell {
             &self
                 .evals
                 .iter()
-                .map(|e| e.mean_activity)
+                .map(|e| e.mean_activity().unwrap_or(f32::NAN))
                 .collect::<Vec<_>>(),
         )
     }
@@ -387,12 +388,12 @@ fn main() -> ExitCode {
                         rule.label(),
                         s + 1,
                         n_seeds,
-                        e.accuracy,
-                        e.mean_activity,
-                        e.n_distinct_predicted,
+                        e.accuracy(),
+                        e.mean_activity().unwrap_or(f32::NAN),
+                        e.audit.n_distinct_predictions,
                         if e.is_degenerate() { "DEGENERATE" } else { "ok" }
                     );
-                    cell.accs.push(e.accuracy);
+                    cell.accs.push(e.accuracy());
                     cell.evals.push(e);
                     cell.modulator.merge(&arm.modulator_scale());
                 }
@@ -459,12 +460,12 @@ fn main() -> ExitCode {
             let shuffled = shuffle_labels(&train, seed);
             let mut arm = ShdAlifArm::new(&train[0], &cfg, ShdAlifRule::Dfa, seed);
             let e = arm.train_and_evaluate_detailed(epochs, &shuffled, &test);
-            control_accs.push(e.accuracy);
+            control_accs.push(e.accuracy());
             println!(
                 "  control seed {}/{}: acc={:.4}",
                 s + 1,
                 n_seeds,
-                e.accuracy
+                e.accuracy()
             );
         }
     } else {
@@ -526,21 +527,21 @@ fn render(
     partial: bool,
 ) -> String {
     // ---- Grid table ----
-    let mut rows = String::new();
+    let mut rows: Vec<[String; 10]> = Vec::new();
     for c in cells {
         let (lo, hi) = seed_ci(&c.accs);
-        rows.push_str(&format!(
-            "| {} | {} | {:.4} | {:.4} | {:.4} | [{lo:.4}, {hi:.4}] | {:.4} | {:.3e} | {:.1} | {} |\n",
-            c.arch.label(),
-            c.rule.label(),
-            c.lr,
-            c.mean_acc(),
-            std_error(&c.accs),
-            c.mean_activity(),
-            c.modulator.rms(),
-            c.wall_secs,
+        rows.push([
+            c.arch.label().to_string(),
+            c.rule.label().to_string(),
+            format!("{:.4}", c.lr),
+            format!("{:.4}", c.mean_acc()),
+            format!("{:.4}", std_error(&c.accs)),
+            format!("[{lo:.4}, {hi:.4}]"),
+            format!("{:.4}", c.mean_activity()),
+            format!("{:.3e}", c.modulator.rms()),
+            format!("{:.1}", c.wall_secs),
             c.defect_text(),
-        ));
+        ]);
     }
 
     // ---- H1 / H2 ----
@@ -602,7 +603,7 @@ fn render(
     };
 
     // ---- Ceiling health ----
-    let mut inversions = String::new();
+    let mut inversions: Vec<[String; 5]> = Vec::new();
     for arch in ARCH_ORDER {
         if let (Some(d), Some(e)) = (
             best_cell(cells, arch, ShdAlifRule::Dfa),
@@ -610,19 +611,29 @@ fn render(
         ) {
             let (md, me) = (d.mean_acc(), e.mean_acc());
             let ratio = ModulatorScale::ratio(&d.modulator, &e.modulator);
-            inversions.push_str(&format!(
-                "| {} | {md:.4} | {me:.4} | {ratio:.2} | {} |\n",
-                arch.label(),
+            inversions.push([
+                arch.label().to_string(),
+                format!("{md:.4}"),
+                format!("{me:.4}"),
+                format!("{ratio:.2}"),
                 // 2026-08-21: was a bare `me + 1e-6 < md` inversion test, which
                 // reports "ok" when the e-prop ceiling is at chance and DFA is
                 // below it. `CeilingHealth` tests the reference against
                 // `SHD_CHANCE` first.
-                CeilingHealth::evaluate(me, md, SHD_CHANCE).label(),
-            ));
+                CeilingHealth::evaluate(me, md, SHD_CHANCE)
+                    .label()
+                    .to_string(),
+            ]);
         }
     }
     if inversions.is_empty() {
-        inversions.push_str("| — | — | — | — | no comparable pairs yet |\n");
+        inversions.push([
+            "—".to_string(),
+            "—".to_string(),
+            "—".to_string(),
+            "—".to_string(),
+            "no comparable pairs yet".to_string(),
+        ]);
     }
 
     let control_line = if control_accs.is_empty() {
@@ -675,88 +686,166 @@ fn render(
         "CAPPED scientific (2000/500)"
     };
 
-    let partial_banner = if partial {
-        "> **PARTIAL REPORT.** Written mid-run so a timeout cannot destroy completed work. \
-         Verdicts are held at `UNDERPOWERED` until the run finishes.\n\n"
-    } else {
-        ""
-    };
-
-    format!(
-        "# SHD Architecture Ablation (C1-SHD-ARCH)\n\n\
-        {partial_banner}\
-        **Protocol version:** {PROTOCOL_VERSION}  \n\
-        **Experiment:** {EXPERIMENT_NAME}  \n\
-        **Preregistration:** `results/PREREG_2026-07-25_SHD_ARCH_ABLATION_V142.md`  \n\
-        **Mode:** {mode}  \n\
-        **Question:** is DFA ≈ 0.234 on SHD a limit of local credit assignment, or of a \
-        feed-forward fixed-threshold forward model?  \n\
-        **Schedule:** hidden={hidden}, seeds={n_seeds}, epochs={epochs}, lrs={lrs:?}  \n\
-        **Data:** n_train={}, n_test={}, n_in={}, T={}, classes={}, chance={chance:.4}, \
-        fixture={}  \n\n\
-        ## Ablation grid\n\n\
-        Cells run in H1-critical order (`ff+fixed`, then `rec+alif`), so a truncated run \
-        still answers the preregistered contrast. Where several learning rates were run, \
-        H1/H2 use the **best non-degenerate cell per architecture**.\n\n\
-        | Architecture | Rule | lr | Mean acc | SE | 95% CI (seeds) | Hidden activity | Modulator RMS | Wall (s) | Health |\n\
-        |---|---|---:|---:|---:|---|---:|---:|---:|---|\n\
-        {rows}\n\
-        ### Degeneracy\n\n\
-        {degeneracy_line}\n\n\
-        A collapsed, silent or saturated arm scores near chance. Read as a bare number that \
-        is indistinguishable from \"this credit rule does not work\", which would invert the \
-        conclusion — hence the explicit health column.\n\n\
-        ## Ceiling health\n\n\
-        | Architecture | DFA | e-prop ceiling | Modulator RMS ratio | Status |\n\
-        |---|---:|---:|---:|---|\n\
-        {inversions}\n\
-        Parity tolerance {MODULATOR_PARITY_TOLERANCE:.2}; worst observed {worst_ratio:.2}.\n\n\
-        ## Negative control (shuffled labels)\n\n\
-        {control_line}\n\n\
-        ## Preregistered hypotheses\n\n\
-        | ID | Statement | Measured | Verdict |\n\
-        |---|---|---|---|\n\
-        | H1 | `rec+alif` DFA beats `ff+fixed` DFA by ≥ {H1_MIN_ARCH_GAIN:.2} with disjoint 95% CIs | gain {arch_gain:+.4} ({baseline:.4} → {best_arch:.4}), CIs disjoint = {cis_disjoint} | {} |\n\
-        | H2 | Best-architecture DFA reaches ≥ {H2_MIN_ACCURACY:.2} | {best_arch:.4} | {} |\n\n\
-        Validity gates: control {}, modulator parity {}, H1 cells present {}.\n\n\
-        ## Published reference points (same dataset, not run here)\n\n\
-        | Method | Locality | SHD accuracy |\n\
-        |---|---|---:|\n\
-        | BPTT + learned delays (Hammouamri et al. 2023) | none | {REF_BPTT_DELAYS:.3} |\n\
-        | e-prop | local in time, non-local in space | {REF_EPROP:.3} |\n\
-        | ETLP (Quintana et al. 2024) | fully local three-factor | {REF_ETLP:.3} |\n\
-        | this run, best DFA architecture | fully local three-factor | {best_arch:.3} |\n\n\
-        ## Interpretation\n\n\
-        {}\n\n\
-        ## Non-claims\n\n\
-        - **Not SOTA** and not a like-for-like ETLP comparison: different eligibility \
-        formulation, different schedule, capped splits unless `--full`.\n\
-        - **Not Gate G2.**\n\
-        - The surrogate ALIF eligibility includes both `ε_v` and the adaptation \
-        cross-term `ε_a`; fixed-threshold cells use its `β_a = 0` limit.\n\
-        - An `--lr-sweep` run is a **pilot**. It may inform which learning rate a \
-        confirmatory run uses; it may not itself be reported as the confirmatory result.\n\
-        - `INVALID_HARNESS` blocks every H1/H2 claim; it is not a soft warning.\n",
-        meta.n_train,
-        meta.n_test,
-        meta.n_in,
-        meta.t,
-        meta.n_classes,
-        meta.fixture,
-        h1.label(),
-        h2.label(),
+    let mut rb = ReportBuilder::new();
+    rb.title("SHD Architecture Ablation (C1-SHD-ARCH)");
+    if partial {
+        rb.paragraph(
+            "> **PARTIAL REPORT.** Written mid-run so a timeout cannot destroy completed work. \
+             Verdicts are held at `UNDERPOWERED` until the run finishes.",
+        );
+    }
+    rb.paragraph(format!(
+        "**Protocol version:** {PROTOCOL_VERSION}  \n\
+         **Experiment:** {EXPERIMENT_NAME}  \n\
+         **Preregistration:** `results/PREREG_2026-07-25_SHD_ARCH_ABLATION_V142.md`  \n\
+         **Mode:** {mode}  \n\
+         **Question:** is DFA ≈ 0.234 on SHD a limit of local credit assignment, or of a \
+         feed-forward fixed-threshold forward model?  \n\
+         **Schedule:** hidden={hidden}, seeds={n_seeds}, epochs={epochs}, lrs={lrs:?}  \n\
+         **Data:** n_train={}, n_test={}, n_in={}, T={}, classes={}, chance={chance:.4}, \
+         fixture={}",
+        meta.n_train, meta.n_test, meta.n_in, meta.t, meta.n_classes, meta.fixture
+    ));
+    rb.h2("Ablation grid");
+    rb.paragraph(
+        "Cells run in H1-critical order (`ff+fixed`, then `rec+alif`), so a truncated run \
+         still answers the preregistered contrast. Where several learning rates were run, \
+         H1/H2 use the **best non-degenerate cell per architecture**.",
+    );
+    rb.table(
+        &[
+            ("Architecture", Alignment::Left),
+            ("Rule", Alignment::Left),
+            ("lr", Alignment::Right),
+            ("Mean acc", Alignment::Right),
+            ("SE", Alignment::Right),
+            ("95% CI (seeds)", Alignment::Left),
+            ("Hidden activity", Alignment::Right),
+            ("Modulator RMS", Alignment::Right),
+            ("Wall (s)", Alignment::Right),
+            ("Health", Alignment::Left),
+        ],
+        |t| {
+            for row in &rows {
+                t.row(row.iter().map(String::as_str));
+            }
+        },
+    );
+    rb.h3("Degeneracy");
+    rb.paragraph(&degeneracy_line);
+    rb.paragraph(
+        "A collapsed, silent or saturated arm scores near chance. Read as a bare number that \
+         is indistinguishable from \"this credit rule does not work\", which would invert the \
+         conclusion — hence the explicit health column.",
+    );
+    rb.h2("Ceiling health");
+    rb.table(
+        &[
+            ("Architecture", Alignment::Left),
+            ("DFA", Alignment::Right),
+            ("e-prop ceiling", Alignment::Right),
+            ("Modulator RMS ratio", Alignment::Right),
+            ("Status", Alignment::Left),
+        ],
+        |t| {
+            for row in &inversions {
+                t.row(row.iter().map(String::as_str));
+            }
+        },
+    );
+    rb.paragraph(format!(
+        "Parity tolerance {MODULATOR_PARITY_TOLERANCE:.2}; worst observed {worst_ratio:.2}."
+    ));
+    rb.h2("Negative control (shuffled labels)");
+    rb.paragraph(&control_line);
+    rb.h2("Preregistered hypotheses");
+    rb.table(
+        &[
+            ("ID", Alignment::Left),
+            ("Statement", Alignment::Left),
+            ("Measured", Alignment::Left),
+            ("Verdict", Alignment::Left),
+        ],
+        |t| {
+            t.row([
+                "H1".to_string(),
+                format!(
+                    "`rec+alif` DFA beats `ff+fixed` DFA by ≥ {H1_MIN_ARCH_GAIN:.2} with disjoint 95% CIs"
+                ),
+                format!(
+                    "gain {arch_gain:+.4} ({baseline:.4} → {best_arch:.4}), CIs disjoint = {cis_disjoint}"
+                ),
+                h1.label().to_string(),
+            ]);
+            t.row([
+                "H2".to_string(),
+                format!("Best-architecture DFA reaches ≥ {H2_MIN_ACCURACY:.2}"),
+                format!("{best_arch:.4}"),
+                h2.label().to_string(),
+            ]);
+        },
+    );
+    rb.paragraph(format!(
+        "Validity gates: control {}, modulator parity {}, H1 cells present {}.",
         if control_ok { "ok" } else { "FAILED" },
         if parity_ok { "ok" } else { "FAILED" },
-        if h1_cells_present { "ok" } else { "MISSING" },
-        interpretation(
-            h1,
-            h2,
-            arch_gain,
-            best_arch,
-            baseline,
-            nonconfirmatory,
-        ),
-    )
+        if h1_cells_present { "ok" } else { "MISSING" }
+    ));
+    rb.h2("Published reference points (same dataset, not run here)");
+    rb.table(
+        &[
+            ("Method", Alignment::Left),
+            ("Locality", Alignment::Left),
+            ("SHD accuracy", Alignment::Right),
+        ],
+        |t| {
+            t.row([
+                "BPTT + learned delays (Hammouamri et al. 2023)".to_string(),
+                "none".to_string(),
+                format!("{REF_BPTT_DELAYS:.3}"),
+            ]);
+            t.row([
+                "e-prop".to_string(),
+                "local in time, non-local in space".to_string(),
+                format!("{REF_EPROP:.3}"),
+            ]);
+            t.row([
+                "ETLP (Quintana et al. 2024)".to_string(),
+                "fully local three-factor".to_string(),
+                format!("{REF_ETLP:.3}"),
+            ]);
+            t.row([
+                "this run, best DFA architecture".to_string(),
+                "fully local three-factor".to_string(),
+                format!("{best_arch:.3}"),
+            ]);
+        },
+    );
+    rb.h2("Interpretation");
+    rb.paragraph(interpretation(
+        h1,
+        h2,
+        arch_gain,
+        best_arch,
+        baseline,
+        nonconfirmatory,
+    ));
+    rb.h2("Non-claims");
+    rb.bullet(
+        "**Not SOTA** and not a like-for-like ETLP comparison: different eligibility \
+         formulation, different schedule, capped splits unless `--full`.",
+    );
+    rb.bullet("**Not Gate G2.**");
+    rb.bullet(
+        "The surrogate ALIF eligibility includes both `ε_v` and the adaptation \
+         cross-term `ε_a`; fixed-threshold cells use its `β_a = 0` limit.",
+    );
+    rb.bullet(
+        "An `--lr-sweep` run is a **pilot**. It may inform which learning rate a \
+         confirmatory run uses; it may not itself be reported as the confirmatory result.",
+    );
+    rb.bullet("`INVALID_HARNESS` blocks every H1/H2 claim; it is not a soft warning.");
+    rb.finish()
 }
 
 fn interpretation(

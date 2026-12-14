@@ -24,6 +24,7 @@ use std::process::ExitCode;
 
 use binn_core::Rng;
 use binn_lab::guards::Verdict;
+use binn_lab::logging::{Alignment, ReportBuilder};
 use binn_lab::mean;
 use binn_learn::{CreditSignal, MultiChannelNeuromodulator};
 
@@ -178,41 +179,86 @@ fn main() -> ExitCode {
 
     let all_supported = [v1, v2, v3, v4].iter().all(|v| v.is_citable_as_positive());
 
-    let summary = format!(
-        "# Multi-Channel Neuromodulation Report\n\n\
-        **Protocol Version:** {PROTOCOL_VERSION}  \n\
-        **Experiment:** {EXPERIMENT_NAME}  \n\
-        **Seeds:** {N_SEEDS}; **cells:** {N_CELLS}; **θ:** {THETA}; **β:** {BETA}  \n\
-        **Property floor:** {PROPERTY_FLOOR:.2} of seeds  \n\n\
-        ## Falsifiable properties\n\n\
-        | Property | Statement | Seeds holding | Rate | Verdict |\n\
-        |---|---|---:|---:|---|\n\
-        | P1 | Larger \\|RPE\\| yields larger mean credit magnitude | {p1_hits}/{N_SEEDS} | {r1:.4} | {} |\n\
-        | P2 | Reversing RPE sign reverses credit direction | {p2_hits}/{N_SEEDS} | {r2:.4} | {} |\n\
-        | P3 | ACh gating concentrates credit near threshold | {p3_hits}/{N_SEEDS} | {r3:.4} | {} |\n\
-        | P4 | Credit is per-cell addressed, not a broadcast scalar | {p4_hits}/{N_SEEDS} | {r4:.4} | {} |\n\n\
-        ## Descriptive means\n\n\
-        - Mean absolute credit at RPE = 0.8: {:.6}\n\
-        - Mean absolute credit at RPE = 0.1: {:.6}\n\
-        - Mean signed credit at RPE = -0.8 (descriptive): {:.6}\n\n\
-        ## Verdict\n\n\
-        - All four properties supported: **{}**\n\n\
-        ## Caveats\n\n\
-        - This is a **property test of the modulator**, not a learning result. It says \
-        nothing about downstream task accuracy and must not be cited as evidence that \
-        multi-channel neuromodulation improves credit assignment.\n\
-        - P2 holds feedback, voltages and channel weights fixed and tests vector \
-        anti-symmetry. P3 uses the explicit per-channel decomposition and holds feedback \
-        and RPE fixed; neither property is inferred by subtracting mixed signals.\n",
-        v1.label(),
-        v2.label(),
-        v3.label(),
-        v4.label(),
-        mean(&high_means),
-        mean(&low_means),
-        mean(&negative_means),
-        if all_supported { "yes" } else { "no" },
+    let mut rb = ReportBuilder::new();
+    rb.title("Multi-Channel Neuromodulation Report");
+    rb.paragraph(format!(
+        "**Protocol Version:** {PROTOCOL_VERSION}  \n\
+         **Experiment:** {EXPERIMENT_NAME}  \n\
+         **Seeds:** {N_SEEDS}; **cells:** {N_CELLS}; **θ:** {THETA}; **β:** {BETA}  \n\
+         **Property floor:** {PROPERTY_FLOOR:.2} of seeds"
+    ));
+    rb.h2("Falsifiable properties");
+    rb.table(
+        &[
+            ("Property", Alignment::Left),
+            ("Statement", Alignment::Left),
+            ("Seeds holding", Alignment::Right),
+            ("Rate", Alignment::Right),
+            ("Verdict", Alignment::Left),
+        ],
+        |t| {
+            t.row([
+                "P1".to_string(),
+                "Larger \\|RPE\\| yields larger mean credit magnitude".to_string(),
+                format!("{p1_hits}/{N_SEEDS}"),
+                format!("{r1:.4}"),
+                v1.label().to_string(),
+            ]);
+            t.row([
+                "P2".to_string(),
+                "Reversing RPE sign reverses credit direction".to_string(),
+                format!("{p2_hits}/{N_SEEDS}"),
+                format!("{r2:.4}"),
+                v2.label().to_string(),
+            ]);
+            t.row([
+                "P3".to_string(),
+                "ACh gating concentrates credit near threshold".to_string(),
+                format!("{p3_hits}/{N_SEEDS}"),
+                format!("{r3:.4}"),
+                v3.label().to_string(),
+            ]);
+            t.row([
+                "P4".to_string(),
+                "Credit is per-cell addressed, not a broadcast scalar".to_string(),
+                format!("{p4_hits}/{N_SEEDS}"),
+                format!("{r4:.4}"),
+                v4.label().to_string(),
+            ]);
+        },
     );
+    rb.h2("Descriptive means");
+    rb.bullet(format!(
+        "Mean absolute credit at RPE = 0.8: {:.6}",
+        mean(&high_means)
+    ));
+    rb.bullet(format!(
+        "Mean absolute credit at RPE = 0.1: {:.6}",
+        mean(&low_means)
+    ));
+    rb.bullet(format!(
+        "Mean signed credit at RPE = -0.8 (descriptive): {:.6}",
+        mean(&negative_means)
+    ));
+    rb.blank_line();
+    rb.h2("Verdict");
+    rb.bullet(format!(
+        "All four properties supported: **{}**",
+        if all_supported { "yes" } else { "no" }
+    ));
+    rb.blank_line();
+    rb.h2("Caveats");
+    rb.bullet(
+        "This is a **property test of the modulator**, not a learning result. It says \
+         nothing about downstream task accuracy and must not be cited as evidence that \
+         multi-channel neuromodulation improves credit assignment.",
+    );
+    rb.bullet(
+        "P2 holds feedback, voltages and channel weights fixed and tests vector \
+         anti-symmetry. P3 uses the explicit per-channel decomposition and holds feedback \
+         and RPE fixed; neither property is inferred by subtracting mixed signals.",
+    );
+    let summary = rb.finish();
 
     println!("\n{summary}");
 

@@ -105,143 +105,158 @@ impl RlMatchRunner {
 
     /// Render a self-contained results note.
     pub fn render_markdown(report: &RlMatchReport, config: &RlMatchConfig) -> String {
-        let mut md = String::new();
-        md.push_str("# BINN matched-architecture in-family RL recipe (C1-RL)\n\n");
-        md.push_str(
-            "**Does not reopen protocol-v2:** hash `c1-118207fbc3eaba53` and every \
-             G2 threshold remain unchanged. This is matched-arch protocol **v12** \
-             with a fresh `c1-rl-*` hash. Mechanism: **REINFORCE × fixed-random \
-             feedback** (`rl_reinforce_fb`) as the **primary** gated arm on the \
-             dense-LIF matched forward (feed-forward `wrec=0`). Graded / flat remain \
-             contrasts. Does **not** retune failed v11 `rl_graded` \
-             (`c1-rl-ef504db58916720d`), mutate `c1-dfa-*`, or remassage \
-             `c1x-dfa-spike-*`.\n\n",
-        );
-        md.push_str(&format!(
-            "- schedule: **{}**\n\
-             - config hash: `{}`\n\
-             - protocol version: {}\n\
-             - primary arm: `{}`\n\
-             - seeds: {}\n\
-             - train/test: {}/{}\n\
-             - hidden / epochs / β: {} / {} / {:.1}\n\
-             - gradient lr / local η / λ: {:.4} / {:.4} / {:.4}\n\
-             - chance baseline: {:.1}\n\n",
-            if report.pilot {
-                "PILOT (development only — not a scientific verdict)"
-            } else {
-                "SCIENTIFIC"
-            },
-            report.config_hash,
-            report.protocol_version,
-            config.primary_arm,
-            config.base.n_seeds,
-            config.base.n_train,
-            config.base.n_test,
-            config.base.n_hidden,
-            config.base.bptt_epochs,
-            config.base.surrogate_beta,
-            config.base.bptt_lr,
-            config.base.eta,
-            config.base.lambda,
-            config.chance_baseline,
-        ));
-
-        // The forward graph, recorded so a number can be read without opening
-        // the source. Two of these four suites have always run on the recurrent
-        // graph and two on the feed-forward one, and no report said which.
-        md.push_str(&format!(
-            "- forward graph: **{}**\n\n",
-            config.forward.label()
-        ));
-        md.push_str("## Results\n\n");
-        md.push_str(&format!(
-            "| arm | mean accuracy | variance |\n\
-             |---|---:|---:|\n\
-             | `{MATCHED_RL_REINFORCE_FB_LABEL}` (REINFORCE × DFA fb) **primary** | {:.4} | {:.6} |\n\
-             | `{MATCHED_RL_GRADED_LABEL}` (graded reward, broadcast) contrast | {:.4} | {:.6} |\n\
-             | `{MATCHED_RL_FLAT_LABEL}` (±1 reward, broadcast) contrast | {:.4} | {:.6} |\n\
-             | `{MATCHED_GRADIENT_LABEL}` (SuperSpike BPTT ceiling) | {:.4} | {:.6} |\n\n",
-            report.mean_matched_rl_reinforce_fb,
-            report.variance_matched_rl_reinforce_fb,
-            report.mean_matched_rl_graded,
-            report.variance_matched_rl_graded,
-            report.mean_matched_rl_flat,
-            report.variance_matched_rl_flat,
-            report.mean_matched_gradient,
-            report.variance_matched_gradient,
-        ));
-        md.push_str(&format!(
-            "- `gap_closed_rl` mean: **{:.4}**  (var {:.6})\n\
-             - lower 95% CB (z={:.2}): **{:.4}**  (needs > {:.2})\n\
-             - accuracy floor (matched-rl-reinforce-fb ≥ {:.2}): {}\n\
-             - harness validity (matched-gradient ≥ {:.2}): {}\n\
-             - **verdict: {}**\n\n",
-            report.mean_gap_closed_rl,
-            report.variance_gap_closed_rl,
-            config.base.g2_confidence_z,
-            report.gap_closed_rl_lower_95,
-            config.base.g2_min_gap_closed,
-            config.base.g2_min_accuracy,
-            if report.mean_matched_rl_reinforce_fb >= config.base.g2_min_accuracy {
-                "met"
-            } else {
-                "not met"
-            },
-            config.base.g2_min_accuracy,
-            if report.mean_matched_gradient >= config.base.g2_min_accuracy {
-                "met"
-            } else {
-                "FAILED → INVALID_HARNESS"
-            },
-            report.verdict.as_str(),
-        ));
-
-        md.push_str("## Per-seed\n\n");
-        md.push_str(
-            "| seed | rl_reinforce_fb | rl_graded | rl_flat | gradient | gap_closed_rl |\n\
-             |---:|---:|---:|---:|---:|---:|\n",
-        );
-        for s in &report.seeds {
-            md.push_str(&format!(
-                "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
-                s.seed,
-                s.matched_rl_reinforce_fb,
-                s.matched_rl_graded,
-                s.matched_rl_flat,
-                s.matched_gradient,
-                s.gap_closed_rl
-            ));
-        }
-
-        md.push_str(
-            "\n## Gate (unchanged thresholds)\n\n\
-             Primary arm = `rl_reinforce_fb`. `gap_closed_rl = (matched_rl_reinforce_fb − 0.5) / \
-             (matched_gradient − 0.5)`, clamped to [0,1]; seeds with \
-             `(matched_gradient − 0.5) < g2_min_reference_gap` contribute \
-             `closed = 0`. PASS requires gap LCB > 0.5 and mean matched-rl-reinforce-fb \
-             ≥ 0.65; mean matched-gradient < 0.65 ⇒ INVALID_HARNESS.\n\n",
-        );
-        md.push_str(
-            "## Recipe notes\n\n\
-             - Readout always uses REINFORCE `r·(a−p)` (Bernoulli policy).\n\
-             - Hidden `rl_reinforce_fb` (**primary**): frozen `B_i ∈ [-1,1]` × `r·(a−p)`.\n\
-             - Hidden `rl_graded` (contrast; v11 primary): broadcast \
-               `(p_correct − baseline)` with EMA baseline.\n\
-             - Hidden `rl_flat` (contrast): broadcast ±1 reward (production impoverishment).\n\
-             - Supervised DFA (`c1-dfa-*`) remains a separate protocol; this suite \
-               asks whether an **RL** modulator can close the gap in-family.\n\
-             - v11 graded-primary FAIL is archived at `c1-rl-ef504db58916720d` — \
-               not retuned here.\n\n",
-        );
-        md.push_str(
-            "## Reproduce\n\n\
-             ```bash\n\
-             cargo run --locked --release -p binn-lab --bin c1 -- --matched-rl --quick\n\
-             cargo run --locked --release -p binn-lab --bin c1 -- --matched-rl --out results/c1_rl.md\n\
-             ```\n",
-        );
-        md
+        use crate::logging::{Alignment, ReportBuilder};
+        let mut rb = ReportBuilder::new();
+        rb.title("BINN matched-architecture in-family RL recipe (C1-RL)")
+            .paragraph(
+                "**Does not reopen protocol-v2:** hash `c1-118207fbc3eaba53` and every \
+                 G2 threshold remain unchanged. This is matched-arch protocol **v12** \
+                 with a fresh `c1-rl-*` hash. Mechanism: **REINFORCE × fixed-random \
+                 feedback** (`rl_reinforce_fb`) as the **primary** gated arm on the \
+                 dense-LIF matched forward (feed-forward `wrec=0`). Graded / flat remain \
+                 contrasts. Does **not** retune failed v11 `rl_graded` \
+                 (`c1-rl-ef504db58916720d`), mutate `c1-dfa-*`, or remassage \
+                 `c1x-dfa-spike-*`.",
+            )
+            .bullet(format!(
+                "schedule: **{}**",
+                if report.pilot {
+                    "PILOT (development only — not a scientific verdict)"
+                } else {
+                    "SCIENTIFIC"
+                }
+            ))
+            .bullet(format!("config hash: `{}`", report.config_hash))
+            .bullet(format!("protocol version: {}", report.protocol_version))
+            .bullet(format!("primary arm: `{}`", config.primary_arm))
+            .bullet(format!("seeds: {}", config.base.n_seeds))
+            .bullet(format!(
+                "train/test: {}/{}",
+                config.base.n_train, config.base.n_test
+            ))
+            .bullet(format!(
+                "hidden / epochs / β: {} / {} / {:.1}",
+                config.base.n_hidden, config.base.bptt_epochs, config.base.surrogate_beta
+            ))
+            .bullet(format!(
+                "gradient lr / local η / λ: {:.4} / {:.4} / {:.4}",
+                config.base.bptt_lr, config.base.eta, config.base.lambda
+            ))
+            .bullet(format!("chance baseline: {:.1}", config.chance_baseline))
+            .blank_line()
+            .bullet(format!("forward graph: **{}**", config.forward.label()))
+            .blank_line()
+            .h2("Results")
+            .table(
+                &[
+                    ("arm", Alignment::Left),
+                    ("mean accuracy", Alignment::Right),
+                    ("variance", Alignment::Right),
+                ],
+                |t| {
+                    t.row([
+                        format!("`{MATCHED_RL_REINFORCE_FB_LABEL}` (REINFORCE × DFA fb) **primary**"),
+                        format!("{:.4}", report.mean_matched_rl_reinforce_fb),
+                        format!("{:.6}", report.variance_matched_rl_reinforce_fb),
+                    ]);
+                    t.row([
+                        format!("`{MATCHED_RL_GRADED_LABEL}` (graded reward, broadcast) contrast"),
+                        format!("{:.4}", report.mean_matched_rl_graded),
+                        format!("{:.6}", report.variance_matched_rl_graded),
+                    ]);
+                    t.row([
+                        format!("`{MATCHED_RL_FLAT_LABEL}` (±1 reward, broadcast) contrast"),
+                        format!("{:.4}", report.mean_matched_rl_flat),
+                        format!("{:.6}", report.variance_matched_rl_flat),
+                    ]);
+                    t.row([
+                        format!("`{MATCHED_GRADIENT_LABEL}` (SuperSpike BPTT ceiling)"),
+                        format!("{:.4}", report.mean_matched_gradient),
+                        format!("{:.6}", report.variance_matched_gradient),
+                    ]);
+                },
+            )
+            .bullet(format!(
+                "`gap_closed_rl` mean: **{:.4}**  (var {:.6})",
+                report.mean_gap_closed_rl, report.variance_gap_closed_rl
+            ))
+            .bullet(format!(
+                "lower 95% CB (z={:.2}): **{:.4}**  (needs > {:.2})",
+                config.base.g2_confidence_z,
+                report.gap_closed_rl_lower_95,
+                config.base.g2_min_gap_closed
+            ))
+            .bullet(format!(
+                "accuracy floor (matched-rl-reinforce-fb ≥ {:.2}): {}",
+                config.base.g2_min_accuracy,
+                if report.mean_matched_rl_reinforce_fb >= config.base.g2_min_accuracy {
+                    "met"
+                } else {
+                    "not met"
+                }
+            ))
+            .bullet(format!(
+                "harness validity (matched-gradient ≥ {:.2}): {}",
+                config.base.g2_min_accuracy,
+                if report.mean_matched_gradient >= config.base.g2_min_accuracy {
+                    "met"
+                } else {
+                    "FAILED → INVALID_HARNESS"
+                }
+            ))
+            .blank_line()
+            .verdict_line(&report.verdict)
+            .h2("Per-seed")
+            .table(
+                &[
+                    ("seed", Alignment::Right),
+                    ("rl_reinforce_fb", Alignment::Right),
+                    ("rl_graded", Alignment::Right),
+                    ("rl_flat", Alignment::Right),
+                    ("gradient", Alignment::Right),
+                    ("gap_closed_rl", Alignment::Right),
+                ],
+                |t| {
+                    for s in &report.seeds {
+                        t.row([
+                            s.seed.to_string(),
+                            format!("{:.4}", s.matched_rl_reinforce_fb),
+                            format!("{:.4}", s.matched_rl_graded),
+                            format!("{:.4}", s.matched_rl_flat),
+                            format!("{:.4}", s.matched_gradient),
+                            format!("{:.4}", s.gap_closed_rl),
+                        ]);
+                    }
+                },
+            )
+            .h2("Gate (unchanged thresholds)")
+            .paragraph(
+                "Primary arm = `rl_reinforce_fb`. `gap_closed_rl = (matched_rl_reinforce_fb − 0.5) / \
+                 (matched_gradient − 0.5)`, clamped to [0,1]; seeds with \
+                 `(matched_gradient − 0.5) < g2_min_reference_gap` contribute \
+                 `closed = 0`. PASS requires gap LCB > 0.5 and mean matched-rl-reinforce-fb \
+                 ≥ 0.65; mean matched-gradient < 0.65 ⇒ INVALID_HARNESS.",
+            )
+            .h2("Recipe notes")
+            .raw(
+                "- Readout always uses REINFORCE `r·(a−p)` (Bernoulli policy).\n\
+                 - Hidden `rl_reinforce_fb` (**primary**): frozen `B_i ∈ [-1,1]` × `r·(a−p)`.\n\
+                 - Hidden `rl_graded` (contrast; v11 primary): broadcast \
+                   `(p_correct − baseline)` with EMA baseline.\n\
+                 - Hidden `rl_flat` (contrast): broadcast ±1 reward (production impoverishment).\n\
+                 - Supervised DFA (`c1-dfa-*`) remains a separate protocol; this suite \
+                   asks whether an **RL** modulator can close the gap in-family.\n\
+                 - v11 graded-primary FAIL is archived at `c1-rl-ef504db58916720d` — \
+                   not retuned here.\n\n",
+            )
+            .h2("Reproduce")
+            .raw(
+                "```bash\n\
+                 cargo run --locked --release -p binn-lab --bin c1 -- --matched-rl --quick\n\
+                 cargo run --locked --release -p binn-lab --bin c1 -- --matched-rl --out results/c1_rl.md\n\
+                 ```\n",
+            );
+        rb.finish()
     }
 }
 
@@ -312,17 +327,17 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
 
     // Primary gap uses reinforce_fb (v12), not graded (v11).
     let gap = gap_closed_matched(
-        fb_report.accuracy,
-        grad_report.accuracy,
+        fb_report.accuracy(),
+        grad_report.accuracy(),
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
     RlMatchSeedResult {
         seed,
-        matched_rl_graded: graded_report.accuracy,
-        matched_rl_reinforce_fb: fb_report.accuracy,
-        matched_rl_flat: flat_report.accuracy,
-        matched_gradient: grad_report.accuracy,
+        matched_rl_graded: graded_report.accuracy(),
+        matched_rl_reinforce_fb: fb_report.accuracy(),
+        matched_rl_flat: flat_report.accuracy(),
+        matched_gradient: grad_report.accuracy(),
         gap_closed_rl: gap,
     }
 }

@@ -64,13 +64,8 @@ pub struct ShdTrainConfig {
     pub epochs: usize,
 }
 
-/// Per-arm accuracy / loss.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ShdArmReport {
-    pub label: &'static str,
-    pub accuracy: f32,
-    pub loss: f32,
-}
+/// Per-arm accuracy / loss (canonical [`binn_core::eval::EvaluatedArm`]).
+pub type ShdArmReport = binn_core::eval::EvaluatedArm;
 
 /// Shared feed-forward LIF + linear readout (multiclass logits).
 #[derive(Clone, Debug)]
@@ -195,21 +190,27 @@ impl ShdArch {
         (rates, logits, u)
     }
 
-    fn evaluate(&self, test: &[ShdExample]) -> (f32, f32) {
-        let mut correct = 0usize;
+    fn evaluate_audited(
+        &self,
+        label: &'static str,
+        test: &[ShdExample],
+    ) -> binn_core::eval::EvaluatedArm {
+        let mut probe = binn_core::eval::StimulusProbe::new();
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
         let mut loss_sum = 0.0f32;
         for ex in test {
-            let (_r, logits, _) = self.forward(&ex.frames);
+            let (rates, logits, _) = self.forward(&ex.frames);
+            probe.observe_f32(&rates);
             let (pred, loss) = softmax_pred_nll(&logits, ex.label as usize);
             loss_sum += loss;
-            if pred == ex.label as usize {
-                correct += 1;
-            }
+            predictions.push(pred as u32);
+            truths.push(ex.label);
         }
-        (
-            correct as f32 / test.len().max(1) as f32,
-            loss_sum / test.len().max(1) as f32,
-        )
+        let audit =
+            binn_core::eval::ReadoutAudit::new_multiclass(&predictions, &truths, Some(&probe));
+        binn_core::eval::EvaluatedArm::new(label, audit, loss_sum / test.len().max(1) as f32)
+            .with_predictions(predictions)
     }
 
     fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
@@ -244,18 +245,13 @@ impl ShdBroadcastPm1 {
         epochs: usize,
         train: &[ShdExample],
         test: &[ShdExample],
-    ) -> ShdArmReport {
+    ) -> binn_core::eval::EvaluatedArm {
         for _ in 0..epochs {
             for ex in train {
                 self.step(ex);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
-        ShdArmReport {
-            label: SHD_BROADCAST_PM1_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch.evaluate_audited(SHD_BROADCAST_PM1_LABEL, test)
     }
 
     fn step(&mut self, ex: &ShdExample) {
@@ -337,18 +333,13 @@ impl ShdDfa {
         epochs: usize,
         train: &[ShdExample],
         test: &[ShdExample],
-    ) -> ShdArmReport {
+    ) -> binn_core::eval::EvaluatedArm {
         for _ in 0..epochs {
             for ex in train {
                 self.step(ex);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
-        ShdArmReport {
-            label: SHD_DFA_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch.evaluate_audited(SHD_DFA_LABEL, test)
     }
 
     fn step(&mut self, ex: &ShdExample) {
@@ -413,18 +404,13 @@ impl ShdRlReinforceFb {
         epochs: usize,
         train: &[ShdExample],
         test: &[ShdExample],
-    ) -> ShdArmReport {
+    ) -> binn_core::eval::EvaluatedArm {
         for _ in 0..epochs {
             for ex in train {
                 self.step(ex);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
-        ShdArmReport {
-            label: SHD_RL_REINFORCE_FB_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch.evaluate_audited(SHD_RL_REINFORCE_FB_LABEL, test)
     }
 
     pub fn feedback_weights(&self) -> &[f32] {
@@ -482,18 +468,13 @@ impl ShdRlLearnedFb {
         epochs: usize,
         train: &[ShdExample],
         test: &[ShdExample],
-    ) -> ShdArmReport {
+    ) -> binn_core::eval::EvaluatedArm {
         for _ in 0..epochs {
             for ex in train {
                 self.step(ex);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
-        ShdArmReport {
-            label: SHD_RL_LEARNED_FB_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch.evaluate_audited(SHD_RL_LEARNED_FB_LABEL, test)
     }
 
     /// The current feedback vector `B`.
@@ -593,18 +574,13 @@ impl ShdEpropCeiling {
         epochs: usize,
         train: &[ShdExample],
         test: &[ShdExample],
-    ) -> ShdArmReport {
+    ) -> binn_core::eval::EvaluatedArm {
         for _ in 0..epochs {
             for ex in train {
                 self.step(ex);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
-        ShdArmReport {
-            label: SHD_EPROP_CEILING_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch.evaluate_audited(SHD_EPROP_CEILING_LABEL, test)
     }
 
     fn step(&mut self, ex: &ShdExample) {
@@ -685,18 +661,14 @@ impl ShdSuperSpikeCeiling {
         epochs: usize,
         train: &[ShdExample],
         test: &[ShdExample],
-    ) -> ShdArmReport {
+    ) -> binn_core::eval::EvaluatedArm {
         for _ in 0..epochs {
             for ex in train {
                 self.step(ex);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
-        ShdArmReport {
-            label: SHD_SUPERSPIKE_CEILING_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch
+            .evaluate_audited(SHD_SUPERSPIKE_CEILING_LABEL, test)
     }
 
     /// Per-example predictions retained by the paired 0c-1 protocol.
@@ -1244,9 +1216,9 @@ mod tests {
         let r = ceil.train_and_evaluate(cfg.epochs, &train, &test);
         assert_eq!(r.label, SHD_EPROP_CEILING_LABEL);
         assert!(
-            r.accuracy > 1.0 / n_classes as f32 + 0.05,
+            r.accuracy() > 1.0 / n_classes as f32 + 0.05,
             "e-prop should beat chance on toy; got {}",
-            r.accuracy
+            r.accuracy()
         );
     }
 
@@ -1268,9 +1240,9 @@ mod tests {
         let r = ceil.train_and_evaluate(cfg.epochs, &train, &test);
         assert_eq!(r.label, SHD_SUPERSPIKE_CEILING_LABEL);
         assert!(
-            r.accuracy > 1.0 / n_classes as f32 + 0.05,
+            r.accuracy() > 1.0 / n_classes as f32 + 0.05,
             "SuperSpike BPTT should beat chance on toy; got {}",
-            r.accuracy
+            r.accuracy()
         );
     }
 
@@ -1304,7 +1276,7 @@ mod tests {
         let mut arm = ShdRlReinforceFb::new(&train[0], cfg, 0xF1B0_54D0);
         let r = arm.train_and_evaluate(cfg.epochs, &train, &test);
         assert_eq!(r.label, SHD_RL_REINFORCE_FB_LABEL);
-        assert!(r.accuracy.is_finite());
+        assert!(r.accuracy().is_finite());
         assert!(r.loss.is_finite());
     }
 
@@ -1399,11 +1371,11 @@ mod tests {
         let mut arm = ShdRlLearnedFb::new(&train[0], cfg, 0xF1B0_54D0_0003);
         let r = arm.train_and_evaluate(cfg.epochs, &train, &test);
         assert_eq!(r.label, SHD_RL_LEARNED_FB_LABEL);
-        assert!(r.accuracy.is_finite());
+        assert!(r.accuracy().is_finite());
         assert!(r.loss.is_finite());
         // A report is not a result: this task is trivially separable and the arm
         // is exploratory. Only the mechanics are pinned here.
-        assert!((0.0..=1.0).contains(&r.accuracy));
+        assert!((0.0..=1.0).contains(&r.accuracy()));
     }
 
     // ---- characterization of a known defect, 2026-08-22 --------------------
@@ -1487,7 +1459,7 @@ mod tests {
             let test = build(60, 24, 16, 5, 12);
             let acc = ShdSuperSpikeCeiling::new(&train[0], diag_cfg(5), 7)
                 .train_and_evaluate(60, &train, &test)
-                .accuracy;
+                .accuracy();
             assert!(acc > 0.99, "SuperSpike scored {acc}, expected ~1.0");
         }
     }
@@ -1586,7 +1558,7 @@ mod tests {
         };
         let acc = ShdSuperSpikeCeiling::new(&train[0], cfg, 7)
             .train_and_evaluate(20, &train, &test)
-            .accuracy;
+            .accuracy();
         assert!(
             acc > 0.99,
             "SuperSpike scored {acc} at 20 epochs, expected ~1.0"

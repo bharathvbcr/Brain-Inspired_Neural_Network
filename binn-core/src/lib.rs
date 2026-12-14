@@ -1,6 +1,7 @@
 //! BINN L2 numeric core.
 
 pub mod buffer;
+pub mod eval;
 pub mod metal_backend;
 pub mod rng;
 pub mod scan;
@@ -9,6 +10,11 @@ pub mod sparse;
 pub mod time;
 
 pub use buffer::Buffer;
+pub use eval::{
+    wilson_interval, ActivityDiagnostics, Degeneracy, EvaluatedArm, ReadoutAudit, StimulusProbe,
+    Verdict, ACTIVITY_MAX, ACTIVITY_MIN, CONSTANT_PREDICTOR_EPS, MAJORITY_PRED_MAX,
+    MIN_EVAL_SAMPLES, MIN_STATE_DIVERSITY, Z_95,
+};
 #[cfg(feature = "gpu")]
 pub use metal_backend::MetalGpuContext;
 pub use metal_backend::{

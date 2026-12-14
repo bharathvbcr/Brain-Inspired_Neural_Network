@@ -63,12 +63,12 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 
+use binn_lab::logging::{Alignment, ReportBuilder};
 use binn_lab::{
     freeze_trials, mean_or_nan, samples_to_gradient_examples, DfaMatchConfig, RlMatchConfig,
 };
@@ -263,12 +263,12 @@ impl Substrate {
                     MatchedDfa::new(self.n_hidden, self.eta, self.lambda, self.beta, seed);
                 let arm_acc = arm
                     .train_and_evaluate(self.arm_epochs, train, test)
-                    .accuracy;
+                    .accuracy();
                 let mut control =
                     MatchedBroadcastErr::new(self.n_hidden, self.eta, self.lambda, self.beta, seed);
                 let control_acc = control
                     .train_and_evaluate(self.arm_epochs, train, test)
-                    .accuracy;
+                    .accuracy();
                 ArmRow {
                     arm: arm_acc,
                     control: control_acc,
@@ -285,17 +285,17 @@ impl Substrate {
                 );
                 let arm_acc = arm
                     .train_and_evaluate(self.arm_epochs, train, test)
-                    .accuracy;
+                    .accuracy();
                 let mut graded =
                     MatchedRlGraded::new(self.n_hidden, self.eta, self.lambda, self.beta, seed);
                 let graded_acc = graded
                     .train_and_evaluate(self.arm_epochs, train, test)
-                    .accuracy;
+                    .accuracy();
                 let mut flat =
                     MatchedRlFlat::new(self.n_hidden, self.eta, self.lambda, self.beta, seed);
                 let flat_acc = flat
                     .train_and_evaluate(self.arm_epochs, train, test)
-                    .accuracy;
+                    .accuracy();
                 ArmRow {
                     arm: arm_acc,
                     control: graded_acc,
@@ -316,7 +316,7 @@ impl Substrate {
         );
         gradient
             .train_and_evaluate(budget.epochs, train, test)
-            .accuracy
+            .accuracy()
     }
 }
 
@@ -452,79 +452,80 @@ fn run_suite(
 }
 
 fn render(results: &[SuiteResult], quick: bool) -> String {
-    let mut md = String::new();
-    md.push_str("# A6 — ceiling health of the surviving matched arms\n\n");
-    let _ = writeln!(
-        md,
+    let mut rb = ReportBuilder::new();
+    rb.title("A6 — ceiling health of the surviving matched arms");
+    rb.paragraph(format!(
         "`{EXPERIMENT_NAME}` protocol v{PROTOCOL_VERSION}. **Exploratory sensitivity sweep — \
-         not a canonical run, no frozen manifest, no `--config-hash` claim.**\n"
-    );
+         not a canonical run, no frozen manifest, no `--config-hash` claim.**"
+    ));
     if quick {
-        md.push_str("> **PILOT schedule.** Reduced seeds/size. Not a scientific verdict.\n\n");
+        rb.paragraph("> **PILOT schedule.** Reduced seeds/size. Not a scientific verdict.");
     }
-    md.push_str(
+    rb.paragraph(
         "The reference's training budget is swept while the forward, the frozen splits, the \
          seed lineage, and every arm's budget are held fixed. Only `MatchedGradient` sees the \
-         swept `epochs`/`lr`; the arms are trained once at the canonical budget.\n\n",
+         swept `epochs`/`lr`; the arms are trained once at the canonical budget.",
     );
 
     for result in results {
-        let _ = writeln!(md, "## `{}`\n", result.suite.label());
-        let _ = writeln!(
-            md,
-            "- seeds: **{}** · arm budget (fixed): **{} epochs** · canonical reference budget: \
+        rb.h2(format!("`{}`", result.suite.label()));
+        rb.bullet(format!(
+            "seeds: **{}** · arm budget (fixed): **{} epochs** · canonical reference budget: \
              **{}**",
             result.seeds,
             result.arm_epochs,
             result.canonical.label()
-        );
-        let _ = writeln!(
-            md,
-            "- {} (fixed): **{:.4}**",
+        ));
+        rb.bullet(format!(
+            "{} (fixed): **{:.4}**",
             result.suite.arm_label(),
             result.arms.arm
-        );
-        let _ = writeln!(
-            md,
-            "- {} (fixed): **{:.4}**",
+        ));
+        rb.bullet(format!(
+            "{} (fixed): **{:.4}**",
             result.suite.control_label(),
             result.arms.control
-        );
+        ));
         if let (Some(label), Some(value)) = (result.suite.third_label(), result.arms.third) {
-            let _ = writeln!(md, "- {label} (fixed): **{value:.4}**");
+            rb.bullet(format!("{label} (fixed): **{value:.4}**"));
         }
-        md.push('\n');
+        rb.blank_line();
 
-        md.push_str("| reference budget | reference mean | SE | vs arm | vs control |\n");
-        md.push_str("|---|---|---|---|---|\n");
-        for (budget, mean_ref, se) in &result.references {
-            let canonical_mark = if *budget == result.canonical {
-                " *(canonical)*"
-            } else {
-                ""
-            };
-            let vs_arm = if mean_ref > &result.arms.arm {
-                "**reference above**"
-            } else {
-                "arm above"
-            };
-            let vs_control = if mean_ref > &result.arms.control {
-                "**reference above**"
-            } else {
-                "control above"
-            };
-            let _ = writeln!(
-                md,
-                "| `{}`{} | {:.4} | {:.4} | {} | {} |",
-                budget.label(),
-                canonical_mark,
-                mean_ref,
-                se,
-                vs_arm,
-                vs_control
-            );
-        }
-        md.push('\n');
+        rb.table(
+            &[
+                ("reference budget", Alignment::Left),
+                ("reference mean", Alignment::Left),
+                ("SE", Alignment::Left),
+                ("vs arm", Alignment::Left),
+                ("vs control", Alignment::Left),
+            ],
+            |t| {
+                for (budget, mean_ref, se) in &result.references {
+                    let canonical_mark = if *budget == result.canonical {
+                        " *(canonical)*"
+                    } else {
+                        ""
+                    };
+                    let vs_arm = if mean_ref > &result.arms.arm {
+                        "**reference above**"
+                    } else {
+                        "arm above"
+                    };
+                    let vs_control = if mean_ref > &result.arms.control {
+                        "**reference above**"
+                    } else {
+                        "control above"
+                    };
+                    t.row([
+                        format!("`{}`{}", budget.label(), canonical_mark),
+                        format!("{mean_ref:.4}"),
+                        format!("{se:.4}"),
+                        vs_arm.to_string(),
+                        vs_control.to_string(),
+                    ]);
+                }
+            },
+        );
 
         // Harness self-check first: if the canonical row does not reproduce the
         // published reference, nothing else in this table is interpretable.
@@ -537,24 +538,23 @@ fn render(results: &[SuiteResult], quick: bool) -> String {
             Some((_, mean_ref, _)) => {
                 let drift = (mean_ref - published).abs();
                 if drift <= 0.02 {
-                    let _ = writeln!(
-                        md,
+                    rb.paragraph(format!(
                         "**Harness check: reproduces.** Canonical row {mean_ref:.4} vs published \
                          {published:.4} (drift {drift:.4})."
-                    );
+                    ));
                 } else {
-                    let _ = writeln!(
-                        md,
+                    rb.paragraph(format!(
                         "**Harness check: DOES NOT REPRODUCE.** Canonical row {mean_ref:.4} vs \
                          published {published:.4} (drift {drift:.4}). Treat every row below as \
                          uninterpretable until this is explained — the sweep is measuring a \
                          different substrate than the published number."
-                    );
+                    ));
                 }
             }
-            None => md.push_str("**Harness check: canonical row missing — cannot validate.**\n"),
+            None => {
+                rb.paragraph("**Harness check: canonical row missing — cannot validate.**");
+            }
         }
-        md.push('\n');
 
         let best = result
             .references
@@ -563,8 +563,7 @@ fn render(results: &[SuiteResult], quick: bool) -> String {
             .copied();
         match best {
             Some((budget, mean_ref, _)) if mean_ref > result.arms.arm => {
-                let _ = writeln!(
-                    md,
+                rb.paragraph(format!(
                     "**Verdict: at this arm budget, more reference compute inverts the \
                      ordering.** At `{}` the reference reaches {:.4}, above the {} arm's {:.4} \
                      (arms held at {} epochs). \n\n> **Scope — read before quoting this.** The \
@@ -580,11 +579,10 @@ fn render(results: &[SuiteResult], quick: bool) -> String {
                     result.arms.arm,
                     result.arm_epochs,
                     published
-                );
+                ));
             }
             Some((budget, mean_ref, _)) => {
-                let _ = writeln!(
-                    md,
+                rb.paragraph(format!(
                     "**Verdict: no budget tested lifts the reference above the arm.** Best is \
                      `{}` at {:.4}, still below the {} arm's {:.4}. On this evidence the \
                      published {:.4} is not simply undertrained — but note this is a bounded \
@@ -594,31 +592,31 @@ fn render(results: &[SuiteResult], quick: bool) -> String {
                     result.suite.arm_label(),
                     result.arms.arm,
                     published
-                );
+                ));
             }
-            None => md.push_str("**Verdict: no budgets ran.**\n"),
+            None => {
+                rb.paragraph("**Verdict: no budgets ran.**");
+            }
         }
         if result.arms.control > result.arms.arm {
-            let _ = writeln!(
-                md,
-                "\n> The {} still sits above the arm under test ({:.4} vs {:.4}). Whatever the \
+            rb.paragraph(format!(
+                "> The {} still sits above the arm under test ({:.4} vs {:.4}). Whatever the \
                  reference does, that ordering is its own open question.",
                 result.suite.control_label(),
                 result.arms.control,
                 result.arms.arm
-            );
+            ));
         }
-        md.push('\n');
     }
 
-    md.push_str(
-        "## Reading this table\n\n\
-         A row where the reference sits below the arm is only evidence about *that* budget. \
+    rb.h2("Reading this table");
+    rb.paragraph(
+        "A row where the reference sits below the arm is only evidence about *that* budget. \
          The sweep is bounded above by the largest budget listed; it cannot show the reference \
          has converged, only that it had not overtaken the arm by the budgets tested. Report \
-         both numbers, never the conclusion alone.\n",
+         both numbers, never the conclusion alone.",
     );
-    md
+    rb.finish()
 }
 
 fn parse_list<T: std::str::FromStr>(raw: &str, what: &str) -> Result<Vec<T>, String> {

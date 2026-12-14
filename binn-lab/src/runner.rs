@@ -37,8 +37,8 @@ use crate::config::{
     C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION,
 };
 use crate::logging::{
-    trace_export_seed, trace_out_path, RunLog, StructuredLogger, TraceArea, TraceEligEdge,
-    TraceProjection, TraceRecorder, TraceScore, TraceWeightEdge,
+    trace_export_seed, trace_out_path, Alignment, ReportBuilder, RunLog, StructuredLogger,
+    TraceArea, TraceEligEdge, TraceProjection, TraceRecorder, TraceScore, TraceWeightEdge,
 };
 use crate::plots::Plots;
 use crate::replay::{replay_out_path, ReplayExport, ReplayGroup, ReplayTrial};
@@ -184,6 +184,12 @@ impl GateG2Verdict {
             GateG2Verdict::Pilot => "PILOT",
             GateG2Verdict::InvalidHarness => "INVALID_HARNESS",
         }
+    }
+}
+
+impl crate::logging::ReportVerdict for GateG2Verdict {
+    fn verdict_label(&self) -> &'static str {
+        self.as_str()
     }
 }
 
@@ -490,222 +496,261 @@ impl Runner {
 
     /// Markdown results note body (for `binn/results/c1_g2.md`).
     pub fn render_results_markdown(report: &C1Report, config: &Config) -> String {
-        let mut md = String::new();
-        md.push_str("# C1 / Gate G2 results note\n\n");
-        md.push_str(&format!("**Config hash:** `{}`\n\n", report.config_hash));
-        md.push_str(&format!(
-            "**Scientific protocol version:** `{}`\n\n",
+        let mut rb = ReportBuilder::new();
+        rb.title("C1 / Gate G2 results note");
+        rb.paragraph(format!("**Config hash:** `{}`", report.config_hash));
+        rb.paragraph(format!(
+            "**Scientific protocol version:** `{}`",
             config.protocol_version()
         ));
         if config.is_counterfactual_protocol() {
-            md.push_str(
+            rb.paragraph(
                 "**claim_axis:** Novel-CS\n\
                  **object_under_test:** Counterfactual eligibility on near-miss losers under hard k-WTA\n\
                  **may_claim:** Whether crediting near-miss afferents moves the live gap that structured B could not\n\
-                 **must_not_claim:** That the forward pass changed; that a margin on *credit* was tested; λ_c grid search; biology\n\n",
+                 **must_not_claim:** That the forward pass changed; that a margin on *credit* was tested; λ_c grid search; biology",
             );
             let cf = config
                 .counterfactual_credit()
                 .map(|c| c.max_candidates)
                 .unwrap_or(0);
-            md.push_str(&format!(
-                "**Counterfactual × margin protocol:** `{C1_COUNTERFACTUAL_PROTOCOL_VERSION}` — v15 structured hidden `B` on the **unchanged** muted-θ / hard k-WTA / single-pass substrate: the same cells win and the same cells spike. Losers, which under v15 end every trial with zero afferent eligibility and so cannot be moved by any credit signal, receive `λ_c · φ(v)` of the STDP a real spike at the winners' tick would have written on their **afferents only** (no efferent edges, no pairing-table entry). `φ` is Gaussian proximity to the k-WTA boundary with `σ = {sigma_frac} · (v_top − v_boundary)`; deposits are capped at `{cf}` per selection (`{mult} × k_wta`). **λ_c = {lambda}**; `λ_c = 0` is v15's update rule bit-for-bit and is this ladder's control rung, not a separate arm. **Positive control stays on broadcast ±1**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n",
+            rb.paragraph(format!(
+                "**Counterfactual × margin protocol:** `{C1_COUNTERFACTUAL_PROTOCOL_VERSION}` — v15 structured hidden `B` on the **unchanged** muted-θ / hard k-WTA / single-pass substrate: the same cells win and the same cells spike. Losers, which under v15 end every trial with zero afferent eligibility and so cannot be moved by any credit signal, receive `λ_c · φ(v)` of the STDP a real spike at the winners' tick would have written on their **afferents only** (no efferent edges, no pairing-table entry). `φ` is Gaussian proximity to the k-WTA boundary with `σ = {sigma_frac} · (v_top − v_boundary)`; deposits are capped at `{cf}` per selection (`{mult} × k_wta`). **λ_c = {lambda}**; `λ_c = 0` is v15's update rule bit-for-bit and is this ladder's control rung, not a separate arm. **Positive control stays on broadcast ±1**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`.",
                 sigma_frac = config.cf_sigma_frac,
                 mult = config.cf_candidate_multiple,
                 lambda = config.cf_lambda,
             ));
         } else if config.is_structured_fb_cont_protocol() {
-            md.push_str(
+            rb.paragraph(
                 "**claim_axis:** Novel-CS\n\
                  **object_under_test:** Continuous/normalized structured B under muted-θ/k-WTA C1\n\
                  **may_claim:** Whether continuous B∝(w1−w0) beats sign-truncated v15 on gap LCB\n\
-                 **must_not_claim:** Hypersearch over B constructions; remassage v15; biology\n\n",
+                 **must_not_claim:** Hypersearch over B constructions; remassage v15; biology",
             );
-            md.push_str(&format!(
-                "**Continuous structured B protocol:** `{C1_STRUCTURED_FB_CONT_PROTOCOL_VERSION}` — same live RFB path as v15, but hidden `B_i` is L2-normalized `(w→r1 − w→r0)` (not sign-truncated); single-pass; **positive control stays on broadcast ±1**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+            rb.paragraph(format!(
+                "**Continuous structured B protocol:** `{C1_STRUCTURED_FB_CONT_PROTOCOL_VERSION}` — same live RFB path as v15, but hidden `B_i` is L2-normalized `(w→r1 − w→r0)` (not sign-truncated); single-pass; **positive control stays on broadcast ±1**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`."
             ));
         } else if config.is_structured_fb_finth_protocol() {
-            md.push_str(
+            rb.paragraph(
                 "**claim_axis:** Integrity\n\
                  **object_under_test:** θ=∞ mute confounder under structured-B credit\n\
                  **may_claim:** Turning mute off (finite θ) under SFB changes / does not change G2\n\
-                 **must_not_claim:** Spike-PC remassage; biology; remassage v15\n\n",
+                 **must_not_claim:** Spike-PC remassage; biology; remassage v15",
             );
-            md.push_str(&format!(
-                "**Finite-θ under SFB protocol:** `{C1_STRUCTURED_FB_FINTH_PROTOCOL_VERSION}` — v15 structured hidden `B` with **finite θ during integrate** (no θ=∞ mute) + trial-isolation resets; **positive control stays on broadcast ±1**; does **not** remassage v15 or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+            rb.paragraph(format!(
+                "**Finite-θ under SFB protocol:** `{C1_STRUCTURED_FB_FINTH_PROTOCOL_VERSION}` — v15 structured hidden `B` with **finite θ during integrate** (no θ=∞ mute) + trial-isolation resets; **positive control stays on broadcast ±1**; does **not** remassage v15 or reopen protocol-v2 `c1-118207fbc3eaba53`."
             ));
         } else if config.is_structured_fb_soft_protocol() {
-            md.push_str(
+            rb.paragraph(
                 "**claim_axis:** Novel-CS\n\
                  **object_under_test:** Soft/relaxed k-WTA winners under structured frozen B\n\
                  **may_claim:** Whether soft winners under SFB close the live transfer gap\n\
-                 **must_not_claim:** Temperature grid search; remassage v15; biology\n\n",
+                 **must_not_claim:** Temperature grid search; remassage v15; biology",
             );
-            md.push_str(&format!(
-                "**Soft-WTA × structured B protocol:** `{C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION}` — v15 structured hidden `B` with soft/relaxed k-WTA at disclosed temperature `T={C1_SFB_SOFT_TEMPERATURE}` (one temp; no grid); **positive control stays on broadcast ±1**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+            rb.paragraph(format!(
+                "**Soft-WTA × structured B protocol:** `{C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION}` — v15 structured hidden `B` with soft/relaxed k-WTA at disclosed temperature `T={C1_SFB_SOFT_TEMPERATURE}` (one temp; no grid); **positive control stays on broadcast ±1**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`."
             ));
         } else if config.is_dfa_live_protocol() {
-            md.push_str(
+            rb.paragraph(
                 "**claim_axis:** Novel-CS\n\
                  **object_under_test:** Graded DFA credit on live muted-θ / k-WTA C1\n\
                  **may_claim:** Whether matched DFA PASS transfers under one honest live map\n\
-                 **must_not_claim:** Remassage matched `c1-dfa-*` / P4 spike-DFA; biology; impossibility\n\n",
+                 **must_not_claim:** Remassage matched `c1-dfa-*` / P4 spike-DFA; biology; impossibility",
             );
-            md.push_str(&format!(
-                "**Live graded-DFA transfer protocol:** `{C1_DFA_LIVE_PROTOCOL_VERSION}` — same muted-θ / k-WTA / single-pass C1 substrate as v2/v13; main-condition plasticity uses graded readout error × fixed-random DFA feedback (`FixedRandomFeedback`) through three-factor eligibility; observe-only on incorrect; **positive control stays on broadcast ±1**; does **not** remassage matched `c1-dfa-c8c4fe0899908b84`, P4 spiking-DFA, or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+            rb.paragraph(format!(
+                "**Live graded-DFA transfer protocol:** `{C1_DFA_LIVE_PROTOCOL_VERSION}` — same muted-θ / k-WTA / single-pass C1 substrate as v2/v13; main-condition plasticity uses graded readout error × fixed-random DFA feedback (`FixedRandomFeedback`) through three-factor eligibility; observe-only on incorrect; **positive control stays on broadcast ±1**; does **not** remassage matched `c1-dfa-c8c4fe0899908b84`, P4 spiking-DFA, or reopen protocol-v2 `c1-118207fbc3eaba53`."
             ));
         } else if config.is_structured_fb_teach_protocol() {
-            md.push_str(&format!(
-                "**Structured B × target teach protocol:** `{C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION}` — same structured frozen hidden `B` as v15, but incorrect trials restore a secondary target update through `ReinforceFeedback::credit(+1)` (not observe-only); **positive control stays on broadcast ±1**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+            rb.paragraph(format!(
+                "**Structured B × target teach protocol:** `{C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION}` — same structured frozen hidden `B` as v15, but incorrect trials restore a secondary target update through `ReinforceFeedback::credit(+1)` (not observe-only); **positive control stays on broadcast ±1**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`."
             ));
         } else if config.is_elig_rfb_protocol() {
-            md.push_str(&format!(
-                "**Eligibility × REINFORCE protocol:** `{C1_ELIG_RFB_PROTOCOL_VERSION}` — v15 structured hidden `B` plus eligibility timing co-designed with sampled REINFORCE (`τ_e = {C1_ELIG_RFB_TAU_E}`; mid-trial eligibility absorb after winners/readout before the REINFORCE action); **positive control stays on broadcast ±1**; does **not** remassage v13–v17 hashes or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+            rb.paragraph(format!(
+                "**Eligibility × REINFORCE protocol:** `{C1_ELIG_RFB_PROTOCOL_VERSION}` — v15 structured hidden `B` plus eligibility timing co-designed with sampled REINFORCE (`τ_e = {C1_ELIG_RFB_TAU_E}`; mid-trial eligibility absorb after winners/readout before the REINFORCE action); **positive control stays on broadcast ±1**; does **not** remassage v13–v17 hashes or reopen protocol-v2 `c1-118207fbc3eaba53`."
             ));
         } else if config.is_structured_fb_capacity_protocol() {
-            md.push_str(&format!(
-                "**Structured B × capacity protocol:** `{C1_STRUCTURED_FB_CAPACITY_PROTOCOL_VERSION}` — v15 structured hidden `B` on the Tier-B capacity substrate (richer `k_wta` / `n_hidden` / `n_train`); single-pass; **positive control stays on broadcast ±1**; does **not** remassage v15 or capacity-only `c1-d38d7644d8afc84b` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+            rb.paragraph(format!(
+                "**Structured B × capacity protocol:** `{C1_STRUCTURED_FB_CAPACITY_PROTOCOL_VERSION}` — v15 structured hidden `B` on the Tier-B capacity substrate (richer `k_wta` / `n_hidden` / `n_train`); single-pass; **positive control stays on broadcast ±1**; does **not** remassage v15 or capacity-only `c1-d38d7644d8afc84b` or reopen protocol-v2 `c1-118207fbc3eaba53`."
             ));
         } else if config.is_structured_fb_epoch_protocol() {
-            md.push_str(&format!(
-                "**Structured B × epoch-matched protocol:** `{C1_STRUCTURED_FB_EPOCH_PROTOCOL_VERSION}` — v15 structured hidden `B` plus **{}** local/dense epochs over the frozen train split (isolates single-pass handicap under aligned feedback); **positive control stays on broadcast ±1**; does **not** remassage v14/v15 hashes or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n",
+            rb.paragraph(format!(
+                "**Structured B × epoch-matched protocol:** `{C1_STRUCTURED_FB_EPOCH_PROTOCOL_VERSION}` — v15 structured hidden `B` plus **{}** local/dense epochs over the frozen train split (isolates single-pass handicap under aligned feedback); **positive control stays on broadcast ±1**; does **not** remassage v14/v15 hashes or reopen protocol-v2 `c1-118207fbc3eaba53`.",
                 config.local_train_epochs()
             ));
         } else if config.is_structured_fb_protocol() {
-            md.push_str(&format!(
-                "**Structured frozen feedback protocol:** `{C1_STRUCTURED_FB_PROTOCOL_VERSION}` — same live RFB plasticity path as v13, but hidden `B_i = sign(w→readout_1 − w→readout_0)` after readout boost (not Uniform[-1,1]); single-pass; **positive control stays on broadcast ±1**; does **not** remassage v13 hash `c1-660401d74db3c88d` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+            rb.paragraph(format!(
+                "**Structured frozen feedback protocol:** `{C1_STRUCTURED_FB_PROTOCOL_VERSION}` — same live RFB plasticity path as v13, but hidden `B_i = sign(w→readout_1 − w→readout_0)` after readout boost (not Uniform[-1,1]); single-pass; **positive control stays on broadcast ±1**; does **not** remassage v13 hash `c1-660401d74db3c88d` or reopen protocol-v2 `c1-118207fbc3eaba53`."
             ));
         } else if config.is_reinforce_fb_epoch_protocol() {
-            md.push_str(&format!(
-                "**Live RFB × epoch-matched protocol:** `{C1_RFB_EPOCH_PROTOCOL_VERSION}` — same neuromodulator as v13 (`ReinforceFeedback` × `reinforce_term`), but local/dense arms train for **{}** epochs over the frozen train split (isolates single-pass handicap); **positive control stays on broadcast ±1**; does **not** remassage v13 hash `c1-660401d74db3c88d` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n",
+            rb.paragraph(format!(
+                "**Live RFB × epoch-matched protocol:** `{C1_RFB_EPOCH_PROTOCOL_VERSION}` — same neuromodulator as v13 (`ReinforceFeedback` × `reinforce_term`), but local/dense arms train for **{}** epochs over the frozen train split (isolates single-pass handicap); **positive control stays on broadcast ±1**; does **not** remassage v13 hash `c1-660401d74db3c88d` or reopen protocol-v2 `c1-118207fbc3eaba53`.",
                 config.local_train_epochs()
             ));
         } else if config.is_reinforce_fb_protocol() {
-            md.push_str(&format!(
-                "**Live `ReinforceFeedback` protocol:** `{C1_REINFORCE_FB_PROTOCOL_VERSION}` — same k-WTA / single-pass C1 substrate as v2; main-condition plasticity uses production `ReinforceFeedback` × sampled `reinforce_term` (Bernoulli action from soft readout policy); **positive control stays on broadcast ±1** with a disclosed longer easy-PC schedule (substrate/encoding check; G2 floors unchanged); does **not** reopen protocol-v2 kill-gate hash `c1-118207fbc3eaba53` (canonical version `{C1_PROTOCOL_VERSION}`), remassage P4 spiking-DFA, or retune P5 `rl_graded`.\n\n"
+            rb.paragraph(format!(
+                "**Live `ReinforceFeedback` protocol:** `{C1_REINFORCE_FB_PROTOCOL_VERSION}` — same k-WTA / single-pass C1 substrate as v2; main-condition plasticity uses production `ReinforceFeedback` × sampled `reinforce_term` (Bernoulli action from soft readout policy); **positive control stays on broadcast ±1** with a disclosed longer easy-PC schedule (substrate/encoding check; G2 floors unchanged); does **not** reopen protocol-v2 kill-gate hash `c1-118207fbc3eaba53` (canonical version `{C1_PROTOCOL_VERSION}`), remassage P4 spiking-DFA, or retune P5 `rl_graded`."
             ));
         } else if config.is_project_protocol() {
-            md.push_str(&format!(
-                "**Assembly-Calculus `project` protocol:** `{C1_PROJECT_PROTOCOL_VERSION}` — hidden winners from `binn_areas::project` (charge k-WTA + Hebbian imprint) instead of inline membrane-score k-WTA; trial-isolation resets applied; does **not** reopen protocol-v2 kill-gate hash `c1-118207fbc3eaba53` (canonical version `{C1_PROTOCOL_VERSION}`).\n\n"
+            rb.paragraph(format!(
+                "**Assembly-Calculus `project` protocol:** `{C1_PROJECT_PROTOCOL_VERSION}` — hidden winners from `binn_areas::project` (charge k-WTA + Hebbian imprint) instead of inline membrane-score k-WTA; trial-isolation resets applied; does **not** reopen protocol-v2 kill-gate hash `c1-118207fbc3eaba53` (canonical version `{C1_PROTOCOL_VERSION}`)."
             ));
         } else if config.is_spike_s_protocol() {
-            md.push_str(&format!(
-                "**Calibrated natural-spiking protocol:** `{C1_SPIKE_S_PROTOCOL_VERSION}` — finite hidden θ during integrate (no θ=∞ mute); **spike-count k-WTA** (not residual membrane) for hidden selection; disclosed multi-frame easy PC; production knobs `init_w`/`eta`/`tau_e` calibrated; trial-isolation resets; does **not** reopen v2 `c1-118207fbc3eaba53` or reinterpret v6 `c1-09442acdbdc0c752` (G2 thresholds unchanged).\n\n"
+            rb.paragraph(format!(
+                "**Calibrated natural-spiking protocol:** `{C1_SPIKE_S_PROTOCOL_VERSION}` — finite hidden θ during integrate (no θ=∞ mute); **spike-count k-WTA** (not residual membrane) for hidden selection; disclosed multi-frame easy PC; production knobs `init_w`/`eta`/`tau_e` calibrated; trial-isolation resets; does **not** reopen v2 `c1-118207fbc3eaba53` or reinterpret v6 `c1-09442acdbdc0c752` (G2 thresholds unchanged)."
             ));
         } else if config.is_spike_protocol() {
-            md.push_str(&format!(
-                "**Natural-hidden-spiking protocol:** `{C1_SPIKE_PROTOCOL_VERSION}` — finite hidden θ during integrate (no θ=∞ mute); applies trial-isolation membrane + STDP pairing resets; does **not** reopen protocol-v2 kill-gate hash `c1-118207fbc3eaba53` (canonical version `{C1_PROTOCOL_VERSION}`).\n\n"
+            rb.paragraph(format!(
+                "**Natural-hidden-spiking protocol:** `{C1_SPIKE_PROTOCOL_VERSION}` — finite hidden θ during integrate (no θ=∞ mute); applies trial-isolation membrane + STDP pairing resets; does **not** reopen protocol-v2 kill-gate hash `c1-118207fbc3eaba53` (canonical version `{C1_PROTOCOL_VERSION}`)."
             ));
         } else if config.is_isolation_protocol() {
-            md.push_str(&format!(
-                "**Trial-isolation protocol:** `{C1_ISOLATION_PROTOCOL_VERSION}` — clears `ThreeFactor.last_spike` and applies C3-style full dynamic membrane reset at trial boundaries; does **not** reopen protocol-v2 kill-gate hash `c1-118207fbc3eaba53` (canonical version `{C1_PROTOCOL_VERSION}`).\n\n"
+            rb.paragraph(format!(
+                "**Trial-isolation protocol:** `{C1_ISOLATION_PROTOCOL_VERSION}` — clears `ThreeFactor.last_spike` and applies C3-style full dynamic membrane reset at trial boundaries; does **not** reopen protocol-v2 kill-gate hash `c1-118207fbc3eaba53` (canonical version `{C1_PROTOCOL_VERSION}`)."
             ));
         } else if config.is_sensitivity_protocol() {
-            md.push_str(&format!(
-                "**Sensitivity protocol (Tier-B):** `{C1_SENSITIVITY_PROTOCOL_VERSION}` — optional confound probe; does **not** reopen protocol-v2 kill-gate hash `c1-118207fbc3eaba53` (canonical version `{C1_PROTOCOL_VERSION}`).\n\n"
+            rb.paragraph(format!(
+                "**Sensitivity protocol (Tier-B):** `{C1_SENSITIVITY_PROTOCOL_VERSION}` — optional confound probe; does **not** reopen protocol-v2 kill-gate hash `c1-118207fbc3eaba53` (canonical version `{C1_PROTOCOL_VERSION}`)."
             ));
         }
-        md.push_str(&format!(
-            "**Verdict (Gate G2):** **{}**\n\n",
+        rb.paragraph(format!(
+            "**Verdict (Gate G2):** **{}**",
             report.verdict.as_str()
         ));
-        md.push_str(&format!(
-            "PASS = lower confidence bound on normalized gradient gap closed > {:.3} and mean local accuracy >= {:.3}.\n",
+        rb.line(format!(
+            "PASS = lower confidence bound on normalized gradient gap closed > {:.3} and mean local accuracy >= {:.3}.",
             config.g2_min_gap_closed, config.g2_min_accuracy
         ));
-        md.push_str("FAIL = a full run missed at least one preregistered threshold.\n");
-        md.push_str("PILOT = quick schedule or fewer seeds than the power-analysis requirement; not a scientific G2 decision.\n");
-        md.push_str(&format!(
-            "INVALID_HARNESS = positive_control_mean < {:.3} or mean activity sparsity outside [{:.4}, {:.4}]; prohibits PASS/FAIL and U-NEG language.\n\n",
+        rb.line("FAIL = a full run missed at least one preregistered threshold.");
+        rb.line("PILOT = quick schedule or fewer seeds than the power-analysis requirement; not a scientific G2 decision.");
+        rb.paragraph(format!(
+            "INVALID_HARNESS = positive_control_mean < {:.3} or mean activity sparsity outside [{:.4}, {:.4}]; prohibits PASS/FAIL and U-NEG language.",
             config.g2_min_positive_control,
             config.activity_sparsity_min,
             config.activity_sparsity_max
         ));
-        md.push_str("## Conditions\n\n");
-        md.push_str("| Label | Meaning |\n|---|---|\n");
+        rb.h2("Conditions");
+        rb.table(
+            &[("Label", Alignment::Left), ("Meaning", Alignment::Left)],
+            |t| {
+                if config.uses_live_reinforce_feedback() {
+                    t.row([
+                        "`local-assembly`",
+                        "Three-factor rule + sparse assembly + k-WTA + dual readouts + **`ReinforceFeedback` × `reinforce_term`** (opt-in; not broadcast ±1)",
+                    ]);
+                    t.row([
+                        "`dense-local`",
+                        "Same three-factor + k-WTA budget on dense all-to-all, **no** assembly; same `ReinforceFeedback` neuromodulator",
+                    ]);
+                } else {
+                    t.row([
+                        "`local-assembly`",
+                        "Three-factor rule + sparse assembly wiring + k-WTA + dual readouts + two-sided ±1 reward",
+                    ]);
+                    t.row([
+                        "`dense-local`",
+                        "Same three-factor rule + same k-winner budget on dense all-to-all connectivity, **no** assembly structure",
+                    ]);
+                }
+                if config.matched_budget_repeat {
+                    t.row([
+                        "`dense-matched`",
+                        "Dense-local with nnz matched to local-assembly (parameter-matched; measured compute disclosed below)",
+                    ]);
+                }
+                if config.use_surrogate_lif_reference {
+                    t.row([
+                        "`gradient-reference`",
+                        "Same-architecture surrogate-LIF BPTT (primary); tanh RNN optional/secondary",
+                    ]);
+                } else {
+                    t.row([
+                        "`gradient-reference`",
+                        "Labeled tanh-RNN BPTT (`BpttBaseline`); secondary/optional ceiling",
+                    ]);
+                }
+                t.row([
+                    "`eligibility-reference`",
+                    "E-prop-compatible eligibility local reference (rate-model approximation; feedforward-only)",
+                ]);
+            },
+        );
         if config.uses_live_reinforce_feedback() {
-            md.push_str("| `local-assembly` | Three-factor rule + sparse assembly + k-WTA + dual readouts + **`ReinforceFeedback` × `reinforce_term`** (opt-in; not broadcast ±1) |\n");
-            md.push_str("| `dense-local` | Same three-factor + k-WTA budget on dense all-to-all, **no** assembly; same `ReinforceFeedback` neuromodulator |\n");
+            rb.paragraph(format!(
+                "Plasticity uses directional REINFORCE × frozen per-neuron feedback (`ReinforceFeedback`) by design; broadcast ±1 remains the default C1 path. Gap-closed is clamped to `[0, 1]` and seeds with `(reference − dense) < {:.3}` contribute `closed = 0`.",
+                config.g2_min_reference_gap
+            ));
         } else {
-            md.push_str("| `local-assembly` | Three-factor rule + sparse assembly wiring + k-WTA + dual readouts + two-sided ±1 reward |\n");
-            md.push_str("| `dense-local` | Same three-factor rule + same k-winner budget on dense all-to-all connectivity, **no** assembly structure |\n");
+            rb.paragraph(format!(
+                "Plasticity uses hard ±1 reward by design (soft RPE deferred). Gap-closed is clamped to `[0, 1]` and seeds with `(reference − dense) < {:.3}` contribute `closed = 0`.",
+                config.g2_min_reference_gap
+            ));
         }
-        if config.matched_budget_repeat {
-            md.push_str("| `dense-matched` | Dense-local with nnz matched to local-assembly (parameter-matched; measured compute disclosed below) |\n");
-        }
-        if config.use_surrogate_lif_reference {
-            md.push_str("| `gradient-reference` | Same-architecture surrogate-LIF BPTT (primary); tanh RNN optional/secondary |\n");
-        } else {
-            md.push_str("| `gradient-reference` | Labeled tanh-RNN BPTT (`BpttBaseline`); secondary/optional ceiling |\n");
-        }
-        md.push_str("| `eligibility-reference` | E-prop-compatible eligibility local reference (rate-model approximation; feedforward-only) |\n\n");
-        if config.uses_live_reinforce_feedback() {
-            md.push_str(
-                "Plasticity uses directional REINFORCE × frozen per-neuron feedback (`ReinforceFeedback`) by design; broadcast ±1 remains the default C1 path. Gap-closed is clamped to `[0, 1]` and seeds with `(reference − dense) < ",
-            );
-        } else {
-            md.push_str("Plasticity uses hard ±1 reward by design (soft RPE deferred). Gap-closed is clamped to `[0, 1]` and seeds with `(reference − dense) < ");
-        }
-        md.push_str(&format!(
-            "{:.3}` contribute `closed = 0`.\n\n",
-            config.g2_min_reference_gap
-        ));
-        md.push_str("## Config\n\n");
-        md.push_str(&format!("```\n{config:?}\n```\n\n"));
-        md.push_str(&format!(
-            "Power analysis: required scientific n_seeds ≥ {} (preregistered σ={:.3}, effect={:.3}; formula n=⌈(1.96+0.8416)²σ²/δ²⌉).\n\n",
+        rb.h2("Config");
+        rb.raw(format!("```\n{config:?}\n```\n\n"));
+        rb.paragraph(format!(
+            "Power analysis: required scientific n_seeds ≥ {} (preregistered σ={:.3}, effect={:.3}; formula n=⌈(1.96+0.8416)²σ²/δ²⌉).",
             report.required_scientific_n_seeds,
             config.power_sigma_prior,
             config.power_effect_size
         ));
-        md.push_str("## Per-seed accuracies\n\n");
-        md.push_str("| seed | local-assembly | dense-local | gradient reference | eligibility reference | activity_sparsity (local) | activity_sparsity (dense) | dense_matched |\n");
-        md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|\n");
-        for s in &report.seeds {
-            let matched = s
-                .dense_matched
-                .map(|v| format!("{v:.4}"))
-                .unwrap_or_else(|| "—".into());
-            md.push_str(&format!(
-                "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {} |\n",
-                s.seed,
-                s.local_assembly,
-                s.dense_local,
-                s.gradient_reference,
-                s.eligibility_reference,
-                s.activity_sparsity,
-                s.dense_activity_sparsity,
-                matched
-            ));
-        }
+        rb.h2("Per-seed accuracies");
+        rb.table(
+            &[
+                ("seed", Alignment::Left),
+                ("local-assembly", Alignment::Right),
+                ("dense-local", Alignment::Right),
+                ("gradient reference", Alignment::Right),
+                ("eligibility reference", Alignment::Right),
+                ("activity_sparsity (local)", Alignment::Right),
+                ("activity_sparsity (dense)", Alignment::Right),
+                ("dense_matched", Alignment::Right),
+            ],
+            |t| {
+                for s in &report.seeds {
+                    let matched = s
+                        .dense_matched
+                        .map(|v| format!("{v:.4}"))
+                        .unwrap_or_else(|| "—".into());
+                    t.row([
+                        s.seed.to_string(),
+                        format!("{:.4}", s.local_assembly),
+                        format!("{:.4}", s.dense_local),
+                        format!("{:.4}", s.gradient_reference),
+                        format!("{:.4}", s.eligibility_reference),
+                        format!("{:.4}", s.activity_sparsity),
+                        format!("{:.4}", s.dense_activity_sparsity),
+                        matched,
+                    ]);
+                }
+            },
+        );
         let sum = &report.summary;
-        md.push_str("\n## Summary (paired normalized-gap analysis)\n\n");
-        md.push_str(&format!(
-            "- mean ± var local-assembly: {:.4} ± {:.6}\n",
+        rb.h2("Summary (paired normalized-gap analysis)");
+        rb.bullet(format!(
+            "mean ± var local-assembly: {:.4} ± {:.6}",
             sum.mean_local, sum.var_local
         ));
-        md.push_str(&format!(
-            "- mean ± var dense-local:    {:.4} ± {:.6}\n",
+        rb.bullet(format!(
+            "mean ± var dense-local:    {:.4} ± {:.6}",
             sum.mean_dense, sum.var_dense
         ));
-        md.push_str(&format!(
-            "- mean ± var gradient reference: {:.4} ± {:.6}\n",
+        rb.bullet(format!(
+            "mean ± var gradient reference: {:.4} ± {:.6}",
             sum.mean_gradient_reference, sum.var_gradient_reference
         ));
-        md.push_str(&format!(
-            "- mean ± var eligibility reference: {:.4} ± {:.6}\n",
+        rb.bullet(format!(
+            "mean ± var eligibility reference: {:.4} ± {:.6}",
             sum.mean_eligibility_reference, sum.var_eligibility_reference
         ));
-        md.push_str(&format!(
-            "- mean normalized gap closed: {:.4} (variance {:.6})\n",
+        rb.bullet(format!(
+            "mean normalized gap closed: {:.4} (variance {:.6})",
             sum.mean_gap_closed, sum.var_gap_closed
         ));
-        md.push_str(&format!(
-            "- lower confidence bound (z={:.3}, n={}): {:.4}\n",
+        rb.bullet(format!(
+            "lower confidence bound (z={:.3}, n={}): {:.4}",
             config.g2_confidence_z, sum.n, sum.gap_closed_lower_95
         ));
-        md.push_str(&format!(
-            "- mean |local − dense| (descriptive): {:.4}\n",
+        rb.bullet(format!(
+            "mean |local − dense| (descriptive): {:.4}",
             sum.mean_dist_to_dense
         ));
         // Dual-gap harvest (reporting only; gate remains dense-local normalized).
@@ -724,20 +769,18 @@ impl Runner {
                     .count() as f32
                     / locals.len() as f32
             };
-            md.push_str(&format!(
-                "- descriptive chance-normalized gap mean / LCB: {:.4} / {:.4} (var {:.6}; **not a gate**)\n\
-                 - seed local min / max / frac≥{:.2}: {:.4} / {:.4} / {:.2}\n\n",
-                chance_mean,
-                chance_lcb,
-                chance_var,
-                config.g2_min_accuracy,
-                local_min,
-                local_max,
-                frac_ge_floor
+            rb.bullet(format!(
+                "descriptive chance-normalized gap mean / LCB: {:.4} / {:.4} (var {:.6}; **not a gate**)",
+                chance_mean, chance_lcb, chance_var
             ));
+            rb.bullet(format!(
+                "seed local min / max / frac≥{:.2}: {:.4} / {:.4} / {:.2}",
+                config.g2_min_accuracy, local_min, local_max, frac_ge_floor
+            ));
+            rb.blank_line();
         }
         if config.is_counterfactual_protocol() {
-            md.push_str("## Counterfactual deposits\n\n");
+            rb.h2("Counterfactual deposits");
             match report.counterfactual {
                 Some(d) => {
                     let coverage = if d.considered == 0 {
@@ -745,15 +788,11 @@ impl Runner {
                     } else {
                         100.0 * d.deposited as f32 / d.considered as f32
                     };
-                    md.push_str(&format!(
+                    rb.paragraph(format!(
                         "Training trials running the mechanism: **{}**. Cells that lost a \
                          competition: **{}**. Near-misses actually credited: **{}** \
                          (**{:.2}** per trial, cap **{}** per selection) — **{:.1}%** of the \
-                         losers.\n\n\
-                         That percentage is a **budget, not a measurement**. Everything outside \
-                         it sat further from the boundary than `cf_candidate_multiple × k_wta` \
-                         admits and was never weighed, so this arm tests whether crediting the \
-                         nearest misses is enough — not whether crediting all of them would be.\n\n",
+                         losers.",
                         d.trials,
                         d.considered,
                         d.deposited,
@@ -764,47 +803,56 @@ impl Runner {
                             .unwrap_or(0),
                         coverage,
                     ));
+                    rb.paragraph(
+                        "That percentage is a **budget, not a measurement**. Everything outside \
+                         it sat further from the boundary than `cf_candidate_multiple × k_wta` \
+                         admits and was never weighed, so this arm tests whether crediting the \
+                         nearest misses is enough — not whether crediting all of them would be.",
+                    );
                     if d.deposited == 0 {
-                        md.push_str(
+                        rb.paragraph(
                             "**The mechanism deposited nothing.** Whatever this run's accuracy \
                              and gap are, they are v15's numbers reached by v15's update rule, \
                              and say nothing about counterfactual credit. Read this as a fact \
                              about the margin gate — every loser fell outside it — and not as a \
-                             negative result for the arm.\n\n",
+                             negative result for the arm.",
                         );
                     }
                 }
                 None => {
-                    md.push_str(
+                    rb.paragraph(
                         "**Not recorded.** This run reconstructed its local-assembly outcome \
                          from a structured log line (isolated child condition), which does not \
                          carry the deposit counts. This is not a report of zero deposits, and \
-                         no reading of the arm should rest on it.\n\n",
+                         no reading of the arm should rest on it.",
                     );
                 }
             }
         }
         match report.verdict {
             GateG2Verdict::Fail => {
-                md.push_str("## U-NEG\n\n");
-                md.push_str("Negative result: local-assembly did **not** clear the preregistered normalized-gap confidence and absolute-accuracy gates. ");
-                md.push_str("Program stops at G2; do not schedule P3+.\n\n");
+                rb.h2("U-NEG");
+                rb.paragraph(
+                    "Negative result: local-assembly did **not** clear the preregistered normalized-gap confidence and absolute-accuracy gates. Program stops at G2; do not schedule P3+.",
+                );
             }
             GateG2Verdict::Pilot => {
-                md.push_str("## Pilot limitation\n\n");
-                md.push_str("This run uses a quick schedule or fewer seeds than the power-analysis requirement. It validates the harness only and is not evidence for passing or failing G2.\n\n");
+                rb.h2("Pilot limitation");
+                rb.paragraph(
+                    "This run uses a quick schedule or fewer seeds than the power-analysis requirement. It validates the harness only and is not evidence for passing or failing G2.",
+                );
             }
             GateG2Verdict::InvalidHarness => {
-                md.push_str("## Invalid harness\n\n");
-                md.push_str("Positive control and/or activity sparsity failed the preregistered validity gates. ");
-                md.push_str(
-                    "No scientific PASS/FAIL or U-NEG claim is permitted from this run.\n\n",
+                rb.h2("Invalid harness");
+                rb.paragraph(
+                    "Positive control and/or activity sparsity failed the preregistered validity gates. No scientific PASS/FAIL or U-NEG claim is permitted from this run.",
                 );
             }
             GateG2Verdict::Pass => {}
         }
-        md.push_str(&format!(
-            "## Positive / sanity control\n\nMean local-pipeline accuracy on a {} task: **{:.4}** (threshold {:.3}).\n\n",
+        rb.h2("Positive / sanity control");
+        rb.paragraph(format!(
+            "Mean local-pipeline accuracy on a {} task: **{:.4}** (threshold {:.3}).",
             if config.uses_temporal_positive_control() {
                 "temporal coincidence-lag positive-control"
             } else if config.uses_calibrated_spike_positive_control() {
@@ -812,63 +860,85 @@ impl Runner {
             } else {
                 "trivially separable spatial feature-presence"
             },
-            report.positive_control_mean, config.g2_min_positive_control
+            report.positive_control_mean,
+            config.g2_min_positive_control
         ));
-        md.push_str(&format!(
-            "## Activity sparsity\n\nMean local-assembly activity_sparsity: **{:.4}** (valid band [{:.4}, {:.4}]; nominal k/N={:.4}).\n\n",
+        rb.h2("Activity sparsity");
+        rb.paragraph(format!(
+            "Mean local-assembly activity_sparsity: **{:.4}** (valid band [{:.4}, {:.4}]; nominal k/N={:.4}).",
             report.mean_activity_sparsity,
             config.activity_sparsity_min,
             config.activity_sparsity_max,
             config.nominal_activity_fraction()
         ));
-        md.push_str("## Parameter / compute budgets\n\n");
-        md.push_str("| condition | n_cells | n_params | wall_secs | peak_rss_bytes | work_per_accuracy | spikes | deliveries | cell_updates | plasticity | event_work | naive_activity_work | work_vs_activity |\n");
-        md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
-        // Aggregate first-seed budgets for a compact disclosure table.
-        let mut seen = [false; 5];
-        for (cond, b) in &report.budgets {
-            let idx = match cond {
-                ConditionLabel::LocalAssembly => 0,
-                ConditionLabel::DenseLocal => 1,
-                ConditionLabel::DenseMatched => 2,
-                ConditionLabel::GradientReference => 3,
-                ConditionLabel::EligibilityReference => 4,
-            };
-            if seen[idx] {
-                continue;
-            }
-            seen[idx] = true;
-            let sparsity = match cond {
-                ConditionLabel::LocalAssembly => report.mean_activity_sparsity,
-                ConditionLabel::DenseLocal => {
-                    report
-                        .seeds
-                        .iter()
-                        .map(|s| s.dense_activity_sparsity)
-                        .sum::<f32>()
-                        / report.seeds.len().max(1) as f32
+        rb.h2("Parameter / compute budgets");
+        rb.table(
+            &[
+                ("condition", Alignment::Left),
+                ("n_cells", Alignment::Right),
+                ("n_params", Alignment::Right),
+                ("wall_secs", Alignment::Right),
+                ("peak_rss_bytes", Alignment::Right),
+                ("work_per_accuracy", Alignment::Right),
+                ("spikes", Alignment::Right),
+                ("deliveries", Alignment::Right),
+                ("cell_updates", Alignment::Right),
+                ("plasticity", Alignment::Right),
+                ("event_work", Alignment::Right),
+                ("naive_activity_work", Alignment::Right),
+                ("work_vs_activity", Alignment::Right),
+            ],
+            |t| {
+                // Aggregate first-seed budgets for a compact disclosure table.
+                let mut seen = [false; 5];
+                for (cond, b) in &report.budgets {
+                    let idx = match cond {
+                        ConditionLabel::LocalAssembly => 0,
+                        ConditionLabel::DenseLocal => 1,
+                        ConditionLabel::DenseMatched => 2,
+                        ConditionLabel::GradientReference => 3,
+                        ConditionLabel::EligibilityReference => 4,
+                    };
+                    if seen[idx] {
+                        continue;
+                    }
+                    seen[idx] = true;
+                    let sparsity = match cond {
+                        ConditionLabel::LocalAssembly => report.mean_activity_sparsity,
+                        ConditionLabel::DenseLocal => {
+                            report
+                                .seeds
+                                .iter()
+                                .map(|s| s.dense_activity_sparsity)
+                                .sum::<f32>()
+                                / report.seeds.len().max(1) as f32
+                        }
+                        _ => report.mean_activity_sparsity,
+                    };
+                    let acct = Metrics::activity_compute_account(
+                        b.work,
+                        WorkCosts::unit(),
+                        b.n_cells,
+                        sparsity,
+                    );
+                    t.row([
+                        cond.as_str().to_string(),
+                        b.n_cells.to_string(),
+                        b.n_params.to_string(),
+                        format!("{:.4}", b.wall_secs),
+                        b.peak_rss_bytes.to_string(),
+                        format!("{:.4}", b.work_per_accuracy),
+                        b.work.source_spikes.to_string(),
+                        b.work.synaptic_deliveries.to_string(),
+                        b.work.cell_updates.to_string(),
+                        b.work.plasticity_updates.to_string(),
+                        format!("{:.1}", acct.event_work),
+                        format!("{:.1}", acct.naive_activity_work),
+                        format!("{:.2}", acct.work_vs_activity_ratio),
+                    ]);
                 }
-                _ => report.mean_activity_sparsity,
-            };
-            let acct =
-                Metrics::activity_compute_account(b.work, WorkCosts::unit(), b.n_cells, sparsity);
-            md.push_str(&format!(
-                "| {} | {} | {} | {:.4} | {} | {:.4} | {} | {} | {} | {} | {:.1} | {:.1} | {:.2} |\n",
-                cond.as_str(),
-                b.n_cells,
-                b.n_params,
-                b.wall_secs,
-                b.peak_rss_bytes,
-                b.work_per_accuracy,
-                b.work.source_spikes,
-                b.work.synaptic_deliveries,
-                b.work.cell_updates,
-                b.work.plasticity_updates,
-                acct.event_work,
-                acct.naive_activity_work,
-                acct.work_vs_activity_ratio
-            ));
-        }
+            },
+        );
         // Matched-budget summary row (mean accuracy across seeds) when present.
         let matched_accs: Vec<f32> = report
             .seeds
@@ -877,24 +947,24 @@ impl Runner {
             .collect();
         if !matched_accs.is_empty() {
             let (mean_m, _) = mean_var(&matched_accs);
-            md.push_str(&format!(
-                "\nMatched-budget dense mean accuracy: **{:.4}** (n={}; primary G2 gap still uses unmatched dense-local).\n",
+            rb.paragraph(format!(
+                "Matched-budget dense mean accuracy: **{:.4}** (n={}; primary G2 gap still uses unmatched dense-local).",
                 mean_m,
                 matched_accs.len()
             ));
         }
-        md.push('\n');
-        md.push_str("## Plots\n\n");
+        rb.h2("Plots");
         for note in &report.plot_notes {
-            md.push_str(&format!("- {note}\n"));
+            rb.bullet(note);
         }
-        md.push_str("\n## Structured log (GC7)\n\n```\n");
+        rb.blank_line();
+        rb.h2("Structured log (GC7)");
+        rb.raw("```\n");
         for e in &report.emitted {
-            md.push_str(&e.line);
-            md.push('\n');
+            rb.line(&e.line);
         }
-        md.push_str("```\n");
-        md
+        rb.raw("```\n");
+        rb.finish()
     }
 }
 
@@ -1226,11 +1296,12 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
             as u64,
         plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
     };
-    let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy.max(1e-6) as f64);
+    let wpa =
+        Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy().max(1e-6) as f64);
     CondOutcome {
         // Eligibility reference: same — no competition to be near-missed.
         counterfactual: None,
-        accuracy: report.accuracy,
+        accuracy: report.accuracy(),
         activity_sparsity: 1.0,
         n_params,
         budget: BudgetDisclosure {
@@ -1275,12 +1346,13 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
             as u64,
         plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
     };
-    let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy.max(1e-6) as f64);
+    let wpa =
+        Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy().max(1e-6) as f64);
     CondOutcome {
         // Gradient reference: dense BPTT, no k-WTA competition, so there is
         // no boundary and no near-miss. Not recorded rather than recorded zero.
         counterfactual: None,
-        accuracy: report.accuracy,
+        accuracy: report.accuracy(),
         activity_sparsity: 1.0,
         n_params,
         budget: BudgetDisclosure {

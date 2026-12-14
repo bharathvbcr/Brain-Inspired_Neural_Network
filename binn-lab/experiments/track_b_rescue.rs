@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use binn_lab::guards::{gap_closed_clamped, gap_closed_exceeds_ceiling, CeilingHealth, Verdict};
+use binn_lab::logging::{Alignment, ReportBuilder};
 use binn_lab::{freeze_trials, mean, samples_to_gradient_examples, std_error, Config};
 use binn_learn::{
     MatchedGradient, MatchedRlFlat, MatchedRlGraded, MatchedRlLearnedFb, MatchedRlReinforceFb,
@@ -193,18 +194,18 @@ fn main() -> ExitCode {
 
         results.push(TrackBResult {
             seed,
-            flat_acc: r_flat.accuracy,
-            graded_acc: r_graded.accuracy,
-            reinforce_fb_acc: r_fb.accuracy,
-            rpe_acc: r_rpe.accuracy,
-            learned_fb_acc: r_lfb.accuracy,
-            gradient_acc: r_grad.accuracy,
+            flat_acc: r_flat.accuracy(),
+            graded_acc: r_graded.accuracy(),
+            reinforce_fb_acc: r_fb.accuracy(),
+            rpe_acc: r_rpe.accuracy(),
+            learned_fb_acc: r_lfb.accuracy(),
+            gradient_acc: r_grad.accuracy(),
         });
 
         println!("Seed {:2}/{}: Flat={:.4} | Graded={:.4} | RFB={:.4} | RPE={:.4} | LearnedFB={:.4} | Grad={:.4}",
             block_idx + 1, n_seeds,
-            r_flat.accuracy, r_graded.accuracy, r_fb.accuracy,
-            r_rpe.accuracy, r_lfb.accuracy, r_grad.accuracy);
+            r_flat.accuracy(), r_graded.accuracy(), r_fb.accuracy(),
+            r_rpe.accuracy(), r_lfb.accuracy(), r_grad.accuracy());
     }
 
     let flat_accs: Vec<f32> = results.iter().map(|r| r.flat_acc).collect();
@@ -337,43 +338,106 @@ fn main() -> ExitCode {
         gap_rpe.unidentifiable, gap_lfb.unidentifiable
     );
 
-    let summary = format!(
-        "# Track B Rescue Experiment Report\n\n\
-        **Protocol Version:** {PROTOCOL_VERSION}  \n\
-        **Experiment ID:** {TRACK_B_EXPERIMENT} (schedule name; not a `c1-*-<hex>` config hash)  \n\
-        **Schedule:** {} (n={n_seeds}, seed block s_idx {seed_offset}..{})  \n\
-        **Substrate:** matched dense-LIF — G2-numeric thresholds only (not live Engine G2)  \n\n\
-        **Gap-closed:** clamped to `[0, 1]` via `binn_lab::guards::gap_closed_clamped`, \
-        identical to the C1 runner. Seeds whose reference is within \
-        {MIN_REFERENCE_GAP} of chance are excluded rather than divided through.  \n\n\
-        ## Accuracy Summary (Mean ± SE)\n\n\
-        | Arm | Mean Accuracy | SE | Gap Closed Mean | Gap Closed LCB (95%) | Floor (≥{ACCURACY_FLOOR}) | Gap LCB (>{GAP_LCB_THRESHOLD}) |\n\
-        |---|---:|---:|---:|---:|---|---|\n\
-        | Baseline Flat (±1) | {m_flat:.4} | {se_flat:.4} | — | — | {} | — |\n\
-        | Graded Broadcast | {m_graded:.4} | {se_graded:.4} | — | — | {} | — |\n\
-        | Frozen REINFORCE×B_i | {m_fb:.4} | {se_fb:.4} | — | — | {} | — |\n\
-        | **E1.1 Graded RPE Critic** | **{m_rpe:.4}** | {se_rpe:.4} | {gap_rpe_m:.4} | **{gap_rpe_lcb:.4}** | **{}** | **{}** |\n\
-        | **E1.3 Online Learned FB** | **{m_lfb:.4}** | {se_lfb:.4} | {gap_lfb_m:.4} | **{gap_lfb_lcb:.4}** | **{}** | **{}** |\n\
-        | Gradient Ceiling | {m_grad:.4} | {se_grad:.4} | 1.0000 | 1.0000 | reference | reference |\n\n\
-        ## Harness health\n\n\
-        {harness_note}\n\n\
-        {unidentifiable_note}\n\n\
-        ## Scientific Verdict\n\n\
-        - E1.1 RPE Critic: **{}**\n\
-        - E1.3 Online Learned FB: **{}**\n\
-        - Matched dense-LIF schedule only — **not** live Engine G2.\n",
-        if quick { "QUICK / PILOT" } else { "FULL SCIENTIFIC" },
+    let mut rb = ReportBuilder::new();
+    rb.title("Track B Rescue Experiment Report");
+    rb.paragraph(format!(
+        "**Protocol Version:** {PROTOCOL_VERSION}  \n\
+         **Experiment ID:** {TRACK_B_EXPERIMENT} (schedule name; not a `c1-*-<hex>` config hash)  \n\
+         **Schedule:** {} (n={n_seeds}, seed block s_idx {seed_offset}..{})  \n\
+         **Substrate:** matched dense-LIF — G2-numeric thresholds only (not live Engine G2)",
+        if quick {
+            "QUICK / PILOT"
+        } else {
+            "FULL SCIENTIFIC"
+        },
         seed_offset + n_seeds,
-        v_flat.label(),
-        v_graded.label(),
-        v_fb.label(),
-        v_rpe_floor.label(),
-        v_rpe_gap.label(),
-        v_lfb_floor.label(),
-        v_lfb_gap.label(),
-        rpe_overall.label(),
-        lfb_overall.label(),
+    ));
+    rb.paragraph(format!(
+        "**Gap-closed:** clamped to `[0, 1]` via `binn_lab::guards::gap_closed_clamped`, \
+         identical to the C1 runner. Seeds whose reference is within \
+         {MIN_REFERENCE_GAP} of chance are excluded rather than divided through."
+    ));
+    rb.h2("Accuracy Summary (Mean ± SE)");
+    let floor_col = format!("Floor (≥{ACCURACY_FLOOR})");
+    let gap_col = format!("Gap LCB (>{GAP_LCB_THRESHOLD})");
+    rb.table(
+        &[
+            ("Arm", Alignment::Left),
+            ("Mean Accuracy", Alignment::Right),
+            ("SE", Alignment::Right),
+            ("Gap Closed Mean", Alignment::Right),
+            ("Gap Closed LCB (95%)", Alignment::Right),
+            (floor_col.as_str(), Alignment::Left),
+            (gap_col.as_str(), Alignment::Left),
+        ],
+        |t| {
+            t.row([
+                "Baseline Flat (±1)".to_string(),
+                format!("{m_flat:.4}"),
+                format!("{se_flat:.4}"),
+                "—".to_string(),
+                "—".to_string(),
+                v_flat.label().to_string(),
+                "—".to_string(),
+            ]);
+            t.row([
+                "Graded Broadcast".to_string(),
+                format!("{m_graded:.4}"),
+                format!("{se_graded:.4}"),
+                "—".to_string(),
+                "—".to_string(),
+                v_graded.label().to_string(),
+                "—".to_string(),
+            ]);
+            t.row([
+                "Frozen REINFORCE×B_i".to_string(),
+                format!("{m_fb:.4}"),
+                format!("{se_fb:.4}"),
+                "—".to_string(),
+                "—".to_string(),
+                v_fb.label().to_string(),
+                "—".to_string(),
+            ]);
+            t.row([
+                "**E1.1 Graded RPE Critic**".to_string(),
+                format!("**{m_rpe:.4}**"),
+                format!("{se_rpe:.4}"),
+                format!("{gap_rpe_m:.4}"),
+                format!("**{gap_rpe_lcb:.4}**"),
+                format!("**{}**", v_rpe_floor.label()),
+                format!("**{}**", v_rpe_gap.label()),
+            ]);
+            t.row([
+                "**E1.3 Online Learned FB**".to_string(),
+                format!("**{m_lfb:.4}**"),
+                format!("{se_lfb:.4}"),
+                format!("{gap_lfb_m:.4}"),
+                format!("**{gap_lfb_lcb:.4}**"),
+                format!("**{}**", v_lfb_floor.label()),
+                format!("**{}**", v_lfb_gap.label()),
+            ]);
+            t.row([
+                "Gradient Ceiling".to_string(),
+                format!("{m_grad:.4}"),
+                format!("{se_grad:.4}"),
+                "1.0000".to_string(),
+                "1.0000".to_string(),
+                "reference".to_string(),
+                "reference".to_string(),
+            ]);
+        },
     );
+    rb.h2("Harness health");
+    rb.paragraph(&harness_note);
+    rb.paragraph(&unidentifiable_note);
+    rb.h2("Scientific Verdict");
+    rb.bullet(format!("E1.1 RPE Critic: **{}**", rpe_overall.label()));
+    rb.bullet(format!(
+        "E1.3 Online Learned FB: **{}**",
+        lfb_overall.label()
+    ));
+    rb.bullet("Matched dense-LIF schedule only — **not** live Engine G2.");
+    let summary = rb.finish();
 
     println!("\n{summary}");
 

@@ -71,6 +71,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use binn_data::{default_shd_dir, load_fixture, load_shd_split_capped, SHD_CHANCE};
+use binn_lab::logging::{Alignment, ReportBuilder};
 use binn_lab::{mean_or_nan, shd_sample_to_example};
 use binn_learn::shd_attention::AttentionConfig;
 use binn_learn::{AlifEval, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdExample};
@@ -103,7 +104,7 @@ struct Cell {
 
 impl Cell {
     fn accuracies(&self) -> Vec<f32> {
-        self.evals.iter().map(|e| e.accuracy).collect()
+        self.evals.iter().map(|e| e.accuracy()).collect()
     }
     fn mean_acc(&self) -> f32 {
         mean_or_nan(&self.accuracies())
@@ -351,73 +352,100 @@ fn render(
     epochs: usize,
     attention: AttentionConfig,
 ) -> String {
-    let mut report = format!(
-        "# SHD frozen-attention local arm\n\n\
-         **Protocol version:** {PROTOCOL_VERSION}  \n\
+    let mut rb = ReportBuilder::new();
+    rb.title("SHD frozen-attention local arm");
+    rb.paragraph(format!(
+        "**Protocol version:** {PROTOCOL_VERSION}  \n\
          **Preregistration:** `PREREG_2026-08-19_SHD_FROZEN_ATTENTION_LOCAL.md`  \n\
          **Seeds:** {seeds} · **hidden:** {hidden} · **epochs:** {epochs} · \
          **attention:** d{}xL{} (frozen)  \n\
-         **Chance:** {chance:.4}\n\n\
-         The attention block is drawn once and never updated. No credit reaches \
+         **Chance:** {chance:.4}",
+        attention.d_model, attention.layers
+    ));
+    rb.paragraph(
+        "The attention block is drawn once and never updated. No credit reaches \
          the hidden layer through it; the read-out remains a single layer trained \
          by the same local rule. Bitwise-asserted by \
-         `shd_alif::tests::training_never_moves_the_frozen_attention_block`.\n\n\
-         | Rule | Frozen attention | Mean acc | SD | Degenerate seeds | Wall s |\n\
-         |---|---|---:|---:|---:|---:|\n",
-        attention.d_model, attention.layers
+         `shd_alif::tests::training_never_moves_the_frozen_attention_block`.",
     );
-    for cell in cells {
-        report.push_str(&format!(
-            "| {} | {} | {:.4} | {:.4} | {}/{} | {:.0} |\n",
-            cell.rule.label(),
-            if cell.attention { "yes" } else { "no" },
-            cell.mean_acc(),
-            sd(&cell.accuracies()),
-            cell.degenerate(),
-            cell.evals.len(),
-            cell.wall_secs
-        ));
-    }
+    rb.table(
+        &[
+            ("Rule", Alignment::Left),
+            ("Frozen attention", Alignment::Left),
+            ("Mean acc", Alignment::Right),
+            ("SD", Alignment::Right),
+            ("Degenerate seeds", Alignment::Right),
+            ("Wall s", Alignment::Right),
+        ],
+        |t| {
+            for cell in cells {
+                t.row([
+                    cell.rule.label().to_string(),
+                    if cell.attention { "yes" } else { "no" }.to_string(),
+                    format!("{:.4}", cell.mean_acc()),
+                    format!("{:.4}", sd(&cell.accuracies())),
+                    format!("{}/{}", cell.degenerate(), cell.evals.len()),
+                    format!("{:.0}", cell.wall_secs),
+                ]);
+            }
+        },
+    );
 
-    report.push_str(
-        "\n## Paired contrasts\n\n| Rule | without | with | delta |\n|---|---:|---:|---:|\n",
+    rb.h2("Paired contrasts");
+    rb.table(
+        &[
+            ("Rule", Alignment::Left),
+            ("without", Alignment::Right),
+            ("with", Alignment::Right),
+            ("delta", Alignment::Right),
+        ],
+        |t| {
+            for rule in RULES {
+                let base = cells.iter().find(|c| c.rule == rule && !c.attention);
+                let treat = cells.iter().find(|c| c.rule == rule && c.attention);
+                if let (Some(base), Some(treat)) = (base, treat) {
+                    t.row([
+                        rule.label().to_string(),
+                        format!("{:.4}", base.mean_acc()),
+                        format!("{:.4}", treat.mean_acc()),
+                        format!("**{:+.4}**", treat.mean_acc() - base.mean_acc()),
+                    ]);
+                }
+            }
+        },
     );
-    for rule in RULES {
-        let base = cells.iter().find(|c| c.rule == rule && !c.attention);
-        let treat = cells.iter().find(|c| c.rule == rule && c.attention);
-        if let (Some(base), Some(treat)) = (base, treat) {
-            report.push_str(&format!(
-                "| {} | {:.4} | {:.4} | **{:+.4}** |\n",
-                rule.label(),
-                base.mean_acc(),
-                treat.mean_acc(),
-                treat.mean_acc() - base.mean_acc()
-            ));
-        }
-    }
 
     let degenerate: usize = cells.iter().map(Cell::degenerate).sum();
     let total: usize = cells.iter().map(|c| c.evals.len()).sum();
-    report.push_str(&format!(
-        "\n## Validity\n\n\
-         Degenerate cells (collapsed, silent, saturated or diverged): **{degenerate} of {total}**. \
+    rb.h2("Validity");
+    rb.paragraph(format!(
+        "Degenerate cells (collapsed, silent, saturated or diverged): **{degenerate} of {total}**. \
          A degenerate arm scores near chance, which reads as \"attention does not help\" \
-         unless it is counted separately — so it is.\n"
+         unless it is counted separately — so it is."
     ));
     if degenerate > 0 {
-        report.push_str("\n| Rule | Attention | Seed index | Defects |\n|---|---|---:|---|\n");
-        for cell in cells {
-            for (index, eval) in cell.evals.iter().enumerate() {
-                if eval.is_degenerate() {
-                    report.push_str(&format!(
-                        "| {} | {} | {index} | {} |\n",
-                        cell.rule.label(),
-                        if cell.attention { "yes" } else { "no" },
-                        eval.defects().join(", ")
-                    ));
+        rb.table(
+            &[
+                ("Rule", Alignment::Left),
+                ("Attention", Alignment::Left),
+                ("Seed index", Alignment::Right),
+                ("Defects", Alignment::Left),
+            ],
+            |t| {
+                for cell in cells {
+                    for (index, eval) in cell.evals.iter().enumerate() {
+                        if eval.is_degenerate() {
+                            t.row([
+                                cell.rule.label().to_string(),
+                                if cell.attention { "yes" } else { "no" }.to_string(),
+                                index.to_string(),
+                                eval.defects().join(", "),
+                            ]);
+                        }
+                    }
                 }
-            }
-        }
+            },
+        );
     }
-    report
+    rb.finish()
 }

@@ -13,7 +13,7 @@ use binn_data::{ClassIncConfig, ClassIncrementalStream, Metrics};
 use binn_engine::{
     characterize, matched_null, simulate_resting, Engine, RestingConfig, RestingNull, RestingRaster,
 };
-use binn_lab::mean;
+use binn_lab::{mean, Alignment, ReportBuilder};
 use binn_learn::{
     prune, replay_schedule, ConsolidationBudget, ConsolidationMode, ExactReplayBuffer,
     GenerativeReplay, PruningStrategy, ReplayItem, ReplaySource, SleepConsolidationLearner,
@@ -239,35 +239,49 @@ fn consolidation_note(quick: bool) -> String {
         mode_accuracy.push((mode, mean(&accuracies)));
         mode_forgetting.push((mode, mean(&forgettings)));
     }
-    let mut table = String::new();
-    for (mode, forgetting) in &mode_forgetting {
-        let accuracy = mode_accuracy
-            .iter()
-            .find(|(candidate, _)| candidate == mode)
-            .map(|(_, value)| *value)
-            .unwrap_or(0.0);
-        table.push_str(&format!(
-            "| {} | {:.4} | {:.4} |\n",
-            mode.as_str(),
-            forgetting,
-            accuracy
-        ));
-    }
-    format!(
-        "# U21 — offline consolidation / replay\n\n\
-         **Exploratory post-G2 override.** `{G2_HASH}` remains a FAIL.\n\n\
-         - schedule: {}\n- seeds: {seeds}\n\
-         - exact and generated arms use the same replay/update budget\n\
-         - test examples are rejected by replay storage and generation\n\n\
-         | arm | mean forgetting | final mean accuracy |\n|---|---:|---:|\n{table}\n\
-         `offline-local-consolidation` and `sleep-provenance-consolidation` drop replay \
+    let mut rb = ReportBuilder::new();
+    rb.title("U21 — offline consolidation / replay")
+        .paragraph(format!(
+            "**Exploratory post-G2 override.** `{G2_HASH}` remains a FAIL."
+        ))
+        .bullet(format!(
+            "schedule: {}",
+            if quick { "PILOT" } else { "scientific" }
+        ))
+        .bullet(format!("seeds: {seeds}"))
+        .bullet("exact and generated arms use the same replay/update budget")
+        .bullet("test examples are rejected by replay storage and generation")
+        .blank_line()
+        .table(
+            &[
+                ("arm", Alignment::Left),
+                ("mean forgetting", Alignment::Right),
+                ("final mean accuracy", Alignment::Right),
+            ],
+            |t| {
+                for (mode, forgetting) in &mode_forgetting {
+                    let accuracy = mode_accuracy
+                        .iter()
+                        .find(|(candidate, _)| candidate == mode)
+                        .map(|(_, value)| *value)
+                        .unwrap_or(0.0);
+                    t.row([
+                        mode.as_str().to_string(),
+                        format!("{forgetting:.4}"),
+                        format!("{accuracy:.4}"),
+                    ]);
+                }
+            },
+        )
+        .paragraph(
+            "`offline-local-consolidation` and `sleep-provenance-consolidation` drop replay \
          labels and reinforce the locally predicted assembly (`sleep-provenance-consolidation` \
          adds decoupled coordinate-wise erase/write gating, homeostatic dormancy renewal, \
          and bipartite episodic provenance); the other replay arms disclose supervised \
          labels. The comparison identifies whether offline local consolidation \
-         adds value beyond matched replay without changing the C1 decision.\n",
-        if quick { "PILOT" } else { "scientific" }
-    )
+         adds value beyond matched replay without changing the C1 decision.",
+        );
+    rb.finish()
 }
 
 fn probe_items(stream: &ClassIncrementalStream, class: u32) -> Vec<ReplayItem> {
@@ -289,37 +303,54 @@ fn pruning_note(quick: bool) -> String {
         PruningStrategy::Eligibility,
         PruningStrategy::Random,
     ];
-    let mut rows = String::new();
-    for strategy in strategies {
-        let mut engine = classification_engine(0x2200);
-        let before = classifier_accuracy(&engine, 200, 0x2201);
-        let report = prune(&mut engine, strategy, 0.5, 0x2202);
-        let after = classifier_accuracy(&engine, 200, 0x2201);
-        recover_classifier(&mut engine, if quick { 80 } else { 400 }, 0x2203);
-        let recovered = classifier_accuracy(&engine, 200, 0x2201);
-        let old_after_recovery = classifier_accuracy_classes(&engine, 200, 0x2204, &[0, 1]);
-        rows.push_str(&format!(
-            "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.3} |\n",
-            strategy.as_str(),
-            before,
-            after,
-            recovered,
-            old_after_recovery,
-            report.realized_sparsity
-        ));
-    }
-    format!(
-        "# U22 — active forgetting / synaptic pruning\n\n\
-         **Exploratory post-G2 override.** `{G2_HASH}` remains a FAIL.\n\n\
-         - schedule: {}\n- matched target sparsity: 0.50\n\
-         - recovery uses local reward-modulated regrowth on the unchanged CSR topology\n\n\
-         | rule | accuracy before | after prune | after recovery | old-class retention | realized sparsity |\n\
-         |---|---:|---:|---:|---:|---:|\n{rows}\n\
-         Magnitude, age, eligibility, and random pruning receive the exact same \
+    let mut rb = ReportBuilder::new();
+    rb.title("U22 — active forgetting / synaptic pruning")
+        .paragraph(format!(
+            "**Exploratory post-G2 override.** `{G2_HASH}` remains a FAIL."
+        ))
+        .bullet(format!(
+            "schedule: {}",
+            if quick { "PILOT" } else { "scientific" }
+        ))
+        .bullet("matched target sparsity: 0.50")
+        .bullet("recovery uses local reward-modulated regrowth on the unchanged CSR topology")
+        .blank_line()
+        .table(
+            &[
+                ("rule", Alignment::Left),
+                ("accuracy before", Alignment::Right),
+                ("after prune", Alignment::Right),
+                ("after recovery", Alignment::Right),
+                ("old-class retention", Alignment::Right),
+                ("realized sparsity", Alignment::Right),
+            ],
+            |t| {
+                for strategy in strategies {
+                    let mut engine = classification_engine(0x2200);
+                    let before = classifier_accuracy(&engine, 200, 0x2201);
+                    let report = prune(&mut engine, strategy, 0.5, 0x2202);
+                    let after = classifier_accuracy(&engine, 200, 0x2201);
+                    recover_classifier(&mut engine, if quick { 80 } else { 400 }, 0x2203);
+                    let recovered = classifier_accuracy(&engine, 200, 0x2201);
+                    let old_after_recovery =
+                        classifier_accuracy_classes(&engine, 200, 0x2204, &[0, 1]);
+                    t.row([
+                        strategy.as_str().to_string(),
+                        format!("{before:.4}"),
+                        format!("{after:.4}"),
+                        format!("{recovered:.4}"),
+                        format!("{old_after_recovery:.4}"),
+                        format!("{:.3}", report.realized_sparsity),
+                    ]);
+                }
+            },
+        )
+        .paragraph(
+            "Magnitude, age, eligibility, and random pruning receive the exact same \
          edge budget. The table exposes recovery, interference on old classes, \
-         and retained active capacity; no rule is selected post hoc.\n",
-        if quick { "PILOT" } else { "scientific" }
-    )
+         and retained active capacity; no rule is selected post hoc.",
+        );
+    rb.finish()
 }
 
 fn classification_engine(seed: u64) -> Engine {
@@ -429,49 +460,72 @@ fn resting_note(quick: bool) -> String {
         RestingNull::ActivityMatched,
         RestingNull::SpectrumMatched,
     ];
-    let mut table = format!(
-        "| observed | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
-        actual.mean_activity,
-        actual.metastability,
-        actual.reactivation_rate,
-        actual.transition_rate,
-        actual.lag1_autocorrelation
-    );
+    let mut null_rows = Vec::new();
     let mut spectrum_raster = None;
     for null in nulls {
         let null_raster = matched_null(&raster, null, 0x2302);
         let metrics = characterize(&null_raster, &templates, config.reactivation_overlap);
-        table.push_str(&format!(
-            "| {:?} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
-            null,
-            metrics.mean_activity,
-            metrics.metastability,
-            metrics.reactivation_rate,
-            metrics.transition_rate,
-            metrics.lag1_autocorrelation
-        ));
+        null_rows.push((format!("{null:?}"), metrics));
         if null == RestingNull::SpectrumMatched {
             spectrum_raster = Some(null_raster);
         }
     }
     let observed_gain = replay_structure_score(&raster, &templates);
     let ablated_gain = replay_structure_score(&spectrum_raster.expect("spectrum null"), &templates);
-    format!(
-        "# U23 — resting-state dynamics\n\n\
-         **Exploratory post-G2 override.** `{G2_HASH}` remains a FAIL.\n\n\
-         - schedule: {}\n- ticks: {ticks}\n\
-         - stimulus-free background is unlabeled endogenous noise\n\
-         - causal consolidation proxy, structured rest: {:.4}\n\
-         - causal ablation, spectrum-matched rest: {:.4}\n\n\
-         | condition | mean activity | metastability | reactivation | transitions | lag-1 autocorrelation |\n\
-         |---|---:|---:|---:|---:|---:|\n{table}\n\
-         The spectrum null circularly shifts each cell train, preserving its \
+    let mut rb = ReportBuilder::new();
+    rb.title("U23 — resting-state dynamics")
+        .paragraph(format!(
+            "**Exploratory post-G2 override.** `{G2_HASH}` remains a FAIL."
+        ))
+        .bullet(format!(
+            "schedule: {}",
+            if quick { "PILOT" } else { "scientific" }
+        ))
+        .bullet(format!("ticks: {ticks}"))
+        .bullet("stimulus-free background is unlabeled endogenous noise")
+        .bullet(format!(
+            "causal consolidation proxy, structured rest: {observed_gain:.4}"
+        ))
+        .bullet(format!(
+            "causal ablation, spectrum-matched rest: {ablated_gain:.4}"
+        ))
+        .blank_line()
+        .table(
+            &[
+                ("condition", Alignment::Left),
+                ("mean activity", Alignment::Right),
+                ("metastability", Alignment::Right),
+                ("reactivation", Alignment::Right),
+                ("transitions", Alignment::Right),
+                ("lag-1 autocorrelation", Alignment::Right),
+            ],
+            |t| {
+                t.row([
+                    "observed".into(),
+                    format!("{:.4}", actual.mean_activity),
+                    format!("{:.4}", actual.metastability),
+                    format!("{:.4}", actual.reactivation_rate),
+                    format!("{:.4}", actual.transition_rate),
+                    format!("{:.4}", actual.lag1_autocorrelation),
+                ]);
+                for (label, metrics) in &null_rows {
+                    t.row([
+                        label.clone(),
+                        format!("{:.4}", metrics.mean_activity),
+                        format!("{:.4}", metrics.metastability),
+                        format!("{:.4}", metrics.reactivation_rate),
+                        format!("{:.4}", metrics.transition_rate),
+                        format!("{:.4}", metrics.lag1_autocorrelation),
+                    ]);
+                }
+            },
+        )
+        .paragraph(
+            "The spectrum null circularly shifts each cell train, preserving its \
          temporal spectrum while ablating coordinated assembly timing. This is \
-         characterized as resting-state dynamics, not a biological Default Mode Network.\n",
-        if quick { "PILOT" } else { "scientific" },
-        observed_gain,
-        ablated_gain
-    )
+         characterized as resting-state dynamics, not a biological Default Mode Network.",
+        );
+    rb.finish()
 }
 
 fn resting_engine(seed: u64) -> (Engine, Vec<Vec<u32>>) {

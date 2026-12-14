@@ -31,9 +31,7 @@
 use crate::credit::{
     reinforce_term, CreditSignal, LearnedReinforceFeedback, LearnedRpeCritic, ReinforceFeedback,
 };
-use crate::matched_local_baseline::{
-    ForwardCache, GradientExample, GradientReferenceReport, MatchedArch, MatchedForward,
-};
+use crate::matched_local_baseline::{ForwardCache, GradientExample, MatchedArch, MatchedForward};
 use crate::REFERENCE_SEQUENCE_LEN;
 use binn_core::Rng;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
@@ -105,7 +103,7 @@ impl MatchedRlFlat {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         assert!(!train.is_empty(), "matched RL-flat needs training data");
         assert!(!test.is_empty(), "matched RL-flat needs test data");
         train_minibatches(
@@ -118,12 +116,7 @@ impl MatchedRlFlat {
             RlHiddenRule::Flat,
             None,
         );
-        let (accuracy, loss) = self.arch.evaluate(test);
-        GradientReferenceReport {
-            label: MATCHED_RL_FLAT_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch.evaluate_audited(MATCHED_RL_FLAT_LABEL, test)
     }
 }
 
@@ -167,7 +160,7 @@ impl MatchedRlGraded {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         assert!(!train.is_empty(), "matched RL-graded needs training data");
         assert!(!test.is_empty(), "matched RL-graded needs test data");
         train_minibatches(
@@ -180,12 +173,7 @@ impl MatchedRlGraded {
             RlHiddenRule::Graded,
             None,
         );
-        let (accuracy, loss) = self.arch.evaluate(test);
-        GradientReferenceReport {
-            label: MATCHED_RL_GRADED_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch.evaluate_audited(MATCHED_RL_GRADED_LABEL, test)
     }
 }
 
@@ -232,7 +220,7 @@ impl MatchedRlReinforceFb {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         assert!(
             !train.is_empty(),
             "matched RL-reinforce-fb needs training data"
@@ -249,12 +237,8 @@ impl MatchedRlReinforceFb {
             RlHiddenRule::ReinforceFb,
             Some(fb.as_slice()),
         );
-        let (accuracy, loss) = self.arch.evaluate(test);
-        GradientReferenceReport {
-            label: MATCHED_RL_REINFORCE_FB_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch
+            .evaluate_audited(MATCHED_RL_REINFORCE_FB_LABEL, test)
     }
 
     /// Immutable feedback weights (preregistration / determinism checks).
@@ -289,7 +273,7 @@ impl MatchedRlRpe {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         assert!(!train.is_empty(), "matched RL-RPE needs training data");
         assert!(!test.is_empty(), "matched RL-RPE needs test data");
         train_minibatches_rpe(
@@ -301,12 +285,7 @@ impl MatchedRlRpe {
             self.eta,
             self.lambda,
         );
-        let (accuracy, loss) = self.arch.evaluate(test);
-        GradientReferenceReport {
-            label: MATCHED_RL_RPE_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch.evaluate_audited(MATCHED_RL_RPE_LABEL, test)
     }
 }
 
@@ -359,7 +338,7 @@ impl MatchedRlLearnedFb {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         assert!(
             !train.is_empty(),
             "matched RL-learned-FB needs training data"
@@ -374,12 +353,8 @@ impl MatchedRlLearnedFb {
             self.eta,
             self.lambda,
         );
-        let (accuracy, loss) = self.arch.evaluate(test);
-        GradientReferenceReport {
-            label: MATCHED_RL_LEARNED_FB_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch
+            .evaluate_audited(MATCHED_RL_LEARNED_FB_LABEL, test)
     }
 
     pub fn evaluate(&self, test: &[GradientExample]) -> f32 {
@@ -455,7 +430,7 @@ impl MatchedRlDeepLearnedFb {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         let alpha = (-1.0f32 / DEFAULT_TAU_M).exp();
         for _epoch in 0..epochs {
             for (x1, x2, label) in train {
@@ -549,7 +524,10 @@ impl MatchedRlDeepLearnedFb {
         }
 
         // Evaluate
-        let mut correct = 0;
+        let mut probe = binn_core::eval::StimulusProbe::new();
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut pred_labels = Vec::with_capacity(test.len());
         for (x1, x2, label) in test {
             let mut u1 = vec![0.0f32; self.hidden1];
             let mut s1 = vec![0.0f32; self.hidden1];
@@ -581,22 +559,20 @@ impl MatchedRlDeepLearnedFb {
                     }
                 }
             }
+            probe.observe_f32(&s2);
             let mut logit = 0.0f32;
             for j in 0..self.hidden2 {
                 logit += self.w_out[j] * (s2[j] / T as f32);
             }
-            let pred = if logit >= 0.0 { 1.0 } else { 0.0 };
-            if (pred - *label).abs() < 0.5 {
-                correct += 1;
-            }
+            let pred = logit >= 0.0;
+            predictions.push(pred);
+            pred_labels.push(u32::from(pred));
+            truths.push(*label >= 0.5);
         }
 
-        let accuracy = correct as f32 / test.len() as f32;
-        GradientReferenceReport {
-            label: "MATCHED_RL_DEEP_LEARNED_FB",
-            accuracy,
-            loss: 0.0,
-        }
+        let audit = binn_core::eval::ReadoutAudit::new(&predictions, &truths, Some(&probe));
+        binn_core::eval::EvaluatedArm::new("MATCHED_RL_DEEP_LEARNED_FB", audit, 0.0)
+            .with_predictions(pred_labels)
     }
 }
 
@@ -677,7 +653,7 @@ impl MatchedRl3LayerLearnedFb {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         let alpha = (-1.0f32 / DEFAULT_TAU_M).exp();
         for _epoch in 0..epochs {
             for (x1, x2, label) in train {
@@ -801,7 +777,10 @@ impl MatchedRl3LayerLearnedFb {
         }
 
         // Evaluate
-        let mut correct = 0;
+        let mut probe = binn_core::eval::StimulusProbe::new();
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut pred_labels = Vec::with_capacity(test.len());
         for (x1, x2, label) in test {
             let mut u1 = vec![0.0f32; self.hidden1];
             let mut s1 = vec![0.0f32; self.hidden1];
@@ -846,22 +825,20 @@ impl MatchedRl3LayerLearnedFb {
                     }
                 }
             }
+            probe.observe_f32(&s3);
             let mut logit = 0.0f32;
             for k in 0..self.hidden3 {
                 logit += self.w_out[k] * (s3[k] / T as f32);
             }
-            let pred = if logit >= 0.0 { 1.0 } else { 0.0 };
-            if (pred - *label).abs() < 0.5 {
-                correct += 1;
-            }
+            let pred = logit >= 0.0;
+            predictions.push(pred);
+            pred_labels.push(u32::from(pred));
+            truths.push(*label >= 0.5);
         }
 
-        let accuracy = correct as f32 / test.len() as f32;
-        GradientReferenceReport {
-            label: "MATCHED_RL_3LAYER_LEARNED_FB",
-            accuracy,
-            loss: 0.0,
-        }
+        let audit = binn_core::eval::ReadoutAudit::new(&predictions, &truths, Some(&probe));
+        binn_core::eval::EvaluatedArm::new("MATCHED_RL_3LAYER_LEARNED_FB", audit, 0.0)
+            .with_predictions(pred_labels)
     }
 }
 
@@ -954,7 +931,7 @@ impl MatchedRl4LayerLearnedFb {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         let alpha = (-1.0f32 / DEFAULT_TAU_M).exp();
         for _epoch in 0..epochs {
             for (x1, x2, label) in train {
@@ -1110,7 +1087,10 @@ impl MatchedRl4LayerLearnedFb {
         }
 
         // Evaluate
-        let mut correct = 0;
+        let mut probe = binn_core::eval::StimulusProbe::new();
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut pred_labels = Vec::with_capacity(test.len());
         for (x1, x2, label) in test {
             let mut u1 = vec![0.0f32; self.hidden1];
             let mut s1 = vec![0.0f32; self.hidden1];
@@ -1168,22 +1148,20 @@ impl MatchedRl4LayerLearnedFb {
                     }
                 }
             }
+            probe.observe_f32(&s4);
             let mut logit = 0.0f32;
             for l in 0..self.hidden4 {
                 logit += self.w_out[l] * (s4[l] / T as f32);
             }
-            let pred = if logit >= 0.0 { 1.0 } else { 0.0 };
-            if (pred - *label).abs() < 0.5 {
-                correct += 1;
-            }
+            let pred = logit >= 0.0;
+            predictions.push(pred);
+            pred_labels.push(u32::from(pred));
+            truths.push(*label >= 0.5);
         }
 
-        let accuracy = correct as f32 / test.len() as f32;
-        GradientReferenceReport {
-            label: "MATCHED_RL_4LAYER_LEARNED_FB",
-            accuracy,
-            loss: 0.0,
-        }
+        let audit = binn_core::eval::ReadoutAudit::new(&predictions, &truths, Some(&probe));
+        binn_core::eval::EvaluatedArm::new("MATCHED_RL_4LAYER_LEARNED_FB", audit, 0.0)
+            .with_predictions(pred_labels)
     }
 }
 
@@ -1578,7 +1556,7 @@ mod tests {
         let mut b = MatchedRlGraded::new(16, 0.05, 0.002, DEFAULT_MATCHED_BETA, 777);
         let ra = a.train_and_evaluate(4, &train, &test);
         let rb = b.train_and_evaluate(4, &train, &test);
-        assert_eq!(ra.accuracy, rb.accuracy);
+        assert_eq!(ra.accuracy(), rb.accuracy());
         assert_eq!(ra.loss, rb.loss);
     }
 
@@ -1599,9 +1577,9 @@ mod tests {
         let mut graded = MatchedRlGraded::new(128, 0.05, 0.0, DEFAULT_MATCHED_BETA, 7);
         let report = graded.train_and_evaluate(80, &train, &test);
         assert!(
-            report.accuracy >= 0.65,
+            report.accuracy() >= 0.65,
             "rl_graded should learn coincidence; got {:.3}",
-            report.accuracy
+            report.accuracy()
         );
         assert!(report.loss.is_finite());
     }
@@ -1613,9 +1591,9 @@ mod tests {
         let mut fb = MatchedRlReinforceFb::new(128, 0.05, 0.0, DEFAULT_MATCHED_BETA, 0xFB01_1EA5);
         let report = fb.train_and_evaluate(80, &train, &test);
         assert!(
-            report.accuracy >= 0.65,
+            report.accuracy() >= 0.65,
             "rl_reinforce_fb should learn coincidence; got {:.3}",
-            report.accuracy
+            report.accuracy()
         );
     }
 
@@ -1646,7 +1624,7 @@ mod tests {
         let mut arm =
             MatchedRlDeepLearnedFb::new(64, 64, 0.05, 0.0, 0.01, DEFAULT_MATCHED_BETA, 789);
         let report = arm.train_and_evaluate(40, &train, &test);
-        assert!(report.accuracy >= 0.50);
+        assert!(report.accuracy() >= 0.50);
         assert_eq!(report.label, "MATCHED_RL_DEEP_LEARNED_FB");
     }
 }

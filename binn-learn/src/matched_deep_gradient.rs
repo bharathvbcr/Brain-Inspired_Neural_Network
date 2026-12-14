@@ -460,7 +460,7 @@ impl MatchedDeepGradient {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         assert!(
             !train.is_empty(),
             "deep gradient ceiling needs training data"
@@ -473,20 +473,24 @@ impl MatchedDeepGradient {
             }
         }
 
-        let mut correct = 0usize;
+        let mut probe = binn_core::eval::StimulusProbe::new();
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut pred_labels = Vec::with_capacity(test.len());
         for (x1, x2, label) in test {
-            let (_, _, _, logit) = self.forward(x1, x2);
-            let pred = if logit >= 0.0 { 1.0f32 } else { 0.0 };
-            if (pred - *label).abs() < 0.5 {
-                correct += 1;
+            let (s, _, _, logit) = self.forward(x1, x2);
+            if let Some(last_layer) = s.last() {
+                probe.observe_f32(last_layer);
             }
+            let pred = logit >= 0.0;
+            predictions.push(pred);
+            pred_labels.push(u32::from(pred));
+            truths.push(*label >= 0.5);
         }
 
-        GradientReferenceReport {
-            label: MATCHED_DEEP_GRADIENT_LABEL,
-            accuracy: correct as f32 / test.len() as f32,
-            loss: 0.0,
-        }
+        let audit = binn_core::eval::ReadoutAudit::new(&predictions, &truths, Some(&probe));
+        binn_core::eval::EvaluatedArm::new(MATCHED_DEEP_GRADIENT_LABEL, audit, 0.0)
+            .with_predictions(pred_labels)
     }
 }
 
@@ -556,8 +560,8 @@ mod tests {
 
             let before = weight_bits(&g);
             let r = g.train_and_evaluate(5, &train, &test);
-            assert!(r.accuracy.is_finite());
-            assert!((0.0..=1.0).contains(&r.accuracy));
+            assert!(r.accuracy().is_finite());
+            assert!((0.0..=1.0).contains(&r.accuracy()));
             assert!(r.loss.is_finite(), "depth {depth}: non-finite loss");
 
             // The assertions above are all satisfied by a `train_and_evaluate`
@@ -756,7 +760,7 @@ mod tests {
 
         let depth_one = MatchedDeepGradient::new(&[8], 0.05, 0.0, 5.0, 7)
             .train_and_evaluate(200, &train, &test)
-            .accuracy;
+            .accuracy();
         assert!(
             depth_one >= 0.90,
             "depth 1 scored {depth_one} - the silent-initialisation repair has \
@@ -767,7 +771,7 @@ mod tests {
             let layers = vec![8usize; depth];
             let acc = MatchedDeepGradient::new(&layers, 0.05, 0.0, 5.0, 7)
                 .train_and_evaluate(200, &train, &test)
-                .accuracy;
+                .accuracy();
             assert!(
                 acc < 0.90,
                 "depth {depth} now scores {acc} - the deep path has been repaired \
@@ -796,7 +800,7 @@ mod tests {
             .map(|&seed| {
                 MatchedDeepGradient::new(&[8], 0.05, 0.0, 5.0, seed)
                     .train_and_evaluate(200, &train, &test)
-                    .accuracy
+                    .accuracy()
             })
             .collect();
         assert!(
@@ -821,7 +825,7 @@ mod tests {
         let test = toy_data(20);
         let acc = MatchedGradient::new(8, 0.05, 5.0, 7)
             .train_and_evaluate(200, &train, &test)
-            .accuracy;
+            .accuracy();
         assert!(
             acc > 0.99,
             "the plain reference scored {acc}, expected ~1.0"

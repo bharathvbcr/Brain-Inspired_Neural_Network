@@ -48,7 +48,6 @@
 //! returns and v144 discarded.
 
 use std::env;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -59,6 +58,7 @@ use binn_data::{
     TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
 use binn_lab::guards::{wilson_interval, Z_95};
+use binn_lab::logging::{Alignment, ReportBuilder};
 use binn_lab::{mean, std_error, temporal_order_to_dense_examples};
 use binn_learn::{
     mean_step_rms, random_feedback, train_bptt, train_bptt_sgd, train_feedback, SharedTemporalNet,
@@ -367,7 +367,7 @@ fn best(cells: &[Cell], accessibility: RateAccessibility, arm: Arm) -> Option<&C
 }
 
 fn render(cells: &[Cell], n_seeds: usize, n_test: usize, hidden: usize, quick: bool) -> String {
-    let mut rows = String::new();
+    let mut rows: Vec<[String; 10]> = Vec::new();
     for c in cells {
         let curve = c
             .curve
@@ -375,19 +375,18 @@ fn render(cells: &[Cell], n_seeds: usize, n_test: usize, hidden: usize, quick: b
             .map(|v| format!("{v:.3}"))
             .collect::<Vec<_>>()
             .join(" → ");
-        let _ = writeln!(
-            rows,
-            "| {} | {} | {} | {} | {:.4} | {:.4} | {:.4} | {curve} | {:.3e} | {:.3e} |",
-            accessibility_label(c.accessibility),
-            c.arm.label(),
-            c.budget.n_train,
-            c.budget.epochs,
-            c.lr,
-            c.mean_acc(),
-            std_error(&c.accs),
-            c.step_rms,
-            c.modulator_rms,
-        );
+        rows.push([
+            accessibility_label(c.accessibility).to_string(),
+            c.arm.label().to_string(),
+            c.budget.n_train.to_string(),
+            c.budget.epochs.to_string(),
+            format!("{:.4}", c.lr),
+            format!("{:.4}", c.mean_acc()),
+            format!("{:.4}", std_error(&c.accs)),
+            curve,
+            format!("{:.3e}", c.step_rms),
+            format!("{:.3e}", c.modulator_rms),
+        ]);
     }
 
     let fb_acc = best(cells, RateAccessibility::Accessible, Arm::FeedbackSgd);
@@ -442,38 +441,93 @@ fn render(cells: &[Cell], n_seeds: usize, n_test: usize, hidden: usize, quick: b
         )
     };
 
-    format!(
-        "# v{PROTOCOL_VERSION} — temporal optimiser / budget control\n\n\
-        **Schedule:** {} · difficulty ({}, {}) · seeds {n_seeds} · hidden {hidden} · n_test {n_test}  \n\
-        **Chance:** {TEMPORAL_ORDER_CHANCE:.4} · **learns threshold:** chance + {LEARNS_MARGIN:.2}\n\n\
-        ## Why this run exists\n\n\
-        v144 compared `train_bptt` (**Adam**) against `train_feedback` (**plain SGD, lr fixed \
-        at 0.005**) on 200 examples × 20 epochs, with no learning-rate sweep. That varies the \
-        credit pathway, the optimiser and the budget simultaneously. `bptt-sgd` below is the \
-        optimiser-matched ceiling — same update rule, same step size, only the gradients \
-        differ. It, not `bptt-adam`, is the comparison of record.\n\n\
-        ## Grid\n\n\
-        | Accessibility | Arm | n_train | epochs | lr | Mean acc | SE | Learning curve | Step RMS | Modulator RMS |\n\
-        |---|---|---:|---:|---:|---:|---:|---|---:|---:|\n\
-        {rows}\n\
-        ## Questions\n\n\
-        | ID | Question | Measured | Verdict |\n\
-        |---|---|---|---|\n\
-        | Q1 | Does `feedback-sgd` learn the **rate-accessible** task at all? | best {:.4} | {} |\n\
-        | Q2 | How much of the v144 gap is optimiser? (`bptt-adam` − `bptt-sgd`) | {optimiser_gap:+.4} | descriptive |\n\
-        | Q3 | Shortcut effect at matched optimiser (accessible − immune, feedback arm) | {shortcut_gap:+.4} | descriptive |\n\n\
-        ## Interpretation\n\n\
-        {interpretation}\n\n\
-        ## Non-claims\n\n\
-        - Q2 and Q3 are **descriptive**; neither is a preregistered hypothesis test.\n\
-        - A `--quick` run is non-citable.\n\
-        - This run fixes difficulty at the easiest setting. It says nothing about harder ones.\n\
-        - `bptt-adam` is a best-achievable reference, **not** a matched ceiling. Do not quote \
-        a gap against it as a credit-assignment result.\n",
-        if quick { "QUICK / non-citable" } else { "scientific" },
+    let mut rb = ReportBuilder::new();
+    rb.title(format!(
+        "v{PROTOCOL_VERSION} — temporal optimiser / budget control"
+    ));
+    rb.paragraph(format!(
+        "**Schedule:** {} · difficulty ({}, {}) · seeds {n_seeds} · hidden {hidden} · n_test {n_test}  \n\
+         **Chance:** {TEMPORAL_ORDER_CHANCE:.4} · **learns threshold:** chance + {LEARNS_MARGIN:.2}",
+        if quick {
+            "QUICK / non-citable"
+        } else {
+            "scientific"
+        },
         DIFFICULTY.jitter_radius,
         DIFFICULTY.distractor_events,
-        fb_acc.map(|c| c.mean_acc()).unwrap_or(f32::NAN),
-        if q1 { "learns" } else { "does not learn" },
-    )
+    ));
+    rb.h2("Why this run exists");
+    rb.paragraph(
+        "v144 compared `train_bptt` (**Adam**) against `train_feedback` (**plain SGD, lr fixed \
+         at 0.005**) on 200 examples × 20 epochs, with no learning-rate sweep. That varies the \
+         credit pathway, the optimiser and the budget simultaneously. `bptt-sgd` below is the \
+         optimiser-matched ceiling — same update rule, same step size, only the gradients \
+         differ. It, not `bptt-adam`, is the comparison of record.",
+    );
+    rb.h2("Grid");
+    rb.table(
+        &[
+            ("Accessibility", Alignment::Left),
+            ("Arm", Alignment::Left),
+            ("n_train", Alignment::Right),
+            ("epochs", Alignment::Right),
+            ("lr", Alignment::Right),
+            ("Mean acc", Alignment::Right),
+            ("SE", Alignment::Right),
+            ("Learning curve", Alignment::Left),
+            ("Step RMS", Alignment::Right),
+            ("Modulator RMS", Alignment::Right),
+        ],
+        |t| {
+            for row in &rows {
+                t.row(row.iter().map(String::as_str));
+            }
+        },
+    );
+    rb.h2("Questions");
+    rb.table(
+        &[
+            ("ID", Alignment::Left),
+            ("Question", Alignment::Left),
+            ("Measured", Alignment::Left),
+            ("Verdict", Alignment::Left),
+        ],
+        |t| {
+            t.row([
+                "Q1".to_string(),
+                "Does `feedback-sgd` learn the **rate-accessible** task at all?".to_string(),
+                format!(
+                    "best {:.4}",
+                    fb_acc.map(|c| c.mean_acc()).unwrap_or(f32::NAN)
+                ),
+                if q1 { "learns" } else { "does not learn" }.to_string(),
+            ]);
+            t.row([
+                "Q2".to_string(),
+                "How much of the v144 gap is optimiser? (`bptt-adam` − `bptt-sgd`)".to_string(),
+                format!("{optimiser_gap:+.4}"),
+                "descriptive".to_string(),
+            ]);
+            t.row([
+                "Q3".to_string(),
+                "Shortcut effect at matched optimiser (accessible − immune, feedback arm)"
+                    .to_string(),
+                format!("{shortcut_gap:+.4}"),
+                "descriptive".to_string(),
+            ]);
+        },
+    );
+    rb.h2("Interpretation");
+    rb.paragraph(&interpretation);
+    rb.h2("Non-claims");
+    rb.bullet("Q2 and Q3 are **descriptive**; neither is a preregistered hypothesis test.");
+    rb.bullet("A `--quick` run is non-citable.");
+    rb.bullet(
+        "This run fixes difficulty at the easiest setting. It says nothing about harder ones.",
+    );
+    rb.bullet(
+        "`bptt-adam` is a best-achievable reference, **not** a matched ceiling. Do not quote \
+         a gap against it as a credit-assignment result.",
+    );
+    rb.finish()
 }

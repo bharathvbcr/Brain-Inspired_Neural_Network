@@ -5,6 +5,7 @@
 //! reference, seed, and schedule. The sole intervention is whether class
 //! identity is available in the per-channel count vector.
 
+use binn_lab::logging::{Alignment, ReportBuilder};
 use binn_lab::{
     mean as mean_of, temporal_order_to_dense_examples, temporal_order_to_shd_examples, write_report,
 };
@@ -202,84 +203,133 @@ fn run() -> Result<(), String> {
         outcome
     };
 
-    let mut seed_rows = String::new();
-    for result in &results {
-        seed_rows.push_str(&format!(
-            "| {} | {} | {:.4} | {:.4} | {:.4} | {}/4 | {:.3} | {:.4} | {:.4} | {:.4} | {:.3} | {:.3e} | {} |\n",
-            result.seed,
-            result.variant.label(),
-            result.raw_rate.accuracy,
-            result.local_train.accuracy,
-            result.local_test.accuracy,
-            result.local_test.classes,
-            result.local_test.majority,
-            result.bptt_test.accuracy,
-            result.local_activity.mean_rate,
-            result.local_activity.active_fraction,
-            result.local_activity.saturated_fraction,
-            result.end_modulator_rms,
-            yes_no(result.replay),
-        ));
-    }
-
-    let report = format!(
-        "# Shortcut-accessibility contrast\n\n\
-         **Protocol:** v{PROTOCOL_VERSION}  \n\
+    let mut rb = ReportBuilder::new();
+    rb.title("Shortcut-accessibility contrast");
+    rb.paragraph(format!(
+        "**Protocol:** v{PROTOCOL_VERSION}  \n\
          **Hash:** `{expected_hash}`  \n\
          **Schedule:** one paired experiment; {N_SEEDS} fresh seeds; \
          {N_TRAIN}/{N_TEST}; {EPOCHS} epochs; hidden={HIDDEN}; local lr={LOCAL_LR:.3}  \n\
-         **Verdict:** **{verdict}**\n\n\
-         ## Frozen intervention\n\n\
-         Both variants use the same four-class multiclass local arm, true shared-forward \
+         **Verdict:** **{verdict}**"
+    ));
+    rb.h2("Frozen intervention");
+    rb.paragraph(format!(
+        "Both variants use the same four-class multiclass local arm, true shared-forward \
          BPTT reference, initialization, immutable feedback, labels, nuisance realization, \
          seed, and schedule. Variant A adds {RATE_ACCESSIBLE_MARKER_EVENTS} fixed-total \
          events on the class-indexed channel; variant B is the exact byte-identical-count \
-         v144 task at `(jitter=0, distractors=4)`. No variant can be run separately.\n\n\
-         | Variant | Channel counts | Raw-rate test | Local train | Local test | BPTT train | BPTT test | Local hidden mean | Local active frac | Local saturated frac | BPTT hidden mean | End local modulator RMS |\n\
-         |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n\
-         | A. rate-accessible | class-dependent; fixed total | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.3e} |\n\
-         | B. rate-immune | byte-identical within quartet | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.3e} |\n\n\
-         Hidden activity is evaluated on held-out examples after training. `active frac` is \
+         v144 task at `(jitter=0, distractors=4)`. No variant can be run separately."
+    ));
+    rb.table(
+        &[
+            ("Variant", Alignment::Left),
+            ("Channel counts", Alignment::Left),
+            ("Raw-rate test", Alignment::Right),
+            ("Local train", Alignment::Right),
+            ("Local test", Alignment::Right),
+            ("BPTT train", Alignment::Right),
+            ("BPTT test", Alignment::Right),
+            ("Local hidden mean", Alignment::Right),
+            ("Local active frac", Alignment::Right),
+            ("Local saturated frac", Alignment::Right),
+            ("BPTT hidden mean", Alignment::Right),
+            ("End local modulator RMS", Alignment::Right),
+        ],
+        |t| {
+            t.row([
+                "A. rate-accessible".to_string(),
+                "class-dependent; fixed total".to_string(),
+                format!("{:.4}", accessible.raw_rate.accuracy),
+                format!("{:.4}", accessible.local_train.accuracy),
+                format!("{:.4}", accessible.local_test.accuracy),
+                format!("{:.4}", accessible.bptt_train.accuracy),
+                format!("{:.4}", accessible.bptt_test.accuracy),
+                format!("{:.4}", accessible.local_activity.mean_rate),
+                format!("{:.4}", accessible.local_activity.active_fraction),
+                format!("{:.4}", accessible.local_activity.saturated_fraction),
+                format!("{:.4}", accessible.bptt_activity.mean_rate),
+                format!("{:.3e}", accessible.end_modulator_rms),
+            ]);
+            t.row([
+                "B. rate-immune".to_string(),
+                "byte-identical within quartet".to_string(),
+                format!("{:.4}", immune.raw_rate.accuracy),
+                format!("{:.4}", immune.local_train.accuracy),
+                format!("{:.4}", immune.local_test.accuracy),
+                format!("{:.4}", immune.bptt_train.accuracy),
+                format!("{:.4}", immune.bptt_test.accuracy),
+                format!("{:.4}", immune.local_activity.mean_rate),
+                format!("{:.4}", immune.local_activity.active_fraction),
+                format!("{:.4}", immune.local_activity.saturated_fraction),
+                format!("{:.4}", immune.bptt_activity.mean_rate),
+                format!("{:.3e}", immune.end_modulator_rms),
+            ]);
+        },
+    );
+    rb.paragraph(format!(
+        "Hidden activity is evaluated on held-out examples after training. `active frac` is \
          the fraction of final hidden rates >= {ACTIVE_RATE_MIN:.2}; `saturated frac` is the \
          fraction >= {SATURATED_RATE_MIN:.2}. End modulator RMS is evaluated after training \
-         over the frozen training set without applying updates.\n\n\
-         ## Per-seed audit\n\n\
-         | Seed | Variant | Raw rate | Local train | Local test | Local classes | Majority | BPTT test | Local hidden mean | Active frac | Saturated frac | End mod RMS | Replay |\n\
-         |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n\
-         {seed_rows}\n\
-         Mechanical health: **{}**. Reference health: **{}**. Every evaluation preserved \
+         over the frozen training set without applying updates."
+    ));
+    rb.h2("Per-seed audit");
+    rb.table(
+        &[
+            ("Seed", Alignment::Right),
+            ("Variant", Alignment::Left),
+            ("Raw rate", Alignment::Right),
+            ("Local train", Alignment::Right),
+            ("Local test", Alignment::Right),
+            ("Local classes", Alignment::Right),
+            ("Majority", Alignment::Right),
+            ("BPTT test", Alignment::Right),
+            ("Local hidden mean", Alignment::Right),
+            ("Active frac", Alignment::Right),
+            ("Saturated frac", Alignment::Right),
+            ("End mod RMS", Alignment::Right),
+            ("Replay", Alignment::Left),
+        ],
+        |t| {
+            for result in &results {
+                t.row([
+                    result.seed.to_string(),
+                    result.variant.label().to_string(),
+                    format!("{:.4}", result.raw_rate.accuracy),
+                    format!("{:.4}", result.local_train.accuracy),
+                    format!("{:.4}", result.local_test.accuracy),
+                    format!("{}/4", result.local_test.classes),
+                    format!("{:.3}", result.local_test.majority),
+                    format!("{:.4}", result.bptt_test.accuracy),
+                    format!("{:.4}", result.local_activity.mean_rate),
+                    format!("{:.4}", result.local_activity.active_fraction),
+                    format!("{:.3}", result.local_activity.saturated_fraction),
+                    format!("{:.3e}", result.end_modulator_rms),
+                    yes_no(result.replay).to_string(),
+                ]);
+            }
+        },
+    );
+    rb.paragraph(format!(
+        "Mechanical health: **{}**. Reference health: **{}**. Every evaluation preserved \
          parameter fingerprints: **{}**. The paired task intervention was exact for every \
-         seed: **{}**.\n\n\
-         ## Frozen interpretation\n\n\
-         - A local >= {LOCAL_HIGH:.2} and B local <= {LOCAL_CHANCE_MAX:.2}: shortcut-accessibility finding; positive control passed.\n\
-         - Both local <= {LOCAL_CHANCE_MAX:.2}: multiclass local positive control failed; prior multiclass-local interpretations are void.\n\
-         - Both local >= {LOCAL_HIGH:.2}: v144 was a difficulty artifact rather than a rate-shortcut result.\n\
-         - Any intermediate pattern: stop; do not promote a claim or add a sweep.\n",
-        accessible.raw_rate.accuracy,
-        accessible.local_train.accuracy,
-        accessible.local_test.accuracy,
-        accessible.bptt_train.accuracy,
-        accessible.bptt_test.accuracy,
-        accessible.local_activity.mean_rate,
-        accessible.local_activity.active_fraction,
-        accessible.local_activity.saturated_fraction,
-        accessible.bptt_activity.mean_rate,
-        accessible.end_modulator_rms,
-        immune.raw_rate.accuracy,
-        immune.local_train.accuracy,
-        immune.local_test.accuracy,
-        immune.bptt_train.accuracy,
-        immune.bptt_test.accuracy,
-        immune.local_activity.mean_rate,
-        immune.local_activity.active_fraction,
-        immune.local_activity.saturated_fraction,
-        immune.bptt_activity.mean_rate,
-        immune.end_modulator_rms,
+         seed: **{}**.",
         yes_no(mechanical_health),
         yes_no(reference_health),
         yes_no(results.iter().all(|result| result.no_test_update)),
         yes_no(results.iter().all(|result| result.pair_contract)),
-    );
+    ));
+    rb.h2("Frozen interpretation");
+    rb.bullet(format!(
+        "A local >= {LOCAL_HIGH:.2} and B local <= {LOCAL_CHANCE_MAX:.2}: shortcut-accessibility finding; positive control passed."
+    ));
+    rb.bullet(format!(
+        "Both local <= {LOCAL_CHANCE_MAX:.2}: multiclass local positive control failed; prior multiclass-local interpretations are void."
+    ));
+    rb.bullet(format!(
+        "Both local >= {LOCAL_HIGH:.2}: v144 was a difficulty artifact rather than a rate-shortcut result."
+    ));
+    rb.bullet("Any intermediate pattern: stop; do not promote a claim or add a sweep.");
+    let report = rb.finish();
     write_report(&out, &report)?;
     println!("{report}");
     Ok(())
@@ -314,9 +364,9 @@ fn run_variant(
     );
     let raw_rate_report = raw.train_and_evaluate(&raw_train, &raw_test);
     let raw_rate = PredictionHealth {
-        accuracy: raw_rate_report.accuracy,
-        classes: raw_rate_report.n_distinct_predicted,
-        majority: raw_rate_report.majority_pred_frac,
+        accuracy: raw_rate_report.accuracy(),
+        classes: raw_rate_report.audit.n_distinct_predictions,
+        majority: raw_rate_report.audit.majority_pred_frac,
     };
 
     let initial = new_model(seed);

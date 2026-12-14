@@ -84,131 +84,144 @@ impl MatchRunner {
 
     /// Render a self-contained results note.
     pub fn render_markdown(report: &MatchReport, config: &MatchConfig) -> String {
-        let mut md = String::new();
-        md.push_str("# BINN matched-architecture control (C1-MATCH)\n\n");
+        use crate::logging::{Alignment, ReportBuilder};
+        let mut rb = ReportBuilder::new();
+        rb.title("BINN matched-architecture control (C1-MATCH)");
         if config.is_undertrain_protocol() {
-            md.push_str(
+            rb.paragraph(
                 "**claim_axis:** Integrity\n\
                  **object_under_test:** Matched dense-LIF broadcast three-factor under 4× epochs\n\
                  **may_claim:** Under protocol 22, whether the v4 FAIL survives 4× training exposure\n\
-                 **must_not_claim:** Remassage of `c1-match-5dc6822e71229e9e`; impossibility; biology\n\n",
+                 **must_not_claim:** Remassage of `c1-match-5dc6822e71229e9e`; impossibility; biology",
             );
-            md.push_str(&format!(
+            rb.paragraph(format!(
                 "**Matched undertrain protocol:** `{}` — same matched dense-LIF + broadcast \
                  three-factor as v4, but local/gradient arms train for **{}×** epochs \
                  (`bptt_epochs={}`); does **not** remassage `c1-match-5dc6822e71229e9e` \
-                 or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n",
+                 or reopen protocol-v2 `c1-118207fbc3eaba53`.",
                 crate::match_config::C1_MATCH_UNDERTRAIN_PROTOCOL_VERSION,
                 crate::match_config::C1_MATCH_UNDERTRAIN_EPOCH_MULT,
                 config.base.bptt_epochs,
             ));
         } else {
-            md.push_str(
+            rb.paragraph(
                 "**Does not reopen protocol-v2:** hash `c1-118207fbc3eaba53` and every \
                  G2 threshold remain unchanged. This is protocol **v4** with a fresh \
                  `c1-match-*` hash. Mechanism label: **broadcast three-factor on \
-                 dense-LIF** (not a BINN substrate rescue).\n\n",
+                 dense-LIF** (not a BINN substrate rescue).",
             );
         }
-        md.push_str(&format!(
-            "- schedule: **{}**\n\
-             - config hash: `{}`\n\
-             - protocol version: {}\n\
-             - seeds: {}\n\
-             - train/test: {}/{}\n\
-             - hidden / epochs / β: {} / {} / {:.1}\n\
-             - gradient lr / local η / λ: {:.4} / {:.4} / {:.4}\n\
-             - chance baseline: {:.1}\n\n",
+        rb.bullet(format!(
+            "schedule: **{}**",
             if report.pilot {
                 "PILOT (development only — not a scientific verdict)"
             } else {
                 "SCIENTIFIC"
+            }
+        ))
+        .bullet(format!("config hash: `{}`", report.config_hash))
+        .bullet(format!("protocol version: {}", report.protocol_version))
+        .bullet(format!("seeds: {}", config.base.n_seeds))
+        .bullet(format!(
+            "train/test: {}/{}",
+            config.base.n_train, config.base.n_test
+        ))
+        .bullet(format!(
+            "hidden / epochs / β: {} / {} / {:.1}",
+            config.base.n_hidden, config.base.bptt_epochs, config.base.surrogate_beta
+        ))
+        .bullet(format!(
+            "gradient lr / local η / λ: {:.4} / {:.4} / {:.4}",
+            config.base.bptt_lr, config.base.eta, config.base.lambda
+        ))
+        .bullet(format!("chance baseline: {:.1}", config.chance_baseline))
+        .blank_line()
+        .bullet(format!("forward graph: **{}**", config.forward.label()))
+        .blank_line()
+        .h2("Results")
+        .table(
+            &[
+                ("arm", Alignment::Left),
+                ("mean accuracy", Alignment::Right),
+                ("variance", Alignment::Right),
+            ],
+            |t| {
+                t.row([
+                    format!("`{MATCHED_LOCAL_LABEL}` (broadcast three-factor)"),
+                    format!("{:.4}", report.mean_matched_local),
+                    format!("{:.6}", report.variance_matched_local),
+                ]);
+                t.row([
+                    format!("`{MATCHED_GRADIENT_LABEL}` (SuperSpike BPTT ceiling)"),
+                    format!("{:.4}", report.mean_matched_gradient),
+                    format!("{:.6}", report.variance_matched_gradient),
+                ]);
             },
-            report.config_hash,
-            report.protocol_version,
-            config.base.n_seeds,
-            config.base.n_train,
-            config.base.n_test,
-            config.base.n_hidden,
-            config.base.bptt_epochs,
-            config.base.surrogate_beta,
-            config.base.bptt_lr,
-            config.base.eta,
-            config.base.lambda,
-            config.chance_baseline,
-        ));
-
-        // The forward graph, recorded so a number can be read without opening
-        // the source. Two of these four suites have always run on the recurrent
-        // graph and two on the feed-forward one, and no report said which.
-        md.push_str(&format!(
-            "- forward graph: **{}**\n\n",
-            config.forward.label()
-        ));
-        md.push_str("## Results\n\n");
-        md.push_str(&format!(
-            "| arm | mean accuracy | variance |\n\
-             |---|---:|---:|\n\
-             | `{MATCHED_LOCAL_LABEL}` (broadcast three-factor) | {:.4} | {:.6} |\n\
-             | `{MATCHED_GRADIENT_LABEL}` (SuperSpike BPTT ceiling) | {:.4} | {:.6} |\n\n",
-            report.mean_matched_local,
-            report.variance_matched_local,
-            report.mean_matched_gradient,
-            report.variance_matched_gradient,
-        ));
-        md.push_str(&format!(
-            "- `gap_closed_matched` mean: **{:.4}**  (var {:.6})\n\
-             - lower 95% CB (z={:.2}): **{:.4}**  (needs > {:.2})\n\
-             - accuracy floor (matched-local ≥ {:.2}): {}\n\
-             - harness validity (matched-gradient ≥ {:.2}): {}\n\
-             - **verdict: {}**\n\n",
-            report.mean_gap_closed_matched,
-            report.variance_gap_closed_matched,
+        )
+        .bullet(format!(
+            "`gap_closed_matched` mean: **{:.4}**  (var {:.6})",
+            report.mean_gap_closed_matched, report.variance_gap_closed_matched
+        ))
+        .bullet(format!(
+            "lower 95% CB (z={:.2}): **{:.4}**  (needs > {:.2})",
             config.base.g2_confidence_z,
             report.gap_closed_matched_lower_95,
-            config.base.g2_min_gap_closed,
+            config.base.g2_min_gap_closed
+        ))
+        .bullet(format!(
+            "accuracy floor (matched-local ≥ {:.2}): {}",
             config.base.g2_min_accuracy,
             if report.mean_matched_local >= config.base.g2_min_accuracy {
                 "met"
             } else {
                 "not met"
-            },
+            }
+        ))
+        .bullet(format!(
+            "harness validity (matched-gradient ≥ {:.2}): {}",
             config.base.g2_min_accuracy,
             if report.mean_matched_gradient >= config.base.g2_min_accuracy {
                 "met"
             } else {
                 "FAILED → INVALID_HARNESS"
+            }
+        ))
+        .blank_line()
+        .verdict_line(&report.verdict)
+        .h2("Per-seed")
+        .table(
+            &[
+                ("seed", Alignment::Right),
+                ("matched-local", Alignment::Right),
+                ("matched-gradient", Alignment::Right),
+                ("gap_closed_matched", Alignment::Right),
+            ],
+            |t| {
+                for s in &report.seeds {
+                    t.row([
+                        s.seed.to_string(),
+                        format!("{:.4}", s.matched_local),
+                        format!("{:.4}", s.matched_gradient),
+                        format!("{:.4}", s.gap_closed_matched),
+                    ]);
+                }
             },
-            report.verdict.as_str(),
-        ));
-
-        md.push_str("## Per-seed\n\n");
-        md.push_str(
-            "| seed | matched-local | matched-gradient | gap_closed_matched |\n\
-             |---:|---:|---:|---:|\n",
-        );
-        for s in &report.seeds {
-            md.push_str(&format!(
-                "| {} | {:.4} | {:.4} | {:.4} |\n",
-                s.seed, s.matched_local, s.matched_gradient, s.gap_closed_matched
-            ));
-        }
-
-        md.push_str(
-            "\n## Gate (unchanged thresholds)\n\n\
-             `gap_closed_matched = (matched_local − 0.5) / (matched_gradient − 0.5)`, \
+        )
+        .h2("Gate (unchanged thresholds)")
+        .paragraph(
+            "`gap_closed_matched = (matched_local − 0.5) / (matched_gradient − 0.5)`, \
              clamped to [0,1]; seeds with `(matched_gradient − 0.5) < g2_min_reference_gap` \
              contribute `closed = 0`. PASS requires gap LCB > 0.5 and mean matched-local \
-             ≥ 0.65; mean matched-gradient < 0.65 ⇒ INVALID_HARNESS.\n\n",
-        );
-        md.push_str(
-            "## Reproduce\n\n\
-             ```bash\n\
+             ≥ 0.65; mean matched-gradient < 0.65 ⇒ INVALID_HARNESS.",
+        )
+        .h2("Reproduce")
+        .raw(
+            "```bash\n\
              cargo run --locked --release -p binn-lab --bin c1 -- --matched-arch --quick\n\
              cargo run --locked --release -p binn-lab --bin c1 -- --matched-arch --out results/c1_match.md\n\
              ```\n",
         );
-        md
+        rb.finish()
     }
 }
 
@@ -254,15 +267,15 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
     let local_report = local.train_and_evaluate(epochs, &train, &test);
 
     let gap = gap_closed_matched(
-        local_report.accuracy,
-        grad_report.accuracy,
+        local_report.accuracy(),
+        grad_report.accuracy(),
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
     MatchSeedResult {
         seed,
-        matched_local: local_report.accuracy,
-        matched_gradient: grad_report.accuracy,
+        matched_local: local_report.accuracy(),
+        matched_gradient: grad_report.accuracy(),
         gap_closed_matched: gap,
     }
 }

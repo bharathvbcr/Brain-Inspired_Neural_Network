@@ -32,7 +32,7 @@ use binn_core::Rng;
 use binn_engine::THETA_REST;
 
 use crate::matched_local_baseline::{ForwardCache, MatchedArch, MatchedForward};
-use crate::{GradientExample, GradientReferenceReport, REFERENCE_SEQUENCE_LEN};
+use crate::{GradientExample, REFERENCE_SEQUENCE_LEN};
 
 const N_IN: usize = 2;
 const T: usize = REFERENCE_SEQUENCE_LEN;
@@ -86,7 +86,7 @@ impl MatchedBroadcastErr {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         assert!(
             !train.is_empty(),
             "matched broadcast-err needs training data"
@@ -101,12 +101,8 @@ impl MatchedBroadcastErr {
             self.lambda,
             None,
         );
-        let (accuracy, loss) = self.arch.evaluate(test);
-        GradientReferenceReport {
-            label: MATCHED_BROADCAST_ERR_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch
+            .evaluate_audited(MATCHED_BROADCAST_ERR_LABEL, test)
     }
 }
 
@@ -155,7 +151,7 @@ impl MatchedDfa {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         assert!(!train.is_empty(), "matched DFA needs training data");
         assert!(!test.is_empty(), "matched DFA needs test data");
         let fb = self.feedback.clone();
@@ -168,12 +164,7 @@ impl MatchedDfa {
             self.lambda,
             Some(fb.as_slice()),
         );
-        let (accuracy, loss) = self.arch.evaluate(test);
-        GradientReferenceReport {
-            label: MATCHED_DFA_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch.evaluate_audited(MATCHED_DFA_LABEL, test)
     }
 
     /// Immutable feedback weights (preregistration / determinism checks).
@@ -378,7 +369,7 @@ mod tests {
         let mut b = MatchedDfa::new(16, 0.05, 0.002, DEFAULT_MATCHED_BETA, 777);
         let ra = a.train_and_evaluate(4, &train, &test);
         let rb = b.train_and_evaluate(4, &train, &test);
-        assert_eq!(ra.accuracy, rb.accuracy);
+        assert_eq!(ra.accuracy(), rb.accuracy());
         assert_eq!(ra.loss, rb.loss);
     }
 
@@ -400,9 +391,9 @@ mod tests {
         let mut dfa = MatchedDfa::new(128, 0.05, 0.0, DEFAULT_MATCHED_BETA, 7);
         let report = dfa.train_and_evaluate(80, &train, &test);
         assert!(
-            report.accuracy >= 0.65,
+            report.accuracy() >= 0.65,
             "DFA graded error should learn coincidence; got {:.3}",
-            report.accuracy
+            report.accuracy()
         );
         assert!(report.loss.is_finite());
     }
@@ -416,9 +407,9 @@ mod tests {
         let mut bc = MatchedBroadcastErr::new(128, 0.05, 0.0, DEFAULT_MATCHED_BETA, 0xDFA0_1EA5);
         let report = bc.train_and_evaluate(80, &train, &test);
         assert!(
-            report.accuracy >= 0.65,
+            report.accuracy() >= 0.65,
             "broadcast graded error should learn coincidence; got {:.3}",
-            report.accuracy
+            report.accuracy()
         );
     }
 

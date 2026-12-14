@@ -11,6 +11,7 @@ use binn_data::{
     TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
 use binn_lab::guards::Z_95;
+use binn_lab::logging::{Alignment, ReportBuilder};
 use binn_lab::{
     mean_or_nan, std_error, temporal_order_to_dense_examples, temporal_order_to_shd_examples,
     MicroTrace, TransferModel, TransferPole, TRANSFER_PROTOCOL_VERSION,
@@ -163,7 +164,7 @@ fn run() -> Result<(), String> {
             },
             seed,
         );
-        let raw_rate = raw.train_and_evaluate(&raw_train, &raw_test).accuracy;
+        let raw_rate = raw.train_and_evaluate(&raw_train, &raw_test).accuracy();
 
         let shuffled_train = time_shuffle(&bundle.train, seed ^ 0x715A);
         let shuffled_test = time_shuffle(&bundle.test, seed ^ 0x7E57);
@@ -260,21 +261,14 @@ fn run() -> Result<(), String> {
     } else {
         "FAIL"
     };
-    let report = format!(
-        "# Same-specification Rust/NumPy transfer falsifier\n\n\
-         **Protocol:** v{TRANSFER_PROTOCOL_VERSION}  \n\
+    let mut rb = ReportBuilder::new();
+    rb.title("Same-specification Rust/NumPy transfer falsifier");
+    rb.paragraph(format!(
+        "**Protocol:** v{TRANSFER_PROTOCOL_VERSION}  \n\
          **Schedule:** {}  \n\
          **Verdict:** **{verdict}**  \n\
          **Micro-conformance:** {}  \n\
-         **Byte-identical replay:** {}  \n\n\
-         | Metric | Rust | NumPy |\n\
-         |---|---:|---:|\n\
-         | Matched accuracy | {:.4} | {:.4} |\n\
-         | Live accuracy | {:.4} | {:.4} |\n\
-         | Matched − live | {:.4} (LCB {:.4}) | {:.4} |\n\n\
-         Controls: raw-rate {:.4}; time-shuffled {:.4}; shuffled-label {:.4}; BPTT {:.4}.  \n\
-         Matched validity: **{}**. Transfer phenomenon: **{}**. Independent reproduction: **{}**.\n\n\
-         Historical `0.51` is intentionally not used; it combined incompatible harnesses.\n",
+         **Byte-identical replay:** {}",
         if quick {
             "QUICK / non-citable"
         } else {
@@ -282,13 +276,34 @@ fn run() -> Result<(), String> {
         },
         yes_no(micro_conformance),
         yes_no(replay),
-        matched_mean,
-        mean_or_nan(&numpy_matched),
-        mean_or_nan(&rust_live),
-        mean_or_nan(&numpy_live),
-        rust_gap_mean,
-        rust_gap_lcb,
-        mean_or_nan(&numpy_gap),
+    ));
+    rb.table(
+        &[
+            ("Metric", Alignment::Left),
+            ("Rust", Alignment::Right),
+            ("NumPy", Alignment::Right),
+        ],
+        |t| {
+            t.row([
+                "Matched accuracy".to_string(),
+                format!("{matched_mean:.4}"),
+                format!("{:.4}", mean_or_nan(&numpy_matched)),
+            ]);
+            t.row([
+                "Live accuracy".to_string(),
+                format!("{:.4}", mean_or_nan(&rust_live)),
+                format!("{:.4}", mean_or_nan(&numpy_live)),
+            ]);
+            t.row([
+                "Matched − live".to_string(),
+                format!("{rust_gap_mean:.4} (LCB {rust_gap_lcb:.4})"),
+                format!("{:.4}", mean_or_nan(&numpy_gap)),
+            ]);
+        },
+    );
+    rb.paragraph(format!(
+        "Controls: raw-rate {:.4}; time-shuffled {:.4}; shuffled-label {:.4}; BPTT {:.4}.  \n\
+         Matched validity: **{}**. Transfer phenomenon: **{}**. Independent reproduction: **{}**.",
         mean_or_nan(&raw),
         mean_or_nan(&time),
         mean_or_nan(&labels),
@@ -296,7 +311,11 @@ fn run() -> Result<(), String> {
         yes_no(matched_valid),
         yes_no(phenomenon),
         yes_no(reproduction),
+    ));
+    rb.paragraph(
+        "Historical `0.51` is intentionally not used; it combined incompatible harnesses.",
     );
+    let report = rb.finish();
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }

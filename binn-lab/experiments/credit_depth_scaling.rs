@@ -40,13 +40,14 @@ use rayon::prelude::*;
 use binn_core::Rng;
 use binn_data::credit_depth::CreditDepthConfig;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST};
-use binn_lab::guards::{CeilingHealth, Verdict};
+use binn_lab::guards::{CeilingHealth, EvaluatedArm, ReadoutAudit, StimulusProbe, Verdict};
 use binn_lab::{
     credit_depth_chance, credit_depth_examples, credit_depth_input_width, mean, std_error,
+    Alignment, ReportBuilder,
 };
 use binn_learn::{
     random_feedback, train_bptt, train_learned_feedback_adam, DenseTemporalExample,
-    SharedTemporalNet, DEFAULT_MATCHED_BETA, MAJORITY_PRED_MAX,
+    SharedTemporalNet, DEFAULT_MATCHED_BETA,
 };
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -92,52 +93,33 @@ fn build_model(
     )
 }
 
-/// What one arm produced at one depth and seed.
-#[derive(Clone, Copy, Debug, Default)]
+/// What one arm produced at one depth and seed, backed by the centralized
+/// [`EvaluatedArm`] and [`ReadoutAudit`].
+#[derive(Clone, Debug)]
 struct ArmOutcome {
-    accuracy: f32,
-    /// Distinct classes the arm actually predicted.
-    classes_predicted: usize,
-    /// Share of predictions falling in the single most-predicted class.
-    majority_prediction: f32,
+    arm: EvaluatedArm,
 }
 
-/// Score an arm, recording *how* it predicted and not only how well.
-///
-/// An accuracy alone cannot distinguish a learner from a constant predictor, and
-/// this workspace has repeatedly published the latter as the former.
-fn score(model: &SharedTemporalNet, test: &[DenseTemporalExample], n_classes: usize) -> ArmOutcome {
-    let mut histogram = vec![0usize; n_classes];
-    let mut correct = 0usize;
+/// Score an arm through the centralized multi-class [`ReadoutAudit`] with a
+/// [`StimulusProbe`] over final-layer firing rates.
+fn score(
+    model: &SharedTemporalNet,
+    test: &[DenseTemporalExample],
+    label: &'static str,
+) -> ArmOutcome {
+    let mut predictions = Vec::with_capacity(test.len());
+    let mut targets = Vec::with_capacity(test.len());
+    let mut probe = StimulusProbe::new();
     for example in test {
-        let prediction = model.forward(example).prediction as usize;
-        if prediction < n_classes {
-            histogram[prediction] += 1;
-        }
-        if prediction as u32 == example.label {
-            correct += 1;
-        }
+        let out = model.forward(example);
+        probe.observe_f32(&out.final_rates);
+        predictions.push(out.prediction);
+        targets.push(example.label);
     }
-    let top = histogram.iter().copied().max().unwrap_or(0);
+    let audit = ReadoutAudit::new_multiclass(&predictions, &targets, Some(&probe));
     ArmOutcome {
-        accuracy: correct as f32 / test.len() as f32,
-        classes_predicted: histogram.iter().filter(|&&c| c > 0).count(),
-        majority_prediction: top as f32 / test.len() as f32,
+        arm: EvaluatedArm::new(label, audit, f32::NAN).with_predictions(predictions),
     }
-}
-
-/// Reasons an arm's accuracy is not interpretable. Empty when healthy.
-fn readout_defects(outcome: &ArmOutcome) -> Vec<&'static str> {
-    let mut defects = Vec::new();
-    if outcome.classes_predicted <= 1 {
-        defects.push("CONSTANT PREDICTOR (one class)");
-    } else if outcome.majority_prediction > MAJORITY_PRED_MAX {
-        defects.push("NEAR-COLLAPSED (>95% of predictions in one class)");
-    }
-    if !outcome.accuracy.is_finite() {
-        defects.push("NON-FINITE ACCURACY");
-    }
-    defects
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -161,12 +143,12 @@ impl Job {
                 let mut model = build_model(cfg, DEPTHS[depth_idx], hidden, seed);
                 let mut feedback = random_feedback(&model, seed);
                 train_learned_feedback_adam(&mut model, &mut feedback, train, epochs, FEEDBACK_LR);
-                score(&model, test, cfg.n_states)
+                score(&model, test, "treatment")
             }
             Job::Ceiling { depth_idx } => {
                 let mut model = build_model(cfg, DEPTHS[depth_idx], hidden, seed);
                 train_bptt(&mut model, train, epochs);
-                score(&model, test, cfg.n_states)
+                score(&model, test, "ceiling")
             }
         }
     }
@@ -188,7 +170,7 @@ struct Arm {
 }
 
 fn accuracies(outcomes: &[ArmOutcome]) -> Vec<f32> {
-    outcomes.iter().map(|o| o.accuracy).collect()
+    outcomes.iter().map(|o| o.arm.accuracy()).collect()
 }
 
 fn main() -> ExitCode {
@@ -260,20 +242,20 @@ fn main() -> ExitCode {
         .collect();
 
     let mut arms: Vec<Arm> = vec![Arm::default(); DEPTHS.len()];
-    for outcomes in &per_seed {
+    for outcomes in per_seed {
         for (job, outcome) in jobs.iter().zip(outcomes) {
             match *job {
-                Job::Treatment { depth_idx } => arms[depth_idx].treatment.push(*outcome),
-                Job::Ceiling { depth_idx } => arms[depth_idx].ceiling.push(*outcome),
+                Job::Treatment { depth_idx } => arms[depth_idx].treatment.push(outcome),
+                Job::Ceiling { depth_idx } => arms[depth_idx].ceiling.push(outcome),
             }
         }
     }
 
-    let mut rows = String::new();
-    let mut audit_rows = String::new();
     let mut any_defect = false;
     let mut gaps = Vec::new();
     let mut ceilings = Vec::new();
+    let mut depth_rows: Vec<(Vec<String>, Verdict)> = Vec::new();
+    let mut audit_table_rows: Vec<Vec<String>> = Vec::new();
 
     for (d, &depth) in DEPTHS.iter().enumerate() {
         let t = accuracies(&arms[d].treatment);
@@ -293,15 +275,23 @@ fn main() -> ExitCode {
 
         let verdict =
             Verdict::evaluate_mean(t_mean, chance + EFFECT_BAR, n_seeds, REQUIRED_SEEDS, usable);
-        rows.push_str(&format!(
-            "| {depth} | {hidden} x {depth} | {t_mean:.4} | {:.4} | {c_mean:.4} | {:.4} | \
-             {:+.4} | {} | {} | {} |\n",
-            std_error(&t),
-            std_error(&c),
-            t_mean - c_mean,
-            if saturated { "**SATURATED**" } else { "ok" },
-            health.label(),
-            verdict.label(),
+        depth_rows.push((
+            vec![
+                depth.to_string(),
+                format!("{hidden} x {depth}"),
+                format!("{t_mean:.4}"),
+                format!("{:.4}", std_error(&t)),
+                format!("{c_mean:.4}"),
+                format!("{:.4}", std_error(&c)),
+                format!("{:+.4}", t_mean - c_mean),
+                if saturated {
+                    "**SATURATED**".to_string()
+                } else {
+                    "ok".to_string()
+                },
+                health.label().to_string(),
+            ],
+            verdict,
         ));
 
         for (label, outcomes) in [
@@ -311,91 +301,145 @@ fn main() -> ExitCode {
             let classes = mean(
                 &outcomes
                     .iter()
-                    .map(|o| o.classes_predicted as f32)
+                    .map(|o| o.arm.audit.n_distinct_predictions as f32)
                     .collect::<Vec<_>>(),
             );
             let majority = mean(
                 &outcomes
                     .iter()
-                    .map(|o| o.majority_prediction)
+                    .map(|o| o.arm.audit.majority_pred_frac)
                     .collect::<Vec<_>>(),
             );
             let worst = outcomes
                 .iter()
-                .map(readout_defects)
+                .map(|o| o.arm.defects())
                 .find(|d| !d.is_empty())
                 .map(|d| d.join("; "))
                 .unwrap_or_else(|| "none".to_string());
             if worst != "none" {
                 any_defect = true;
             }
-            audit_rows.push_str(&format!(
-                "| {depth} | {label} | {classes:.2} | {majority:.4} | {worst} |\n"
-            ));
+            audit_table_rows.push(vec![
+                depth.to_string(),
+                label.to_string(),
+                format!("{classes:.2}"),
+                format!("{majority:.4}"),
+                worst,
+            ]);
         }
     }
 
     let d1 = (gaps[DEPTHS.len() - 1] - gaps[0]).abs();
     let d2 = (ceilings[DEPTHS.len() - 1] - ceilings[0]).abs();
 
-    let banner = if any_defect {
-        "> **HARNESS DEFECT - do not interpret any comparison below.** At least one \
-         depth failed a validity gate: the ceiling did not clear chance, it was \
-         inverted, it saturated, or an arm's readout collapsed. Verdicts are \
-         `INVALID_HARNESS` for exactly this reason.\n\n"
-    } else {
-        ""
-    };
-
-    let summary = format!(
-        "# Credit-Depth Scaling Report\n\n\
-        {banner}\
-        **Protocol Version:** {PROTOCOL_VERSION}  \n\
-        **Experiment:** {EXPERIMENT_NAME}  \n\
-        **Preregistration:** `results/PREREG_2026-08-23_DEPTH_ON_A_TASK_WITH_HEADROOM.md`  \n\
-        **Schedule:** {} (n={n_seeds}, hidden={hidden}, epochs={epochs})  \n\
-        **Task:** `CreditDepthTask`, n_states={N_STATES}, task depth {TASK_DEPTH} \
-        (fixed), chance {chance:.4}  \n\n\
-        Treatment and ceiling share one forward graph, one initialisation, one \
-        optimiser and one step size, and differ only in whether the gradients are \
-        true or feedback-projected. **Task depth is held fixed**; the variable is \
-        network depth.\n\n\
-        ## Per network depth\n\n\
-        | Depth | Hidden | Treatment | SE | Ceiling | SE | Gap | Headroom | Ceiling health | Verdict |\n\
-        |---:|---|---:|---:|---:|---:|---:|---|---|---|\n\
-        {rows}\n\
-        `Gap` is treatment minus ceiling. `Headroom` fails when the ceiling exceeds \
-        {HEADROOM_MAX}, which voids the reading at that depth — the gate v136 did \
-        not have.\n\n\
-        ## Readout audit\n\n\
-        An accuracy cannot distinguish a learner from a constant predictor. \
-        `Classes` is the mean number of distinct classes an arm actually \
-        predicted, out of {N_STATES}; `Majority` is the share in the single \
-        most-predicted class.\n\n\
-        | Depth | Arm | Classes | Majority | Defects |\n\
-        |---:|---|---:|---:|---|\n\
-        {audit_rows}\n\
-        ## Registered hypotheses\n\n\
-        - **D-1** *(two-sided)* network depth changes the gap: \
-        |gap(4) - gap(1)| = **{d1:.4}**, bar {EFFECT_BAR} -> **{}**\n\
-        - **D-2** *(two-sided)* network depth changes the ceiling: \
-        |ceiling(4) - ceiling(1)| = **{d2:.4}**, bar {EFFECT_BAR} -> **{}**\n\n\
-        {}\
-        ## Interpretation caveat\n\n\
-        This is a compositional symbolic task, not an input-rich sensory one. \
-        Whatever it finds is about credit assignment through composed \
-        transformations and transfers to SHD only as a hypothesis. Task depth 4 \
-        is one point; at task depth 8 the ceiling falls to 0.2750 and that regime \
-        is untested.\n",
-        if quick { "QUICK / PILOT" } else { "FULL SCIENTIFIC" },
-        if d1 >= EFFECT_BAR { "SUPPORTED" } else { "NOT SUPPORTED" },
-        if d2 >= EFFECT_BAR { "SUPPORTED" } else { "NOT SUPPORTED" },
-        if any_defect {
-            "**No hypothesis verdict may be read while the harness banner is present.**\n\n"
-        } else {
-            ""
-        },
+    let mut rb = ReportBuilder::new();
+    rb.title("Credit-Depth Scaling Report");
+    if any_defect {
+        rb.paragraph(
+            "> **HARNESS DEFECT - do not interpret any comparison below.** At least one \
+             depth failed a validity gate: the ceiling did not clear chance, it was \
+             inverted, it saturated, or an arm's readout collapsed. Verdicts are \
+             `INVALID_HARNESS` for exactly this reason.",
+        );
+    }
+    rb.line(format!("**Protocol Version:** {PROTOCOL_VERSION}  "))
+        .line(format!("**Experiment:** {EXPERIMENT_NAME}  "))
+        .line("**Preregistration:** `results/PREREG_2026-08-23_DEPTH_ON_A_TASK_WITH_HEADROOM.md`  ")
+        .line(format!(
+            "**Schedule:** {} (n={n_seeds}, hidden={hidden}, epochs={epochs})  ",
+            if quick {
+                "QUICK / PILOT"
+            } else {
+                "FULL SCIENTIFIC"
+            }
+        ))
+        .paragraph(format!(
+            "**Task:** `CreditDepthTask`, n_states={N_STATES}, task depth {TASK_DEPTH} \
+             (fixed), chance {chance:.4}  "
+        ))
+        .paragraph(
+            "Treatment and ceiling share one forward graph, one initialisation, one \
+             optimiser and one step size, and differ only in whether the gradients are \
+             true or feedback-projected. **Task depth is held fixed**; the variable is \
+             network depth.",
+        )
+        .h2("Per network depth")
+        .table(
+            &[
+                ("Depth", Alignment::Right),
+                ("Hidden", Alignment::Left),
+                ("Treatment", Alignment::Right),
+                ("SE", Alignment::Right),
+                ("Ceiling", Alignment::Right),
+                ("SE", Alignment::Right),
+                ("Gap", Alignment::Right),
+                ("Headroom", Alignment::Left),
+                ("Ceiling health", Alignment::Left),
+                ("Verdict", Alignment::Left),
+            ],
+            |t| {
+                for (prefix, verdict) in &depth_rows {
+                    t.row_with_verdict(prefix, verdict);
+                }
+            },
+        )
+        .paragraph(format!(
+            "`Gap` is treatment minus ceiling. `Headroom` fails when the ceiling exceeds \
+             {HEADROOM_MAX}, which voids the reading at that depth — the gate v136 did \
+             not have."
+        ))
+        .h2("Readout audit")
+        .paragraph(format!(
+            "An accuracy cannot distinguish a learner from a constant predictor. \
+             `Classes` is the mean number of distinct classes an arm actually \
+             predicted, out of {N_STATES}; `Majority` is the share in the single \
+             most-predicted class."
+        ))
+        .table(
+            &[
+                ("Depth", Alignment::Right),
+                ("Arm", Alignment::Left),
+                ("Classes", Alignment::Right),
+                ("Majority", Alignment::Right),
+                ("Defects", Alignment::Left),
+            ],
+            |t| {
+                for row in &audit_table_rows {
+                    t.row(row);
+                }
+            },
+        )
+        .h2("Registered hypotheses")
+        .bullet(format!(
+            "**D-1** *(two-sided)* network depth changes the gap: \
+             |gap(4) - gap(1)| = **{d1:.4}**, bar {EFFECT_BAR} -> **{}**",
+            if d1 >= EFFECT_BAR {
+                "SUPPORTED"
+            } else {
+                "NOT SUPPORTED"
+            }
+        ))
+        .bullet(format!(
+            "**D-2** *(two-sided)* network depth changes the ceiling: \
+             |ceiling(4) - ceiling(1)| = **{d2:.4}**, bar {EFFECT_BAR} -> **{}**",
+            if d2 >= EFFECT_BAR {
+                "SUPPORTED"
+            } else {
+                "NOT SUPPORTED"
+            }
+        ))
+        .blank_line();
+    if any_defect {
+        rb.paragraph("**No hypothesis verdict may be read while the harness banner is present.**");
+    }
+    rb.h2("Interpretation caveat").paragraph(
+        "This is a compositional symbolic task, not an input-rich sensory one. \
+         Whatever it finds is about credit assignment through composed \
+         transformations and transfers to SHD only as a hypothesis. Task depth 4 \
+         is one point; at task depth 8 the ceiling falls to 0.2750 and that regime \
+         is untested.",
     );
+    let summary = rb.finish();
 
     println!("\n{summary}");
 

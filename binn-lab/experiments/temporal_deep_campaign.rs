@@ -10,6 +10,7 @@ use binn_data::{
     TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
 use binn_lab::guards::CeilingHealth;
+use binn_lab::logging::{Alignment, ReportBuilder};
 use binn_lab::{
     mean_or_nan, temporal_order_to_dense_examples, temporal_order_to_shd_examples, write_report,
 };
@@ -140,7 +141,11 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
                 },
                 seed,
             );
-            raw.push(raw_model.train_and_evaluate(&raw_train, &raw_test).accuracy);
+            raw.push(
+                raw_model
+                    .train_and_evaluate(&raw_train, &raw_test)
+                    .accuracy(),
+            );
 
             let shuffled_train =
                 temporal_order_to_dense_examples(&time_shuffle(&split.train, seed ^ 0x715A));
@@ -175,38 +180,52 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
     } else {
         "INVALID_TASK — no frozen candidate satisfies all calibration gates"
     };
-    let mut rows = String::new();
-    for result in &results {
-        rows.push_str(&format!(
-            "| ({}, {}) | {:.4} | {:.4} | {:.4} | {:.4} | {} |\n",
-            result.difficulty.jitter_radius,
-            result.difficulty.distractor_events,
-            result.rfb,
-            result.bptt,
-            result.raw,
-            result.shuffled,
-            if Some(*result) == selected {
-                "selected"
-            } else {
-                "no"
-            },
-        ));
-    }
-    let report = format!(
-        "# Shortcut-resistant temporal task calibration\n\n\
-         **Protocol:** v{CALIBRATION_PROTOCOL}  \n\
+    let mut rb = ReportBuilder::new();
+    rb.title("Shortcut-resistant temporal task calibration");
+    rb.paragraph(format!(
+        "**Protocol:** v{CALIBRATION_PROTOCOL}  \n\
          **Schedule:** {}  \n\
-         **Verdict:** **{verdict}**\n\n\
-         | (jitter, distractors) | Matched RFB | BPTT | Raw rate | Time shuffled | Selected |\n\
-         |---|---:|---:|---:|---:|---|\n\
-         {rows}\n\
-         Raw-rate insufficiency is structural: every quartet has byte-identical channel counts.\n",
+         **Verdict:** **{verdict}**",
         if quick {
             "QUICK / non-citable"
         } else {
             "calibration-only seed family"
+        }
+    ));
+    rb.table(
+        &[
+            ("(jitter, distractors)", Alignment::Left),
+            ("Matched RFB", Alignment::Right),
+            ("BPTT", Alignment::Right),
+            ("Raw rate", Alignment::Right),
+            ("Time shuffled", Alignment::Right),
+            ("Selected", Alignment::Left),
+        ],
+        |t| {
+            for result in &results {
+                t.row([
+                    format!(
+                        "({}, {})",
+                        result.difficulty.jitter_radius, result.difficulty.distractor_events
+                    ),
+                    format!("{:.4}", result.rfb),
+                    format!("{:.4}", result.bptt),
+                    format!("{:.4}", result.raw),
+                    format!("{:.4}", result.shuffled),
+                    if Some(*result) == selected {
+                        "selected"
+                    } else {
+                        "no"
+                    }
+                    .to_string(),
+                ]);
+            }
         },
     );
+    rb.paragraph(
+        "Raw-rate insufficiency is structural: every quartet has byte-identical channel counts.",
+    );
+    let report = rb.finish();
     write_report(&out, &report)?;
     if !quick {
         match selected {
@@ -243,7 +262,7 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
     let n_test = if quick { 20 } else { 500 };
     let epochs = if quick { 3 } else { 40 };
     let width = if quick { 16 } else { 128 };
-    let mut rows = String::new();
+    let mut rows: Vec<[String; 5]> = Vec::new();
     let mut any_inversion = false;
     for depth in 1..=4 {
         let mut treatment_acc = Vec::new();
@@ -279,10 +298,13 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
         // is below it. `CeilingHealth` tests the reference against chance first.
         let health = CeilingHealth::evaluate(ceiling, treatment, CHANCE);
         any_inversion |= !health.is_usable();
-        rows.push_str(&format!(
-            "| {depth} | {width} × {depth} | {treatment:.4} | {ceiling:.4} | {} |\n",
-            health.label()
-        ));
+        rows.push([
+            depth.to_string(),
+            format!("{width} × {depth}"),
+            format!("{treatment:.4}"),
+            format!("{ceiling:.4}"),
+            health.label().to_string(),
+        ]);
     }
     let verdict = if quick {
         "PILOT"
@@ -291,20 +313,33 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
     } else {
         "PASS (mechanical schedule complete; scientific interpretation remains exploratory)"
     };
-    let report = format!(
-        "# Shared-forward temporal depth experiment\n\n\
-         **Protocol:** v{DEPTH_PROTOCOL}  \n\
+    let mut rb = ReportBuilder::new();
+    rb.title("Shared-forward temporal depth experiment");
+    rb.paragraph(format!(
+        "**Protocol:** v{DEPTH_PROTOCOL}  \n\
          **Schedule:** {}  \n\
-         **Verdict:** **{verdict}**\n\n\
-         | Depth | Widths | Learned feedback | True BPTT | Ceiling health |\n\
-         |---:|---|---:|---:|---|\n\
-         {rows}",
+         **Verdict:** **{verdict}**",
         if quick {
             "QUICK / non-citable"
         } else {
             "10 fresh seeds, 40 epochs"
         }
+    ));
+    rb.table(
+        &[
+            ("Depth", Alignment::Right),
+            ("Widths", Alignment::Left),
+            ("Learned feedback", Alignment::Right),
+            ("True BPTT", Alignment::Right),
+            ("Ceiling health", Alignment::Left),
+        ],
+        |t| {
+            for row in &rows {
+                t.row(row.iter().map(String::as_str));
+            }
+        },
     );
+    let report = rb.finish();
     write_report(&out, &report)?;
     println!("{report}");
     Ok(())

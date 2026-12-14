@@ -86,7 +86,7 @@ impl MatchedEventProp {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         assert!(!train.is_empty(), "matched EventProp needs training data");
         assert!(!test.is_empty(), "matched EventProp needs test data");
         for _ in 0..epochs {
@@ -96,12 +96,7 @@ impl MatchedEventProp {
                 self.eventprop_backward_step(&cache, dlogit);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
-        GradientReferenceReport {
-            label: MATCHED_EVENTPROP_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch.evaluate_audited(MATCHED_EVENTPROP_LABEL, test)
     }
 
     /// Discrete EventProp-style reverse step (hard spike gate + inv-drive jump).
@@ -273,11 +268,11 @@ mod tests {
         let test = gen_examples(128, 0xE7E7_0002);
         let r = ep.train_and_evaluate(120, &train, &test);
         assert_eq!(r.label, MATCHED_EVENTPROP_LABEL);
-        assert!(r.accuracy.is_finite());
+        assert!(r.accuracy().is_finite());
         assert!(
-            r.accuracy > 0.45,
+            r.accuracy() > 0.45,
             "EventProp smoke should beat near-chance; acc={}",
-            r.accuracy
+            r.accuracy()
         );
     }
 }

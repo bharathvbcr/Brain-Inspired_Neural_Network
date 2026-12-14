@@ -66,6 +66,7 @@ use rayon::prelude::*;
 
 use binn_engine::{DEFAULT_TAU_M, THETA_REST};
 use binn_lab::guards::{CeilingHealth, Verdict};
+use binn_lab::logging::{Alignment, ReportBuilder};
 use binn_lab::{freeze_trials, mean, samples_to_dense_temporal_examples, std_error, Config};
 use binn_learn::{
     random_feedback, train_bptt, train_bptt_sgd, train_learned_feedback,
@@ -334,8 +335,8 @@ fn main() -> ExitCode {
         })
         .collect();
 
-    let mut headline_rows = String::new();
-    let mut ladder_rows = String::new();
+    let mut headline_rows: Vec<[String; 10]> = Vec::new();
+    let mut ladder_rows: Vec<[String; 5]> = Vec::new();
     let mut any_treatment_pass = false;
     let mut any_ceiling_defect = false;
 
@@ -361,22 +362,31 @@ fn main() -> ExitCode {
             any_treatment_pass = true;
         }
 
-        headline_rows.push_str(&format!(
-            "| {depth} | {hidden} x {depth} | {t_mean:.4} | {t_se:.4} | {c_mean:.4} | \
-             {c_se:.4} | {:+.4} | {:.3e} | {} | {} |\n",
-            t_mean - c_mean,
-            mean(&arm.treatment_modulator),
-            health.label(),
-            verdict.label(),
-        ));
+        headline_rows.push([
+            depth.to_string(),
+            format!("{hidden} x {depth}"),
+            format!("{t_mean:.4}"),
+            format!("{t_se:.4}"),
+            format!("{c_mean:.4}"),
+            format!("{c_se:.4}"),
+            format!("{:+.4}", t_mean - c_mean),
+            format!("{:.3e}", mean(&arm.treatment_modulator)),
+            health.label().to_string(),
+            verdict.label().to_string(),
+        ]);
 
         for (l, lr) in LR_LADDER.iter().enumerate() {
-            ladder_rows.push_str(&format!(
-                "| {depth} | {lr:.0e} | {:.4} | {:.4} | {} |\n",
-                mean(&sgd[d][l].treatment),
-                mean(&sgd[d][l].ceiling),
-                if l == best_rung[d] { "best rung" } else { "" },
-            ));
+            ladder_rows.push([
+                depth.to_string(),
+                format!("{lr:.0e}"),
+                format!("{:.4}", mean(&sgd[d][l].treatment)),
+                format!("{:.4}", mean(&sgd[d][l].ceiling)),
+                if l == best_rung[d] {
+                    "best rung".to_string()
+                } else {
+                    String::new()
+                },
+            ]);
         }
     }
 
@@ -395,81 +405,124 @@ fn main() -> ExitCode {
         deepest_health.is_usable(),
     );
 
+    let mut rb = ReportBuilder::new();
+    rb.title("Deep SNN Scaling Report");
     // A defect banner is emitted before any number, so a reader who stops at the
     // first table cannot miss it. Empty when every reference cleared chance.
-    let harness_banner = if any_ceiling_defect {
-        "> **HARNESS DEFECT - do not interpret any comparison below.** At least one \
-         depth-matched ceiling failed its health check: a reference must clear chance \
-         before anything can be measured against it. Arm verdicts are reported as \
-         `INVALID_HARNESS` rather than PASS or FAIL for exactly this reason.\n\n"
-    } else {
-        ""
-    };
-
-    let summary = format!(
-        "# Deep SNN Scaling Report\n\n\
-        {harness_banner}\
-        **Protocol Version:** {PROTOCOL_VERSION}  \n\
-        **Experiment:** {EXPERIMENT_NAME}  \n\
-        **Schedule:** {} (n={n_seeds}, hidden={hidden}, epochs={epochs})  \n\
-        **Accuracy floor:** {ACCURACY_FLOOR:.2}  \n\
-        **Preregistration:** `results/PREREG_2026-08-22_DEEP_PATH_AND_TRANSPORT_SCALE.md` \
-        section 7  \n\n\
-        Treatment and ceiling share one forward graph, one initialisation, one \
-        optimiser and one step size. They differ in the credit pathway and in nothing \
-        else: the treatment projects the readout error through a learned feedback \
-        matrix, the ceiling uses exact reverse-mode gradients. The Adam ceiling is the \
-        best-achievable reference for the same architecture and does **not** decide \
-        ceiling health, because it differs from the treatment in two things at once.\n\n\
-        ## Headline, per depth\n\n\
-        Both arms use Adam at the module's frozen settings. There is no step size to \
-        choose and nothing was tuned on either arm.\n\n\
-        | Depth | Hidden | Treatment | SE | Ceiling | SE | Gap | \
-        Input modulator RMS | Ceiling health | Verdict |\n\
-        |---:|---|---:|---:|---:|---:|---:|---:|---|---|\n\
-        {headline_rows}\n\
-        `Gap` is treatment minus ceiling; negative means the treatment is below its \
-        own reference. `Input modulator RMS` is the realised scale of the credit \
-        signal reaching the input layer - the deepest the credit has to travel. If it \
-        collapses with depth, the comparison is measuring effective step size rather \
-        than credit-assignment quality.\n\n\
-        ## Why Adam, and what plain SGD does\n\n\
-        The optimiser is matched across the two arms either way. Adam is used because \
-        plain SGD cannot train this architecture at depth: the table below is the full \
-        registered step-size ladder, run for **both** arms at every depth. The \
-        selection that led here read the **ceiling** only - a reference that cannot \
-        learn bounds nothing - and never the treatment.\n\n\
-        | Depth | SGD lr | Treatment | Ceiling | |\n\
-        |---:|---:|---:|---:|---|\n\
-        {ladder_rows}\n\
-        ## Verdict\n\n\
-        - Deepest ({}-layer) learned feedback alignment: **{}**\n\
-        - Any depth clearing the floor: **{}**\n\n\
-        ## Interpretation caveat\n\n\
-        The matched-architecture task (`CoincidenceTask`) has **N_IN = {TASK_N_IN}** and \
-        `difficulty = 0.05`. A {hidden}-wide, {}-deep stack on a {TASK_N_IN}-dimensional \
-        near-noiseless input has no depth structure to exploit, so neither a depth \
-        collapse nor a depth success on this task is strong evidence about deep credit \
-        assignment. Move this suite to an input-rich task before drawing a scaling \
-        conclusion.\n\n\
-        ## Provenance\n\n\
-        v134 and v135 of this suite are **withdrawn** and are not comparable with \
-        anything here. They compared a ceiling that was silent above layer 1 against a \
-        treatment that was silent above layer 1 **and** had no readout bias, so its \
-        decision boundary was pinned at the origin. See \
-        `results/PREREG_2026-08-22_DEEP_PATH_AND_TRANSPORT_SCALE.md` sections 1-2 for \
-        the measurements, and `results/RESULT_2026-08-20_DEEP_SNN_V134_CEILING_IS_AT_CHANCE.md` \
-        for the original withdrawal.\n",
+    if any_ceiling_defect {
+        rb.paragraph(
+            "> **HARNESS DEFECT - do not interpret any comparison below.** At least one \
+             depth-matched ceiling failed its health check: a reference must clear chance \
+             before anything can be measured against it. Arm verdicts are reported as \
+             `INVALID_HARNESS` rather than PASS or FAIL for exactly this reason.",
+        );
+    }
+    rb.paragraph(format!(
+        "**Protocol Version:** {PROTOCOL_VERSION}  \n\
+         **Experiment:** {EXPERIMENT_NAME}  \n\
+         **Schedule:** {} (n={n_seeds}, hidden={hidden}, epochs={epochs})  \n\
+         **Accuracy floor:** {ACCURACY_FLOOR:.2}  \n\
+         **Preregistration:** `results/PREREG_2026-08-22_DEEP_PATH_AND_TRANSPORT_SCALE.md` \
+         section 7",
         if quick {
             "QUICK / PILOT"
         } else {
             "FULL SCIENTIFIC"
-        },
-        DEPTHS[deepest],
-        overall.label(),
-        if any_treatment_pass { "yes" } else { "no" },
-        DEPTHS[deepest],
+        }
+    ));
+    rb.paragraph(
+        "Treatment and ceiling share one forward graph, one initialisation, one \
+         optimiser and one step size. They differ in the credit pathway and in nothing \
+         else: the treatment projects the readout error through a learned feedback \
+         matrix, the ceiling uses exact reverse-mode gradients. The Adam ceiling is the \
+         best-achievable reference for the same architecture and does **not** decide \
+         ceiling health, because it differs from the treatment in two things at once.",
     );
+    rb.h2("Headline, per depth");
+    rb.paragraph(
+        "Both arms use Adam at the module's frozen settings. There is no step size to \
+         choose and nothing was tuned on either arm.",
+    );
+    rb.table(
+        &[
+            ("Depth", Alignment::Right),
+            ("Hidden", Alignment::Left),
+            ("Treatment", Alignment::Right),
+            ("SE", Alignment::Right),
+            ("Ceiling", Alignment::Right),
+            ("SE", Alignment::Right),
+            ("Gap", Alignment::Right),
+            ("Input modulator RMS", Alignment::Right),
+            ("Ceiling health", Alignment::Left),
+            ("Verdict", Alignment::Left),
+        ],
+        |t| {
+            for row in &headline_rows {
+                t.row(row.iter().map(String::as_str));
+            }
+        },
+    );
+    rb.paragraph(
+        "`Gap` is treatment minus ceiling; negative means the treatment is below its \
+         own reference. `Input modulator RMS` is the realised scale of the credit \
+         signal reaching the input layer - the deepest the credit has to travel. If it \
+         collapses with depth, the comparison is measuring effective step size rather \
+         than credit-assignment quality.",
+    );
+    rb.h2("Why Adam, and what plain SGD does");
+    rb.paragraph(
+        "The optimiser is matched across the two arms either way. Adam is used because \
+         plain SGD cannot train this architecture at depth: the table below is the full \
+         registered step-size ladder, run for **both** arms at every depth. The \
+         selection that led here read the **ceiling** only - a reference that cannot \
+         learn bounds nothing - and never the treatment.",
+    );
+    rb.table(
+        &[
+            ("Depth", Alignment::Right),
+            ("SGD lr", Alignment::Right),
+            ("Treatment", Alignment::Right),
+            ("Ceiling", Alignment::Right),
+            ("", Alignment::Left),
+        ],
+        |t| {
+            for row in &ladder_rows {
+                t.row(row.iter().map(String::as_str));
+            }
+        },
+    );
+    rb.h2("Verdict");
+    rb.bullet(format!(
+        "Deepest ({}-layer) learned feedback alignment: **{}**",
+        DEPTHS[deepest],
+        overall.label()
+    ));
+    rb.bullet(format!(
+        "Any depth clearing the floor: **{}**",
+        if any_treatment_pass { "yes" } else { "no" }
+    ));
+    rb.blank_line();
+    rb.h2("Interpretation caveat");
+    rb.paragraph(format!(
+        "The matched-architecture task (`CoincidenceTask`) has **N_IN = {TASK_N_IN}** and \
+         `difficulty = 0.05`. A {hidden}-wide, {}-deep stack on a {TASK_N_IN}-dimensional \
+         near-noiseless input has no depth structure to exploit, so neither a depth \
+         collapse nor a depth success on this task is strong evidence about deep credit \
+         assignment. Move this suite to an input-rich task before drawing a scaling \
+         conclusion.",
+        DEPTHS[deepest]
+    ));
+    rb.h2("Provenance");
+    rb.paragraph(
+        "v134 and v135 of this suite are **withdrawn** and are not comparable with \
+         anything here. They compared a ceiling that was silent above layer 1 against a \
+         treatment that was silent above layer 1 **and** had no readout bias, so its \
+         decision boundary was pinned at the origin. See \
+         `results/PREREG_2026-08-22_DEEP_PATH_AND_TRANSPORT_SCALE.md` sections 1-2 for \
+         the measurements, and `results/RESULT_2026-08-20_DEEP_SNN_V134_CEILING_IS_AT_CHANCE.md` \
+         for the original withdrawal.",
+    );
+    let summary = rb.finish();
 
     println!("\n{summary}");
 

@@ -86,7 +86,8 @@ use rayon::prelude::*;
 
 use binn_data::{FrequencyGeometry, ShdEventContract, SHD_CHANCE, SHD_N_CLASSES};
 use binn_engine::THETA_REST;
-use binn_lab::guards::{CeilingHealth, Verdict};
+use binn_lab::guards::{CeilingHealth, ReadoutAudit, StimulusProbe, Verdict};
+use binn_lab::logging::{Alignment, ReportBuilder};
 use binn_lab::{
     authorize_campaign, class_histogram, contract_alpha, contract_timesteps,
     load_shd_dense_examples, majority_class_rate, mean, std_error, CampaignKind,
@@ -208,41 +209,40 @@ impl Job {
                 // applying an update. Index 0 is the input layer: the deepest
                 // the credit has to travel, and the first place an attenuating
                 // transport shows up.
+                let audit = audit_model(&model, test);
                 JobOutcome {
-                    accuracy: model.accuracy(test),
+                    accuracy: audit.accuracy,
                     modulator_rms: model.feedback_modulator_rms(test, &feedback),
-                    distinct_predicted: distinct_predicted(&model, test),
+                    distinct_predicted: audit.n_distinct_predictions,
                 }
             }
             Job::Ceiling { depth_idx } => {
                 let mut model = build_model(DEPTHS[depth_idx], hidden, n_in, timesteps, seed);
                 train_bptt(&mut model, train, epochs);
+                let audit = audit_model(&model, test);
                 JobOutcome {
-                    accuracy: model.accuracy(test),
+                    accuracy: audit.accuracy,
                     modulator_rms: Vec::new(),
-                    distinct_predicted: distinct_predicted(&model, test),
+                    distinct_predicted: audit.n_distinct_predictions,
                 }
             }
         }
     }
 }
 
-/// How many distinct classes an arm ever predicts.
-///
-/// On a 20-class task an arm can sit far above the two-class notion of chance
-/// and still be a constant predictor of the majority class, so this is reported
-/// beside every accuracy. `binn_lab::guards::ReadoutAudit` owns this check for
-/// **binary** readouts and cannot be reused here; the collapse threshold comes
-/// from `shd_alif::MAJORITY_PRED_MAX`, which is the multi-class owner.
-fn distinct_predicted(model: &SharedTemporalNet, test: &[DenseTemporalExample]) -> usize {
-    let mut seen = vec![false; SHD_N_CLASSES];
+/// Evaluate `model` on `test` through the centralized multi-class
+/// [`ReadoutAudit`] with a [`StimulusProbe`] over final-layer firing rates.
+fn audit_model(model: &SharedTemporalNet, test: &[DenseTemporalExample]) -> ReadoutAudit {
+    let mut predictions = Vec::with_capacity(test.len());
+    let mut targets = Vec::with_capacity(test.len());
+    let mut probe = StimulusProbe::new();
     for example in test {
-        let predicted = model.forward(example).prediction as usize;
-        if predicted < SHD_N_CLASSES {
-            seen[predicted] = true;
-        }
+        let out = model.forward(example);
+        probe.observe_f32(&out.final_rates);
+        predictions.push(out.prediction);
+        targets.push(example.label);
     }
-    seen.into_iter().filter(|&s| s).count()
+    ReadoutAudit::new_multiclass(&predictions, &targets, Some(&probe))
 }
 
 /// Mean firing rate of the deepest layer of `model`, and the fraction of its
@@ -629,8 +629,8 @@ fn probe(options: &Options) -> Result<(), String> {
     let probe_set = &train[..samples.min(train.len())];
     let step_set = &train[..steps.min(train.len())];
 
-    let mut activity_rows = String::new();
-    let mut cost_rows = String::new();
+    let mut activity_rows: Vec<[String; 5]> = Vec::new();
+    let mut cost_rows: Vec<[String; 3]> = Vec::new();
     for (depth_idx, &depth) in DEPTHS.iter().enumerate() {
         let model = build_model(depth, hidden, n_in, timesteps, MASTER_SEED_FULL);
         let before = model.parameter_fingerprint();
@@ -640,10 +640,13 @@ fn probe(options: &Options) -> Result<(), String> {
         } else {
             "inside"
         };
-        activity_rows.push_str(&format!(
-            "| {} | {rate:.4} | {silent:.4} | {saturated:.4} | {band} |\n",
-            depth_idx
-        ));
+        activity_rows.push([
+            depth_idx.to_string(),
+            format!("{rate:.4}"),
+            format!("{silent:.4}"),
+            format!("{saturated:.4}"),
+            band.to_string(),
+        ]);
 
         let feedback = random_feedback(&model, MASTER_SEED_FULL);
         let ceiling_start = Instant::now();
@@ -663,40 +666,70 @@ fn probe(options: &Options) -> Result<(), String> {
                 "activity-probe mutated model parameters at depth {depth}; it must not train"
             ));
         }
-        cost_rows.push_str(&format!(
-            "| {depth} | {ceiling_secs:.4} | {treatment_secs:.4} |\n"
-        ));
+        cost_rows.push([
+            depth.to_string(),
+            format!("{ceiling_secs:.4}"),
+            format!("{treatment_secs:.4}"),
+        ]);
     }
 
-    let report = format!(
-        "# SHD depth scaling — instrument probe (no training, no accuracy)\n\n\
-        **Protocol Version:** {PROTOCOL_VERSION}  \n\
-        **Experiment:** {EXPERIMENT_NAME} `activity-probe`  \n\
-        **Authorization:** `CampaignKind::HarnessValidation`  \n\
-        **Contract / geometry:** `{}` / `{}`  \n\
-        **Hidden width:** {hidden}, **samples:** {}, **timed examples per arm:** {}  \n\n\
-        No parameter is updated and no accuracy is computed. \
-        `SharedTemporalNet::parameter_fingerprint` is compared before and after every \
-        measurement and the probe fails if it moved.\n\n\
-        ## Initialisation activity, per hidden layer\n\n\
-        Layer `L` is read from a depth-`L+1` model, whose first `L+1` layers are \
-        bit-identical to those of any deeper model at the same seed. The band is \
-        `[{ACTIVITY_MIN}, {ACTIVITY_MAX}]`, owned by `binn_learn::shd_alif`.\n\n\
-        | Layer | Mean firing rate | Silent fraction | Saturated fraction | Band |\n\
-        |---:|---:|---:|---:|---|\n\
-        {activity_rows}\n\
-        ## Cost per example, forward plus gradient\n\n\
-        Seconds per example, single-threaded, no optimiser step. Timings are not \
-        results — `scripts/gate_f_rust.py` excludes `wall_secs` from its compared \
-        fields for exactly this reason.\n\n\
-        | Depth | Ceiling (true BPTT) | Treatment (feedback-projected) |\n\
-        |---:|---:|---:|\n\
-        {cost_rows}",
+    let mut rb = ReportBuilder::new();
+    rb.title("SHD depth scaling — instrument probe (no training, no accuracy)");
+    rb.paragraph(format!(
+        "**Protocol Version:** {PROTOCOL_VERSION}  \n\
+         **Experiment:** {EXPERIMENT_NAME} `activity-probe`  \n\
+         **Authorization:** `CampaignKind::HarnessValidation`  \n\
+         **Contract / geometry:** `{}` / `{}`  \n\
+         **Hidden width:** {hidden}, **samples:** {}, **timed examples per arm:** {}",
         contract.id(),
         REGISTERED_GEOMETRY.id(),
         probe_set.len(),
         step_set.len(),
+    ));
+    rb.paragraph(
+        "No parameter is updated and no accuracy is computed. \
+         `SharedTemporalNet::parameter_fingerprint` is compared before and after every \
+         measurement and the probe fails if it moved.",
     );
+    rb.h2("Initialisation activity, per hidden layer");
+    rb.paragraph(format!(
+        "Layer `L` is read from a depth-`L+1` model, whose first `L+1` layers are \
+         bit-identical to those of any deeper model at the same seed. The band is \
+         `[{ACTIVITY_MIN}, {ACTIVITY_MAX}]`, owned by `binn_learn::shd_alif`."
+    ));
+    rb.table(
+        &[
+            ("Layer", Alignment::Right),
+            ("Mean firing rate", Alignment::Right),
+            ("Silent fraction", Alignment::Right),
+            ("Saturated fraction", Alignment::Right),
+            ("Band", Alignment::Left),
+        ],
+        |t| {
+            for row in &activity_rows {
+                t.row(row.iter().map(String::as_str));
+            }
+        },
+    );
+    rb.h2("Cost per example, forward plus gradient");
+    rb.paragraph(
+        "Seconds per example, single-threaded, no optimiser step. Timings are not \
+         results — `scripts/gate_f_rust.py` excludes `wall_secs` from its compared \
+         fields for exactly this reason.",
+    );
+    rb.table(
+        &[
+            ("Depth", Alignment::Right),
+            ("Ceiling (true BPTT)", Alignment::Right),
+            ("Treatment (feedback-projected)", Alignment::Right),
+        ],
+        |t| {
+            for row in &cost_rows {
+                t.row(row.iter().map(String::as_str));
+            }
+        },
+    );
+    let report = rb.finish();
     println!("\n{report}");
     if let Some(path) = &options.out {
         fs::write(path, &report).map_err(|e| format!("write {}: {e}", path.display()))?;
@@ -755,7 +788,7 @@ fn run(options: &Options) -> Result<(), String> {
     // withdrawn results in this workspace; this makes that visible in the report
     // rather than in a post-mortem.
     let probe_set = &train[..DEFAULT_PROBE_SAMPLES.min(train.len())];
-    let mut activity_rows = String::new();
+    let mut activity_rows: Vec<[String; 5]> = Vec::new();
     let mut any_layer_outside_band = false;
     for (depth_idx, _) in DEPTHS.iter().enumerate() {
         let model = build_model(DEPTHS[depth_idx], hidden, n_in, timesteps, master_seed);
@@ -764,10 +797,13 @@ fn run(options: &Options) -> Result<(), String> {
         if !inside {
             any_layer_outside_band = true;
         }
-        activity_rows.push_str(&format!(
-            "| {depth_idx} | {rate:.4} | {silent:.4} | {saturated:.4} | {} |\n",
-            if inside { "inside" } else { "OUTSIDE BAND" }
-        ));
+        activity_rows.push([
+            depth_idx.to_string(),
+            format!("{rate:.4}"),
+            format!("{silent:.4}"),
+            format!("{saturated:.4}"),
+            if inside { "inside" } else { "OUTSIDE BAND" }.to_string(),
+        ]);
     }
 
     let jobs: Vec<Job> = (0..DEPTHS.len())
@@ -812,8 +848,8 @@ fn run(options: &Options) -> Result<(), String> {
         }
     }
 
-    let mut headline_rows = String::new();
-    let mut modulator_rows = String::new();
+    let mut headline_rows: Vec<[String; 10]> = Vec::new();
+    let mut modulator_rows: Vec<[String; 3]> = Vec::new();
     let mut any_ceiling_defect = false;
     let mut any_ceiling_saturated = false;
     let mut any_constant_predictor = false;
@@ -852,25 +888,38 @@ fn run(options: &Options) -> Result<(), String> {
             REQUIRED_SEEDS,
             health.is_usable(),
         );
-        headline_rows.push_str(&format!(
-            "| {depth} | {t_mean:.4} | {:.4} | {c_mean:.4} | {:.4} | {:+.4} | {} | {} | {} | {} |\n",
-            std_error(&arm.treatment),
-            std_error(&arm.ceiling),
-            t_mean - c_mean,
+        headline_rows.push([
+            depth.to_string(),
+            format!("{t_mean:.4}"),
+            format!("{:.4}", std_error(&arm.treatment)),
+            format!("{c_mean:.4}"),
+            format!("{:.4}", std_error(&arm.ceiling)),
+            format!("{:+.4}", t_mean - c_mean),
             if ceiling_has_headroom(c_mean) {
                 "ok"
             } else {
                 "SATURATED"
-            },
-            arm.treatment_distinct.iter().min().copied().unwrap_or(0),
-            arm.ceiling_distinct.iter().min().copied().unwrap_or(0),
-            health.label(),
-        ));
-        modulator_rows.push_str(&format!(
-            "| {depth} | {} | {} |\n",
+            }
+            .to_string(),
+            arm.treatment_distinct
+                .iter()
+                .min()
+                .copied()
+                .unwrap_or(0)
+                .to_string(),
+            arm.ceiling_distinct
+                .iter()
+                .min()
+                .copied()
+                .unwrap_or(0)
+                .to_string(),
+            health.label().to_string(),
+        ]);
+        modulator_rows.push([
+            depth.to_string(),
             format_layer_values(&per_layer),
-            verdict.label(),
-        ));
+            verdict.label().to_string(),
+        ]);
     }
 
     let deepest = DEPTHS.len() - 1;
@@ -904,68 +953,23 @@ fn run(options: &Options) -> Result<(), String> {
         input_modulator[input_modulator.len() - 1],
     );
 
-    let summary = format!(
-        "# SHD Depth Scaling Report\n\n\
-        {banner}\
-        **Protocol Version:** {PROTOCOL_VERSION}  \n\
-        **Experiment:** {EXPERIMENT_NAME}  \n\
-        **Schedule:** {} (n={n_seeds}, hidden={hidden}, epochs={epochs})  \n\
-        **Data:** SHD `{}` / `{}`, {n_in} inputs x {timesteps} steps, \
-        {} train / {} test  \n\
-        **Chance:** {SHD_CHANCE:.4}; **realised majority-class rate:** {majority:.4}; \
-        **classes present in the eval split:** {classes_present} of {SHD_N_CLASSES}  \n\
-        **Accuracy floor:** {ACCURACY_FLOOR:.2}; **gap tolerance:** {GAP_TOLERANCE:.2}; \
-        **headroom bar:** ceiling <= {HEADROOM_MAX:.2}  \n\
-        **Preregistration:** `results/PREREG_2026-08-22_DEEP_DEPTH_ON_SHD.md`  \n\
-        **Wall time:** {:.1} s\n\n\
-        Treatment and ceiling share one forward graph, one initialisation, one \
-        optimiser and one frozen step size. They differ in the credit pathway and in \
-        nothing else: the treatment projects the readout error through a learned \
-        feedback matrix, the ceiling uses exact reverse-mode gradients. The split is a \
-        property of the dataset rather than of the seed, so seeds vary initialisation \
-        only.\n\n\
-        ## Initialisation activity, per hidden layer\n\n\
-        Measured before training, on a {}-sample prefix of the training split. Band \
-        `[{ACTIVITY_MIN}, {ACTIVITY_MAX}]`, owned by `binn_learn::shd_alif`.\n\n\
-        | Layer | Mean firing rate | Silent fraction | Saturated fraction | Band |\n\
-        |---:|---:|---:|---:|---|\n\
-        {activity_rows}\n\
-        ## Headline, per depth\n\n\
-        `Gap` is treatment minus ceiling; negative means the treatment is below its own \
-        reference. `Min distinct` is the smallest number of classes any seed's arm ever \
-        predicted, over {SHD_N_CLASSES}: a `1` is a constant predictor whatever its \
-        accuracy reads.\n\n\
-        | Depth | Treatment | SE | Ceiling | SE | Gap | Headroom | Min distinct (T) | \
-        Min distinct (C) | Ceiling health |\n\
-        |---:|---:|---:|---:|---:|---:|---|---:|---:|---|\n\
-        {headline_rows}\n\
-        ## Credit modulator reaching each layer, and the arm verdict\n\n\
-        RMS of the feedback modulator at the trained parameters, on the held-out split, \
-        without applying an update. Layer 0 is the input layer - the deepest the credit \
-        has to travel, and the first place an attenuating transport shows up. If it \
-        collapses with depth, the comparison is measuring effective step size rather \
-        than credit-assignment quality.\n\n\
-        | Depth | Modulator RMS by layer (0 = input) | Treatment verdict |\n\
-        |---:|---|---|\n\
-        {modulator_rows}\n\
-        ## Verdict\n\n\
-        - **Registered outcome: {}**\n\
-        - Deepest ({}-layer) learned feedback alignment: **{}**\n\
-        - Treatment within +/-{GAP_TOLERANCE:.2} of its ceiling at **every** depth: **{}**\n\
-        - Gap drift, depth {} minus depth {}: **{:+.4}**\n\
-        - Credit reaching the input layer collapses with depth (O-6): **{}**{}\n\n\
-        ## What this may not claim\n\n\
-        - **Nothing, if a banner is printed above.** A defective ceiling, a saturated \
-        ceiling, an out-of-band operating point, a constant predictor and an incomplete \
-        evaluation split each independently void the depth reading, and they are \
-        reported before the numbers for that reason.\n\
-        - **It is not comparable with `deep-snn-scaling` v136.** Different task, \
-        different input dimensionality, different class count and a different chance \
-        rate. The two share a module, not a measurement.\n\
-        - **It does not touch the calibration matrix.** `SHD_INSTRUMENT_STATE` is \
-        untouched and no recorded cell is re-derived here.\n\
-        - **Seeds measure initialisation variance only.** The SHD split is fixed, so \
-        the standard errors above do not include sampling variability of the data.\n",
+    let mut rb = ReportBuilder::new();
+    rb.title("SHD Depth Scaling Report");
+    if !banner.is_empty() {
+        rb.raw(&banner);
+    }
+    rb.paragraph(format!(
+        "**Protocol Version:** {PROTOCOL_VERSION}  \n\
+         **Experiment:** {EXPERIMENT_NAME}  \n\
+         **Schedule:** {} (n={n_seeds}, hidden={hidden}, epochs={epochs})  \n\
+         **Data:** SHD `{}` / `{}`, {n_in} inputs x {timesteps} steps, \
+         {} train / {} test  \n\
+         **Chance:** {SHD_CHANCE:.4}; **realised majority-class rate:** {majority:.4}; \
+         **classes present in the eval split:** {classes_present} of {SHD_N_CLASSES}  \n\
+         **Accuracy floor:** {ACCURACY_FLOOR:.2}; **gap tolerance:** {GAP_TOLERANCE:.2}; \
+         **headroom bar:** ceiling <= {HEADROOM_MAX:.2}  \n\
+         **Preregistration:** `results/PREREG_2026-08-22_DEEP_DEPTH_ON_SHD.md`  \n\
+         **Wall time:** {:.1} s",
         if quick {
             "QUICK / PILOT"
         } else {
@@ -976,22 +980,128 @@ fn run(options: &Options) -> Result<(), String> {
         train.len(),
         test.len(),
         started.elapsed().as_secs_f64(),
-        probe_set.len(),
-        outcome,
+    ));
+    rb.paragraph(
+        "Treatment and ceiling share one forward graph, one initialisation, one \
+         optimiser and one frozen step size. They differ in the credit pathway and in \
+         nothing else: the treatment projects the readout error through a learned \
+         feedback matrix, the ceiling uses exact reverse-mode gradients. The split is a \
+         property of the dataset rather than of the seed, so seeds vary initialisation \
+         only.",
+    );
+    rb.h2("Initialisation activity, per hidden layer");
+    rb.paragraph(format!(
+        "Measured before training, on a {}-sample prefix of the training split. Band \
+         `[{ACTIVITY_MIN}, {ACTIVITY_MAX}]`, owned by `binn_learn::shd_alif`.",
+        probe_set.len()
+    ));
+    rb.table(
+        &[
+            ("Layer", Alignment::Right),
+            ("Mean firing rate", Alignment::Right),
+            ("Silent fraction", Alignment::Right),
+            ("Saturated fraction", Alignment::Right),
+            ("Band", Alignment::Left),
+        ],
+        |t| {
+            for row in &activity_rows {
+                t.row(row.iter().map(String::as_str));
+            }
+        },
+    );
+    rb.h2("Headline, per depth");
+    rb.paragraph(format!(
+        "`Gap` is treatment minus ceiling; negative means the treatment is below its own \
+         reference. `Min distinct` is the smallest number of classes any seed's arm ever \
+         predicted, over {SHD_N_CLASSES}: a `1` is a constant predictor whatever its \
+         accuracy reads."
+    ));
+    rb.table(
+        &[
+            ("Depth", Alignment::Right),
+            ("Treatment", Alignment::Right),
+            ("SE", Alignment::Right),
+            ("Ceiling", Alignment::Right),
+            ("SE", Alignment::Right),
+            ("Gap", Alignment::Right),
+            ("Headroom", Alignment::Left),
+            ("Min distinct (T)", Alignment::Right),
+            ("Min distinct (C)", Alignment::Right),
+            ("Ceiling health", Alignment::Left),
+        ],
+        |t| {
+            for row in &headline_rows {
+                t.row(row.iter().map(String::as_str));
+            }
+        },
+    );
+    rb.h2("Credit modulator reaching each layer, and the arm verdict");
+    rb.paragraph(
+        "RMS of the feedback modulator at the trained parameters, on the held-out split, \
+         without applying an update. Layer 0 is the input layer - the deepest the credit \
+         has to travel, and the first place an attenuating transport shows up. If it \
+         collapses with depth, the comparison is measuring effective step size rather \
+         than credit-assignment quality.",
+    );
+    rb.table(
+        &[
+            ("Depth", Alignment::Right),
+            ("Modulator RMS by layer (0 = input)", Alignment::Left),
+            ("Treatment verdict", Alignment::Left),
+        ],
+        |t| {
+            for row in &modulator_rows {
+                t.row(row.iter().map(String::as_str));
+            }
+        },
+    );
+    rb.h2("Verdict");
+    rb.bullet(format!("**Registered outcome: {outcome}**"));
+    rb.bullet(format!(
+        "Deepest ({}-layer) learned feedback alignment: **{}**",
         DEPTHS[deepest],
-        overall.label(),
-        if tracks { "yes" } else { "no" },
-        DEPTHS[deepest],
-        DEPTHS[0],
-        gap_drift,
+        overall.label()
+    ));
+    rb.bullet(format!(
+        "Treatment within +/-{GAP_TOLERANCE:.2} of its ceiling at **every** depth: **{}**",
+        if tracks { "yes" } else { "no" }
+    ));
+    rb.bullet(format!(
+        "Gap drift, depth {} minus depth {}: **{gap_drift:+.4}**",
+        DEPTHS[deepest], DEPTHS[0]
+    ));
+    rb.bullet(format!(
+        "Credit reaching the input layer collapses with depth (O-6): **{}**{}",
         if modulator_collapse { "yes" } else { "no" },
         if modulator_collapse {
             " - the gap is confounded with effective step size and the outcome above \
              must be read with that attached, not as a statement about credit quality"
         } else {
             ""
-        },
+        }
+    ));
+    rb.blank_line();
+    rb.h2("What this may not claim");
+    rb.bullet(
+        "**Nothing, if a banner is printed above.** A defective ceiling, a saturated \
+         ceiling, an out-of-band operating point, a constant predictor and an incomplete \
+         evaluation split each independently void the depth reading, and they are \
+         reported before the numbers for that reason.",
     );
+    rb.bullet(
+        "**It is not comparable with `deep-snn-scaling` v136.** Different task, \
+         different input dimensionality, different class count and a different chance \
+         rate. The two share a module, not a measurement.",
+    );
+    rb.bullet(
+        "**It does not touch the calibration matrix.** `SHD_INSTRUMENT_STATE` is \
+         untouched and no recorded cell is re-derived here.",
+    );
+    rb.bullet(
+        "**Seeds measure initialisation variance only.** The SHD split is fixed, so \
+         the standard errors above do not include sampling variability of the data.",
+    );
+    let summary = rb.finish();
 
     println!("\n{summary}");
     if let Some(path) = &options.out {
@@ -1090,22 +1200,22 @@ mod tests {
         assert!(live_silent < 1.0);
     }
 
-    /// `distinct_predicted` counts **classes**, not samples. Counting samples
-    /// would make the collapse check unfireable, because a healthy 500-sample
-    /// split would read 500 either way.
+    /// `ReadoutAudit::new_multiclass` counts **classes**, not samples. Counting
+    /// samples would make the collapse check unfireable, because a healthy
+    /// 500-sample split would read 500 either way.
     #[test]
     fn distinct_predicted_counts_classes_not_samples() {
         let model = build_model(1, 4, 6, 5, 31);
         let one = dense(6, 5, 0, 7);
         let repeated = vec![one.clone(), one.clone(), one.clone(), one];
         assert_eq!(
-            distinct_predicted(&model, &repeated),
+            audit_model(&model, &repeated).n_distinct_predictions,
             1,
             "a deterministic model on four copies of one utterance predicts one class"
         );
         let varied: Vec<DenseTemporalExample> =
             (0..6).map(|s| dense(6, 5, (s % 3) as u32, 7 + s)).collect();
-        let distinct = distinct_predicted(&model, &varied);
+        let distinct = audit_model(&model, &varied).n_distinct_predictions;
         assert!(distinct >= 1, "an arm always predicts something");
         assert!(distinct <= SHD_N_CLASSES.min(varied.len()));
     }

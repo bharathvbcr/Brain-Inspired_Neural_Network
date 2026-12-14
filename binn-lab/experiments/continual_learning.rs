@@ -50,8 +50,8 @@ fn main() -> ExitCode {
         println!(
             "Task {}: Train Acc -> LearnedFB={:.4} | BPTT={:.4}",
             t_idx + 1,
-            r_fb.accuracy,
-            r_bptt.accuracy
+            r_fb.accuracy(),
+            r_bptt.accuracy()
         );
 
         // Evaluate retention on previous tasks

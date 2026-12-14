@@ -85,7 +85,7 @@ impl EpropReference {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         assert!(!train.is_empty(), "e-prop reference needs training data");
         assert!(!test.is_empty(), "e-prop reference needs test data");
         for _ in 0..epochs {
@@ -94,22 +94,28 @@ impl EpropReference {
             }
         }
 
-        let mut correct = 0usize;
+        let mut probe = binn_core::eval::StimulusProbe::new();
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut pred_labels = Vec::with_capacity(test.len());
         let mut loss_sum = 0.0f32;
         for (x1, x2, y) in test {
-            let (logit, _) = self.forward_rates(x1, x2);
+            let (logit, rates) = self.forward_rates(x1, x2);
+            probe.observe_f32(&rates);
             let p = sigmoid(logit);
             loss_sum += bce(p, *y);
-            let pred = if p >= 0.5 { 1.0 } else { 0.0 };
-            if (pred - y).abs() < 0.5 {
-                correct += 1;
-            }
+            let pred = p >= 0.5;
+            predictions.push(pred);
+            pred_labels.push(u32::from(pred));
+            truths.push(*y >= 0.5);
         }
-        GradientReferenceReport {
-            label: EPROP_REFERENCE_LABEL,
-            accuracy: correct as f32 / test.len() as f32,
-            loss: loss_sum / test.len() as f32,
-        }
+        let audit = binn_core::eval::ReadoutAudit::new(&predictions, &truths, Some(&probe));
+        binn_core::eval::EvaluatedArm::new(
+            EPROP_REFERENCE_LABEL,
+            audit,
+            loss_sum / test.len() as f32,
+        )
+        .with_predictions(pred_labels)
     }
 
     fn train_one(&mut self, x1: &[f32; T], x2: &[f32; T], y: f32) {
@@ -249,10 +255,11 @@ mod tests {
         let report = model.train_and_evaluate(120, &train, &test);
         assert_eq!(report.label, EPROP_REFERENCE_LABEL);
         assert!(
-            report.accuracy >= 0.60,
+            report.accuracy() >= 0.60,
             "e-prop reference should learn coincidence; accuracy={}",
-            report.accuracy
+            report.accuracy()
         );
+        assert!(report.audit.n_distinct_states.unwrap_or(0) > 1);
     }
 
     #[test]

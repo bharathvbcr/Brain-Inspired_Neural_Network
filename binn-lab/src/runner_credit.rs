@@ -17,6 +17,7 @@ use binn_learn::{
 };
 
 use crate::credit_config::{CreditArm, CreditConfig};
+use crate::logging::{Alignment, ReportBuilder};
 use crate::runner::{
     boost_readout_incoming, build_dense_local, build_sparse_assembly, clear_eligibility,
     edge_index, freeze_trials, mean, mean_var, reset_c1_dynamic_state, run_positive_control,
@@ -196,121 +197,136 @@ impl CreditRunner {
 
     /// Render a self-contained preregistered results note.
     pub fn render_markdown(report: &CreditReport, config: &CreditConfig) -> String {
-        let mut md = String::new();
-        md.push_str("# BINN exact-forward credit-assignment repreregistration\n\n");
-        md.push_str(
+        let mut rb = ReportBuilder::new();
+        rb.title("BINN exact-forward credit-assignment repreregistration");
+        rb.paragraph(
             "**Canonical C1 is immutable:** protocol-v2 hash `c1-118207fbc3eaba53` \
              and every G2 threshold remain unchanged. These are separate protocols \
-             with fresh held-out seeds.\n\n",
+             with fresh held-out seeds.",
         );
         if config.is_isolation_calibrated_protocol() {
-            md.push_str(&format!(
+            rb.paragraph(format!(
                 "**Sparsity-calibrated trial-isolation (`c1x-iso-s-*`):** clears \
                  `ThreeFactor.last_spike`, applies C3-style full dynamic membrane reset, \
                  and selects k-WTA over all finite membranes (winner floor; arm protocol \
                  versions = base + {}). G2 / sparsity-band thresholds unchanged. Does **not** \
-                 reopen frozen `c1x-*`, prior `c1x-iso-*`, or protocol-v2 G2.\n\n",
+                 reopen frozen `c1x-*`, prior `c1x-iso-*`, or protocol-v2 G2.",
                 crate::credit_config::CREDIT_ISOLATION_CALIBRATED_PROTOCOL_OFFSET
             ));
         } else if config.is_isolation_protocol() {
-            md.push_str(&format!(
+            rb.paragraph(format!(
                 "**Trial-isolation protocol (`c1x-iso-*`):** clears `ThreeFactor.last_spike` \
                  and applies C3-style full dynamic membrane reset at trial boundaries \
                  (arm protocol versions = base + {}). Does **not** reopen frozen non-isolated \
-                 `c1x-*` hashes or protocol-v2 G2.\n\n",
+                 `c1x-*` hashes or protocol-v2 G2.",
                 crate::credit_config::CREDIT_ISOLATION_PROTOCOL_OFFSET
             ));
         }
-        md.push_str(&format!(
-            "- schedule: **{}**\n- seeds: {}\n- train/test: {}/{}\n- matched epochs: {}\n\
-             - trial isolation: **{}**\n",
+        rb.bullet(format!(
+            "schedule: **{}**",
             if report.pilot {
                 "PILOT (development only)"
             } else {
                 "SCIENTIFIC"
-            },
-            config.base.n_seeds,
-            config.base.n_train,
-            config.base.n_test,
-            config.matched_epochs,
+            }
+        ));
+        rb.bullet(format!("seeds: {}", config.base.n_seeds));
+        rb.bullet(format!(
+            "train/test: {}/{}",
+            config.base.n_train, config.base.n_test
+        ));
+        rb.bullet(format!("matched epochs: {}", config.matched_epochs));
+        rb.bullet(format!(
+            "trial isolation: **{}**",
             if config.is_isolation_protocol() {
                 "yes"
             } else {
                 "no (frozen c1x-* path)"
             }
         ));
-        md.push_str(&format!(
-            "- positive control: {:.4} (minimum {:.4})\n\
-             - activity sparsity: {:.4} (valid [{:.4}, {:.4}])\n\
-             - exact-forward parity: **{}**\n\n",
-            report.positive_control_mean,
-            config.base.g2_min_positive_control,
+        rb.bullet(format!(
+            "positive control: {:.4} (minimum {:.4})",
+            report.positive_control_mean, config.base.g2_min_positive_control
+        ));
+        rb.bullet(format!(
+            "activity sparsity: {:.4} (valid [{:.4}, {:.4}])",
             report.mean_activity_sparsity,
             config.base.activity_sparsity_min,
-            config.base.activity_sparsity_max,
-            if report.parity.all_pass() {
-                "PASS"
-            } else {
-                "FAIL"
-            }
+            config.base.activity_sparsity_max
         ));
+        let parity_status = if report.parity.all_pass() {
+            "PASS"
+        } else {
+            "FAIL"
+        };
+        rb.bullet(format!("exact-forward parity: **{parity_status}**"));
+        rb.blank_line();
 
-        md.push_str("## Arm hashes and results\n\n");
-        md.push_str(
-            "| arm | protocol | hash | mean accuracy | gap LCB | verdict |\n\
-             |---|---:|---|---:|---:|---|\n",
+        rb.h2("Arm hashes and results");
+        rb.table(
+            &[
+                ("arm", Alignment::Left),
+                ("protocol", Alignment::Right),
+                ("hash", Alignment::Left),
+                ("mean accuracy", Alignment::Right),
+                ("gap LCB", Alignment::Right),
+                ("verdict", Alignment::Left),
+            ],
+            |t| {
+                for summary in &report.summaries {
+                    t.row([
+                        format!("`{}`", summary.arm.as_str()),
+                        summary.protocol_version.to_string(),
+                        format!("`{}`", summary.config_hash),
+                        format!("{:.4}", summary.mean_accuracy),
+                        format!("{:.4}", summary.gap_closed_lower_95),
+                        format!("**{}**", summary.verdict.as_str()),
+                    ]);
+                }
+            },
         );
-        for summary in &report.summaries {
-            md.push_str(&format!(
-                "| `{}` | {} | `{}` | {:.4} | {:.4} | **{}** |\n",
-                summary.arm.as_str(),
-                summary.protocol_version,
-                summary.config_hash,
-                summary.mean_accuracy,
-                summary.gap_closed_lower_95,
-                summary.verdict.as_str()
-            ));
-        }
 
-        md.push_str("\n## Exact-forward contract\n\n");
-        md.push_str(
+        rb.h2("Exact-forward contract");
+        rb.paragraph(
             "Assembly arms share the production LatencyEncoder, event engine, \
              sparse topology and initialized weights, membrane-score hard k-WTA, \
              forced winners, dual readout decision, frozen split, and deterministic \
              exposure order. The one-pass arm is the declared exposure diagnostic; \
              all other assembly arms use the matched epoch count. The dense arm is \
-             the declared topology control.\n\n",
+             the declared topology control.",
         );
-        md.push_str("| check | passed |\n|---|---|\n");
-        for (name, passed) in [
-            ("topology", report.parity.topology_equal),
-            ("initial weights", report.parity.initialization_equal),
-            ("frozen split", report.parity.split_equal),
-            (
-                "matched exposure order",
-                report.parity.matched_exposure_order_equal,
-            ),
-            ("initial prediction", report.parity.initial_prediction_equal),
-            ("initial winners", report.parity.initial_winners_equal),
-            ("initial charges", report.parity.initial_charges_equal),
-            (
-                "forward target independence",
-                report.parity.target_independent_forward,
-            ),
-            ("no test updates", report.parity.test_updates_absent),
-        ] {
-            md.push_str(&format!("| {name} | {passed} |\n"));
-        }
+        rb.table(
+            &[("check", Alignment::Left), ("passed", Alignment::Left)],
+            |t| {
+                for (name, passed) in [
+                    ("topology", report.parity.topology_equal),
+                    ("initial weights", report.parity.initialization_equal),
+                    ("frozen split", report.parity.split_equal),
+                    (
+                        "matched exposure order",
+                        report.parity.matched_exposure_order_equal,
+                    ),
+                    ("initial prediction", report.parity.initial_prediction_equal),
+                    ("initial winners", report.parity.initial_winners_equal),
+                    ("initial charges", report.parity.initial_charges_equal),
+                    (
+                        "forward target independence",
+                        report.parity.target_independent_forward,
+                    ),
+                    ("no test updates", report.parity.test_updates_absent),
+                ] {
+                    t.row([name.to_string(), passed.to_string()]);
+                }
+            },
+        );
 
-        md.push_str(
-            "\n## Preregistered interpretation contract\n\n\
-             - If epoch-matched broadcast improves over one-pass, exposure was material.\n\
-             - If the exact-forward gradient reference collapses, the old front-end/reference mismatch inflated the gap.\n\
-             - If RPE alone improves, reward centering/scaling was material.\n\
-             - If E-prop/DFA improve while matched broadcast does not, neuron-specific credit is supported.\n\
-             - No outcome changes or rescues canonical protocol-v2 G2.\n",
-        );
-        md
+        rb.h2("Preregistered interpretation contract");
+        rb.bullet("If epoch-matched broadcast improves over one-pass, exposure was material.");
+        rb.bullet("If the exact-forward gradient reference collapses, the old front-end/reference mismatch inflated the gap.");
+        rb.bullet("If RPE alone improves, reward centering/scaling was material.");
+        rb.bullet("If E-prop/DFA improve while matched broadcast does not, neuron-specific credit is supported.");
+        rb.bullet("No outcome changes or rescues canonical protocol-v2 G2.");
+        rb.finish()
     }
 }
 
