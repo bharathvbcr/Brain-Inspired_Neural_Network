@@ -24,6 +24,8 @@
 //! without entering the pairing table. Forward dynamics stay bit-identical; only
 //! the trace the credit signal multiplies gets richer.
 
+use std::ops::Range;
+
 use binn_core::{Csc, Csr, Tick};
 use binn_engine::{CellId, Engine};
 
@@ -74,6 +76,8 @@ pub struct ThreeFactor {
     last_spike: Vec<Option<Tick>>,
     /// Near-miss events to fold into the next absorb, then drained.
     pending_candidates: Vec<CandidateSpike>,
+    /// Optional excitatory lower bound `(post_cells, w_min)` for afferent synapses.
+    excitatory_floor: Option<(Range<CellId>, f32)>,
 }
 
 impl ThreeFactor {
@@ -90,7 +94,29 @@ impl ThreeFactor {
             spike_cursor: 0,
             last_spike: Vec::new(),
             pending_candidates: Vec::new(),
+            excitatory_floor: None,
         }
+    }
+
+    /// Opt-in strictly positive lower bound `w_min` on synapses targeting `post_cells`.
+    ///
+    /// Prevents negative-reward updates from driving excitatory afferent weights
+    /// negative and permanently silencing postsynaptic cells under `v > 0` filters.
+    pub fn with_excitatory_floor(mut self, post_cells: Range<CellId>, w_min: f32) -> Self {
+        assert!(
+            w_min.is_finite() && w_min > 0.0,
+            "excitatory weight floor w_min must be finite and > 0.0 (got {w_min})"
+        );
+        self.excitatory_floor = Some((post_cells, w_min));
+        self
+    }
+
+    /// Return the configured excitatory weight floor, if any.
+    #[inline]
+    pub fn excitatory_floor(&self) -> Option<(&Range<CellId>, f32)> {
+        self.excitatory_floor
+            .as_ref()
+            .map(|(range, w_min)| (range, *w_min))
     }
 
     /// Ablation: ignore eligibility (`e ≡ 0`).
@@ -306,6 +332,11 @@ impl ThreeFactor {
                 };
                 let dw = self.eta * e * gate - decay_term;
                 syn.weight += dw;
+                if let Some((ref post_range, w_min)) = self.excitatory_floor {
+                    if post_range.contains(&posts[i]) && syn.weight < w_min {
+                        syn.weight = w_min;
+                    }
+                }
                 if edge_w[i].to_bits() != syn.weight.to_bits() {
                     edge_w[i] = syn.weight;
                 }
@@ -358,6 +389,11 @@ impl ThreeFactor {
             };
             let dw = self.eta * e * gate - decay_term;
             syn.weight += dw;
+            if let Some((ref post_range, w_min)) = self.excitatory_floor {
+                if post_range.contains(&posts[i]) && syn.weight < w_min {
+                    syn.weight = w_min;
+                }
+            }
             if edge_w[i].to_bits() != syn.weight.to_bits() {
                 edge_w[i] = syn.weight;
             }
@@ -1253,5 +1289,44 @@ mod tests {
         learner.apply_weights(&mut fast_nan, &nan_mod, 25);
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
+    }
+
+    #[test]
+    fn excitatory_floor_clamps_only_target_population() {
+        // 0 (input) -> 1 (hidden) -> 2 (readout)
+        let build = || {
+            let mut eng = Engine::with_cells(3);
+            let conn = Csr::from_adjacency(&[vec![1u32], vec![2u32], vec![]]);
+            eng.set_connectivity(conn, vec![0.10, 0.10]);
+            eng.force_spike(0, 1);
+            eng.force_spike(1, 3);
+            eng.force_spike(2, 5);
+            let _ = eng.step_until(8);
+            eng
+        };
+
+        let mut eng_unbounded = build();
+        let mut unbounded = ThreeFactor::new(0.5, 0.0, 30.0);
+        unbounded.update(&mut eng_unbounded, Modulators::reward(-1.0));
+        assert!(
+            eng_unbounded.edge_w[0] < 0.0 && eng_unbounded.edge_w[1] < 0.0,
+            "default ThreeFactor must remain unbounded"
+        );
+
+        let mut eng_bounded = build();
+        let mut bounded = ThreeFactor::new(0.5, 0.0, 30.0).with_excitatory_floor(1..2, 0.02);
+        bounded.update(&mut eng_bounded, Modulators::reward(-1.0));
+        assert_eq!(
+            eng_bounded.edge_w[0], 0.02,
+            "input->hidden synapse must clamp at w_min"
+        );
+        assert_eq!(
+            eng_bounded.syn.get(0).unwrap().weight.to_bits(),
+            eng_bounded.edge_w[0].to_bits()
+        );
+        assert!(
+            eng_bounded.edge_w[1] < 0.0,
+            "hidden->readout synapse outside post_cells must remain free to depress"
+        );
     }
 }

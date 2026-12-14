@@ -5,9 +5,10 @@ use binn_engine::Engine;
 use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
     shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
-    ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    AttentionConfig, AttentionParams, HomeostaticScaler, Learner, MatchedArm, MatchedShdSample,
+    Modulators, PostSynapticCredit, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout,
+    ShdArmWeights, ShdArmWorkspace, ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig,
+    ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -62,6 +63,54 @@ fn plasticity_update(c: &mut Criterion) {
         });
     });
     group.finish();
+
+    // C2 bounded excitatory plasticity + local homeostatic scaling step (5 -> 64 -> 5).
+    let mut c2_rows: Vec<Vec<u32>> = vec![Vec::new(); 74];
+    for (pre, row) in c2_rows.iter_mut().enumerate().take(5) {
+        for k in 0..8usize {
+            row.push((5 + (pre * 13 + k * 7) % 64) as u32);
+        }
+        row.sort_unstable();
+        row.dedup();
+    }
+    for (h, row) in c2_rows.iter_mut().enumerate().take(69).skip(5) {
+        for ro in 69..74usize {
+            if (h + ro) % 2 == 0 {
+                row.push(ro as u32);
+            }
+        }
+    }
+    let c2_conn = Csr::from_adjacency(&c2_rows);
+    let c2_nnz = c2_conn.nnz();
+    let mut c2_engine = Engine::with_cells(74);
+    c2_engine.set_connectivity(c2_conn, vec![0.15; c2_nnz]);
+    let mut c2_learner = ThreeFactor::new(0.30, 0.002, 40.0).with_excitatory_floor(5..69, 0.02);
+    let mut c2_scaler =
+        HomeostaticScaler::new(5..69, 0..5, 32, 2.0 / 64.0, 0.15, 0.25, 0.0, 0.02, 1.5);
+    let mut c2_credit = PostSynapticCredit::zeros(74);
+    c2_credit.set(69, 1.0);
+    for h in 5..69u32 {
+        c2_credit.set(h, 1.0);
+    }
+    let mut c2_tick = 10u64;
+    let mut c2_group = c.benchmark_group("c2_bounded_homeostatic");
+    c2_group.throughput(Throughput::Elements(c2_nnz as u64));
+    c2_group.bench_function("c2_three_factor_homeostasis_step", |b| {
+        b.iter(|| {
+            c2_learner.reset_pairing_state();
+            c2_engine.force_spike(0, c2_tick);
+            c2_engine.force_spike(5, c2_tick + 2);
+            c2_engine.force_spike(69, c2_tick + 4);
+            let _ = c2_engine.step_until(c2_tick + 6);
+            let _ = c2_learner.update_with_credit_counted(&mut c2_engine, &c2_credit);
+            c2_scaler.record_activity(&[5, 12]);
+            let touched = c2_scaler.apply(&mut c2_engine);
+            c2_engine.syn.zero_eligibilities();
+            c2_tick += 20;
+            black_box((touched, c2_engine.edge_w[0]));
+        });
+    });
+    c2_group.finish();
 
     // Wave 4 SHD training & eval mega-kernels (sparse 700-channel & 140-channel rasters).
     let (t_steps, n_in_700, hidden, n_classes) = (100usize, 700usize, 128usize, 20usize);

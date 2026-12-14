@@ -25,6 +25,7 @@ use binn_lab::{C2Config, C2Runner};
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut quick = false;
+    let mut bounded_homeostatic = false;
     let mut hash: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut enable_c2 = false;
@@ -32,6 +33,7 @@ fn main() -> ExitCode {
     while i < args.len() {
         match args[i].as_str() {
             "--quick" => quick = true,
+            "--bounded-homeostatic" => bounded_homeostatic = true,
             "--enable-c2" => enable_c2 = true,
             "--override-g2-for" => {
                 i += 1;
@@ -110,6 +112,10 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    } else if bounded_homeostatic && quick {
+        C2Config::c2_bounded_homeostatic_quick()
+    } else if bounded_homeostatic {
+        C2Config::c2_bounded_homeostatic()
     } else if quick {
         C2Config::c2_quick()
     } else {
@@ -127,10 +133,11 @@ fn main() -> ExitCode {
     let md = C2Runner::render_results_markdown(&report, &config);
 
     let out_path = out.unwrap_or_else(|| {
-        let default_name = if config.quick {
-            "results/c2_g3_quick.md"
-        } else {
-            "results/c2_g3.md"
+        let default_name = match (config.bounded_homeostatic.is_some(), config.quick) {
+            (true, true) => "results/c2_g3_bounded_homeostatic_quick.md",
+            (true, false) => "results/c2_g3_bounded_homeostatic.md",
+            (false, true) => "results/c2_g3_quick.md",
+            (false, false) => "results/c2_g3.md",
         };
         let candidates = [
             PathBuf::from(default_name),
@@ -152,8 +159,26 @@ fn main() -> ExitCode {
 
     println!("G3 verdict: {}", report.verdict.as_str());
     println!(
-        "forgetting: local={:.4} baseline={:.4}  below_baseline={}",
-        report.mean_forgetting_local, report.mean_forgetting_baseline, report.below_baseline
+        "forgetting: local={:.4} (std={:.4}, min={:.4}, max={:.4}) baseline={:.4}  below_baseline={}",
+        report.mean_forgetting_local,
+        report.forgetting_local_spread.std_dev,
+        report.forgetting_local_spread.min,
+        report.forgetting_local_spread.max,
+        report.mean_forgetting_baseline,
+        report.below_baseline
+    );
+    println!(
+        "final accuracy: local={:.4} (std={:.4}, min={:.4}, max={:.4}) baseline={:.4}",
+        report.mean_final_accuracy_local,
+        report.final_accuracy_local_spread.std_dev,
+        report.final_accuracy_local_spread.min,
+        report.final_accuracy_local_spread.max,
+        report.mean_final_accuracy_baseline
+    );
+    println!(
+        "activity sparsity (GC7): mean={:.4} (cap k/N={:.4})",
+        report.mean_activity_sparsity,
+        config.nominal_activity_fraction()
     );
     println!(
         "overlap intervention: high={:.4} low={:.4} shuffle={:.4}  direction_ok={}",
@@ -176,12 +201,16 @@ fn env_override_c2() -> bool {
 
 fn print_help() {
     eprintln!(
-        "Usage: c2 --enable-c2 [--quick] [--config-hash HASH] [--out PATH]\n\
+        "Usage: c2 --enable-c2 [--bounded-homeostatic] [--quick] [--config-hash HASH] [--out PATH]\n\
          \n\
          Kill-gate override (required; pick one):\n\
            --enable-c2\n\
            --override-g2-for c2\n\
            BINN_OVERRIDE_G2_FOR=c2\n\
+         \n\
+         Options:\n\
+           --bounded-homeostatic  Enable bounded excitatory plasticity, local homeostatic\n\
+                                  scaling, trial pairing resets, and decoupled target credit.\n\
          \n\
          Class-incremental continual learning (U14 / Gate G3). Opt-in only.\n\
          Does not reopen protocol-v2 kill-gate c1-118207fbc3eaba53.\n\
