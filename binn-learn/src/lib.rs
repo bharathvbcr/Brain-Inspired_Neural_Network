@@ -131,4 +131,4 @@ pub use shd_temporal::{
 pub use surrogate_lif_baseline::{
     SurrogateLifReference, DEFAULT_SURROGATE_BETA, SURROGATE_LIF_REFERENCE_LABEL,
 };
-pub use three_factor::{CandidateSpike, Learner, ThreeFactor};
+pub use three_factor::{CandidateSpike, DendriticSurrogateConfig, Learner, ThreeFactor};

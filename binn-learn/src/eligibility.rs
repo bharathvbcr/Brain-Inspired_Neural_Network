@@ -144,6 +144,12 @@ impl SurrogateEligibility {
     }
 
     #[inline]
+    pub fn stdp_contrib(&self, t_pre: Tick, t_post: Tick, v_post: f32, theta_post: f32) -> f32 {
+        let dt = t_post as f32 - t_pre as f32;
+        stdp_surrogate(dt, v_post, theta_post, self.beta)
+    }
+
+    #[inline]
     pub fn add_stdp(
         &self,
         syn: &mut Synapse,
@@ -152,8 +158,7 @@ impl SurrogateEligibility {
         v_post: f32,
         theta_post: f32,
     ) {
-        let dt = t_post as f32 - t_pre as f32;
-        syn.eligibility += stdp_surrogate(dt, v_post, theta_post, self.beta);
+        syn.eligibility += self.stdp_contrib(t_pre, t_post, v_post, theta_post);
     }
 }
 
@@ -204,11 +209,16 @@ impl DualEligibility {
     }
 
     #[inline]
+    pub fn add_contrib(&self, syn: &mut Synapse, contrib: f32) {
+        syn.eligibility += contrib;
+        syn.elig_slow += contrib;
+    }
+
+    #[inline]
     pub fn add_stdp(&self, syn: &mut Synapse, t_pre: Tick, t_post: Tick) {
         let dt = t_post as f32 - t_pre as f32;
         let stdp_val = stdp(dt);
-        syn.eligibility += stdp_val;
-        syn.elig_slow += stdp_val;
+        self.add_contrib(syn, stdp_val);
     }
 }
 
@@ -233,8 +243,13 @@ impl PlateauGatedEligibility {
     }
 
     #[inline]
+    pub fn is_plateau_active(&self, branch_v: f32) -> bool {
+        branch_v >= self.plateau_threshold
+    }
+
+    #[inline]
     pub fn add_stdp_gated(&self, syn: &mut Synapse, t_pre: Tick, t_post: Tick, branch_v: f32) {
-        if branch_v >= self.plateau_threshold {
+        if self.is_plateau_active(branch_v) {
             let dt = t_post as f32 - t_pre as f32;
             syn.eligibility += stdp(dt);
         }

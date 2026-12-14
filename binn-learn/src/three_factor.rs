@@ -25,11 +25,73 @@
 //! the trace the credit signal multiplies gets richer.
 
 use binn_core::{Csc, Csr, Tick};
-use binn_engine::{CellId, Engine};
+use binn_engine::cell::PLATEAU_THRESHOLD;
+use binn_engine::{Cell, CellId, Engine, K};
 
-use crate::eligibility::{self, Eligibility};
+use crate::eligibility::{
+    self, DualEligibility, Eligibility, PlateauGatedEligibility, SurrogateEligibility,
+};
 use crate::modulators::Modulators;
 use crate::CreditSignal;
+
+/// Configuration for opt-in dendritic plateau-gated, surrogate-weighted,
+/// dual-timescale eligibility traces on [`ThreeFactor`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DendriticSurrogateConfig {
+    /// Dendritic branch voltage threshold for plateau gating (default [`PLATEAU_THRESHOLD`]).
+    pub plateau_threshold: f32,
+    /// Somatic membrane proximity sharpness `beta` in `stdp_surrogate`.
+    pub surrogate_beta: f32,
+    /// Slow eligibility trace time constant `τ_slow` (ticks) for [`DualEligibility`].
+    pub tau_slow: f32,
+    /// Fast/slow mixing weight `α ∈ [0, 1]` for [`DualEligibility`].
+    pub dual_alpha: f32,
+}
+
+impl DendriticSurrogateConfig {
+    /// Construct a validated dendritic-surrogate eligibility configuration.
+    pub fn new(
+        plateau_threshold: f32,
+        surrogate_beta: f32,
+        tau_slow: f32,
+        dual_alpha: f32,
+    ) -> Self {
+        assert!(
+            plateau_threshold > 0.0 && plateau_threshold.is_finite(),
+            "plateau_threshold must be positive and finite"
+        );
+        assert!(
+            surrogate_beta >= 0.0 && surrogate_beta.is_finite(),
+            "surrogate_beta must be non-negative and finite"
+        );
+        assert!(
+            tau_slow > 0.0 && tau_slow.is_finite(),
+            "tau_slow must be positive and finite"
+        );
+        assert!(
+            (0.0..=1.0).contains(&dual_alpha),
+            "dual_alpha must be in [0, 1]"
+        );
+        Self {
+            plateau_threshold,
+            surrogate_beta,
+            tau_slow,
+            dual_alpha,
+        }
+    }
+}
+
+impl Default for DendriticSurrogateConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            plateau_threshold: PLATEAU_THRESHOLD,
+            surrogate_beta: 1.0,
+            tau_slow: 100.0,
+            dual_alpha: 0.5,
+        }
+    }
+}
 
 /// A near-miss postsynaptic event: credit for a spike that competition prevented.
 ///
@@ -74,6 +136,9 @@ pub struct ThreeFactor {
     last_spike: Vec<Option<Tick>>,
     /// Near-miss events to fold into the next absorb, then drained.
     pending_candidates: Vec<CandidateSpike>,
+    /// Optional dendritic plateau-gated + surrogate-weighted + dual-timescale mode.
+    /// Defaults to `None` for full 0-ULP backward compatibility.
+    dendritic_surrogate: Option<DendriticSurrogateConfig>,
 }
 
 impl ThreeFactor {
@@ -90,7 +155,22 @@ impl ThreeFactor {
             spike_cursor: 0,
             last_spike: Vec::new(),
             pending_candidates: Vec::new(),
+            dendritic_surrogate: None,
         }
+    }
+
+    /// Enable opt-in dendritic plateau-gated, surrogate-weighted, dual-timescale
+    /// eligibility traces.
+    #[inline]
+    pub fn with_dendritic_surrogate(mut self, cfg: DendriticSurrogateConfig) -> Self {
+        self.dendritic_surrogate = Some(cfg);
+        self
+    }
+
+    /// Inspect the active dendritic-surrogate configuration, if enabled.
+    #[inline]
+    pub fn dendritic_surrogate(&self) -> Option<DendriticSurrogateConfig> {
+        self.dendritic_surrogate
     }
 
     /// Ablation: ignore eligibility (`e ≡ 0`).
@@ -189,6 +269,12 @@ impl ThreeFactor {
     fn absorb_spikes(&mut self, engine: &mut Engine) {
         let n = engine.num_cells();
         self.ensure_cells(n);
+
+        if let Some(cfg) = self.dendritic_surrogate {
+            self.absorb_spikes_dendritic(engine, cfg);
+            return;
+        }
+
         let elig = Eligibility::new(self.tau_e);
 
         if self.pending_candidates.is_empty() {
@@ -267,8 +353,117 @@ impl ThreeFactor {
         self.pending_candidates.clear();
     }
 
+    fn absorb_spikes_dendritic(&mut self, engine: &mut Engine, cfg: DendriticSurrogateConfig) {
+        let plateau = PlateauGatedEligibility::new(self.tau_e, cfg.plateau_threshold);
+        let surrogate = SurrogateEligibility::new(self.tau_e, cfg.surrogate_beta);
+        let dual = DualEligibility::new(self.tau_e, cfg.tau_slow, cfg.dual_alpha);
+
+        if self.pending_candidates.is_empty() {
+            let (spike_log, cells, conn, conn_rev, syn) =
+                engine.spikes_cells_and_topology_with_syn_mut();
+            let spikes = spike_log.as_slice();
+            if self.spike_cursor > spikes.len() {
+                self.spike_cursor = 0;
+            }
+            let tail = &spikes[self.spike_cursor..];
+            self.spike_cursor = spikes.len();
+            if tail.windows(2).all(|w| w[0].t <= w[1].t) {
+                for sp in tail {
+                    apply_spike_stdp_dendritic(
+                        syn,
+                        cells,
+                        conn,
+                        conn_rev,
+                        &mut self.last_spike,
+                        &plateau,
+                        &surrogate,
+                        &dual,
+                        sp.cell,
+                        sp.t,
+                    );
+                }
+                return;
+            }
+            let mut new_spikes: Vec<(CellId, Tick)> =
+                tail.iter().map(|sp| (sp.cell, sp.t)).collect();
+            new_spikes.sort_by_key(|&(_, t)| t);
+            for (cell, t) in new_spikes {
+                apply_spike_stdp_dendritic(
+                    syn,
+                    cells,
+                    conn,
+                    conn_rev,
+                    &mut self.last_spike,
+                    &plateau,
+                    &surrogate,
+                    &dual,
+                    cell,
+                    t,
+                );
+            }
+            return;
+        }
+
+        let spikes = engine.spikes().as_slice();
+        if self.spike_cursor > spikes.len() {
+            self.spike_cursor = 0;
+        }
+        let mut new_spikes: Vec<(CellId, Tick)> = spikes[self.spike_cursor..]
+            .iter()
+            .map(|sp| (sp.cell, sp.t))
+            .collect();
+        new_spikes.sort_by_key(|&(_, t)| t);
+        self.spike_cursor = spikes.len();
+        let (_, cells, conn, conn_rev, syn) = engine.spikes_cells_and_topology_with_syn_mut();
+
+        let mut events: Vec<(Tick, u8, CellId, f32)> = new_spikes
+            .into_iter()
+            .map(|(cell, t)| (t, 0u8, cell, 0.0))
+            .collect();
+        events.extend(
+            self.pending_candidates
+                .iter()
+                .map(|c| (c.t, 1u8, c.cell, c.scale)),
+        );
+        events.sort_by_key(|&(t, is_candidate, _, _)| (t, is_candidate));
+
+        for (t, is_candidate, cell, scale) in events {
+            if is_candidate == 0 {
+                apply_spike_stdp_dendritic(
+                    syn,
+                    cells,
+                    conn,
+                    conn_rev,
+                    &mut self.last_spike,
+                    &plateau,
+                    &surrogate,
+                    &dual,
+                    cell,
+                    t,
+                );
+            } else {
+                apply_candidate_stdp_dendritic(
+                    syn,
+                    cells,
+                    conn_rev,
+                    &self.last_spike,
+                    &plateau,
+                    &surrogate,
+                    &dual,
+                    cell,
+                    t,
+                    scale,
+                );
+            }
+        }
+        self.pending_candidates.clear();
+    }
+
     fn apply_weights<S: CreditSignal>(&self, engine: &mut Engine, signal: &S, now: Tick) -> u64 {
         let elig = Eligibility::new(self.tau_e);
+        let dual = self
+            .dendritic_surrogate
+            .map(|cfg| DualEligibility::new(self.tau_e, cfg.tau_slow, cfg.dual_alpha));
         let posts = &engine.conn.col;
         let edge_w = &mut engine.edge_w;
         assert_eq!(engine.syn.len(), edge_w.len());
@@ -279,7 +474,11 @@ impl ThreeFactor {
 
         if zero_elig_noop && engine.syn.can_sparse_apply_weights() {
             engine.syn.apply_dirty_elig_weights(now, |i, syn| {
-                elig.decay_to(syn, now);
+                if let Some(ref d) = dual {
+                    d.decay_to(syn, now);
+                } else {
+                    elig.decay_to(syn, now);
+                }
                 let e = if self.use_eligibility {
                     syn.eligibility
                 } else {
@@ -314,8 +513,10 @@ impl ThreeFactor {
         }
 
         engine.syn.apply_all_weights(|i, syn| {
+            let slow_zero = dual.is_none() || syn.elig_slow.to_bits() == 0;
             if zero_elig_noop
                 && syn.eligibility.to_bits() == 0
+                && slow_zero
                 && syn.weight.is_finite()
                 && syn.weight.to_bits() != (-0.0f32).to_bits()
             {
@@ -328,7 +529,11 @@ impl ThreeFactor {
                 return;
             }
             // Decay to weight-apply time from last STDP/touch.
-            elig.decay_to(syn, now);
+            if let Some(ref d) = dual {
+                d.decay_to(syn, now);
+            } else {
+                elig.decay_to(syn, now);
+            }
             let e = if self.use_eligibility {
                 syn.eligibility
             } else {
@@ -530,6 +735,191 @@ fn apply_candidate_stdp(
         } else if syns.is_elig_dirty(e) {
             let syn = syns.touch_elig(e);
             elig.decay_to(syn, t);
+        } else {
+            syns.stamp_clean_elig_time(e, t);
+        }
+    }
+}
+
+#[inline]
+fn branch_plateau_active(
+    post_cell: &Cell,
+    edge_idx: usize,
+    plateau: &PlateauGatedEligibility,
+) -> bool {
+    let branch = (edge_idx % K) as u8;
+    if (plateau.plateau_threshold - PLATEAU_THRESHOLD).abs() == 0.0 {
+        post_cell.branch_plateau(branch)
+    } else {
+        let b = branch as usize;
+        b < K && plateau.is_plateau_active(post_cell.v_dend[b])
+    }
+}
+
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+fn apply_spike_stdp_dendritic(
+    syns: &mut binn_engine::Synapses,
+    cells: &[Cell],
+    conn: &Csr,
+    conn_rev: &Csc,
+    last_spike: &mut [Option<Tick>],
+    plateau: &PlateauGatedEligibility,
+    surrogate: &SurrogateEligibility,
+    dual: &DualEligibility,
+    cell: CellId,
+    t: Tick,
+) {
+    let c = cell as usize;
+    assert!(c < last_spike.len());
+
+    if syns.is_all_elig_dirty() {
+        let items = syns.as_mut_slice_for_all_dirty_elig();
+        if c < conn.nrows() {
+            let start = conn.row_ptr[c] as usize;
+            let end = conn.row_ptr[c + 1] as usize;
+            for e in start..end {
+                let post = conn.col[e] as usize;
+                let syn = &mut items[e];
+                dual.decay_to(syn, t);
+                if let Some(t_post) = last_spike[post] {
+                    let post_cell = &cells[post];
+                    if branch_plateau_active(post_cell, e, plateau) {
+                        let contrib =
+                            surrogate.stdp_contrib(t, t_post, post_cell.v, post_cell.theta);
+                        dual.add_contrib(syn, contrib);
+                    }
+                }
+            }
+        }
+        if c < conn_rev.ncols() {
+            let post_cell = &cells[c];
+            for (pre, edge) in conn_rev.incoming(c) {
+                let e = edge as usize;
+                let syn = &mut items[e];
+                dual.decay_to(syn, t);
+                if let Some(t_pre) = last_spike[pre as usize] {
+                    if branch_plateau_active(post_cell, e, plateau) {
+                        let contrib =
+                            surrogate.stdp_contrib(t_pre, t, post_cell.v, post_cell.theta);
+                        dual.add_contrib(syn, contrib);
+                    }
+                }
+            }
+        }
+        last_spike[c] = Some(t);
+        return;
+    }
+
+    // Presynaptic spike: STDP on outgoing CSR edges (pre → post).
+    if c < conn.nrows() {
+        let start = conn.row_ptr[c] as usize;
+        let end = conn.row_ptr[c + 1] as usize;
+        for e in start..end {
+            let post = conn.col[e] as usize;
+            if let Some(t_post) = last_spike[post] {
+                let post_cell = &cells[post];
+                if branch_plateau_active(post_cell, e, plateau) {
+                    let syn = syns.touch_elig(e);
+                    dual.decay_to(syn, t);
+                    let contrib = surrogate.stdp_contrib(t, t_post, post_cell.v, post_cell.theta);
+                    dual.add_contrib(syn, contrib);
+                } else if syns.is_elig_dirty(e) {
+                    let syn = syns.touch_elig(e);
+                    dual.decay_to(syn, t);
+                } else {
+                    syns.stamp_clean_elig_time(e, t);
+                }
+            } else if syns.is_elig_dirty(e) {
+                let syn = syns.touch_elig(e);
+                dual.decay_to(syn, t);
+            } else {
+                syns.stamp_clean_elig_time(e, t);
+            }
+        }
+    }
+
+    // Postsynaptic spike: STDP on incoming CSC edges (pre → cell).
+    if c < conn_rev.ncols() {
+        let post_cell = &cells[c];
+        for (pre, edge) in conn_rev.incoming(c) {
+            let e = edge as usize;
+            if let Some(t_pre) = last_spike[pre as usize] {
+                if branch_plateau_active(post_cell, e, plateau) {
+                    let syn = syns.touch_elig(e);
+                    dual.decay_to(syn, t);
+                    let contrib = surrogate.stdp_contrib(t_pre, t, post_cell.v, post_cell.theta);
+                    dual.add_contrib(syn, contrib);
+                } else if syns.is_elig_dirty(e) {
+                    let syn = syns.touch_elig(e);
+                    dual.decay_to(syn, t);
+                } else {
+                    syns.stamp_clean_elig_time(e, t);
+                }
+            } else if syns.is_elig_dirty(e) {
+                let syn = syns.touch_elig(e);
+                dual.decay_to(syn, t);
+            } else {
+                syns.stamp_clean_elig_time(e, t);
+            }
+        }
+    }
+
+    last_spike[c] = Some(t);
+}
+
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+fn apply_candidate_stdp_dendritic(
+    syns: &mut binn_engine::Synapses,
+    cells: &[Cell],
+    conn_rev: &Csc,
+    last_spike: &[Option<Tick>],
+    plateau: &PlateauGatedEligibility,
+    surrogate: &SurrogateEligibility,
+    dual: &DualEligibility,
+    cell: CellId,
+    t: Tick,
+    scale: f32,
+) {
+    debug_assert!(scale.is_finite() && scale > 0.0, "scale must be positive");
+    let c = cell as usize;
+    if c >= conn_rev.ncols() {
+        return;
+    }
+    let post_cell = &cells[c];
+    if syns.is_all_elig_dirty() {
+        let items = syns.as_mut_slice_for_all_dirty_elig();
+        for (pre, edge) in conn_rev.incoming(c) {
+            let e = edge as usize;
+            let syn = &mut items[e];
+            dual.decay_to(syn, t);
+            if let Some(t_pre) = last_spike[pre as usize] {
+                if branch_plateau_active(post_cell, e, plateau) {
+                    let contrib =
+                        scale * surrogate.stdp_contrib(t_pre, t, post_cell.v, post_cell.theta);
+                    dual.add_contrib(syn, contrib);
+                }
+            }
+        }
+        return;
+    }
+    for (pre, edge) in conn_rev.incoming(c) {
+        let e = edge as usize;
+        if let Some(t_pre) = last_spike[pre as usize] {
+            if branch_plateau_active(post_cell, e, plateau) {
+                let syn = syns.touch_elig(e);
+                dual.decay_to(syn, t);
+                let contrib =
+                    scale * surrogate.stdp_contrib(t_pre, t, post_cell.v, post_cell.theta);
+                dual.add_contrib(syn, contrib);
+            } else if syns.is_elig_dirty(e) {
+                let syn = syns.touch_elig(e);
+                dual.decay_to(syn, t);
+            } else {
+                syns.stamp_clean_elig_time(e, t);
+            }
+        } else if syns.is_elig_dirty(e) {
+            let syn = syns.touch_elig(e);
+            dual.decay_to(syn, t);
         } else {
             syns.stamp_clean_elig_time(e, t);
         }
@@ -1253,5 +1643,71 @@ mod tests {
         learner.apply_weights(&mut fast_nan, &nan_mod, 25);
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
+    }
+
+    #[test]
+    fn dendritic_surrogate_updates_recurrent_edge_above_plateau_and_gates_below() {
+        // Two recurrently connected cells: 0 -> 1 (edge 0, branch 0) and 1 -> 0 (edge 1, branch 1).
+        let build_recurrent = || {
+            let mut eng = Engine::with_cells(2);
+            let conn = Csr::from_parts(vec![0, 1, 2], vec![1, 0]).expect("recurrent CSR");
+            eng.set_connectivity(conn, vec![0.25, 0.25]);
+            eng
+        };
+
+        // Case 1: Branch 0 voltage stays below PLATEAU_THRESHOLD -> update gated off.
+        let mut eng_below = build_recurrent();
+        eng_below.cell_mut(1).v_dend[0] = PLATEAU_THRESHOLD - 0.1;
+        eng_below.force_spike(0, 10);
+        eng_below.force_spike(1, 12); // dt = +2 >= 1
+        let _ = eng_below.step_until(12);
+        // Ensure branch 0 remains strictly below plateau threshold after step.
+        eng_below.cell_mut(1).v_dend[0] = PLATEAU_THRESHOLD - 0.05;
+
+        let mut learner_below = ThreeFactor::new(0.5, 0.0, 40.0)
+            .with_dendritic_surrogate(DendriticSurrogateConfig::default());
+        let w0_below = eng_below.edge_w[0];
+        learner_below.update(&mut eng_below, Modulators::reward(1.0));
+        assert_eq!(
+            eng_below.edge_w[0].to_bits(),
+            w0_below.to_bits(),
+            "recurrent edge must be gated off when target branch v_dend < PLATEAU_THRESHOLD"
+        );
+
+        // Case 2: Branch 0 voltage >= PLATEAU_THRESHOLD with dt >= 1 -> recurrent edge updates.
+        let mut eng_above = build_recurrent();
+        eng_above.force_spike(0, 10);
+        eng_above.force_spike(1, 12); // dt = +2 >= 1
+        let _ = eng_above.step_until(12);
+        eng_above.cell_mut(1).v_dend[0] = PLATEAU_THRESHOLD + 0.1;
+        eng_above.cell_mut(1).v = 0.9; // near theta = 1.0
+
+        let mut learner_above = ThreeFactor::new(0.5, 0.0, 40.0)
+            .with_dendritic_surrogate(DendriticSurrogateConfig::default());
+        let w0_above = eng_above.edge_w[0];
+        learner_above.update(&mut eng_above, Modulators::reward(1.0));
+        assert!(
+            eng_above.edge_w[0] > w0_above,
+            "recurrent edge 0->1 must potentiate when dt >= 1 and branch plateau is active (before={w0_above}, after={})",
+            eng_above.edge_w[0]
+        );
+
+        // Case 3: Somatic proximity modulates update magnitude (near theta > far from theta).
+        let mut eng_far = build_recurrent();
+        eng_far.force_spike(0, 10);
+        eng_far.force_spike(1, 12);
+        let _ = eng_far.step_until(12);
+        eng_far.cell_mut(1).v_dend[0] = PLATEAU_THRESHOLD + 0.1;
+        eng_far.cell_mut(1).v = 0.0; // far from theta = 1.0
+
+        let mut learner_far = ThreeFactor::new(0.5, 0.0, 40.0)
+            .with_dendritic_surrogate(DendriticSurrogateConfig::default());
+        learner_far.update(&mut eng_far, Modulators::reward(1.0));
+        assert!(
+            eng_far.edge_w[0] > w0_above && eng_above.edge_w[0] > eng_far.edge_w[0],
+            "near-threshold soma must yield larger surrogate-weighted update than far soma (near={}, far={})",
+            eng_above.edge_w[0],
+            eng_far.edge_w[0]
+        );
     }
 }

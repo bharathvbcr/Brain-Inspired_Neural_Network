@@ -84,6 +84,7 @@ fn main() -> ExitCode {
     let mut isolation = false;
     let mut spike = false;
     let mut spike_s = false;
+    let mut spike_dend = false;
     let mut project = false;
     let mut reinforce_fb = false;
     let mut rfb_learned = false;
@@ -156,6 +157,7 @@ fn main() -> ExitCode {
             "--isolation" | "--iso" => isolation = true,
             "--spike" | "--natural-spike" => spike = true,
             "--spike-s" | "--calibrated-spike" => spike_s = true,
+            "--spike-dend" | "--spike-s-dend" | "--dendritic-spike" => spike_dend = true,
             "--project" | "--ac-project" => project = true,
             "--reinforce-fb" | "--rfb" | "--live-reinforce-fb" => reinforce_fb = true,
             "--rfb-learned" | "--reinforce-fb-learned" => rfb_learned = true,
@@ -1039,6 +1041,7 @@ fn main() -> ExitCode {
                     counterfactual,
                     project,
                     spike_s,
+                    spike_dend,
                     spike,
                     isolation,
                     sensitivity: sensitivity.as_deref(),
@@ -1143,6 +1146,12 @@ fn main() -> ExitCode {
         } else {
             Config::c1_project()
         }
+    } else if spike_dend {
+        if quick {
+            Config::c1_spike_dend_quick()
+        } else {
+            Config::c1_spike_dend()
+        }
     } else if spike_s {
         if quick {
             Config::c1_spike_s_quick()
@@ -1246,6 +1255,8 @@ fn main() -> ExitCode {
             " (live ReinforceFeedback; does not reopen v2 kill-gate / flip default ±1)"
         } else if config.is_project_protocol() {
             " (Assembly-Calculus project; does not reopen v2 kill-gate)"
+        } else if config.is_spike_dend_protocol() {
+            " (dendritic plateau-gated natural-spiking; does not alter c1-spike-s / reopen v2)"
         } else if config.is_spike_s_protocol() {
             " (calibrated natural-spiking; does not reopen v2 / reinterpret v6)"
         } else if config.is_spike_protocol() {
@@ -1342,6 +1353,12 @@ fn main() -> ExitCode {
                 "results/c1_project_quick.md"
             } else {
                 "results/c1_project.md"
+            }
+        } else if config.is_spike_dend_protocol() {
+            if config.quick {
+                "results/c1_spike_dend_quick.md"
+            } else {
+                "results/c1_spike_dend.md"
             }
         } else if config.is_spike_s_protocol() {
             if config.quick {
@@ -2408,6 +2425,7 @@ struct ProtocolFlags<'a> {
     counterfactual: bool,
     project: bool,
     spike_s: bool,
+    spike_dend: bool,
     spike: bool,
     isolation: bool,
     sensitivity: Option<&'a str>,
@@ -2496,7 +2514,13 @@ fn validate_protocol_flag_hash(
              use a c1-project* hash or omit --config-hash"
         ));
     }
-    if flags.spike_s && !c.is_spike_s_protocol() {
+    if flags.spike_dend && !c.is_spike_dend_protocol() {
+        return Err(format!(
+            "--spike-dend refuses non-c1-spike-s-dend config-hash `{h}` — \
+             use a c1-spike-s-dend* hash or omit --config-hash"
+        ));
+    }
+    if flags.spike_s && (!c.is_spike_s_protocol() || c.is_spike_dend_protocol()) {
         return Err(format!(
             "--spike-s refuses non-c1-spike-s config-hash `{h}` — \
              use a c1-spike-s* hash or omit --config-hash"
