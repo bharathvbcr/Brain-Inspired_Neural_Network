@@ -94,6 +94,9 @@ run "the lead matched FAIL is never widened to 'broadcast'" "$PY" scripts/check_
 run "published verdicts match their analyser" "$PY" scripts/check_verdicts_transcribed.py
 # A stale index reports a state that has moved, which is worse than none.
 run "the record index is current" "$PY" scripts/build_results_index.py --check
+# The claim provenance ledger is the single authority for README headline claims,
+# retired report banners, and next-wave preregistration governance.
+run "claim provenance ledger is valid and in sync" "$PY" scripts/sync_claim_ledger.py --check
 run "published numbers reproduce from cells" "$PY" scripts/verify_published_numbers.py
 # The reproducibility claim was a hand-picked overlap of three configurations.
 # Derived instead, it is eight — and the four that were missed include the

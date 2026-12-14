@@ -7,6 +7,10 @@ on:
       - "**/Cargo.toml"
       - "Cargo.lock"
       - "scripts/**"
+      - "claims/**"
+      - "results/**"
+      - "README.md"
+      - "docs/**"
       - ".github/workflows/ci.yml"
   pull_request:
     paths:
@@ -14,6 +18,10 @@ on:
       - "**/Cargo.toml"
       - "Cargo.lock"
       - "scripts/**"
+      - "claims/**"
+      - "results/**"
+      - "README.md"
+      - "docs/**"
       - ".github/workflows/ci.yml"
 
 jobs:
@@ -33,6 +41,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history is required so `sync_claim_ledger.py --check` can verify
+          # historical `attested_by` preregistration commit SHAs.
+          fetch-depth: 0
 
       - name: Install ripgrep
         # `rg` ships in the ubuntu image but not the macOS one, and
@@ -98,6 +110,12 @@ jobs:
       # told from one that passed, so the shape is scanned for rather than
       # remembered. The scanner refuses to report unless it first catches its
       # own fixture.
+      - name: Claim provenance ledger
+        run: |
+          python3 scripts/sync_claim_ledger.py --check
+          python3 scripts/test_sync_claim_ledger.py
+          python3 scripts/test_results_index.py
+
       - name: No check waits forever, or passes on silence
         run: |
           python3 scripts/check_no_stdin_hangs.py

@@ -184,25 +184,45 @@ flowchart TD
 ### The Core Hypothesis
 The central thesis was that compartmental LIF cells, sparse $k$-WTA assemblies, and online three-factor plasticity could match gradient-based learning on temporal sequence benchmarks without backward unrolls.
 
-### What the Experiments Found
-1. **Broadcast $\pm 1$ Three-Factor Insufficiency (Lead Negative — Gate G2 / C1):**
-   - On an identical dense-LIF forward pass, broadcast $\pm 1$ scalar reward fails to guide credit assignment, remaining at chance accuracy (**0.5000** feed-forward, **0.5100** recurrent; gap LCB **0.0000** and **−0.0192**; `c1-match-6f6000f148f7d30c`, **FAIL** on both graphs, $n=20$).
-   - In contrast, graded feedback alignment (**Matched DFA: 0.9925**) and per-neuron feedback (**Matched RL: 0.9950**) pass the gate. Spatial addressability or gradient-aligned signals are strictly required.
-   - These are the **post-repair** figures. The 2026-07 record reported 0.9387 and 0.9200 for the same two arms on a forward pass that emitted **zero spikes at every seed**; the repair and the 20-seed rerun that replaced them are in [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](results/RESULT_2026-08-25_MATCHED_ARCH_RERUN.md), which also **retired the four config hashes** those numbers were published under. The lead negative is the one arm that survived the repair unchanged.
-2. **Live $k$-WTA Transfer Barrier:**
-   - Transferring successful continuous credit rules to event-driven $k$-WTA architectures encounters severe performance drops due to hard competition boundaries and muted thresholds (v13–v24).
-3. **Temporal Attention Readout on LIF (SHD Breakthrough):**
-   - Adding a full-sequence self-attention branch alongside the rate readout over feedforward LIF spiking features achieves **0.8320** accuracy on Spiking Heidelberg Digits (**12/12 seeds $\ge 0.80$**, gain **+0.1258** over rate readout, on the glibc fleet). This instrument uses backpropagation through time.
-   - **Wave 9 measured order dependence at this configuration**: bin-shuffling reduces attention-arm accuracy by **0.1337**, leaving an advantage of **0.0050** over the rate arm (about 96% of the intact advantage is lost).
-4. **Sleep-Provenance Consolidation (`U21` / `binn-learn::consolidation`):**
-   - Standard FIFO replay (`exact-replay`) and naive label-free replay (`offline-local-consolidation`) suffer catastrophic forgetting (`0.8000` mean forgetting, `0.2000` final mean accuracy across 10 scientific seeds in [`results/u21_consolidation.md`](results/u21_consolidation.md)).
-   - Pairing dual-store fast/slow weights with decoupled coordinate-wise erase/write gating (`DecoupledConsolidationGate`), homeostatic dormancy threshold renewal (`HomeostaticRenewal`), and bipartite episodic provenance (`ProvenanceTable` in `SleepConsolidationLearner` and `SpikingSleepConsolidator`) eliminates forgetting (**`0.0000` mean forgetting, `1.0000` final mean accuracy** across 10 seeds) without disclosing labels during offline sleep, while supporting exact surgical episode/task revocation.
-5. **Weight-Space Programming & Direct Synaptic Synthesis ([`results/WEIGHT_SPACE_PROGRAMMING.md`](results/WEIGHT_SPACE_PROGRAMMING.md)):**
-   - Extending Weight-Space Programming (Takehi, Teoh, Zhang, & Khattab, MIT CSAIL, 2026) to event-driven neuromorphic graphs reveals the structural weight-space failure modes of local learning and demonstrates zero-gradient rescues:
-     - **Full-corpus audit (`0/150` on-disk `.weights` are trained) & recurrent BPTT:** contracting recurrent weights ($0.25\times$, Frobenius ball $\|W_{\text{rec}}\|_F \le 3.0$) reduces exploding gradient norms by **`7.8e13×`** ($4.52 \times 10^{25} \to 5.79 \times 10^{11}$).
-     - **Finite-threshold natural spiking (`c1-spike-s`):** programming a 4-cell 2-hop recurrent coincidence motif ($0.401\%$ of CSR edges) elevates 20-seed accuracy from **`0.4700` to `0.9887`** under finite $\theta = 1.0$ and live recurrence while keeping activity sparsity at $0.01562$.
-     - **Compositional depth (`C3 v2`):** intra-checkpoint layer averaging fails at $D \ge 4$, whereas tiling a locally learned $D = 1$ block ($0$ gradients) extends the compositional horizon from **`D* = 3` to `D* = 8`** at **`1.0000` accuracy**.
-     - **Continual forgetting (`C2`):** local plasticity drives $100\%$ ($37/37$) of afferent synapses negative; phase-boundary weight locking cuts forgetting **`5.1×`** ($0.8948 \to 0.1760$, 0 replay buffer). In 20-class `SHD`, row homeostasis wakes silent LIF units ($0.0500 \to 0.0861$), while 0-data Frobenius rescaling rescues Wave 26 attention saturation ($0.0043 \to 2.6614$ entropy).
+<!-- BEGIN LEDGER -->
+<!-- Generated from claims/ledger.toml (sha256:25382a26cdeb) by scripts/sync_claim_ledger.py. Do not edit by hand. -->
+
+### What the Experiments Found (Ledger-Verified Confirmatory Claims)
+
+Every number below is generated from [`claims/ledger.toml`](claims/ledger.toml) and verified in CI against an attested preregistration commit, an in-repo manifest/analyser, and an explicit confidence interval or bound.
+
+| Claim | Verified Result | Confidence Interval / Bound | Provenance & Verification |
+|---|---|---|---|
+| **Broadcast ±1 Three-Factor Insufficiency (Gate G2 / C1 Lead Negative)**<br>Broadcast ±1 scalar reward stays at chance on both repaired dense-LIF forward graphs; survives the silent-init repair unchanged. | **0.5000** FF / **0.5100** Rec (`FAIL`, `c1-match-6f6000f148f7d30c`, n=20) | 95% gap LCB **0.0000** (FF) / **−0.0192** (Rec) vs 0.50 bar | Prereg: [`PREREG_2026-08-25_MATCHED_ARCH_RERUN_ON_BOTH_FORWARDS.md`](results/PREREG_2026-08-25_MATCHED_ARCH_RERUN_ON_BOTH_FORWARDS.md) (`c57a749`)<br>Report: [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](results/RESULT_2026-08-25_MATCHED_ARCH_RERUN.md)<br>Verify: `cargo run --locked --release -p binn-lab --bin c1 -- --matched-arch --config-hash c1-match-6f6000f148f7d30c` |
+| **Matched DFA & Matched RL Controls (Post-Repair Dense-LIF)**<br>Graded feedback alignment and REINFORCE × frozen B_i pass on repaired spiking forwards (disclose broadcast-graded 0.9975; EventProp reversed to PASS 0.8900/0.9450). | DFA **0.9925** FF / **0.9875** Rec (`PASS`); RL **0.9950** FF / **0.9812** Rec (`PASS`, n=20) | 95% gap LCB **0.9689** (DFA, `c1-dfa-f79c01ea36fe27d7`) / **0.9765** (RL, `c1-rl-d35e13c758e522f8`) | Prereg: [`PREREG_2026-08-25_MATCHED_ARCH_RERUN_ON_BOTH_FORWARDS.md`](results/PREREG_2026-08-25_MATCHED_ARCH_RERUN_ON_BOTH_FORWARDS.md) (`c57a749`)<br>Report: [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](results/RESULT_2026-08-25_MATCHED_ARCH_RERUN.md)<br>Verify: `cargo run --locked --release -p binn-lab --bin c1 -- --matched-dfa --config-hash c1-dfa-f79c01ea36fe27d7` |
+| **SHD Temporal Attention Readout Gain over Rate Readout (Anchor)**<br>Full-sequence self-attention readout over feedforward LIF spikes clears 0.80 on 12/12 anchor seeds and sustains +0.1275 gain across 32 seeds. | **0.8320** (`+0.1258`, 12/12 ≥ 0.80); **0.8332** (`+0.1275` at n=32, glibc fleet, BPTT) | Intact gain **+0.1275 [+0.1228, +0.1322]** (95% paired bootstrap CI, n=32) | Prereg: [`PREREG_2026-08-27_THE_MECHANISM_ACROSS_THE_DESIGN_SPACE.md`](results/PREREG_2026-08-27_THE_MECHANISM_ACROSS_THE_DESIGN_SPACE.md) (`d4a64f7`)<br>Report: [`DID_INTERVALS_2026-09-29.md`](results/DID_INTERVALS_2026-09-29.md)<br>Verify: `python3 scripts/did_confidence_intervals.py` |
+| **SHD Anchor Temporal-Order Dependence (Bin-Shuffled Share & DiD)**<br>Destroying temporal order removes 94.5% of the anchor gain (post-hoc share with paired bootstrap CI; replaces retired n=12 96% figure). | **94.5%** of intact gain lost under bin-shuffling (`DiD +0.1205`, 32/32 seeds) | Share **90.9%–97.9%**, DiD **+0.1205 [+0.1142, +0.1267]** (95% paired bootstrap CI, n=32) | Prereg: [`PREREG_2026-08-27_THE_MECHANISM_ACROSS_THE_DESIGN_SPACE.md`](results/PREREG_2026-08-27_THE_MECHANISM_ACROSS_THE_DESIGN_SPACE.md) (`d4a64f7`)<br>Report: [`AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md`](results/AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md)<br>Verify: `python3 scripts/did_confidence_intervals.py --share` |
+| **SHD Spike-Dropout Robustness (Wave 29, 90% Spike Destruction)**<br>Destroying 90% of spikes hurts the rate readout (−0.1112) more than attention (−0.0646), confirming the mechanism does not run through spike counts. | DiD **−0.0467** (attention gain grows 0.1193 → 0.1659 at p90, Apple libm, n=12) | Seed DiD span **[−0.0795, −0.0172]** (H29-1: 12/12 < +0.03; H29-2: 11/12 < −0.03) | Prereg: [`PREREG_2026-09-07_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md`](results/PREREG_2026-09-07_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md) (`20b7a20`)<br>Report: [`RESULT_2026-09-09_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md`](results/RESULT_2026-09-09_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md)<br>Verify: `python3 scripts/aws/analyse_wave29.py results/shd_attention_wave29_local` |
+
+### Exploratory & Unpreregistered Findings (Quarantined)
+
+The entries below are **not** confirmatory claims: they lack preregistered attestation and/or confidence intervals and are explicitly quarantined until next-wave preregistered runs complete.
+
+| Exploratory Track | Status Badge | Observed Figures (Unpreregistered) | Source & Quarantine Notice |
+|---|---|---|---|
+| **Live k-WTA Transfer Barrier (v13–v24)**<br>Transferring continuous credit rules to event-driven k-WTA architectures stalls; historical 0.51 gap estimate is retired. | `EXPLORATORY` | Severe accuracy drop under hard k-WTA & muted thresholds (v13–v24) | Report: [`CODE_FIRST_TRANSFER_STATUS.md`](results/CODE_FIRST_TRANSFER_STATUS.md)<br>Run: `cargo run --locked --release -p binn-lab --bin c1 -- --config-hash c1-118207fbc3eaba53` |
+| **Post-G2 Overrides: G3 Continual Forgetting (C2) & G4 Scaling (R2)**<br>Exploratory post-G2 branches; no confidence intervals computed yet — governed by draft next-wave G3/G4 preregistrations. | `EXPLORATORY` | G3 `FAIL` (local forgetting 0.8948 vs replay 0.2725, n=10); G4 `NO-GO` (slope −0.1924, n=8) | Report: [`c2_g3.md`](results/c2_g3.md)<br>Run: `cargo run --release -p binn-lab --bin c2 -- --enable-c2 --out results/c2_g3.md` |
+| **Sleep-Provenance Consolidation (U21 / binn-learn::consolidation)**<br>Unpreregistered exploratory post-G2 override without CIs; quarantined until spiking U21 preregistered controls complete. | `EXPLORATORY` | 0.0000 mean forgetting, 1.0000 final mean accuracy vs 0.8000 / 0.2000 FIFO replay (n=10) | Report: [`u21_consolidation.md`](results/u21_consolidation.md)<br>Run: `cargo run --release -p binn-lab --bin extensions -- --enable-u21` |
+| **Weight-Space Programming & Direct Synaptic Synthesis**<br>Unpreregistered diagnostic & zero-gradient surgery without CIs; original probe manifest scratch/binn_wsp_probe/Cargo.toml is absent from repository. | `EXPLORATORY` | 0/150 trained .weights; c1-spike-s 0.4700→0.9887; C3 D*=3→8; C2 forgetting 0.8948→0.1760 | Report: [`WEIGHT_SPACE_PROGRAMMING.md`](results/WEIGHT_SPACE_PROGRAMMING.md)<br>Unpreregistered exploratory report; cited probe manifest scratch/binn_wsp_probe/Cargo.toml is absent from the repository. |
+
+### Next-Wave Preregistration Governance (`draft`)
+
+8 next-wave tracks are registered in `draft` state in [`claims/ledger.toml`](claims/ledger.toml) and blocked from confirmatory promotion until all pre-commit checklist items are checked and attested by a git commit:
+
+- `g2_controls` (`draft`): Next-wave Gate G2 (C1) strengthened controls on non-saturated headroom task
+- `g3_controls` (`draft`): Next-wave Gate G3 (C2) continual learning controls with confidence intervals
+- `g4_controls` (`draft`): Next-wave Gate G4 (R2) multi-area scaling controls
+- `g5_controls` (`draft`): Next-wave Gate G5 efficiency and activity-vs-compute controls
+- `u21_spiking_controls` (`draft`): Next-wave spiking U21 sleep-provenance consolidation controls
+- `wsp_next_wave` (`draft`): Next-wave Weight-Space Programming confirmatory study with in-repo harness
+- `shd_delays` (`draft`): [PREREG_2026-11-08_ATTENTION_ON_THE_DELAY_SUBSTRATE.md](results/PREREG_2026-11-08_ATTENTION_ON_THE_DELAY_SUBSTRATE.md) — Attention read-out on the learned-delay substrate (DCLS)
+- `shd_fast_numerics` (`draft`): [PREREG_2026-11-11_FAST_NUMERICS_BRIDGE.md](results/PREREG_2026-11-11_FAST_NUMERICS_BRIDGE.md) — Fast-numerics bridge: --numerics blas vs exact at the SHD anchor (n=24)
+<!-- END LEDGER -->
 
 ---
 

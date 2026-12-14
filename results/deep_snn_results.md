@@ -1,5 +1,9 @@
 # Deep SNN Scaling Report
 
+<!-- BEGIN RETIREMENT BANNER -->
+> **WITHDRAWN 2026-08-20 — see [`RESULT_2026-08-20_DEEP_SNN_V134_CEILING_IS_AT_CHANCE.md`](RESULT_2026-08-20_DEEP_SNN_V134_CEILING_IS_AT_CHANCE.md).** v134 re-run showed every depth-matched gradient ceiling sits at chance (INVALID_HARNESS).
+<!-- END RETIREMENT BANNER -->
+
 > **SUPERSEDED AND WITHDRAWN — 2026-08-20.** The v134 re-run is on disk at
 > [`deep_snn_results_v134.md`](deep_snn_results_v134.md) and it does not restate
 > this result; it removes the basis for one. **Every depth-matched gradient
