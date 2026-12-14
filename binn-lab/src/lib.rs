@@ -52,7 +52,10 @@ pub mod shd_sweep_runner;
 pub mod timestamp;
 pub mod transfer_harness;
 
-pub use c2_config::{C2Config, C2_EXPERIMENT, C2_HASH_PREFIX, C2_PROTOCOL_VERSION};
+pub use c2_config::{
+    C2Config, C2SleepConfig, C2_EXPERIMENT, C2_HASH_PREFIX, C2_PROTOCOL_VERSION,
+    C2_SLEEP_PROTOCOL_VERSION,
+};
 pub use c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_HASH_PREFIX, C3_BPTT_PROTOCOL_VERSION};
 pub use c3_config::{C3Config, C3_EXPERIMENT, C3_HASH_PREFIX, C3_PROTOCOL_VERSION};
 pub use c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_HASH_PREFIX, C3_V2_PROTOCOL_VERSION};

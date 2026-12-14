@@ -12,8 +12,25 @@ pub const C2_HASH_PREFIX: &str = "c2-";
 /// Scientific protocol version mixed into every C2 config hash.
 pub const C2_PROTOCOL_VERSION: u64 = 1;
 
+/// Opt-in sleep-consolidation protocol version mixed into C2 hashes when
+/// `C2Config::sleep` is `Some(_)`.
+pub const C2_SLEEP_PROTOCOL_VERSION: u64 = 2;
+
 /// Experiment name for the default C2 preset.
 pub const C2_EXPERIMENT: &str = "c2";
+
+/// Opt-in `SpikingSleepConsolidator` schedule parameters for C2 protocol v2.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct C2SleepConfig {
+    /// Wake-phase gated plasticity rate (`SpikingSleepConsolidator::eta_wake`).
+    pub eta_wake: f32,
+    /// Offline sleep consolidation rate (`SpikingSleepConsolidator::eta_sleep`).
+    pub eta_sleep: f32,
+    /// Maximum number of non-empty wake episodic traces retained in the ring buffer.
+    pub sleep_trace_budget: usize,
+    /// Number of traces sampled and replayed at each phase boundary.
+    pub sleep_updates_per_phase: usize,
+}
 
 /// Public, hashable C2 configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +67,8 @@ pub struct C2Config {
     pub quick: bool,
     /// Explicit acknowledgment that this run overrides the v8 G2 kill-gate.
     pub kill_gate_override: bool,
+    /// Opt-in spiking sleep consolidation configuration (protocol v2 when `Some`).
+    pub sleep: Option<C2SleepConfig>,
 }
 
 impl C2Config {
@@ -72,6 +91,7 @@ impl C2Config {
             scientific_n_seeds: 10,
             quick: false,
             kill_gate_override: false,
+            sleep: None,
         }
     }
 
@@ -88,9 +108,48 @@ impl C2Config {
         c
     }
 
+    /// Default scientific C2 sleep-consolidation schedule (protocol v2, 10 seeds).
+    pub fn c2_sleep_default() -> Self {
+        let mut c = Self::c2_default();
+        c.sleep = Some(C2SleepConfig {
+            eta_wake: 0.25,
+            eta_sleep: 0.15,
+            sleep_trace_budget: 64,
+            sleep_updates_per_phase: 64,
+        });
+        c
+    }
+
+    /// Quick/PILOT C2 sleep-consolidation schedule (protocol v2, 3 seeds).
+    pub fn c2_sleep_quick() -> Self {
+        let mut c = Self::c2_quick();
+        c.sleep = Some(C2SleepConfig {
+            eta_wake: 0.25,
+            eta_sleep: 0.15,
+            sleep_trace_budget: 24,
+            sleep_updates_per_phase: 24,
+        });
+        c
+    }
+
+    /// Active protocol version for this config (`2` when sleep consolidation is enabled).
+    #[inline]
+    pub fn protocol_version(&self) -> u64 {
+        if self.sleep.is_some() {
+            C2_SLEEP_PROTOCOL_VERSION
+        } else {
+            C2_PROTOCOL_VERSION
+        }
+    }
+
     /// Known presets for hash round-trips.
     pub fn known_presets() -> Vec<Self> {
-        vec![Self::c2_default(), Self::c2_quick()]
+        vec![
+            Self::c2_default(),
+            Self::c2_quick(),
+            Self::c2_sleep_default(),
+            Self::c2_sleep_quick(),
+        ]
     }
 
     /// Reproduce a run from a previously printed hex hash of a known preset.
@@ -136,6 +195,13 @@ impl C2Config {
         mix(&mut h, self.baseline_lr.to_bits() as u64);
         mix(&mut h, self.scientific_n_seeds as u64);
         mix(&mut h, u64::from(self.quick));
+        if let Some(sleep) = self.sleep {
+            mix(&mut h, C2_SLEEP_PROTOCOL_VERSION);
+            mix(&mut h, sleep.eta_wake.to_bits() as u64);
+            mix(&mut h, sleep.eta_sleep.to_bits() as u64);
+            mix(&mut h, sleep.sleep_trace_budget as u64);
+            mix(&mut h, sleep.sleep_updates_per_phase as u64);
+        }
         h
     }
 
@@ -209,13 +275,46 @@ mod tests {
     }
 
     #[test]
+    fn sleep_presets_hash_distinctly_and_round_trip() {
+        let base = C2Config::c2_default();
+        let quick = C2Config::c2_quick();
+        let sleep_default = C2Config::c2_sleep_default();
+        let sleep_quick = C2Config::c2_sleep_quick();
+
+        assert_eq!(base.protocol_version(), C2_PROTOCOL_VERSION);
+        assert_eq!(sleep_default.protocol_version(), C2_SLEEP_PROTOCOL_VERSION);
+        assert_eq!(sleep_quick.protocol_version(), C2_SLEEP_PROTOCOL_VERSION);
+
+        assert_ne!(sleep_default.hash_string(), base.hash_string());
+        assert_ne!(sleep_quick.hash_string(), quick.hash_string());
+        assert_ne!(sleep_default.hash_string(), sleep_quick.hash_string());
+
+        assert_eq!(
+            C2Config::from_hash(&sleep_default.hash_string()).unwrap(),
+            sleep_default
+        );
+        assert_eq!(
+            C2Config::from_hash(&sleep_quick.hash_string()).unwrap(),
+            sleep_quick
+        );
+
+        let mut modified = sleep_default.clone();
+        modified.sleep.as_mut().unwrap().eta_sleep *= 1.1;
+        assert_ne!(modified.hash(), sleep_default.hash());
+        let mut modified_budget = sleep_default.clone();
+        modified_budget.sleep.as_mut().unwrap().sleep_trace_budget += 1;
+        assert_ne!(modified_budget.hash(), sleep_default.hash());
+    }
+
+    #[test]
     fn print_c2_hashes_for_docs() {
         for p in C2Config::known_presets() {
             eprintln!(
-                "C2 HASH {} proto={} quick={}",
+                "C2 HASH {} proto={} quick={} sleep={}",
                 p.hash_string(),
-                C2_PROTOCOL_VERSION,
-                p.quick
+                p.protocol_version(),
+                p.quick,
+                p.sleep.is_some()
             );
         }
     }
