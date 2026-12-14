@@ -10,6 +10,7 @@ pub mod contrastive;
 pub mod credit;
 pub mod eligibility;
 pub mod eprop_baseline;
+pub mod few_shot_proto_baseline;
 pub mod input_rate_control;
 pub mod matched_deep_gradient;
 pub mod matched_dfa_baseline;
@@ -20,6 +21,8 @@ pub mod matched_rl_baseline;
 pub mod modulators;
 pub mod multi_area_learn;
 pub mod numerics;
+pub mod online_ottt_sltt_baseline;
+pub mod online_sgd_bptt_baseline;
 pub mod pruning;
 pub mod scan_training;
 pub mod shared_bptt;
@@ -56,6 +59,10 @@ pub use eligibility::{
     SurrogateEligibility,
 };
 pub use eprop_baseline::{EpropReference, DEFAULT_EPROP_BETA, EPROP_REFERENCE_LABEL};
+pub use few_shot_proto_baseline::{
+    FewShotEpisodeOutcome, FewShotOnlineBpttBaseline, FewShotProtoNetBaseline,
+    FEW_SHOT_KSHOT_BPTT_LABEL, FEW_SHOT_PROTONET_LABEL,
+};
 pub use input_rate_control::{
     hierarchical_bootstrap, EquivalenceSummary, InputRateClassifier, InputRateConfig,
     InputRateReport, PairedPredictions, INPUT_RATE_CONTROL_LABEL,
@@ -81,6 +88,12 @@ pub use matched_rl_baseline::{
 };
 pub use modulators::Modulators;
 pub use numerics::{Numerics, BLAS_UNAVAILABLE};
+pub use online_ottt_sltt_baseline::{
+    OnlineOtttBaseline, OnlineSlttBaseline, ONLINE_OTTT_LABEL, ONLINE_SLTT_LABEL,
+};
+pub use online_sgd_bptt_baseline::{
+    OnlineSgdBaseline, OnlineSurrogateBpttBaseline, ONLINE_BPTT_LABEL, ONLINE_SGD_LABEL,
+};
 pub use pruning::{prune, PruneReport, PruningStrategy};
 pub use scan_training::{forward_scan_training, ScanTrainingTrace};
 pub use shared_bptt::{
@@ -131,4 +144,6 @@ pub use shd_temporal::{
 pub use surrogate_lif_baseline::{
     SurrogateLifReference, DEFAULT_SURROGATE_BETA, SURROGATE_LIF_REFERENCE_LABEL,
 };
-pub use three_factor::{CandidateSpike, Learner, ThreeFactor};
+pub use three_factor::{
+    CandidateSpike, Learner, OnlineStepOutcome, OnlineThreeFactorLif, OnlineWorkStats, ThreeFactor,
+};

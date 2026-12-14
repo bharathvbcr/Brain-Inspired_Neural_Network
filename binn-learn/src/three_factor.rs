@@ -24,8 +24,8 @@
 //! without entering the pairing table. Forward dynamics stay bit-identical; only
 //! the trace the credit signal multiplies gets richer.
 
-use binn_core::{Csc, Csr, Tick};
-use binn_engine::{CellId, Engine};
+use binn_core::{Csc, Csr, Rng, Tick};
+use binn_engine::{CellId, Engine, DEFAULT_TAU_M, THETA_REST, V_RESET};
 
 use crate::eligibility::{self, Eligibility};
 use crate::modulators::Modulators;
@@ -142,6 +142,45 @@ impl ThreeFactor {
         self.reset_pairing_state();
         self.spike_cursor = 0;
         self.last_update = 0;
+    }
+
+    /// Reset all episodic temporal state on both the learner and `engine`.
+    ///
+    /// Clears pairing timestamps, pending candidates, spike cursor, per-synapse
+    /// eligibility traces, and engine membrane/event queues while preserving
+    /// learned weights. Memory stays strictly O(1) in sequence length `T`.
+    pub fn reset_episodic_state(&mut self, engine: &mut Engine) {
+        self.reset_full_trial_state();
+        engine.syn.apply_all_weights(|_, syn| {
+            syn.eligibility = 0.0;
+            syn.last_elig_update = 0;
+        });
+        engine.reset_state();
+    }
+
+    /// Adapt synaptic weights over a few-shot support set using forward-only
+    /// three-factor plasticity (zero autograd, O(1) temporal memory).
+    ///
+    /// For each support step `idx in 0..support_steps`, `present_and_credit`
+    /// drives `engine` forward on that support example and returns the local
+    /// [`CreditSignal`] to apply. Returns total synapse updates performed.
+    pub fn adapt_support_set<F, S>(
+        &mut self,
+        engine: &mut Engine,
+        support_steps: usize,
+        mut present_and_credit: F,
+    ) -> u64
+    where
+        F: FnMut(usize, &mut Engine) -> S,
+        S: CreditSignal,
+    {
+        let mut total_updates = 0u64;
+        for step in 0..support_steps {
+            let signal = present_and_credit(step, engine);
+            total_updates =
+                total_updates.saturating_add(self.update_with_credit_counted(engine, &signal));
+        }
+        total_updates
     }
 
     /// Queue near-miss events for the next absorb, which drains them.
@@ -398,6 +437,355 @@ impl Learner for ThreeFactor {
     fn update(&mut self, engine: &mut Engine, m: Modulators) {
         let _ = self.update_counted(engine, m);
     }
+}
+
+/// Disjoint operation telemetry from one forward/update step on the online LIF
+/// substrate (maps directly to `binn_data::WorkCounters`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OnlineWorkStats {
+    pub source_spikes: u64,
+    pub synaptic_deliveries: u64,
+    pub cell_updates: u64,
+    pub plasticity_updates: u64,
+}
+
+impl OnlineWorkStats {
+    #[inline]
+    pub fn accumulate(&mut self, other: Self) {
+        self.source_spikes = self.source_spikes.saturating_add(other.source_spikes);
+        self.synaptic_deliveries = self
+            .synaptic_deliveries
+            .saturating_add(other.synaptic_deliveries);
+        self.cell_updates = self.cell_updates.saturating_add(other.cell_updates);
+        self.plasticity_updates = self
+            .plasticity_updates
+            .saturating_add(other.plasticity_updates);
+    }
+}
+
+/// Result of one prequential (predict-before-update) online step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OnlineStepOutcome {
+    /// Class predicted BEFORE applying the plasticity update.
+    pub predicted: u32,
+    /// Cross-entropy loss computed BEFORE applying the plasticity update.
+    pub loss: f32,
+    /// Pre-readout hidden firing rates (length `hidden`) for `StimulusProbe`.
+    pub hidden_rates: Vec<f32>,
+    /// Mean spike activity fraction in `[0, 1]` for GC7 `activity_sparsity`.
+    pub activity_sparsity: f32,
+    /// Disjoint work counters for this step.
+    pub work: OnlineWorkStats,
+}
+
+/// Production forward-only three-factor LIF learner for online one-pass and
+/// episodic few-shot benchmarks.
+///
+/// - **Zero autograd / zero reverse pass (GC1):** updates use only forward
+///   presynaptic/postsynaptic eligibility traces `e_ij` decayed online in O(1)
+///   memory and a local fixed-feedback three-factor modulator `M_j`.
+/// - **O(1) temporal memory:** resident state is `O(H * N_IN + C * H)`,
+///   strictly independent of sequence length `T`.
+/// - **Parameter-matched:** trainable parameter count is `H * N_IN + C * H + C`,
+///   matching OTTT, SLTT, online SGD, online BPTT, and ProtoNet at width `H`.
+#[derive(Clone, Debug)]
+pub struct OnlineThreeFactorLif {
+    n_in: usize,
+    hidden: usize,
+    n_classes: usize,
+    eta: f32,
+    lambda: f32,
+    alpha: f32,
+    beta: f32,
+    win: Vec<f32>,
+    wout: Vec<f32>,
+    bout: Vec<f32>,
+    /// Fixed seeded local feedback weights (non-trainable neuromodulator map).
+    fb: Vec<f32>,
+    /// Reusable O(1)-in-T scratch buffers.
+    u: Vec<f32>,
+    rates: Vec<f32>,
+    pre_trace: Vec<f32>,
+    elig_in: Vec<f32>,
+}
+
+impl OnlineThreeFactorLif {
+    /// Construct with deterministic ChaCha12 initialization matching the shared
+    /// silence-free LIF operating point.
+    pub fn new(
+        n_in: usize,
+        hidden: usize,
+        n_classes: usize,
+        eta: f32,
+        lambda: f32,
+        beta: f32,
+        seed: u64,
+    ) -> Self {
+        assert!(n_in >= 1 && hidden >= 1 && n_classes >= 2);
+        let mut rng = Rng::new(seed ^ 0x54D0_A4C4_0000_00F1);
+        let in_scale = 2.8f32 / (n_in as f32).sqrt();
+        let out_scale = 0.2f32 / (hidden as f32).sqrt();
+        let win: Vec<f32> = (0..hidden * n_in)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * in_scale)
+            .collect();
+        let wout: Vec<f32> = (0..n_classes * hidden)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * out_scale)
+            .collect();
+        let mut fb_rng = Rng::new(seed ^ 0x3FAC_7052_0000_0001);
+        let fb: Vec<f32> = (0..n_classes * hidden)
+            .map(|_| (fb_rng.next_f32() * 2.0 - 1.0) * out_scale)
+            .collect();
+        Self {
+            n_in,
+            hidden,
+            n_classes,
+            eta,
+            lambda,
+            alpha: (-1.0f32 / DEFAULT_TAU_M).exp(),
+            beta,
+            win,
+            wout,
+            bout: vec![0.0; n_classes],
+            fb,
+            u: vec![0.0; hidden],
+            rates: vec![0.0; hidden],
+            pre_trace: vec![0.0; n_in],
+            elig_in: vec![0.0; hidden * n_in],
+        }
+    }
+
+    /// Total trainable parameter count (`win + wout + bout`).
+    #[inline]
+    pub fn param_count(&self) -> usize {
+        self.win.len() + self.wout.len() + self.bout.len()
+    }
+
+    /// Resident heap + struct bytes. Strictly O(1) in sequence length `T`.
+    pub fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + (self.win.capacity()
+                + self.wout.capacity()
+                + self.bout.capacity()
+                + self.fb.capacity()
+                + self.u.capacity()
+                + self.rates.capacity()
+                + self.pre_trace.capacity()
+                + self.elig_in.capacity())
+                * std::mem::size_of::<f32>()
+    }
+
+    /// Reset episodic membrane, rate, and eligibility trace buffers.
+    pub fn reset_episodic_state(&mut self) {
+        self.u.fill(0.0);
+        self.rates.fill(0.0);
+        self.pre_trace.fill(0.0);
+        self.elig_in.fill(0.0);
+    }
+
+    /// Forward-only prediction without weight modification.
+    pub fn predict(&mut self, frames: &[f32], t_len: usize) -> OnlineStepOutcome {
+        assert!(t_len >= 1 && frames.len() >= t_len * self.n_in);
+        self.reset_episodic_state();
+        let mut work = OnlineWorkStats::default();
+        let mut total_hidden_spikes = 0.0f32;
+        let theta = THETA_REST;
+
+        for step in 0..t_len {
+            let base = step * self.n_in;
+            let frame = &frames[base..base + self.n_in];
+            let mut active_in = 0u64;
+            for &x in frame {
+                if x != 0.0 {
+                    active_in += 1;
+                }
+            }
+            work.source_spikes += active_in;
+            work.synaptic_deliveries += active_in * self.hidden as u64;
+            work.cell_updates += self.hidden as u64;
+
+            for i in 0..self.hidden {
+                let row = &self.win[i * self.n_in..(i + 1) * self.n_in];
+                let mut cur = 0.0f32;
+                for (j, &x) in frame.iter().enumerate() {
+                    if x != 0.0 {
+                        cur += row[j] * x;
+                    }
+                }
+                let ui = self.alpha * self.u[i] + cur;
+                let spike = if ui >= theta { 1.0f32 } else { 0.0 };
+                self.u[i] = if spike > 0.5 { V_RESET } else { ui };
+                self.rates[i] += spike;
+                total_hidden_spikes += spike;
+            }
+        }
+
+        let mut logits = self.bout.clone();
+        for c in 0..self.n_classes {
+            let row = &self.wout[c * self.hidden..(c + 1) * self.hidden];
+            let mut z = logits[c];
+            for i in 0..self.hidden {
+                z += row[i] * self.rates[i];
+            }
+            logits[c] = z;
+        }
+        let (pred, _) = argmax_and_nll(&logits, 0);
+        let activity_sparsity =
+            (total_hidden_spikes / (t_len * self.hidden) as f32).clamp(0.0, 1.0);
+        OnlineStepOutcome {
+            predicted: pred as u32,
+            loss: 0.0,
+            hidden_rates: self.rates.clone(),
+            activity_sparsity,
+            work,
+        }
+    }
+
+    /// Single-pass online step: predicts BEFORE updating weights, then applies
+    /// forward-only three-factor plasticity in O(1) temporal memory.
+    pub fn step_online(&mut self, frames: &[f32], t_len: usize, label: u32) -> OnlineStepOutcome {
+        assert!(t_len >= 1 && frames.len() >= t_len * self.n_in);
+        let y = label as usize;
+        assert!(y < self.n_classes);
+        self.reset_episodic_state();
+        let mut work = OnlineWorkStats::default();
+        let mut total_hidden_spikes = 0.0f32;
+        let theta = THETA_REST;
+
+        for step in 0..t_len {
+            let base = step * self.n_in;
+            let frame = &frames[base..base + self.n_in];
+            let mut active_in = 0u64;
+            for j in 0..self.n_in {
+                let x = frame[j];
+                if x != 0.0 {
+                    active_in += 1;
+                }
+                self.pre_trace[j] = self.alpha * self.pre_trace[j] + x;
+            }
+            work.source_spikes += active_in;
+            work.synaptic_deliveries += active_in * self.hidden as u64;
+            work.cell_updates += self.hidden as u64;
+
+            for i in 0..self.hidden {
+                let row = &self.win[i * self.n_in..(i + 1) * self.n_in];
+                let mut cur = 0.0f32;
+                for (j, &x) in frame.iter().enumerate() {
+                    if x != 0.0 {
+                        cur += row[j] * x;
+                    }
+                }
+                let ui = self.alpha * self.u[i] + cur;
+                let spike = if ui >= theta { 1.0f32 } else { 0.0 };
+                let post_gain = local_post_gain(ui - theta, self.beta);
+                self.u[i] = if spike > 0.5 { V_RESET } else { ui };
+                self.rates[i] += spike;
+                total_hidden_spikes += spike;
+
+                let e_row = &mut self.elig_in[i * self.n_in..(i + 1) * self.n_in];
+                for j in 0..self.n_in {
+                    e_row[j] += post_gain * self.pre_trace[j];
+                }
+            }
+        }
+
+        let mut logits = self.bout.clone();
+        for c in 0..self.n_classes {
+            let row = &self.wout[c * self.hidden..(c + 1) * self.hidden];
+            let mut z = logits[c];
+            for i in 0..self.hidden {
+                z += row[i] * self.rates[i];
+            }
+            logits[c] = z;
+        }
+        let (pred, loss) = argmax_and_nll(&logits, y);
+        let probs = softmax_vec(&logits);
+        let mut err = probs;
+        err[y] -= 1.0;
+
+        // Readout three-factor update: Δw_out = -η * err_c * rate_i - λ * w_out.
+        let scale = 1.0 / t_len as f32;
+        for c in 0..self.n_classes {
+            let e_c = err[c];
+            for i in 0..self.hidden {
+                let idx = c * self.hidden + i;
+                let r = self.rates[i] * scale;
+                let decay = if r.abs() > 1e-8 {
+                    self.lambda * self.wout[idx]
+                } else {
+                    0.0
+                };
+                self.wout[idx] -= self.eta * e_c * r + decay;
+            }
+            self.bout[c] -= self.eta * e_c;
+        }
+        work.plasticity_updates += (self.n_classes * self.hidden + self.n_classes) as u64;
+
+        // Hidden three-factor update: Δw_in = -η * M_i * e_ij - λ * w_in,
+        // where M_i = Σ_c fb[c, i] * err[c] is a local fixed feedback modulator.
+        for i in 0..self.hidden {
+            let mut m_i = 0.0f32;
+            for c in 0..self.n_classes {
+                m_i += self.fb[c * self.hidden + i] * err[c];
+            }
+            let e_row = &self.elig_in[i * self.n_in..(i + 1) * self.n_in];
+            let w_row = &mut self.win[i * self.n_in..(i + 1) * self.n_in];
+            for j in 0..self.n_in {
+                let e_ij = e_row[j] * scale;
+                if e_ij.abs() > 1e-8 {
+                    w_row[j] -= self.eta * m_i * e_ij + self.lambda * w_row[j];
+                    work.plasticity_updates += 1;
+                }
+            }
+        }
+
+        let activity_sparsity =
+            (total_hidden_spikes / (t_len * self.hidden) as f32).clamp(0.0, 1.0);
+        OnlineStepOutcome {
+            predicted: pred as u32,
+            loss,
+            hidden_rates: self.rates.clone(),
+            activity_sparsity,
+            work,
+        }
+    }
+
+    /// Adapt on a slice of `(frames, t_len, label)` support examples in O(1)
+    /// temporal memory, returning cumulative work counters.
+    pub fn adapt_support_set(&mut self, support: &[(&[f32], usize, u32)]) -> OnlineWorkStats {
+        let mut total = OnlineWorkStats::default();
+        for &(frames, t_len, label) in support {
+            let outcome = self.step_online(frames, t_len, label);
+            total.accumulate(outcome.work);
+        }
+        total
+    }
+}
+
+#[inline]
+fn local_post_gain(v_minus_theta: f32, beta: f32) -> f32 {
+    let denom = 1.0 + beta * v_minus_theta.abs();
+    1.0 / (denom * denom)
+}
+
+fn softmax_vec(logits: &[f32]) -> Vec<f32> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let exps: Vec<f32> = logits.iter().map(|&z| (z - max).exp()).collect();
+    let sum: f32 = exps.iter().sum::<f32>().max(1e-12);
+    exps.into_iter().map(|e| e / sum).collect()
+}
+
+fn argmax_and_nll(logits: &[f32], target: usize) -> (usize, f32) {
+    let mut best = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best = i;
+        }
+    }
+    let probs = softmax_vec(logits);
+    let loss = -probs[target].max(1e-12).ln();
+    (best, loss)
 }
 
 #[allow(clippy::needless_range_loop)]
@@ -1253,5 +1641,52 @@ mod tests {
         learner.apply_weights(&mut fast_nan, &nan_mod, 25);
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
+    }
+
+    #[test]
+    fn episodic_reset_and_support_adaptation_are_o1_and_deterministic() {
+        let mut a = OnlineThreeFactorLif::new(16, 24, 5, 0.02, 1e-4, 2.0, 777);
+        let mut b = OnlineThreeFactorLif::new(16, 24, 5, 0.02, 1e-4, 2.0, 777);
+
+        let frames_short = vec![1.0f32; 12 * 16];
+        let frames_long = vec![1.0f32; 200 * 16];
+
+        let mem_before = a.resident_bytes();
+        let out_short_a = a.step_online(&frames_short, 12, 2);
+        let mem_short = a.resident_bytes();
+        let out_long_a = a.step_online(&frames_long, 200, 3);
+        let mem_long = a.resident_bytes();
+
+        assert_eq!(
+            mem_before, mem_short,
+            "ThreeFactor resident memory must not grow with T"
+        );
+        assert_eq!(
+            mem_short, mem_long,
+            "ThreeFactor resident memory must be strictly O(1) in T"
+        );
+
+        let out_short_b = b.step_online(&frames_short, 12, 2);
+        let out_long_b = b.step_online(&frames_long, 200, 3);
+        assert_eq!(out_short_a, out_short_b);
+        assert_eq!(out_long_a, out_long_b);
+        assert_eq!(a.param_count(), 24 * 16 + 5 * 24 + 5);
+
+        // Verify Engine-level reset_episodic_state and adapt_support_set.
+        let mut eng = Engine::with_cells(4);
+        eng.set_connectivity(
+            Csr::from_adjacency(&[vec![2], vec![2], vec![3], vec![]]),
+            vec![0.4, 0.4, 0.5],
+        );
+        let mut tf = ThreeFactor::new(0.05, 0.0, 20.0);
+        let updates = tf.adapt_support_set(&mut eng, 2, |step, e| {
+            e.inject_weighted(0, 0, (step as u64) * 5 + 1, 1.5);
+            e.step_until((step as u64) * 5 + 4);
+            Modulators::reward(1.0)
+        });
+        assert!(updates > 0);
+        tf.reset_episodic_state(&mut eng);
+        assert!(eng.syn.as_slice().iter().all(|s| s.eligibility == 0.0));
+        assert_eq!(eng.time(), 0);
     }
 }
