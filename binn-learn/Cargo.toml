@@ -23,3 +23,8 @@ criterion = { workspace = true }
 name = "plasticity_update"
 path = "benches/plasticity_update.rs"
 harness = false
+
+[[bench]]
+name = "recurrent_alif_eprop"
+path = "benches/recurrent_alif_eprop.rs"
+harness = false

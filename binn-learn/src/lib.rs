@@ -21,6 +21,8 @@ pub mod modulators;
 pub mod multi_area_learn;
 pub mod numerics;
 pub mod pruning;
+pub mod recurrent_alif_bptt_baseline;
+pub mod recurrent_alif_eprop;
 pub mod scan_training;
 pub mod shared_bptt;
 pub mod shd_alif;
@@ -82,6 +84,17 @@ pub use matched_rl_baseline::{
 pub use modulators::Modulators;
 pub use numerics::{Numerics, BLAS_UNAVAILABLE};
 pub use pruning::{prune, PruneReport, PruningStrategy};
+pub use recurrent_alif_bptt_baseline::{
+    alif_bptt_loss_and_gradients, train_alif_bptt_adam, train_alif_bptt_sgd,
+    AlifBpttStepDiagnostics, RecurrentAlifGradients,
+};
+pub use recurrent_alif_eprop::{
+    alif_eprop_step, train_alif_eprop, RecurrentAlifActivity, RecurrentAlifConfig,
+    RecurrentAlifForward, RecurrentAlifNet, RecurrentAlifStepDiagnostics, RecurrentAlifWorkspace,
+    ALIF_ACTIVE_RATE_MIN, ALIF_SATURATED_RATE_MIN, DEFAULT_ALIF_SURROGATE_BETA,
+    DEFAULT_DUAL_ELIG_ALPHA, DEFAULT_FAST_FILTER_DIVISOR, DEFAULT_HOMEOSTASIS_LR,
+    DEFAULT_TARGET_ACTIVE_FRAC, DEFAULT_TARGET_RATE_HIGH,
+};
 pub use scan_training::{forward_scan_training, ScanTrainingTrace};
 pub use shared_bptt::{
     mean_step_rms, random_feedback, train_bptt, train_bptt_sgd, train_feedback,
