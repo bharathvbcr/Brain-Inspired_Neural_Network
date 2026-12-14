@@ -20,6 +20,7 @@ pub mod matched_rl_baseline;
 pub mod modulators;
 pub mod multi_area_learn;
 pub mod numerics;
+pub mod predictive_coding;
 pub mod pruning;
 pub mod scan_training;
 pub mod shared_bptt;
@@ -45,7 +46,10 @@ pub use consolidation::{
     SpikingSleepConsolidator, SpikingSynapseEvent, SynapseAudit, LAYER_FAST_TO_SLOW,
     LAYER_IN_TO_SLOW,
 };
-pub use contrastive::ContrastiveWakeSleepLearner;
+pub use contrastive::{
+    ContrastivePhase, ContrastiveStepStats, ContrastiveTracesLearner, ContrastiveWakeSleepLearner,
+    NegativeSampleStrategy,
+};
 pub use credit::{
     margin_weight, reinforce_term, CreditSignal, FixedRandomFeedback, LearnedReinforceFeedback,
     LearnedRpeCritic, MarginScaledCredit, MultiChannelComponents, MultiChannelNeuromodulator,
@@ -81,6 +85,9 @@ pub use matched_rl_baseline::{
 };
 pub use modulators::Modulators;
 pub use numerics::{Numerics, BLAS_UNAVAILABLE};
+pub use predictive_coding::{
+    LocalPredictiveCoder, PredictiveCodingConfig, PredictiveSettlingStats,
+};
 pub use pruning::{prune, PruneReport, PruningStrategy};
 pub use scan_training::{forward_scan_training, ScanTrainingTrace};
 pub use shared_bptt::{

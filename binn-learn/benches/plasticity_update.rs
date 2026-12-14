@@ -5,9 +5,10 @@ use binn_engine::Engine;
 use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
     shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
-    ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    AttentionConfig, AttentionParams, ContrastiveTracesLearner, Learner, LocalPredictiveCoder,
+    MatchedArm, MatchedShdSample, Modulators, PredictiveCodingConfig, ShdAlifArm, ShdAlifConfig,
+    ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace, ShdDfa, ShdExample,
+    ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -167,6 +168,88 @@ fn plasticity_update(c: &mut Criterion) {
         });
     });
     alif_group.finish();
+
+    // Local layer-wise C3 v3 benchmarks (GC5): contrastive two-phase + predictive settling.
+    let c3_depth = 8usize;
+    let c3_n_states = 4usize;
+    let c3_n_ops = 2usize;
+    let c3_sources = c3_n_states * c3_n_ops;
+    let c3_stride = c3_sources + c3_n_states;
+    let c3_cells = c3_depth * c3_stride;
+    let mut c3_rows = vec![Vec::<u32>::new(); c3_cells];
+    let mut cell_to_layer = vec![0usize; c3_cells];
+    for layer in 0..c3_depth {
+        for offset in 0..c3_stride {
+            cell_to_layer[layer * c3_stride + offset] = layer;
+        }
+        for state in 0..c3_n_states {
+            for op in 0..c3_n_ops {
+                let src = layer * c3_stride + state * c3_n_ops + op;
+                for next in 0..c3_n_states {
+                    c3_rows[src].push((layer * c3_stride + c3_sources + next) as u32);
+                }
+            }
+        }
+    }
+    let c3_conn = Csr::from_adjacency(&c3_rows);
+    let c3_nnz = c3_conn.nnz();
+
+    let mut local_group = c.benchmark_group("local_layerwise_c3_v3");
+    let mut contrastive_engine = Engine::with_cells(c3_cells);
+    contrastive_engine.set_connectivity(c3_conn.clone(), vec![0.15; c3_nnz]);
+    let mut contrastive_learner = ContrastiveTracesLearner::new(0.05, 1e-4, 40.0, 4.0);
+    let pos_mods = vec![1.0f32; c3_depth];
+    let neg_mods = vec![0.5f32; c3_depth];
+    let mut c_tick = 1u64;
+    local_group.bench_function("contrastive_two_phase_update_d8", |b| {
+        b.iter(|| {
+            for layer in 0..c3_depth {
+                let src = (layer * c3_stride) as u32;
+                let dst = (layer * c3_stride + c3_sources) as u32;
+                contrastive_engine.force_spike(src, c_tick);
+                contrastive_engine.force_spike(dst, c_tick + 1);
+            }
+            let _ = contrastive_engine.step_until(c_tick + 2);
+            let pos = contrastive_learner.apply_positive_phase(
+                &mut contrastive_engine,
+                &pos_mods,
+                &cell_to_layer,
+            );
+            c_tick += 4;
+            for layer in 0..c3_depth {
+                let src = (layer * c3_stride + 1) as u32;
+                let dst = (layer * c3_stride + c3_sources + 1) as u32;
+                contrastive_engine.force_spike(src, c_tick);
+                contrastive_engine.force_spike(dst, c_tick + 1);
+            }
+            let _ = contrastive_engine.step_until(c_tick + 2);
+            let neg = contrastive_learner.apply_negative_phase(
+                &mut contrastive_engine,
+                &neg_mods,
+                &cell_to_layer,
+            );
+            c_tick += 4;
+            black_box((pos.updated_edges, neg.updated_edges));
+        });
+    });
+
+    let mut pc_engine = Engine::with_cells(c3_cells);
+    pc_engine.set_connectivity(c3_conn, vec![0.15; c3_nnz]);
+    let mut pc_coder = LocalPredictiveCoder::new(
+        PredictiveCodingConfig::new(0.08, 1e-4, 0.25, 3),
+        c3_depth,
+        c3_n_states,
+        c3_n_ops,
+    );
+    let pc_ops = vec![0, 1, 0, 1, 1, 0, 0, 1];
+    let pc_scores = vec![vec![0.15, 0.12, 0.18, 0.10]; c3_depth];
+    local_group.bench_function("predictive_coding_settling_d8_3steps", |b| {
+        b.iter(|| {
+            let stats = pc_coder.settle_and_update(&mut pc_engine, 0, &pc_ops, &pc_scores, 2);
+            black_box(stats.updated_edges);
+        });
+    });
+    local_group.finish();
 }
 
 criterion_group!(benches, plasticity_update);

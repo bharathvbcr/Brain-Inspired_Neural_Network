@@ -5,6 +5,7 @@ pub mod c2_config;
 pub mod c3_bptt_config;
 pub mod c3_config;
 pub mod c3_v2_config;
+pub mod c3_v3_local_obj_config;
 pub mod config;
 pub mod credit_config;
 pub mod credit_depth_dense;
@@ -34,6 +35,7 @@ pub mod runner_c2;
 pub mod runner_c3;
 pub mod runner_c3_bptt;
 pub mod runner_c3_v2;
+pub mod runner_c3_v3_local_obj;
 pub mod runner_credit;
 pub mod runner_dfa_match;
 pub mod runner_dfa_spike;
@@ -56,6 +58,10 @@ pub use c2_config::{C2Config, C2_EXPERIMENT, C2_HASH_PREFIX, C2_PROTOCOL_VERSION
 pub use c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_HASH_PREFIX, C3_BPTT_PROTOCOL_VERSION};
 pub use c3_config::{C3Config, C3_EXPERIMENT, C3_HASH_PREFIX, C3_PROTOCOL_VERSION};
 pub use c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_HASH_PREFIX, C3_V2_PROTOCOL_VERSION};
+pub use c3_v3_local_obj_config::{
+    C3V3LocalObjArm, C3V3LocalObjConfig, C3V3LocalObjSchedule, C3_V3_LOCAL_OBJ_HASH_PREFIX,
+    C3_V3_LOCAL_OBJ_PROTOCOL_VERSION,
+};
 pub use config::{
     n_for_80_percent_power, Config, C1_DEFAULT_HASH_PREFIX, C1_DFA_LIVE_EXPERIMENT_PREFIX,
     C1_DFA_LIVE_PROTOCOL_VERSION, C1_ELIG_RFB_EXPERIMENT_PREFIX, C1_ELIG_RFB_PROTOCOL_VERSION,
@@ -164,6 +170,11 @@ pub use runner_c3_bptt::{
 pub use runner_c3_v2::{
     C3V2ArmResult, C3V2DepthResult, C3V2ParityEvidence, C3V2Report, C3V2Runner, C3V2Verdict,
     C3_V2_MATCHED_GRADIENT_REFERENCE,
+};
+pub use runner_c3_v3_local_obj::{
+    evaluate_arm_verdict, C3V3ArmSummary, C3V3ArmVerdict, C3V3DepthResult, C3V3LocalObjReport,
+    C3V3LocalObjRunner, C3V3ParityEvidence, ComputeAccounting, PhaseActivitySparsity,
+    ZeroWeightBaselineRow,
 };
 pub use runner_credit::{
     CreditArmSummary, CreditConditionOutcome, CreditReport, CreditRunner, CreditSeedResult,
