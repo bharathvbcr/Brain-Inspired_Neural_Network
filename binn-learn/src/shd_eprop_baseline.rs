@@ -220,6 +220,24 @@ impl ShdArch {
             })
             .collect()
     }
+
+    fn mean_activity(&self, test: &[ShdExample]) -> f32 {
+        if test.is_empty() || self.hidden == 0 || self.t == 0 {
+            return 0.0;
+        }
+        let denom = (test.len() * self.hidden * self.t) as f32;
+        let total_spikes: f32 = test
+            .iter()
+            .map(|ex| self.forward(&ex.frames).0.iter().sum::<f32>())
+            .sum();
+        (total_spikes / denom).clamp(0.0, 1.0)
+    }
+
+    fn pre_readout_rates(&self, test: &[ShdExample]) -> Vec<Vec<f32>> {
+        test.iter()
+            .map(|example| self.forward(&example.frames).0)
+            .collect()
+    }
 }
 
 /// Broadcast ±1 three-factor on SHD (sampled action → ±1 reward × eligibility).
@@ -256,6 +274,18 @@ impl ShdBroadcastPm1 {
             accuracy,
             loss,
         }
+    }
+
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
+    }
+
+    pub fn mean_activity(&self, test: &[ShdExample]) -> f32 {
+        self.arch.mean_activity(test)
+    }
+
+    pub fn pre_readout_rates(&self, test: &[ShdExample]) -> Vec<Vec<f32>> {
+        self.arch.pre_readout_rates(test)
     }
 
     fn step(&mut self, ex: &ShdExample) {
@@ -351,6 +381,18 @@ impl ShdDfa {
         }
     }
 
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
+    }
+
+    pub fn mean_activity(&self, test: &[ShdExample]) -> f32 {
+        self.arch.mean_activity(test)
+    }
+
+    pub fn pre_readout_rates(&self, test: &[ShdExample]) -> Vec<Vec<f32>> {
+        self.arch.pre_readout_rates(test)
+    }
+
     fn step(&mut self, ex: &ShdExample) {
         let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
         let y = ex.label as usize;
@@ -431,6 +473,18 @@ impl ShdRlReinforceFb {
         &self.feedback
     }
 
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
+    }
+
+    pub fn mean_activity(&self, test: &[ShdExample]) -> f32 {
+        self.arch.mean_activity(test)
+    }
+
+    pub fn pre_readout_rates(&self, test: &[ShdExample]) -> Vec<Vec<f32>> {
+        self.arch.pre_readout_rates(test)
+    }
+
     fn step(&mut self, ex: &ShdExample) {
         let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
         let probs = softmax(&logits);
@@ -507,6 +561,18 @@ impl ShdRlLearnedFb {
     /// that says it learns its feedback.
     pub fn feedback_weights(&self) -> &[f32] {
         self.feedback.weights()
+    }
+
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
+    }
+
+    pub fn mean_activity(&self, test: &[ShdExample]) -> f32 {
+        self.arch.mean_activity(test)
+    }
+
+    pub fn pre_readout_rates(&self, test: &[ShdExample]) -> Vec<Vec<f32>> {
+        self.arch.pre_readout_rates(test)
     }
 
     fn step(&mut self, ex: &ShdExample) {
@@ -607,6 +673,18 @@ impl ShdEpropCeiling {
         }
     }
 
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
+    }
+
+    pub fn mean_activity(&self, test: &[ShdExample]) -> f32 {
+        self.arch.mean_activity(test)
+    }
+
+    pub fn pre_readout_rates(&self, test: &[ShdExample]) -> Vec<Vec<f32>> {
+        self.arch.pre_readout_rates(test)
+    }
+
     fn step(&mut self, ex: &ShdExample) {
         let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
         let y = ex.label as usize;
@@ -702,6 +780,14 @@ impl ShdSuperSpikeCeiling {
     /// Per-example predictions retained by the paired 0c-1 protocol.
     pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
         self.arch.predictions(test)
+    }
+
+    pub fn mean_activity(&self, test: &[ShdExample]) -> f32 {
+        self.arch.mean_activity(test)
+    }
+
+    pub fn pre_readout_rates(&self, test: &[ShdExample]) -> Vec<Vec<f32>> {
+        self.arch.pre_readout_rates(test)
     }
 
     fn step(&mut self, ex: &ShdExample) {

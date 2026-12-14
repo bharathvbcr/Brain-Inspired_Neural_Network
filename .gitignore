@@ -78,6 +78,15 @@ data/shd/events/
 data/shd/reference/
 !data/shd/fixture/
 
+# N-MNIST and DVS128 Gesture offline blobs (keep README + fixture/)
+data/nmnist/*.events
+data/nmnist/raw/
+!data/nmnist/fixture/
+data/dvs_gesture/*.events
+data/dvs_gesture/*.subjects
+data/dvs_gesture/raw/
+!data/dvs_gesture/fixture/
+
 # Regenerable instrument blobs — deterministic from (seed, config) via the
 # `init` / `orders` paths, and hashed into each run's manifest. Excluded so the
 # scientific record (protocols, amendments, results, per-cell JSON) stays

@@ -26,6 +26,8 @@ pub fn write_report(path: &Path, report: &str) -> Result<(), String> {
 pub enum EmitError {
     /// GC7: results emission requires a recorded activity-sparsity value.
     MissingActivitySparsity,
+    /// GC7: results emission requires a finite activity-sparsity value.
+    NonFiniteActivitySparsity,
 }
 
 impl std::fmt::Display for EmitError {
@@ -35,6 +37,12 @@ impl std::fmt::Display for EmitError {
                 write!(
                     f,
                     "GC7: refuse emit_results without activity_sparsity / activity-sparsity"
+                )
+            }
+            EmitError::NonFiniteActivitySparsity => {
+                write!(
+                    f,
+                    "GC7: refuse emit_results with non-finite activity_sparsity"
                 )
             }
         }
@@ -137,11 +145,14 @@ impl StructuredLogger {
         &self.lines
     }
 
-    /// Emit one results line. **Refuses** when `activity_sparsity` is missing (GC7).
+    /// Emit one results line. **Refuses** when `activity_sparsity` is missing or non-finite (GC7).
     pub fn emit_results(&mut self, log: &RunLog) -> Result<String, EmitError> {
         let sparsity = log
             .activity_sparsity
             .ok_or(EmitError::MissingActivitySparsity)?;
+        if !sparsity.is_finite() {
+            return Err(EmitError::NonFiniteActivitySparsity);
+        }
         let mut line = String::new();
         let _ = write!(
             &mut line,
@@ -582,6 +593,24 @@ mod tests {
         let entry = RunLog::new("c1-deadbeef", 1, "local-assembly");
         let err = log.emit_results(&entry).unwrap_err();
         assert_eq!(err, EmitError::MissingActivitySparsity);
+        assert!(log.lines().is_empty());
+    }
+
+    #[test]
+    fn gc7_refuses_emit_with_non_finite_activity_sparsity() {
+        let mut log = StructuredLogger::new();
+        let nan_entry =
+            RunLog::new("c1-deadbeef", 1, "local-assembly").with_activity_sparsity(f32::NAN);
+        assert_eq!(
+            log.emit_results(&nan_entry).unwrap_err(),
+            EmitError::NonFiniteActivitySparsity
+        );
+        let inf_entry =
+            RunLog::new("c1-deadbeef", 1, "local-assembly").with_activity_sparsity(f32::INFINITY);
+        assert_eq!(
+            log.emit_results(&inf_entry).unwrap_err(),
+            EmitError::NonFiniteActivitySparsity
+        );
         assert!(log.lines().is_empty());
     }
 

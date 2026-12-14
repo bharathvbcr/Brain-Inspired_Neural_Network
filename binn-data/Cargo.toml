@@ -9,6 +9,8 @@ description = "BINN L6 data: synthetic events, fixed encoders/decoders, metrics"
 default = []
 # Offline SHD HDF5 → BINNSHD1 converter (needs system libhdf5).
 shd-convert = ["dep:hdf5-metno", "dep:flate2", "dep:ureq"]
+# Optional archive download helpers for N-MNIST and DVS128 Gesture converters.
+vision-convert = ["dep:ureq"]
 
 [dependencies]
 binn-core = { workspace = true }
@@ -20,3 +22,11 @@ ureq = { version = "2", optional = true, default-features = false, features = ["
 name = "convert-shd"
 path = "src/bin/convert_shd.rs"
 required-features = ["shd-convert"]
+
+[[bin]]
+name = "convert-nmnist"
+path = "src/bin/convert_nmnist.rs"
+
+[[bin]]
+name = "convert-dvs-gesture"
+path = "src/bin/convert_dvs_gesture.rs"

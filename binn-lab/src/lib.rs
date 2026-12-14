@@ -41,6 +41,7 @@ pub mod runner_eprop_true;
 pub mod runner_eventprop_match;
 pub mod runner_match;
 pub mod runner_mech;
+pub mod runner_neuromorphic;
 pub mod runner_r1;
 pub mod runner_r2;
 pub mod runner_r2_credit;
@@ -106,7 +107,9 @@ pub use guards::{
     StimulusProbe, Verdict, CONSTANT_PREDICTOR_EPS, MIN_EVAL_SAMPLES, Z_95,
 };
 pub use instrument_status::{
-    authorize_campaign, CampaignKind, InstrumentState, SHD_INSTRUMENT_STATE,
+    authorize_campaign, authorize_campaign_for, dataset_calibration_floor,
+    default_instrument_state, CalibrationChecklist, CampaignKind, DatasetCalibrationRecord,
+    DatasetId, InstrumentRegistry, InstrumentState, MIN_CALIBRATION_SEEDS, SHD_INSTRUMENT_STATE,
 };
 pub use logging::{
     json_escape, trace_export_seed, trace_out_path, write_report, EmitError, RunLog,
@@ -183,6 +186,10 @@ pub use runner_eventprop_match::{
 };
 pub use runner_match::{gap_closed_matched, MatchReport, MatchRunner, MatchSeedResult};
 pub use runner_mech::{MechReport, MechRunner, MechSeedResult};
+pub use runner_neuromorphic::{
+    ArmBenchmarkSummary, CalibrationReport, NeuromorphicBenchmarkConfig,
+    NeuromorphicBenchmarkReport, NeuromorphicRunner, PreregisteredLossBar,
+};
 pub use runner_r1::{AreaSweepPoint, R1Report, R1Runner, R1Verdict};
 pub use runner_r2::{CurveShape, GateG4Decision, LogLinearFit, R2Report, R2Runner, ScalingPoint};
 pub use runner_r2_credit::{
@@ -198,8 +205,9 @@ pub use shd_cal_config::{
     C1_SHD_FULL_SCIENTIFIC_HASH, C1_SHD_FULL_SMOKE_HASH,
 };
 pub use shd_dense::{
-    class_histogram, contract_alpha, contract_timesteps, framed_to_dense_temporal_example,
-    load_shd_dense_examples, majority_class_rate, shd_sample_to_example,
+    class_histogram, contract_alpha, contract_timesteps, framed_event_to_dense_temporal_example,
+    framed_to_dense_temporal_example, load_shd_dense_examples, majority_class_rate,
+    shd_sample_to_example,
 };
 pub use shd_sweep_runner::{ShdSweepReport, ShdSweepResult};
 pub use transfer_harness::{
