@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use binn_areas::{k_wta, wire, Area, AreaRole, Pos, WiringPrior};
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
-    ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample,
+    ContinualExample, Encoder, LatencyEncoder, Metrics, NeuromorphicContinualBenchmark, Sample,
 };
 use binn_engine::{CellId, Engine};
 use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL};
@@ -86,6 +86,8 @@ pub struct C2SeedResult {
     pub n_params_local: usize,
     /// Baseline parameter count.
     pub n_params_baseline: usize,
+    /// Mean observed `activity_sparsity` (`active / n_hidden`, GC7).
+    pub activity_sparsity_local: f32,
     /// Final mean accuracy on all classes (local).
     pub final_accuracy_local: f32,
     /// Final mean accuracy on all classes (baseline).
@@ -105,6 +107,7 @@ pub struct C2Report {
     pub mean_forgetting_high: f32,
     pub mean_forgetting_low: f32,
     pub mean_forgetting_shuffle: f32,
+    pub mean_activity_sparsity: f32,
     pub intervention_direction_ok: bool,
     pub below_baseline: bool,
     pub verdict: GateG3Verdict,
@@ -139,6 +142,7 @@ impl C2Runner {
         let mean_forgetting_high = mean_f32(seeds.iter().map(|s| s.forgetting_force_high));
         let mean_forgetting_low = mean_f32(seeds.iter().map(|s| s.forgetting_force_low));
         let mean_forgetting_shuffle = mean_f32(seeds.iter().map(|s| s.forgetting_shuffle));
+        let mean_activity_sparsity = mean_f32(seeds.iter().map(|s| s.activity_sparsity_local));
 
         // Predicted direction: higher forced overlap → more forgetting.
         let intervention_direction_ok = mean_forgetting_high > mean_forgetting_low + 1e-6;
@@ -163,6 +167,7 @@ impl C2Runner {
             mean_forgetting_high,
             mean_forgetting_low,
             mean_forgetting_shuffle,
+            mean_activity_sparsity,
             intervention_direction_ok,
             below_baseline,
             verdict,
@@ -198,6 +203,12 @@ impl C2Runner {
             report.verdict.as_str()
         ));
 
+        let n_params_local = report.seeds.first().map(|s| s.n_params_local).unwrap_or(0);
+        let n_params_baseline = report
+            .seeds
+            .first()
+            .map(|s| s.n_params_baseline)
+            .unwrap_or(0);
         md.push_str("## Summary\n\n");
         md.push_str(&format!(
             "| metric | value |\n|---|---:|\n\
@@ -207,24 +218,30 @@ impl C2Runner {
              | forgetting force-high | {:.4} |\n\
              | forgetting force-low | {:.4} |\n\
              | forgetting shuffle | {:.4} |\n\
-             | intervention direction (high > low) | {} |\n\n",
+             | intervention direction (high > low) | {} |\n\
+             | n_params_local | {} |\n\
+             | n_params_baseline | {} |\n\
+             | activity_sparsity (mean) | {:.4} |\n\n",
             report.mean_forgetting_local,
             report.mean_forgetting_baseline,
             report.below_baseline,
             report.mean_forgetting_high,
             report.mean_forgetting_low,
             report.mean_forgetting_shuffle,
-            report.intervention_direction_ok
+            report.intervention_direction_ok,
+            n_params_local,
+            n_params_baseline,
+            report.mean_activity_sparsity
         ));
 
         md.push_str("## Per-seed\n\n");
         md.push_str(
-            "| seed | forget_local | forget_baseline | high | low | shuffle | overlap | acc_local | acc_base |\n",
+            "| seed | forget_local | forget_baseline | high | low | shuffle | overlap | acc_local | acc_base | n_params_local | n_params_baseline | activity_sparsity |\n",
         );
-        md.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        md.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         for s in &report.seeds {
             md.push_str(&format!(
-                "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
+                "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {} | {} | {:.4} |\n",
                 s.seed,
                 s.mean_forgetting_local,
                 s.mean_forgetting_baseline,
@@ -233,7 +250,10 @@ impl C2Runner {
                 s.forgetting_shuffle,
                 s.mean_assembly_overlap,
                 s.final_accuracy_local,
-                s.final_accuracy_baseline
+                s.final_accuracy_baseline,
+                s.n_params_local,
+                s.n_params_baseline,
+                s.activity_sparsity_local
             ));
         }
         md.push('\n');
@@ -281,6 +301,7 @@ fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
         mean_assembly_overlap: natural.mean_overlap,
         n_params_local: natural.n_params,
         n_params_baseline: baseline.n_params,
+        activity_sparsity_local: natural.activity_sparsity,
         final_accuracy_local: natural.final_accuracy,
         final_accuracy_baseline: baseline.final_accuracy,
     }
@@ -291,12 +312,13 @@ struct ContinualOutcome {
     mean_overlap: f32,
     final_accuracy: f32,
     n_params: usize,
+    activity_sparsity: f32,
 }
 
 fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
     let mut stream_cfg = config.stream.clone();
     stream_cfg.seed ^= seed;
-    let mut stream = ClassIncrementalStream::new(stream_cfg);
+    let mut stream = NeuromorphicContinualBenchmark::synthetic(stream_cfg);
     let n_in = config.stream.n_features;
     let n_classes = config.stream.n_classes;
     let mut baseline = C2ReplayBaseline::new(
@@ -347,6 +369,7 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
         mean_overlap: 0.0,
         final_accuracy: final_acc,
         n_params: baseline.n_params(),
+        activity_sparsity: 0.0,
     }
 }
 
@@ -357,7 +380,7 @@ fn run_local_continual(
 ) -> ContinualOutcome {
     let mut stream_cfg = config.stream.clone();
     stream_cfg.seed ^= seed;
-    let mut stream = ClassIncrementalStream::new(stream_cfg);
+    let mut stream = NeuromorphicContinualBenchmark::synthetic(stream_cfg);
 
     let n_in = config.stream.n_features;
     let n_hidden = config.n_hidden;
@@ -381,6 +404,8 @@ fn run_local_continual(
     let mut forgettings = Vec::new();
     let mut t_cursor: Tick = 0;
     let mut intervention_rng = Rng::new(seed ^ 0x0FE8_1AF0);
+    let mut sparsity_sum = 0.0f64;
+    let mut sparsity_trials = 0u64;
 
     while !stream.exhausted() {
         let class = stream.phase();
@@ -397,12 +422,13 @@ fn run_local_continual(
                 config.k_wta,
                 &mut intervention_rng,
             );
+            let seq = ex.to_samples();
             let (active, _) = run_multiclass_trial(
                 &mut eng,
                 &mut learner,
                 &mut area,
                 &enc,
-                &ex.sequence,
+                &seq,
                 ex.label,
                 readout0,
                 n_classes,
@@ -410,6 +436,8 @@ fn run_local_continual(
                 true,
                 reserved.as_ref(),
             );
+            sparsity_sum += f64::from(Metrics::sparsity(active.len(), n_hidden));
+            sparsity_trials += 1;
             for &cell in &active {
                 let idx = cell as usize - n_in;
                 if idx < n_hidden {
@@ -496,6 +524,11 @@ fn run_local_continual(
         mean_overlap: mean_f32(overlaps.into_iter()),
         final_accuracy: final_acc,
         n_params: nnz,
+        activity_sparsity: if sparsity_trials == 0 {
+            0.0
+        } else {
+            (sparsity_sum / sparsity_trials as f64) as f32
+        },
     }
 }
 
@@ -556,7 +589,7 @@ fn eval_local(
     learner: &mut ThreeFactor,
     area: &mut Area,
     enc: &LatencyEncoder,
-    probe: &[ClassIncExample],
+    probe: &[ContinualExample],
     readout0: CellId,
     n_classes: usize,
     t_cursor: &mut Tick,
@@ -566,18 +599,9 @@ fn eval_local(
     }
     let mut ok = 0usize;
     for ex in probe {
+        let seq = ex.to_samples();
         let (_active, correct) = run_multiclass_trial(
-            eng,
-            learner,
-            area,
-            enc,
-            &ex.sequence,
-            ex.label,
-            readout0,
-            n_classes,
-            *t_cursor,
-            false,
-            None,
+            eng, learner, area, enc, &seq, ex.label, readout0, n_classes, *t_cursor, false, None,
         );
         if correct {
             ok += 1;

@@ -4,11 +4,13 @@
 //! Encoders/decoders are **fixed** through the crux — no `train`/`fit` (GC4).
 
 pub mod class_incremental;
+pub mod continual_benchmark;
 pub mod credit_depth;
 pub mod datasets;
 pub mod decoder;
 pub mod encoder;
 pub mod metrics;
+pub mod nmnist;
 pub mod shd;
 pub mod shd_contract;
 pub mod synth;
@@ -16,6 +18,10 @@ pub mod temporal_order;
 pub mod transfer_bundle;
 
 pub use class_incremental::{ClassIncConfig, ClassIncExample, ClassIncrementalStream};
+pub use continual_benchmark::{
+    ContinualExample, ContinualModality, ContinualTrack, NeuromorphicContinualBenchmark,
+    SplitNmnistStream, SplitShdStream,
+};
 pub use credit_depth::{
     compose_target, draw_example, true_transition, CreditDepthConfig, CreditDepthExample,
     CreditDepthTask,
@@ -24,6 +30,12 @@ pub use datasets::{CoincidenceTask, TemporalClassification};
 pub use decoder::{Decoder, LatencyDecoder, PopulationDecoder, Prediction, SpikeLog};
 pub use encoder::{CellId, Encoder, LatencyEncoder, PopulationEncoder, Sample, SpikeEvent};
 pub use metrics::{ActivityComputeAccount, Metrics, WorkCosts, WorkCounters};
+pub use nmnist::{
+    cache_dir_sha256, default_nmnist_dir, load_nmnist_fixture, load_nmnist_split,
+    load_nmnist_split_capped, nmnist_split_sha256, sha256_hex, synthesize_nmnist_fixture,
+    write_nmnist_split, NmnistSample, NmnistSplit, Sha256, NMNIST_CHANCE, NMNIST_DEFAULT_T,
+    NMNIST_HEIGHT, NMNIST_MAGIC, NMNIST_N_CLASSES, NMNIST_N_IN, NMNIST_POLARITIES, NMNIST_WIDTH,
+};
 pub use shd::{
     default_shd_dir, load_fixture, load_shd_split, load_shd_split_capped, synthesize_fixture,
     write_split, ShdSample, ShdSplit, SHD_CHANCE, SHD_DEFAULT_T, SHD_N_CLASSES, SHD_N_IN,

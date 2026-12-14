@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use binn_core::{Csr, Rng};
-use binn_data::{ClassIncConfig, ClassIncrementalStream, Metrics};
+use binn_data::{ClassIncConfig, Metrics, NeuromorphicContinualBenchmark};
 use binn_engine::{
     characterize, matched_null, simulate_resting, Engine, RestingConfig, RestingNull, RestingRaster,
 };
@@ -179,7 +179,7 @@ fn consolidation_note(quick: bool) -> String {
                 max_items: if quick { 24 } else { 64 },
                 offline_updates: if quick { 24 } else { 64 },
             };
-            let mut stream = ClassIncrementalStream::new(stream_config);
+            let mut stream = NeuromorphicContinualBenchmark::synthetic(stream_config);
             let mut learner = LocalLearner::new(n_classes, n_features);
             let mut sleep_learner = SleepConsolidationLearner::new(n_classes, n_features);
             let mut exact = ExactReplayBuffer::new(budget.max_items);
@@ -270,7 +270,7 @@ fn consolidation_note(quick: bool) -> String {
     )
 }
 
-fn probe_items(stream: &ClassIncrementalStream, class: u32) -> Vec<ReplayItem> {
+fn probe_items(stream: &NeuromorphicContinualBenchmark, class: u32) -> Vec<ReplayItem> {
     stream
         .probe_class(class)
         .into_iter()

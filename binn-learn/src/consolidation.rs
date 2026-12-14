@@ -57,15 +57,21 @@ pub struct ConsolidationBudget {
 #[derive(Clone, Debug)]
 pub struct ExactReplayBuffer {
     capacity: usize,
-    cursor: usize,
+    seen: usize,
+    rng: Rng,
     items: Vec<ReplayItem>,
 }
 
 impl ExactReplayBuffer {
     pub fn new(capacity: usize) -> Self {
+        Self::with_seed(capacity, 0xEAC7_5E5E_0000_0001)
+    }
+
+    pub fn with_seed(capacity: usize, seed: u64) -> Self {
         Self {
             capacity,
-            cursor: 0,
+            seen: 0,
+            rng: Rng::new(seed),
             items: Vec::with_capacity(capacity),
         }
     }
@@ -79,11 +85,14 @@ impl ExactReplayBuffer {
         if self.capacity == 0 {
             return;
         }
+        self.seen = self.seen.saturating_add(1);
         if self.items.len() < self.capacity {
             self.items.push(item);
         } else {
-            self.items[self.cursor % self.capacity] = item;
-            self.cursor = self.cursor.wrapping_add(1);
+            let slot = self.rng.gen_index(self.seen);
+            if slot < self.capacity {
+                self.items[slot] = item;
+            }
         }
     }
 
@@ -1210,6 +1219,26 @@ mod tests {
         assert_eq!(
             eng.syn.as_slice()[0].weight.to_bits(),
             eng.edge_w[0].to_bits()
+        );
+    }
+
+    #[test]
+    fn exact_replay_uses_deterministic_reservoir_sampling() {
+        let mut a = ExactReplayBuffer::with_seed(32, 99);
+        let mut b = ExactReplayBuffer::with_seed(32, 99);
+        for class in 0..5u32 {
+            for _ in 0..80 {
+                let item = train(class, &[class as f32 * 0.1, 0.9]);
+                a.observe(item.clone());
+                b.observe(item);
+            }
+        }
+        assert_eq!(a.len(), 32);
+        assert_eq!(a.schedule(32, 7), b.schedule(32, 7));
+        let early = a.items.iter().filter(|it| it.label < 4).count();
+        assert!(
+            early >= 12,
+            "expected reservoir sampling to retain earlier classes, got {early}/32"
         );
     }
 }
