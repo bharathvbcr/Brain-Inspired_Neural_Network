@@ -242,6 +242,15 @@ That two-class task has a 50% chance baseline; SHD has twenty classes and a 5% u
 
 Some earlier local-learning results were withdrawn after discovering an input scale that left the matched forward pass without spikes. That is analogous to interpreting a perturbation in a preparation that was not responding in the first place. The repaired results, and the limits of the now-easy task, are explained in the [rerun report](../results/RESULT_2026-08-25_MATCHED_ARCH_RERUN.md). Failure of one tested rule does not establish impossibility of biological local learning.
 
+### Production C3 v2 credit depth: pairing reset and counterfactual STDP
+
+**Verified (superseded in part):** the original non-isolated production C3 v2 run (`c3v2-*`, [`results/c3_v2_production.md`](../results/c3_v2_production.md)) left `ThreeFactor` nearest-neighbor STDP pairing state (`last_spike`) intact across trials and post-forward oracle pulses, causing negative cross-trial LTD that inverted `eprop-postsynaptic` and `dfa-fixed-feedback` (`0.1909` at depth 1, `D* = none`). Those non-isolated postsynaptic arm numbers are **superseded** by the trial-isolated + counterfactual STDP protocol (`c3v2-isocf-*`, [`results/c3_v2_isocf_production.md`](../results/c3_v2_isocf_production.md), `n = 20` fresh seeds, protocol version 12; frozen `c3v2-*` hashes remain byte-stable).
+
+Under `c3v2-isocf-*` (pairing reset at post-forward and trial-end boundaries plus counterfactual `CandidateSpike` deposits at `scale = 1.0` for unspiked k-WTA competitors):
+
+- Depth-1 sign inversion is eliminated: both `eprop-postsynaptic` and `dfa-fixed-feedback` rise from `0.1909` to **`1.0000`** (`D* = 3` and `D* = 2`, respectively, vs `D* = 3` for `broadcast-three-factor` and `rpe-three-factor`, and `D* = 8` for `matched-forward-oracle-gradient-reference`), with production forward parity **PASS**.
+- **Preregistered kill criterion — KILLED:** neither postsynaptic arm exceeded `D* = 3` across 20 seeds (`eprop-postsynaptic` `D = 4` mean `0.5888 < 0.650`; `dfa-fixed-feedback` `D = 3` mean `0.5681 < 0.650`). Per the preregistered rule, the counterfactual STDP extension is killed in favor of pure pairing reset.
+
 ## 10. Reading the filenames and status labels
 
 | Label | Translation |
