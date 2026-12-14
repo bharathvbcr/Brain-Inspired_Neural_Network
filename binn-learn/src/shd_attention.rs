@@ -835,6 +835,634 @@ fn transposed(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     dst
 }
 
+/// Reusable scratch and activation buffers for [`attention_forward_presented_with_workspace`]
+/// and [`attention_gradient_with_workspace`], eliminating per-sample heap allocations
+/// across parallel training workers.
+#[derive(Clone, Debug, Default)]
+pub struct AttentionWorkspace {
+    t_steps: usize,
+    d_model: usize,
+    variant: ReadoutVariant,
+    tau_cycles: Vec<f32>,
+    active: Vec<(usize, f32)>,
+    seen: Vec<bool>,
+    z: Vec<Vec<f32>>,
+    q: Vec<Vec<f32>>,
+    k: Vec<Vec<f32>>,
+    v: Vec<Vec<f32>>,
+    a: Vec<Vec<f32>>,
+    c: Vec<Vec<f32>>,
+    q_norm: Vec<Vec<f32>>,
+    k_norm: Vec<Vec<f32>>,
+    projected: Vec<f32>,
+    pooled: Vec<f32>,
+    presentation: Option<Vec<usize>>,
+    // Exact-path transpose scratch.
+    w_q_t: Vec<f32>,
+    w_k_t: Vec<f32>,
+    w_v_t: Vec<f32>,
+    w_o_t: Vec<f32>,
+    key_t: Vec<f32>,
+    val_t: Vec<f32>,
+    emb_t: Vec<f32>,
+    // Backward scratch.
+    d_pooled: Vec<f32>,
+    d_stream: Vec<f32>,
+    d_input: Vec<f32>,
+    d_context: Vec<f32>,
+    d_attention: Vec<f32>,
+    d_q: Vec<f32>,
+    d_k: Vec<f32>,
+    d_v: Vec<f32>,
+    square_scratch: Vec<f32>,
+    embedded: Vec<f32>,
+    ds_attn: Vec<f32>,
+}
+
+impl AttentionWorkspace {
+    #[inline]
+    fn reset_zeroed(buf: &mut Vec<f32>, len: usize) {
+        buf.clear();
+        buf.resize(len, 0.0);
+    }
+
+    #[inline]
+    fn ensure_len(buf: &mut Vec<f32>, len: usize) {
+        if buf.len() != len {
+            buf.resize(len, 0.0);
+        }
+    }
+
+    fn ensure_layer_vecs(vecs: &mut Vec<Vec<f32>>, count: usize) {
+        if vecs.len() < count {
+            vecs.resize_with(count, Vec::new);
+        }
+    }
+
+    /// Mean-pooled final stream `[d_model]` from the last forward pass.
+    pub fn pooled(&self) -> &[f32] {
+        &self.pooled
+    }
+
+    /// Hidden-spike gradient `[t_steps, hidden]` from the last backward pass.
+    pub fn ds_attn(&self) -> &[f32] {
+        &self.ds_attn
+    }
+}
+
+/// Workspace-reusing variant of [`attention_forward_presented`].
+///
+/// Produces bit-identical outputs to [`attention_forward_presented`] in both
+/// `Exact` and `Blas` modes while reusing all intermediate buffers inside `ws`.
+pub fn attention_forward_presented_with_workspace(
+    params: &AttentionParams,
+    spikes: &[f32],
+    t_steps: usize,
+    presentation: Option<&[usize]>,
+    ws: &mut AttentionWorkspace,
+) -> Result<(), String> {
+    let hidden = params.hidden;
+    if spikes.len() != t_steps * hidden {
+        return Err(format!(
+            "attention forward expects {} spike entries, got {}",
+            t_steps * hidden,
+            spikes.len()
+        ));
+    }
+    if t_steps == 0 {
+        return Err("attention forward needs at least one timestep".into());
+    }
+    if let Some(order) = presentation {
+        if order.len() != t_steps {
+            return Err(format!(
+                "presentation order has {} entries, expected {t_steps}",
+                order.len()
+            ));
+        }
+        ws.seen.clear();
+        ws.seen.resize(t_steps, false);
+        for &source in order {
+            if source >= t_steps || ws.seen[source] {
+                return Err(format!(
+                    "presentation order is not a permutation of 0..{t_steps}"
+                ));
+            }
+            ws.seen[source] = true;
+        }
+    }
+    params.numerics.require_available()?;
+    let use_blas = params.numerics == Numerics::Blas;
+    let d = params.config.d_model;
+    let layers = params.blocks.len();
+    let variant = params.config.variant;
+    let score_scale = if variant.qk_norm {
+        qk_norm_score_scale(d)
+    } else {
+        1.0 / (d as f32).sqrt()
+    };
+
+    AttentionWorkspace::ensure_layer_vecs(&mut ws.z, layers + 1);
+    AttentionWorkspace::ensure_layer_vecs(&mut ws.q, layers);
+    AttentionWorkspace::ensure_layer_vecs(&mut ws.k, layers);
+    AttentionWorkspace::ensure_layer_vecs(&mut ws.v, layers);
+    AttentionWorkspace::ensure_layer_vecs(&mut ws.a, layers);
+    AttentionWorkspace::ensure_layer_vecs(&mut ws.c, layers);
+    AttentionWorkspace::ensure_layer_vecs(&mut ws.q_norm, layers);
+    AttentionWorkspace::ensure_layer_vecs(&mut ws.k_norm, layers);
+
+    // --- embedding + position ------------------------------------------------
+    AttentionWorkspace::reset_zeroed(&mut ws.z[0], t_steps * d);
+    let pairs = d / 2;
+    ws.tau_cycles.clear();
+    if !variant.no_position {
+        ws.tau_cycles
+            .reserve(pairs.saturating_sub(ws.tau_cycles.capacity()));
+        let ratio = ATTENTION_MAX_CYCLES / ATTENTION_MIN_CYCLES;
+        for pair in 0..pairs {
+            let exponent = if pairs > 1 {
+                pair as f32 / (pairs - 1) as f32
+            } else {
+                0.0
+            };
+            let cycles = ATTENTION_MIN_CYCLES * ratio.powf(exponent);
+            ws.tau_cycles.push(std::f32::consts::TAU * cycles);
+        }
+    }
+    if ws.active.capacity() < hidden {
+        ws.active.reserve(hidden - ws.active.capacity());
+    }
+    for t in 0..t_steps {
+        let stream = &mut ws.z[0][t * d..(t + 1) * d];
+        if variant.no_position {
+            stream.fill(0.0);
+        } else {
+            let u = if t_steps > 1 {
+                t as f32 / (t_steps - 1) as f32
+            } else {
+                0.0
+            };
+            for (pair, &tc) in ws.tau_cycles.iter().enumerate() {
+                let (s, c) = sincos_pair(tc * u);
+                stream[2 * pair] = s;
+                stream[2 * pair + 1] = c;
+            }
+            if d % 2 == 1 {
+                stream[d - 1] = 0.0;
+            }
+        }
+        let source = presentation.map_or(t, |order| order[t]);
+        ws.active.clear();
+        for h in 0..hidden {
+            let spike = spikes[source * hidden + h];
+            if spike != 0.0 {
+                ws.active.push((h, spike));
+            }
+        }
+        for &(h, spike) in &ws.active {
+            let embedding = &params.w_e[h * d..(h + 1) * d];
+            axpy_rowwise(stream, spike, embedding);
+        }
+    }
+
+    for (layer, block) in params.blocks.iter().enumerate() {
+        let (z_head, z_tail) = ws.z.split_at_mut(layer + 1);
+        let input = &z_head[layer][..t_steps * d];
+        let next = &mut z_tail[0];
+        let q = &mut ws.q[layer];
+        let k = &mut ws.k[layer];
+        let v = &mut ws.v[layer];
+        let a = &mut ws.a[layer];
+        let c = &mut ws.c[layer];
+
+        if use_blas {
+            AttentionWorkspace::ensure_len(q, t_steps * d);
+            AttentionWorkspace::ensure_len(k, t_steps * d);
+            AttentionWorkspace::ensure_len(v, t_steps * d);
+            blas::sgemm(false, true, t_steps, d, d, input, d, &block.w_q, d, q, d);
+            blas::sgemm(false, true, t_steps, d, d, input, d, &block.w_k, d, k, d);
+            blas::sgemm(false, true, t_steps, d, d, input, d, &block.w_v, d, v, d);
+        } else {
+            AttentionWorkspace::reset_zeroed(q, t_steps * d);
+            AttentionWorkspace::reset_zeroed(k, t_steps * d);
+            AttentionWorkspace::reset_zeroed(v, t_steps * d);
+            AttentionWorkspace::ensure_len(&mut ws.w_q_t, d * d);
+            AttentionWorkspace::ensure_len(&mut ws.w_k_t, d * d);
+            AttentionWorkspace::ensure_len(&mut ws.w_v_t, d * d);
+            transpose_into(&block.w_q, d, d, &mut ws.w_q_t);
+            transpose_into(&block.w_k, d, d, &mut ws.w_k_t);
+            transpose_into(&block.w_v, d, d, &mut ws.w_v_t);
+            for t in 0..t_steps {
+                let stream = &input[t * d..(t + 1) * d];
+                dot_against_columns(stream, &ws.w_q_t, d, &mut q[t * d..(t + 1) * d]);
+                dot_against_columns(stream, &ws.w_k_t, d, &mut k[t * d..(t + 1) * d]);
+                dot_against_columns(stream, &ws.w_v_t, d, &mut v[t * d..(t + 1) * d]);
+            }
+        }
+
+        if variant.qk_norm {
+            normalise_rows_into(q, t_steps, d, &mut ws.q_norm[layer]);
+            normalise_rows_into(k, t_steps, d, &mut ws.k_norm[layer]);
+        } else {
+            ws.q_norm[layer].clear();
+            ws.k_norm[layer].clear();
+        }
+
+        if use_blas {
+            AttentionWorkspace::ensure_len(a, t_steps * t_steps);
+            AttentionWorkspace::ensure_len(c, t_steps * d);
+            blas::sgemm(false, true, t_steps, t_steps, d, q, d, k, d, a, t_steps);
+        } else {
+            AttentionWorkspace::reset_zeroed(a, t_steps * t_steps);
+            AttentionWorkspace::reset_zeroed(c, t_steps * d);
+            AttentionWorkspace::ensure_len(&mut ws.key_t, t_steps * d);
+            transpose_into(k, t_steps, d, &mut ws.key_t);
+        }
+        for t in 0..t_steps {
+            let query = &q[t * d..(t + 1) * d];
+            let scores = &mut a[t * t_steps..(t + 1) * t_steps];
+            if !use_blas {
+                dot_against_columns(query, &ws.key_t, t_steps, scores);
+            }
+            let mut maximum = f32::NEG_INFINITY;
+            for score in scores.iter_mut() {
+                *score *= score_scale;
+                if *score > maximum {
+                    maximum = *score;
+                }
+            }
+            let mut total = 0.0_f32;
+            for score in scores.iter_mut() {
+                *score = (*score - maximum).exp();
+                total += *score;
+            }
+            for score in scores.iter_mut() {
+                *score /= total;
+            }
+            if !use_blas {
+                dot_columns::<false>(scores, v, d, &mut c[t * d..(t + 1) * d], 0.0);
+            }
+        }
+        if use_blas {
+            blas::sgemm(false, false, t_steps, d, t_steps, a, t_steps, v, d, c, d);
+        }
+
+        next.clear();
+        next.extend_from_slice(input);
+        if use_blas {
+            AttentionWorkspace::ensure_len(&mut ws.projected, t_steps * d);
+            blas::sgemm(
+                false,
+                true,
+                t_steps,
+                d,
+                d,
+                c,
+                d,
+                &block.w_o,
+                d,
+                &mut ws.projected,
+                d,
+            );
+            for (value, delta) in next.iter_mut().zip(&ws.projected) {
+                *value += *delta;
+            }
+        } else {
+            AttentionWorkspace::ensure_len(&mut ws.w_o_t, d * d);
+            transpose_into(&block.w_o, d, d, &mut ws.w_o_t);
+            AttentionWorkspace::reset_zeroed(&mut ws.projected, d);
+            for t in 0..t_steps {
+                dot_against_columns(&c[t * d..(t + 1) * d], &ws.w_o_t, d, &mut ws.projected);
+                for (value, delta) in next[t * d..(t + 1) * d].iter_mut().zip(&ws.projected) {
+                    *value += *delta;
+                }
+            }
+        }
+    }
+
+    let inverse_t = 1.0 / t_steps as f32;
+    let final_stream = &ws.z[layers];
+    AttentionWorkspace::reset_zeroed(&mut ws.pooled, d);
+    for t in 0..t_steps {
+        axpy_rowwise(&mut ws.pooled, inverse_t, &final_stream[t * d..(t + 1) * d]);
+    }
+
+    ws.t_steps = t_steps;
+    ws.d_model = d;
+    ws.variant = variant;
+    match presentation {
+        Some(order) => {
+            if let Some(existing) = &mut ws.presentation {
+                existing.clear();
+                existing.extend_from_slice(order);
+            } else {
+                ws.presentation = Some(order.to_vec());
+            }
+        }
+        None => {
+            ws.presentation = None;
+        }
+    }
+    Ok(())
+}
+
+/// Workspace-reusing variant of [`attention_gradient`].
+///
+/// Consumes the forward state stored in `ws` by
+/// [`attention_forward_presented_with_workspace`], writes `ds_attn` into
+/// `ws.ds_attn()`, and returns the parameter gradient.
+pub fn attention_gradient_with_workspace(
+    params: &AttentionParams,
+    spikes: &[f32],
+    d_logits: &[f32],
+    ws: &mut AttentionWorkspace,
+) -> Result<AttentionGradient, String> {
+    params.numerics.require_available()?;
+    let use_blas = params.numerics == Numerics::Blas;
+    let hidden = params.hidden;
+    let d = params.config.d_model;
+    let t_steps = ws.t_steps;
+    if ws.d_model != d {
+        return Err("attention cache width does not match the parameters".into());
+    }
+    if d_logits.len() != params.n_classes {
+        return Err(format!(
+            "attention gradient expects {} logit gradients, got {}",
+            params.n_classes,
+            d_logits.len()
+        ));
+    }
+    if spikes.len() != t_steps * hidden {
+        return Err("attention gradient spike shape does not match the cache".into());
+    }
+    let variant = params.config.variant;
+    if variant != ws.variant {
+        return Err(
+            "attention cache was produced by a different read-out variant than the \
+             parameters name"
+                .into(),
+        );
+    }
+    let score_scale = if variant.qk_norm {
+        qk_norm_score_scale(d)
+    } else {
+        1.0 / (d as f32).sqrt()
+    };
+    let mut gradient = AttentionGradient::zeros_like(params);
+
+    // --- read-out ------------------------------------------------------------
+    AttentionWorkspace::reset_zeroed(&mut ws.d_pooled, d);
+    for (class, &error) in d_logits.iter().enumerate() {
+        let row = class * d;
+        for (slot, &item) in gradient.w_a[row..row + d].iter_mut().zip(&ws.pooled) {
+            *slot = error * item;
+        }
+        axpy_rowwise(&mut ws.d_pooled, error, &params.w_a[row..row + d]);
+    }
+
+    let inverse_t = 1.0 / t_steps as f32;
+    AttentionWorkspace::ensure_len(&mut ws.d_stream, t_steps * d);
+    for t in 0..t_steps {
+        for index in 0..d {
+            ws.d_stream[t * d + index] = ws.d_pooled[index] * inverse_t;
+        }
+    }
+
+    AttentionWorkspace::ensure_len(&mut ws.d_input, t_steps * d);
+    AttentionWorkspace::ensure_len(&mut ws.d_context, t_steps * d);
+    AttentionWorkspace::ensure_len(&mut ws.d_attention, t_steps * t_steps);
+    AttentionWorkspace::ensure_len(&mut ws.d_q, t_steps * d);
+    AttentionWorkspace::ensure_len(&mut ws.d_k, t_steps * d);
+    AttentionWorkspace::ensure_len(&mut ws.d_v, t_steps * d);
+    if !use_blas {
+        AttentionWorkspace::ensure_len(&mut ws.square_scratch, t_steps * t_steps);
+        AttentionWorkspace::ensure_len(&mut ws.val_t, t_steps * d);
+    }
+
+    for layer in (0..params.blocks.len()).rev() {
+        let block = &params.blocks[layer];
+        let block_gradient = &mut gradient.blocks[layer];
+        let input = &ws.z[layer][..t_steps * d];
+        let q = &ws.q[layer][..t_steps * d];
+        let k = &ws.k[layer][..t_steps * d];
+        let v = &ws.v[layer][..t_steps * d];
+        let a = &ws.a[layer][..t_steps * t_steps];
+        let c = &ws.c[layer][..t_steps * d];
+
+        ws.d_input.copy_from_slice(&ws.d_stream);
+
+        ws.d_context.fill(0.0);
+        for t in 0..t_steps {
+            let upstream = &ws.d_stream[t * d..(t + 1) * d];
+            let context = &c[t * d..(t + 1) * d];
+            let target = &mut ws.d_context[t * d..(t + 1) * d];
+            for (out_index, &error) in upstream.iter().enumerate() {
+                if error == 0.0 {
+                    continue;
+                }
+                let row = out_index * d;
+                axpy_rowwise(&mut block_gradient.w_o[row..row + d], error, context);
+                axpy_rowwise(target, error, &block.w_o[row..row + d]);
+            }
+        }
+
+        if use_blas {
+            blas::sgemm(
+                false,
+                true,
+                t_steps,
+                t_steps,
+                d,
+                &ws.d_context,
+                d,
+                v,
+                d,
+                &mut ws.d_attention,
+                t_steps,
+            );
+        } else {
+            transpose_into(v, t_steps, d, &mut ws.val_t);
+        }
+        for t in 0..t_steps {
+            let upstream = &ws.d_context[t * d..(t + 1) * d];
+            let weights = &a[t * t_steps..(t + 1) * t_steps];
+            let scores = &mut ws.d_attention[t * t_steps..(t + 1) * t_steps];
+            if !use_blas {
+                dot_against_columns(upstream, &ws.val_t, t_steps, scores);
+            }
+            let shift: f32 = weights.iter().zip(scores.iter()).map(|(w, g)| w * g).sum();
+            for (score, weight) in scores.iter_mut().zip(weights) {
+                *score = weight * (*score - shift);
+            }
+        }
+
+        if use_blas {
+            blas::sgemm(
+                true,
+                false,
+                t_steps,
+                d,
+                t_steps,
+                a,
+                t_steps,
+                &ws.d_context,
+                d,
+                &mut ws.d_v,
+                d,
+            );
+            for score in ws.d_attention.iter_mut() {
+                *score *= score_scale;
+            }
+            blas::sgemm(
+                false,
+                false,
+                t_steps,
+                d,
+                t_steps,
+                &ws.d_attention,
+                t_steps,
+                k,
+                d,
+                &mut ws.d_q,
+                d,
+            );
+            blas::sgemm(
+                true,
+                false,
+                t_steps,
+                d,
+                t_steps,
+                &ws.d_attention,
+                t_steps,
+                q,
+                d,
+                &mut ws.d_k,
+                d,
+            );
+        } else {
+            transpose_into(a, t_steps, t_steps, &mut ws.square_scratch);
+            for other in 0..t_steps {
+                dot_columns::<true>(
+                    &ws.square_scratch[other * t_steps..(other + 1) * t_steps],
+                    &ws.d_context,
+                    d,
+                    &mut ws.d_v[other * d..(other + 1) * d],
+                    0.0,
+                );
+            }
+            for score in ws.d_attention.iter_mut() {
+                *score *= score_scale;
+            }
+            transpose_into(&ws.d_attention, t_steps, t_steps, &mut ws.square_scratch);
+            for t in 0..t_steps {
+                dot_columns::<true>(
+                    &ws.d_attention[t * t_steps..(t + 1) * t_steps],
+                    k,
+                    d,
+                    &mut ws.d_q[t * d..(t + 1) * d],
+                    0.0,
+                );
+            }
+            for other in 0..t_steps {
+                dot_columns::<true>(
+                    &ws.square_scratch[other * t_steps..(other + 1) * t_steps],
+                    q,
+                    d,
+                    &mut ws.d_k[other * d..(other + 1) * d],
+                    0.0,
+                );
+            }
+        }
+
+        if variant.qk_norm {
+            for (values, unit, norms) in [
+                (&mut ws.d_q, q, &ws.q_norm[layer]),
+                (&mut ws.d_k, k, &ws.k_norm[layer]),
+            ] {
+                for t in 0..t_steps {
+                    let row = &mut values[t * d..(t + 1) * d];
+                    let normalised = &unit[t * d..(t + 1) * d];
+                    let projection: f32 = row
+                        .iter()
+                        .zip(normalised)
+                        .map(|(gradient, value)| gradient * value)
+                        .sum();
+                    let norm = norms[t];
+                    for (gradient, value) in row.iter_mut().zip(normalised) {
+                        *gradient = (*gradient - projection * value) / norm;
+                    }
+                }
+            }
+        }
+
+        for t in 0..t_steps {
+            let stream = &input[t * d..(t + 1) * d];
+            let target = &mut ws.d_input[t * d..(t + 1) * d];
+            for (source, (matrix, matrix_gradient)) in [
+                (&ws.d_q, (&block.w_q, &mut block_gradient.w_q)),
+                (&ws.d_k, (&block.w_k, &mut block_gradient.w_k)),
+                (&ws.d_v, (&block.w_v, &mut block_gradient.w_v)),
+            ] {
+                for out_index in 0..d {
+                    let error = source[t * d + out_index];
+                    if error == 0.0 {
+                        continue;
+                    }
+                    let row = out_index * d;
+                    axpy_rowwise(&mut matrix_gradient[row..row + d], error, stream);
+                    axpy_rowwise(target, error, &matrix[row..row + d]);
+                }
+            }
+        }
+
+        std::mem::swap(&mut ws.d_stream, &mut ws.d_input);
+    }
+
+    // --- embedding -----------------------------------------------------------
+    AttentionWorkspace::reset_zeroed(&mut ws.ds_attn, t_steps * hidden);
+    if use_blas {
+        AttentionWorkspace::ensure_len(&mut ws.embedded, t_steps * hidden);
+        blas::sgemm(
+            false,
+            true,
+            t_steps,
+            hidden,
+            d,
+            &ws.d_stream,
+            d,
+            &params.w_e,
+            d,
+            &mut ws.embedded,
+            hidden,
+        );
+    } else {
+        AttentionWorkspace::ensure_len(&mut ws.emb_t, hidden * d);
+        transpose_into(&params.w_e, hidden, d, &mut ws.emb_t);
+    }
+    for t in 0..t_steps {
+        let upstream = &ws.d_stream[t * d..(t + 1) * d];
+        let source = ws.presentation.as_ref().map_or(t, |order| order[t]);
+        if use_blas {
+            ws.ds_attn[source * hidden..(source + 1) * hidden]
+                .copy_from_slice(&ws.embedded[t * hidden..(t + 1) * hidden]);
+        } else {
+            dot_against_columns(
+                upstream,
+                &ws.emb_t,
+                hidden,
+                &mut ws.ds_attn[source * hidden..(source + 1) * hidden],
+            );
+        }
+        for h in 0..hidden {
+            let spike = spikes[source * hidden + h];
+            if spike != 0.0 {
+                axpy_rowwise(&mut gradient.w_e[h * d..(h + 1) * d], spike, upstream);
+            }
+        }
+    }
+
+    Ok(gradient)
+}
+
 /// Forward pass of the attention read-out.
 ///
 /// `spikes` is `[t_steps, hidden]` and is read, never written. Values are
@@ -1154,8 +1782,11 @@ pub fn attention_forward_presented(
 /// `sqrt(sum + eps)` rather than a branch on zero: the whole path stays
 /// differentiable, so the finite-difference tests cover the degenerate case
 /// instead of stopping at its edge. See [`QK_NORM_EPSILON`].
-fn normalise_rows(values: &mut [f32], rows: usize, cols: usize) -> Vec<f32> {
-    let mut scales = Vec::with_capacity(rows);
+fn normalise_rows_into(values: &mut [f32], rows: usize, cols: usize, scales: &mut Vec<f32>) {
+    scales.clear();
+    if scales.capacity() < rows {
+        scales.reserve(rows - scales.capacity());
+    }
     for row in 0..rows {
         let slice = &mut values[row * cols..(row + 1) * cols];
         let square: f32 = slice.iter().map(|value| value * value).sum();
@@ -1165,6 +1796,11 @@ fn normalise_rows(values: &mut [f32], rows: usize, cols: usize) -> Vec<f32> {
         }
         scales.push(norm);
     }
+}
+
+fn normalise_rows(values: &mut [f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut scales = Vec::with_capacity(rows);
+    normalise_rows_into(values, rows, cols, &mut scales);
     scales
 }
 
@@ -3848,9 +4484,13 @@ mod tests {
         params
     }
 
-    /// Without Accelerate the mode is refused by both passes with the contract
-    /// message. It must not run the exact kernel under a blas label.
-    #[cfg(not(all(feature = "accelerate", target_os = "macos")))]
+    /// Without a compiled BLAS backend the mode is refused by both passes with
+    /// the contract message. It must not run the exact kernel under a blas label.
+    #[cfg(not(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    )))]
     #[test]
     fn blas_is_refused_by_the_forward_and_the_gradient_without_the_feature() {
         let (t_steps, hidden, n_classes) = (6_usize, 5_usize, 4_usize);
@@ -3858,7 +4498,7 @@ mod tests {
         let blas = with_numerics(exact.clone(), Numerics::Blas);
         let spikes = spike_train(t_steps, hidden);
         let d_logits = vec![0.1_f32, -0.2, 0.3, 0.4];
-        let expected = "--numerics blas needs a build with the accelerate feature on macOS";
+        let expected = crate::BLAS_UNAVAILABLE;
 
         assert_eq!(
             attention_forward(&blas, &spikes, t_steps).err().as_deref(),
@@ -3877,6 +4517,58 @@ mod tests {
         assert!(gradient.iter_all().any(|value| *value != 0.0));
     }
 
+    #[test]
+    fn workspace_forward_and_gradient_are_bit_identical_to_allocating_path() {
+        let (t_steps, hidden, n_classes, d_model) = (23_usize, 10_usize, 5_usize, 16_usize);
+        let order = presentation(t_steps);
+        let spikes = spike_train(t_steps, hidden);
+        let d_logits: Vec<f32> = (0..n_classes).map(|c| (c as f32 - 1.3) * 0.25).collect();
+        let mut ws = AttentionWorkspace::default();
+        let variants = [
+            ReadoutVariant::DEFAULT,
+            ReadoutVariant {
+                no_position: true,
+                qk_norm: false,
+            },
+            ReadoutVariant {
+                no_position: false,
+                qk_norm: true,
+            },
+        ];
+        let modes: Vec<Numerics> = if Numerics::blas_compiled() {
+            vec![Numerics::Exact, Numerics::Blas]
+        } else {
+            vec![Numerics::Exact]
+        };
+        for mode in modes {
+            for variant in variants {
+                for presented in [None, Some(order.as_slice())] {
+                    let p =
+                        with_numerics(variant_params(hidden, n_classes, d_model, 2, variant), mode);
+                    let cache =
+                        attention_forward_presented(&p, &spikes, t_steps, presented).unwrap();
+                    let (want_grad, want_ds) =
+                        attention_gradient(&p, &cache, &spikes, &d_logits).unwrap();
+                    attention_forward_presented_with_workspace(
+                        &p, &spikes, t_steps, presented, &mut ws,
+                    )
+                    .unwrap();
+                    assert_eq!(bits(ws.pooled()), bits(&cache.pooled));
+                    let got_grad =
+                        attention_gradient_with_workspace(&p, &spikes, &d_logits, &mut ws).unwrap();
+                    assert_eq!(bits(ws.ds_attn()), bits(&want_ds));
+                    assert_eq!(
+                        got_grad.iter_all().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        want_grad
+                            .iter_all()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+
     /// The default mode is `Exact`, and the field is not a parameter: it is not
     /// part of the canonical order that save/load and the optimiser walk.
     #[test]
@@ -3892,7 +4584,11 @@ mod tests {
     }
 
     /// Largest absolute difference, and the largest magnitude of the reference.
-    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
     fn spread(got: &[f32], want: &[f32]) -> (f32, f32) {
         assert_eq!(got.len(), want.len());
         let mut worst = 0.0_f32;
@@ -3921,7 +4617,11 @@ mod tests {
     /// asserted instead is that the blas path actually ran — at least one bit
     /// differs somewhere — because a mode that silently fell back to the exact
     /// kernel would pass every tolerance check.
-    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
     #[test]
     fn blas_agrees_with_the_exact_kernel_within_tolerance_without_being_identical() {
         let (t_steps, hidden, n_classes, d_model) = (41_usize, 12_usize, 5_usize, 32_usize);
@@ -4005,7 +4705,11 @@ mod tests {
     /// The blas gradient is the gradient of the blas forward, checked the same
     /// way the exact one is: central differences, with the exact path's
     /// tolerances, over a stride through every parameter and the spike input.
-    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
     #[test]
     fn the_blas_gradient_matches_finite_difference() {
         let (t_steps, hidden, n_classes, d_model) = (9_usize, 6_usize, 4_usize, 4_usize);
@@ -4050,7 +4754,11 @@ mod tests {
 
     /// Run to run, the blas path is bitwise reproducible on one thread. (Across
     /// thread counts it is pinned in `shd_instrument`, which owns the pools.)
-    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
     #[test]
     fn blas_is_bitwise_reproducible_run_to_run() {
         let (t_steps, hidden, n_classes) = (37_usize, 9_usize, 5_usize);

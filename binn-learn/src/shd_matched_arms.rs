@@ -30,8 +30,9 @@ use std::path::Path;
 
 use crate::numerics::Numerics;
 use crate::shd_attention::{
-    attention_forward_presented, attention_gradient, attention_logits, AttentionCache,
-    AttentionConfig, AttentionGradient, AttentionParams, ReadoutVariant,
+    attention_forward_presented, attention_forward_presented_with_workspace,
+    attention_gradient_with_workspace, attention_logits, AttentionCache, AttentionConfig,
+    AttentionGradient, AttentionParams, AttentionWorkspace, ReadoutVariant,
 };
 use crate::shd_matched::{
     surrogate_derivative_scaled, MatchedAdam, MatchedForward, MatchedGradient, MatchedShdSample,
@@ -689,6 +690,7 @@ pub struct ArmWorkspace {
     grad_w_in_t: Vec<f32>,
     ds_all: Vec<f32>,
     ds_combined: Vec<f32>,
+    attention: AttentionWorkspace,
 }
 
 impl ArmWorkspace {
@@ -1026,15 +1028,15 @@ fn run_loss_and_gradient_with_workspace(
     for t in 0..t_steps {
         axpy_into(rates, inv_t, &spikes[t * hidden..(t + 1) * hidden]);
     }
-    let attention_cache = match &weights.attn {
-        Some(params) => Some(attention_forward_presented(
+    if let Some(params) = &weights.attn {
+        attention_forward_presented_with_workspace(
             params,
             spikes,
             t_steps,
             sample.hidden_time_permutation.as_deref(),
-        )?),
-        None => None,
-    };
+            &mut workspace.attention,
+        )?;
+    }
 
     workspace.logits.clear();
     workspace.logits.extend_from_slice(&base.b_out);
@@ -1045,10 +1047,10 @@ fn run_loss_and_gradient_with_workspace(
             *logit += base.w_out[row + h] * rate;
         }
     }
-    if let (Some(params), Some(cache)) = (&weights.attn, &attention_cache) {
+    if let Some(params) = &weights.attn {
         for (logit, delta) in logits
             .iter_mut()
-            .zip(attention_logits(params, cache.pooled()))
+            .zip(attention_logits(params, workspace.attention.pooled()))
         {
             *logit += delta;
         }
@@ -1060,13 +1062,17 @@ fn run_loss_and_gradient_with_workspace(
 
     let mut gradient = ArmGradient::zeros_like(weights);
     gradient.base.b_out.copy_from_slice(&probabilities);
-    let ds_attn = match (&weights.attn, &attention_cache) {
-        (Some(params), Some(cache)) => {
-            let (attention, ds_attn) = attention_gradient(params, cache, spikes, &probabilities)?;
-            gradient.attn = Some(attention);
-            ds_attn
-        }
-        _ => Vec::new(),
+    let ds_attn: &[f32] = if let Some(params) = &weights.attn {
+        let attention = attention_gradient_with_workspace(
+            params,
+            spikes,
+            &probabilities,
+            &mut workspace.attention,
+        )?;
+        gradient.attn = Some(attention);
+        workspace.attention.ds_attn()
+    } else {
+        &[]
     };
     ArmWorkspace::reset_zeroed(&mut workspace.direct_spike, hidden);
     let direct_spike = &mut workspace.direct_spike;
@@ -1271,10 +1277,67 @@ fn transpose_4x4(src: &[f32], src_stride: usize, dst: &mut [f32], dst_stride: us
             neon_transpose::block_4x4(src.as_ptr(), src_stride, dst.as_mut_ptr(), dst_stride)
         };
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE is a baseline feature of every x86_64 target, so the `sse` target feature this call requires is always present; the asserts above guarantee every 16-byte read of `src` and write of `dst` made by the callee is in bounds.
+        unsafe { sse_transpose::block_4x4(src.as_ptr(), src_stride, dst.as_mut_ptr(), dst_stride) };
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     for row in 0..4 {
         for col in 0..4 {
             dst[col * dst_stride + row] = src[row * src_stride + col];
+        }
+    }
+}
+
+/// Baseline x86_64 SSE 4x4 transpose: pure lane shuffles (`unpcklps`/`unpckhps`
+/// + `movlhps`/`movhlps`), no arithmetic, so every bit pattern (signed zeros,
+/// NaN payloads) is preserved identically to the scalar transpose.
+#[cfg(target_arch = "x86_64")]
+mod sse_transpose {
+    use std::arch::x86_64::{
+        _mm_loadu_ps, _mm_movehl_ps, _mm_movelh_ps, _mm_storeu_ps, _mm_unpackhi_ps, _mm_unpacklo_ps,
+    };
+
+    /// Reads rows `0..4` of four floats from `src` (`src_stride` floats apart)
+    /// and writes them as columns to `dst` (`dst_stride` floats apart).
+    ///
+    /// # Safety
+    ///
+    /// `src` must be valid for reads of `3 * src_stride + 4` floats and `dst`
+    /// must be valid for writes of `3 * dst_stride + 4` floats. `_mm_loadu_ps`
+    /// and `_mm_storeu_ps` accept any alignment.
+    #[target_feature(enable = "sse")]
+    // SAFETY: invariant - the caller upholds the `# Safety` contract above; this function performs only the loads and stores that contract covers.
+    pub(super) unsafe fn block_4x4(
+        src: *const f32,
+        src_stride: usize,
+        dst: *mut f32,
+        dst_stride: usize,
+    ) {
+        // SAFETY: each of the four unaligned loads reads 4 floats starting `k * src_stride` floats in for k in 0..4, all inside the `3 * src_stride + 4` floats the contract makes readable.
+        let (r0, r1, r2, r3) = unsafe {
+            (
+                _mm_loadu_ps(src),
+                _mm_loadu_ps(src.add(src_stride)),
+                _mm_loadu_ps(src.add(2 * src_stride)),
+                _mm_loadu_ps(src.add(3 * src_stride)),
+            )
+        };
+        let t0 = _mm_unpacklo_ps(r0, r1);
+        let t1 = _mm_unpackhi_ps(r0, r1);
+        let t2 = _mm_unpacklo_ps(r2, r3);
+        let t3 = _mm_unpackhi_ps(r2, r3);
+        let out0 = _mm_movelh_ps(t0, t2);
+        let out1 = _mm_movehl_ps(t2, t0);
+        let out2 = _mm_movelh_ps(t1, t3);
+        let out3 = _mm_movehl_ps(t3, t1);
+        // SAFETY: each of the four unaligned stores writes 4 floats starting `k * dst_stride` floats in for k in 0..4, all inside the `3 * dst_stride + 4` floats the contract makes writable.
+        unsafe {
+            _mm_storeu_ps(dst, out0);
+            _mm_storeu_ps(dst.add(dst_stride), out1);
+            _mm_storeu_ps(dst.add(2 * dst_stride), out2);
+            _mm_storeu_ps(dst.add(3 * dst_stride), out3);
         }
     }
 }

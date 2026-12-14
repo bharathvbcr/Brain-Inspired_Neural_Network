@@ -57,20 +57,27 @@ fn exact_is_accepted_whether_or_not_it_is_spelled_out() {
     }
 }
 
-#[cfg(not(all(feature = "accelerate", target_os = "macos")))]
+#[cfg(not(any(
+    all(feature = "accelerate", target_os = "macos"),
+    all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+    all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+)))]
 #[test]
 fn blas_without_the_accelerate_feature_exits_2_with_the_contract_message() {
     let output = train_cell(&["--numerics", "blas"]);
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(
-        stderr(&output)
-            .contains("--numerics blas needs a build with the accelerate feature on macOS"),
+        stderr(&output).contains(binn_learn::BLAS_UNAVAILABLE),
         "{}",
         stderr(&output)
     );
 }
 
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
+#[cfg(any(
+    all(feature = "accelerate", target_os = "macos"),
+    all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+    all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+))]
 #[test]
 fn blas_with_the_accelerate_feature_is_accepted() {
     let output = train_cell(&["--numerics", "blas"]);

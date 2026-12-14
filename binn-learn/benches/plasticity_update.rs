@@ -5,11 +5,11 @@ use binn_engine::Engine;
 use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
     shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
+    AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators, Numerics,
     ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
     ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
 };
-use criterion::{criterion_group, criterion_main, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 
 fn build_sparse_engine(n_cells: usize, fanout: usize) -> Engine {
     let mut eng = Engine::with_cells(n_cells);
@@ -132,7 +132,7 @@ fn plasticity_update(c: &mut Criterion) {
     )
     .expect("attn params");
     let arm_weights =
-        ShdArmWeights::new_attentive(base_w, MatchedArm::ALL_ATTENTION[3], w_rec, attn)
+        ShdArmWeights::new_attentive(base_w, MatchedArm::ALL_ATTENTION[3], w_rec.clone(), attn)
             .expect("arm weights");
     let arm_layout = ShdArmWeightLayout::prepare(&arm_weights);
     let mut arm_ws = ShdArmWorkspace::default();
@@ -167,6 +167,90 @@ fn plasticity_update(c: &mut Criterion) {
         });
     });
     alif_group.finish();
+
+    // 5-pinned-seed Exact vs BLAS comparisons at standard (d=32, T=100) and
+    // large-width (d=64, T=358) SHD attention configurations.
+    const ATTN_SEEDS: [u64; 5] = [5_170_001, 5_170_002, 5_170_003, 5_170_004, 5_170_005];
+    let mut blas_group = c.benchmark_group("shd_attention_numerics");
+    let configs = [
+        ("d32_t100", 32usize, 100usize),
+        ("d64_t358", 64usize, 358usize),
+    ];
+    let modes: Vec<Numerics> = if Numerics::blas_compiled() {
+        vec![Numerics::Exact, Numerics::Blas]
+    } else {
+        vec![Numerics::Exact]
+    };
+    for (cfg_label, d_model, t_len) in configs {
+        let frames: Vec<Vec<(usize, f32)>> = (0..t_len)
+            .map(|t| {
+                (0..6)
+                    .map(|k| ((t * 17 + k * 23) % n_in_140, 1.0))
+                    .collect()
+            })
+            .collect();
+        let sample = MatchedShdSample::new(3, frames, n_in_140, 2.0);
+        for &mode in &modes {
+            for (seed_idx, &seed) in ATTN_SEEDS.iter().enumerate() {
+                let base_w = ShdMatchedWeights::deterministic(n_in_140, hidden, n_classes, seed);
+                let mut attn = AttentionParams::deterministic(
+                    hidden,
+                    n_classes,
+                    AttentionConfig::new(d_model, 1).expect("attn cfg"),
+                    seed ^ 0xA77E,
+                )
+                .expect("attn params");
+                attn.numerics = mode;
+                let weights = ShdArmWeights::new_attentive(
+                    base_w,
+                    MatchedArm::ALL_ATTENTION[3],
+                    w_rec.clone(),
+                    attn,
+                )
+                .expect("arm weights");
+                let layout = ShdArmWeightLayout::prepare(&weights);
+                let mut ws = ShdArmWorkspace::default();
+                let id_prefix = format!("{cfg_label}_{}_s{seed_idx}", mode.label());
+                blas_group.bench_with_input(
+                    BenchmarkId::new("forward_only", &id_prefix),
+                    &seed,
+                    |b, _| {
+                        b.iter(|| {
+                            black_box(
+                                shd_matched_forward_arm_tau(
+                                    &weights,
+                                    &layout,
+                                    &sample,
+                                    MATCHED_PHYSICAL_TAU_MS,
+                                )
+                                .expect("forward_arm_tau"),
+                            );
+                        });
+                    },
+                );
+                blas_group.bench_with_input(
+                    BenchmarkId::new("loss_grad_ws", &id_prefix),
+                    &seed,
+                    |b, _| {
+                        b.iter(|| {
+                            black_box(
+                                shd_matched_loss_only_and_gradient_arm_tau_with_workspace(
+                                    &weights,
+                                    &layout,
+                                    &sample,
+                                    1.0,
+                                    MATCHED_PHYSICAL_TAU_MS,
+                                    &mut ws,
+                                )
+                                .expect("loss_only_and_gradient_arm_tau_with_workspace"),
+                            );
+                        });
+                    },
+                );
+            }
+        }
+    }
+    blas_group.finish();
 }
 
 criterion_group!(benches, plasticity_update);
