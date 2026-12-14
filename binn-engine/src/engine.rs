@@ -4,6 +4,7 @@
 //! compartment → maybe somatic spike → log spike.
 //! Work scales with events, not with the idle cell population.
 
+use binn_core::op_ledger::{OpLedger, Phase};
 use binn_core::sparse::{Csc, Csr};
 use binn_core::time::Tick;
 use rayon::prelude::*;
@@ -13,17 +14,6 @@ use crate::parallel::{ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD
 use crate::queue::{Event, TimingWheel};
 use crate::spikelog::SpikeLog;
 use crate::synapse::Synapses;
-
-/// Disjoint event-work counters for U12 / U13 efficiency disclosure.
-///
-/// Mirrors `binn_data::WorkCounters` without creating a crate cycle; the lab
-/// copies these into `WorkCounters` when emitting metrics.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct EngineWorkCounters {
-    pub source_spikes: u64,
-    pub synaptic_deliveries: u64,
-    pub cell_updates: u64,
-}
 
 /// Decoded event entry for reusable partitioned-stepping scratch buffers.
 #[derive(Clone, Copy, Default)]
@@ -87,8 +77,10 @@ pub struct Engine {
     dirty_cells_armed: bool,
     /// Reusable partitioned-step scratch buffers.
     scratch: PartitionScratch,
-    /// Cumulative work counters since construction / [`Self::reset_work`].
-    work: EngineWorkCounters,
+    /// Active accounting phase (`Train` or `Inference`) for [`Self::ledger`].
+    phase: Phase,
+    /// Cumulative phase-separated operation ledger since construction / [`Self::reset_op_ledger`].
+    ledger: OpLedger,
 }
 
 impl Default for Engine {
@@ -115,7 +107,8 @@ impl Engine {
             cell_dirty: Vec::new(),
             dirty_cells_armed: false,
             scratch: PartitionScratch::default(),
-            work: EngineWorkCounters::default(),
+            phase: Phase::Train,
+            ledger: OpLedger::new(),
         }
     }
 
@@ -329,6 +322,9 @@ impl Engine {
 
         let mut produced = SpikeLog::new();
         self.clear_last_step_charge();
+        let mut step_cell_updates = 0u64;
+        let mut step_ac_ops = 0u64;
+        let mut step_routing_events = 0u64;
 
         while self
             .queue
@@ -341,12 +337,19 @@ impl Engine {
                 .expect("peek reported a queued event");
             self.t = at;
             let (cell, branch, amount, forced) = decode_event(ev);
-            self.work.cell_updates = self.work.cell_updates.saturating_add(1);
+            step_cell_updates = step_cell_updates.saturating_add(1);
             if !forced {
-                self.work.synaptic_deliveries = self.work.synaptic_deliveries.saturating_add(1);
+                step_ac_ops = step_ac_ops.saturating_add(1);
             }
-            self.deliver(cell, branch, amount, forced, at, &mut produced);
+            if self.deliver(cell, branch, amount, forced, at, &mut produced) {
+                step_routing_events = step_routing_events.saturating_add(1);
+            }
         }
+
+        let bucket = self.ledger.bucket_mut(self.phase);
+        bucket.cell_updates = bucket.cell_updates.saturating_add(step_cell_updates);
+        bucket.ac_ops = bucket.ac_ops.saturating_add(step_ac_ops);
+        bucket.routing_events = bucket.routing_events.saturating_add(step_routing_events);
 
         self.t = until;
         produced
@@ -403,6 +406,9 @@ impl Engine {
         let mut produced = SpikeLog::new();
         let mut profile = ParallelismProfile::default();
         self.clear_last_step_charge();
+        let mut step_cell_updates = 0u64;
+        let mut step_ac_ops = 0u64;
+        let mut step_routing_events = 0u64;
 
         let mut scratch = std::mem::take(&mut self.scratch);
         if scratch.cell_to_active.len() < self.cells.len() {
@@ -425,11 +431,13 @@ impl Engine {
             if n_events == 1 && 1 < parallel_threshold {
                 profile.record_bucket(1, 1);
                 let (cell, branch, amount, forced) = decode_event(scratch.batch_events[0]);
-                self.work.cell_updates = self.work.cell_updates.saturating_add(1);
+                step_cell_updates = step_cell_updates.saturating_add(1);
                 if !forced {
-                    self.work.synaptic_deliveries = self.work.synaptic_deliveries.saturating_add(1);
+                    step_ac_ops = step_ac_ops.saturating_add(1);
                 }
-                self.deliver(cell, branch, amount, forced, tick, &mut produced);
+                if self.deliver(cell, branch, amount, forced, tick, &mut produced) {
+                    step_routing_events = step_routing_events.saturating_add(1);
+                }
                 continue;
             }
 
@@ -462,9 +470,9 @@ impl Engine {
                         fired: false,
                     },
                 ));
-                self.work.cell_updates = self.work.cell_updates.saturating_add(1);
+                step_cell_updates = step_cell_updates.saturating_add(1);
                 if !forced {
-                    self.work.synaptic_deliveries = self.work.synaptic_deliveries.saturating_add(1);
+                    step_ac_ops = step_ac_ops.saturating_add(1);
                 }
             }
             if self.dirty_cells_armed
@@ -608,12 +616,17 @@ impl Engine {
             }
 
             for &(_, cell) in &scratch.fired {
-                self.work.source_spikes = self.work.source_spikes.saturating_add(1);
+                step_routing_events = step_routing_events.saturating_add(1);
                 self.spikes.push(tick, cell);
                 produced.push(tick, cell);
                 self.schedule_fan_out(cell, tick);
             }
         }
+        let bucket = self.ledger.bucket_mut(self.phase);
+        bucket.cell_updates = bucket.cell_updates.saturating_add(step_cell_updates);
+        bucket.ac_ops = bucket.ac_ops.saturating_add(step_ac_ops);
+        bucket.routing_events = bucket.routing_events.saturating_add(step_routing_events);
+
         self.scratch = scratch;
         self.t = until;
         (produced, profile)
@@ -633,16 +646,46 @@ impl Engine {
         (&self.spikes, &self.conn, &self.conn_rev, &mut self.syn)
     }
 
-    /// Cumulative work counters (source spikes, deliveries, cell updates).
+    /// Set the active accounting phase (`Train` or `Inference`).
     #[inline]
-    pub fn work(&self) -> EngineWorkCounters {
-        self.work
+    pub fn set_phase(&mut self, phase: Phase) {
+        self.phase = phase;
     }
 
-    /// Zero the work counters (does not clear spikes or connectivity).
+    /// Current accounting phase.
+    #[inline]
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// Cumulative phase-separated operation ledger.
+    #[inline]
+    pub fn op_ledger(&self) -> OpLedger {
+        self.ledger
+    }
+
+    /// Mutable access to the operation ledger (e.g. for L5 plasticity counts).
+    #[inline]
+    pub fn op_ledger_mut(&mut self) -> &mut OpLedger {
+        &mut self.ledger
+    }
+
+    /// Zero the operation ledger (does not clear spikes or connectivity).
+    #[inline]
+    pub fn reset_op_ledger(&mut self) {
+        self.ledger.reset();
+    }
+
+    /// Cumulative operation ledger (alias for [`Self::op_ledger`]).
+    #[inline]
+    pub fn work(&self) -> OpLedger {
+        self.ledger
+    }
+
+    /// Zero the operation ledger (alias for [`Self::reset_op_ledger`]).
     #[inline]
     pub fn reset_work(&mut self) {
-        self.work = EngineWorkCounters::default();
+        self.reset_op_ledger();
     }
 
     /// Completely reset all cell states, clear event queue and spike log, and reset tick to 0.
@@ -690,7 +733,7 @@ impl Engine {
         forced: bool,
         at: Tick,
         produced: &mut SpikeLog,
-    ) {
+    ) -> bool {
         self.mark_cell_dirty(cell);
         let fired = {
             let c = &mut self.cells[cell as usize];
@@ -706,11 +749,11 @@ impl Engine {
         };
 
         if fired {
-            self.work.source_spikes = self.work.source_spikes.saturating_add(1);
             self.spikes.push(at, cell);
             produced.push(at, cell);
             self.schedule_fan_out(cell, at);
         }
+        fired
     }
 
     fn schedule_fan_out(&mut self, pre: CellId, at: Tick) {
@@ -1057,6 +1100,55 @@ mod tests {
             assert_eq!(seq.last_step_charge(c).to_bits(), 0);
             assert_eq!(par_adapt.last_step_charge(c).to_bits(), 0);
         }
+    }
+
+    #[test]
+    fn op_ledger_phase_separation_and_partitioned_parity() {
+        use crate::parallel::PartitionPlan;
+
+        let n = PARALLEL_CELL_THRESHOLD * 2;
+        let rows: Vec<Vec<u32>> = (0..n).map(|r| vec![((r + 1) % n) as u32]).collect();
+        let conn = Csr::from_adjacency(&rows);
+        let plan = PartitionPlan::degree_balanced(&conn, 4);
+
+        let mut seq = Engine::with_cells(n);
+        seq.set_connectivity(conn.clone(), vec![1.2; conn.nnz()]);
+        let mut par = Engine::with_cells(n);
+        par.set_connectivity(conn, vec![1.2; n]);
+
+        // Train phase: wide burst + synaptic deliveries
+        seq.set_phase(Phase::Train);
+        par.set_phase(Phase::Train);
+        for c in 0..n as CellId {
+            seq.force_spike(c, 1);
+            par.force_spike(c, 1);
+        }
+        let s_train = seq.step_until(5);
+        let p_train = par.step_until_partitioned(5, &plan);
+        assert_eq!(s_train, p_train);
+        assert_eq!(seq.op_ledger(), par.op_ledger());
+        assert!(seq.op_ledger().train.ac_ops > 0);
+        assert!(seq.op_ledger().train.routing_events >= n as u64);
+        assert!(seq.op_ledger().train.cell_updates > n as u64);
+        assert!(seq.op_ledger().inference.is_empty());
+
+        let train_snapshot = seq.op_ledger().train;
+
+        // Inference phase: must not touch train bucket and must match partitioned
+        seq.set_phase(Phase::Inference);
+        par.set_phase(Phase::Inference);
+        for c in 0..(n / 2) as CellId {
+            seq.inject_weighted(c, 0, 10, 1.5);
+            par.inject_weighted(c, 0, 10, 1.5);
+        }
+        let s_inf = seq.step_until(15);
+        let p_inf = par.step_until_partitioned(15, &plan);
+        assert_eq!(s_inf, p_inf);
+        assert_eq!(seq.op_ledger(), par.op_ledger());
+        assert_eq!(seq.op_ledger().train, train_snapshot);
+        assert!(seq.op_ledger().inference.ac_ops >= (n / 2) as u64);
+        assert!(seq.op_ledger().inference.cell_updates >= (n / 2) as u64);
+        assert_eq!(seq.op_ledger().inference.mac_ops, 0);
     }
 
     #[test]

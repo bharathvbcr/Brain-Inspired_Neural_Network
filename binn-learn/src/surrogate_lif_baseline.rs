@@ -42,7 +42,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
-use binn_core::Rng;
+use binn_core::{OpLedger, Phase, Rng};
 use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 
 // Re-use the reference contract so this drops into the C1 runner exactly where
@@ -75,6 +75,7 @@ pub struct SurrogateLifReference {
     wrec: Vec<f32>, // hidden × hidden
     wout: Vec<f32>, // hidden
     by: f32,
+    ledger: OpLedger,
 }
 
 struct ForwardCache {
@@ -124,7 +125,20 @@ impl SurrogateLifReference {
             wrec,
             wout,
             by: 0.0,
+            ledger: OpLedger::new(),
         }
+    }
+
+    /// Cumulative phase-separated operation ledger recorded in-loop.
+    #[inline]
+    pub fn op_ledger(&self) -> OpLedger {
+        self.ledger
+    }
+
+    /// Reset the operation ledger.
+    #[inline]
+    pub fn reset_op_ledger(&mut self) {
+        self.ledger.reset();
     }
 
     /// Convenience constructor mirroring `BpttBaseline::new`'s default steepness.
@@ -147,7 +161,7 @@ impl SurrogateLifReference {
         assert!(!test.is_empty(), "surrogate reference needs test data");
         for _ in 0..epochs {
             for (x1, x2, y) in train {
-                let cache = self.forward(x1, x2);
+                let cache = self.forward(x1, x2, Phase::Train);
                 let p = sigmoid(cache.logit);
                 let dlogit = p - *y;
                 let grads = self.backward(&cache, dlogit);
@@ -158,7 +172,7 @@ impl SurrogateLifReference {
         let mut correct = 0usize;
         let mut loss_sum = 0.0f32;
         for (x1, x2, y) in test {
-            let cache = self.forward(x1, x2);
+            let cache = self.forward(x1, x2, Phase::Inference);
             let p = sigmoid(cache.logit);
             loss_sum += bce(p, *y);
             let pred = if p >= 0.5 { 1.0 } else { 0.0 };
@@ -175,7 +189,7 @@ impl SurrogateLifReference {
         }
     }
 
-    fn forward(&self, x1: &[f32; T], x2: &[f32; T]) -> ForwardCache {
+    fn forward(&mut self, x1: &[f32; T], x2: &[f32; T], phase: Phase) -> ForwardCache {
         let h = self.hidden;
         let theta = THETA_REST;
         let mut x = [[0.0f32; N_IN]; T];
@@ -185,6 +199,7 @@ impl SurrogateLifReference {
         }
         let mut u = vec![[0.0f32; T]; h];
         let mut s = vec![[0.0f32; T]; h];
+        let mut spikes_emitted = 0u64;
 
         for t in 0..T {
             for i in 0..h {
@@ -201,9 +216,20 @@ impl SurrogateLifReference {
                 // Soft reset: subtract θ on the step following a spike.
                 let ui = self.alpha * u_prev + cur - theta * s_prev;
                 u[i][t] = ui;
-                s[i][t] = if ui >= theta { 1.0 } else { 0.0 };
+                let sp = if ui >= theta {
+                    spikes_emitted = spikes_emitted.saturating_add(1);
+                    1.0
+                } else {
+                    0.0
+                };
+                s[i][t] = sp;
             }
+            // Input MACs: h * N_IN, recurrent dense MACs (t > 0): h * h, leak+reset MACs: 2 * h.
+            let step_macs = (h * N_IN + if t > 0 { h * h } else { 0 } + 2 * h) as u64;
+            self.ledger.record_mac(phase, step_macs);
+            self.ledger.record_cell_update(phase, h as u64);
         }
+        self.ledger.record_routing(phase, spikes_emitted);
 
         let mut rates = vec![0.0f32; h];
         let mut logit = self.by;
@@ -212,6 +238,8 @@ impl SurrogateLifReference {
             rates[i] = r;
             logit += self.wout[i] * r;
         }
+        self.ledger.record_ac(phase, (h * T) as u64);
+        self.ledger.record_mac(phase, h as u64);
 
         ForwardCache {
             x,
@@ -223,7 +251,7 @@ impl SurrogateLifReference {
     }
 
     /// Reverse-mode BPTT with the SuperSpike surrogate (GC1-exempt `backward`).
-    fn backward(&self, cache: &ForwardCache, dlogit: f32) -> Grads {
+    fn backward(&mut self, cache: &ForwardCache, dlogit: f32) -> Grads {
         let h = self.hidden;
         let theta = THETA_REST;
         let mut dwin = vec![0.0f32; h * N_IN];
@@ -238,6 +266,7 @@ impl SurrogateLifReference {
             dwout[i] = dlogit * cache.rates[i];
             g_r[i] = dlogit * self.wout[i];
         }
+        self.ledger.record_mac(Phase::Train, (2 * h) as u64);
 
         // du_next[i] = dL/dU_i[t+1]; zero beyond the horizon.
         let mut du_next = vec![0.0f32; h];
@@ -266,6 +295,9 @@ impl SurrogateLifReference {
                     }
                 }
             }
+            // Recurrent adjoint h*h + du (2*h) + dwin (h*N_IN) + dwrec (h*h if t > 0).
+            let step_macs = (h * h + 2 * h + h * N_IN + if t > 0 { h * h } else { 0 }) as u64;
+            self.ledger.record_mac(Phase::Train, step_macs);
             du_next = du;
         }
 
@@ -288,6 +320,10 @@ impl SurrogateLifReference {
             *w -= self.lr * *dw;
         }
         self.by -= self.lr * g.dby;
+        let h = self.hidden;
+        let n_params = (h * N_IN + h * h + h + 1) as u64;
+        self.ledger.record_plasticity(Phase::Train, n_params);
+        self.ledger.record_mac(Phase::Train, n_params);
     }
 }
 
@@ -373,13 +409,13 @@ mod tests {
 
     #[test]
     fn analytical_gradient_matches_finite_difference() {
-        let model = SurrogateLifReference::with_defaults(6, 0.01, 0x00F1_A17E);
+        let mut model = SurrogateLifReference::with_defaults(6, 0.01, 0x00F1_A17E);
         let mut x1 = [0.0f32; T];
         let mut x2 = [0.0f32; T];
         x1[2] = 1.0;
         x2[3] = 1.0;
         let y = 1.0;
-        let cache = model.forward(&x1, &x2);
+        let cache = model.forward(&x1, &x2, Phase::Train);
         let grads = model.backward(&cache, sigmoid(cache.logit) - y);
 
         // Check the readout weight gradient (fully differentiable path, so it
@@ -390,16 +426,52 @@ mod tests {
         let eps = 1e-2f32;
         let mut plus = model.clone();
         plus.wout[idx] += eps;
-        let loss_plus = bce(sigmoid(plus.forward(&x1, &x2).logit), y);
+        let loss_plus = bce(sigmoid(plus.forward(&x1, &x2, Phase::Inference).logit), y);
         let mut minus = model.clone();
         minus.wout[idx] -= eps;
-        let loss_minus = bce(sigmoid(minus.forward(&x1, &x2).logit), y);
+        let loss_minus = bce(sigmoid(minus.forward(&x1, &x2, Phase::Inference).logit), y);
         let numeric = (loss_plus - loss_minus) / (2.0 * eps);
         let scale = analytic.abs().max(numeric.abs()).max(1e-4);
         assert!(
             (analytic - numeric).abs() / scale < 2e-2,
             "readout gradient mismatch: analytic={analytic} numeric={numeric}"
         );
+    }
+
+    #[test]
+    fn op_ledger_matches_manual_operation_counts() {
+        let h = 4usize;
+        let mut model = SurrogateLifReference::with_defaults(h, 0.01, 0xCAFE);
+        let mut x1 = [0.0f32; T];
+        let mut x2 = [0.0f32; T];
+        x1[1] = 1.0;
+        x2[2] = 1.0;
+        let train = vec![(x1, x2, 1.0), (x1, x2, 0.0)];
+        let test = vec![(x1, x2, 1.0)];
+        let epochs = 2usize;
+
+        let _ = model.train_and_evaluate(epochs, &train, &test);
+        let ledger = model.op_ledger();
+
+        let fwd_macs_per_sample = (T * (h * N_IN + 2 * h) + (T - 1) * (h * h) + h) as u64;
+        let bwd_macs_per_sample =
+            (2 * h + T * (h * h + 2 * h + h * N_IN) + (T - 1) * (h * h)) as u64;
+        let n_params = (h * N_IN + h * h + h + 1) as u64;
+        let train_samples = (epochs * train.len()) as u64;
+        let test_samples = test.len() as u64;
+
+        assert_eq!(
+            ledger.train.mac_ops,
+            train_samples * (fwd_macs_per_sample + bwd_macs_per_sample + n_params)
+        );
+        assert_eq!(ledger.train.ac_ops, train_samples * (h * T) as u64);
+        assert_eq!(ledger.train.cell_updates, train_samples * (h * T) as u64);
+        assert_eq!(ledger.train.plasticity_updates, train_samples * n_params);
+
+        assert_eq!(ledger.inference.mac_ops, test_samples * fwd_macs_per_sample);
+        assert_eq!(ledger.inference.ac_ops, test_samples * (h * T) as u64);
+        assert_eq!(ledger.inference.cell_updates, test_samples * (h * T) as u64);
+        assert_eq!(ledger.inference.plasticity_updates, 0);
     }
 
     #[test]

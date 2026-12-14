@@ -16,7 +16,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
-use binn_core::Rng;
+use binn_core::{OpLedger, Phase, Rng};
 use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 
 use crate::credit::{CreditSignal, LearnedReinforceFeedback, ReinforceFeedback};
@@ -84,6 +84,7 @@ struct ShdArch {
     win: Vec<f32>,  // hidden × n_in
     wout: Vec<f32>, // n_classes × hidden
     bout: Vec<f32>, // n_classes
+    ledger: OpLedger,
 }
 
 /// Input-weight scale that leaves the hidden layer spiking at initialisation.
@@ -135,10 +136,16 @@ impl ShdArch {
             win,
             wout,
             bout: vec![0.0; n_classes],
+            ledger: OpLedger::new(),
         }
     }
 
-    fn forward(&self, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    fn forward(
+        &self,
+        frames: &[f32],
+        ledger: Option<&mut OpLedger>,
+        phase: Phase,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         // returns (rates[h], logits[c], u_last_trace unused — pack u/s via rates only for e-prop path)
         let h = self.hidden;
         let n_in = self.n_in;
@@ -149,6 +156,9 @@ impl ShdArch {
         let mut rates = vec![0.0f32; h];
         let win_finite = self.win.iter().all(|w| w.is_finite());
         let mut active: Vec<(usize, f32)> = Vec::with_capacity(64);
+        let mut ac_ops = 0u64;
+        let mut mac_ops = 0u64;
+        let mut routing = 0u64;
         // Keep last membrane for optional diagnostics; eligibility rebuilt in train.
         for t in 0..t_len {
             let base = t * n_in;
@@ -160,6 +170,7 @@ impl ShdArch {
                         active.push((j, f));
                     }
                 }
+                ac_ops = ac_ops.saturating_add((active.len() * h) as u64);
                 for i in 0..h {
                     let mut cur = 0.0f32;
                     let row = &self.win[i * n_in..(i + 1) * n_in];
@@ -167,22 +178,34 @@ impl ShdArch {
                         cur += row[j] * f;
                     }
                     let ui = self.alpha * u[i] + cur;
-                    let spike = if ui >= theta { 1.0f32 } else { 0.0 };
+                    let spike = if ui >= theta {
+                        routing = routing.saturating_add(1);
+                        1.0f32
+                    } else {
+                        0.0
+                    };
                     u[i] = if spike > 0.5 { V_RESET } else { ui };
                     rates[i] += spike;
                 }
             } else {
+                mac_ops = mac_ops.saturating_add((n_in * h) as u64);
                 for i in 0..h {
                     let mut cur = 0.0f32;
                     for j in 0..n_in {
                         cur += self.win[i * n_in + j] * frame[j];
                     }
                     let ui = self.alpha * u[i] + cur;
-                    let spike = if ui >= theta { 1.0f32 } else { 0.0 };
+                    let spike = if ui >= theta {
+                        routing = routing.saturating_add(1);
+                        1.0f32
+                    } else {
+                        0.0
+                    };
                     u[i] = if spike > 0.5 { V_RESET } else { ui };
                     rates[i] += spike;
                 }
             }
+            mac_ops = mac_ops.saturating_add(h as u64); // alpha * u[i]
         }
         let mut logits = self.bout.clone();
         for c in 0..self.n_classes {
@@ -192,20 +215,30 @@ impl ShdArch {
             }
             logits[c] = z;
         }
+        mac_ops = mac_ops.saturating_add((self.n_classes * h) as u64);
+        if let Some(l) = ledger {
+            l.record_ac(phase, ac_ops);
+            l.record_mac(phase, mac_ops);
+            l.record_routing(phase, routing);
+            l.record_cell_update(phase, (t_len * h) as u64);
+        }
         (rates, logits, u)
     }
 
-    fn evaluate(&self, test: &[ShdExample]) -> (f32, f32) {
+    fn evaluate(&mut self, test: &[ShdExample]) -> (f32, f32) {
         let mut correct = 0usize;
         let mut loss_sum = 0.0f32;
+        let mut eval_ledger = OpLedger::new();
         for ex in test {
-            let (_r, logits, _) = self.forward(&ex.frames);
+            let (_r, logits, _) =
+                self.forward(&ex.frames, Some(&mut eval_ledger), Phase::Inference);
             let (pred, loss) = softmax_pred_nll(&logits, ex.label as usize);
             loss_sum += loss;
             if pred == ex.label as usize {
                 correct += 1;
             }
         }
+        self.ledger.merge(&eval_ledger);
         (
             correct as f32 / test.len().max(1) as f32,
             loss_sum / test.len().max(1) as f32,
@@ -215,7 +248,7 @@ impl ShdArch {
     fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
         test.iter()
             .map(|example| {
-                let (_, logits, _) = self.forward(&example.frames);
+                let (_, logits, _) = self.forward(&example.frames, None, Phase::Inference);
                 softmax_pred_nll(&logits, example.label as usize).0 as u32
             })
             .collect()
@@ -239,6 +272,18 @@ impl ShdBroadcastPm1 {
         }
     }
 
+    /// Cumulative phase-separated operation ledger recorded in-loop.
+    #[inline]
+    pub fn op_ledger(&self) -> OpLedger {
+        self.arch.ledger
+    }
+
+    /// Reset the operation ledger.
+    #[inline]
+    pub fn reset_op_ledger(&mut self) {
+        self.arch.ledger.reset();
+    }
+
     pub fn train_and_evaluate(
         &mut self,
         epochs: usize,
@@ -259,7 +304,8 @@ impl ShdBroadcastPm1 {
     }
 
     fn step(&mut self, ex: &ShdExample) {
-        let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
+        let mut step_ledger = OpLedger::new();
+        let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames, &mut step_ledger);
         let probs = softmax(&logits);
         let a = sample_cat(&probs, &mut self.rng);
         let y = ex.label as usize;
@@ -280,6 +326,10 @@ impl ShdBroadcastPm1 {
                 self.arch.win[i * n_in + j] += self.lr * reward * e_in[i * n_in + j];
             }
         }
+        let n_params = (c * h + c + h * n_in) as u64;
+        step_ledger.record_plasticity(Phase::Train, n_params);
+        step_ledger.record_mac(Phase::Train, n_params);
+        self.arch.ledger.merge(&step_ledger);
     }
 }
 
@@ -332,6 +382,18 @@ impl ShdDfa {
         self.modulator
     }
 
+    /// Cumulative phase-separated operation ledger recorded in-loop.
+    #[inline]
+    pub fn op_ledger(&self) -> OpLedger {
+        self.arch.ledger
+    }
+
+    /// Reset the operation ledger.
+    #[inline]
+    pub fn reset_op_ledger(&mut self) {
+        self.arch.ledger.reset();
+    }
+
     pub fn train_and_evaluate(
         &mut self,
         epochs: usize,
@@ -352,7 +414,8 @@ impl ShdDfa {
     }
 
     fn step(&mut self, ex: &ShdExample) {
-        let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
+        let mut step_ledger = OpLedger::new();
+        let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames, &mut step_ledger);
         let y = ex.label as usize;
         let probs = softmax(&logits);
         let h = self.arch.hidden;
@@ -379,6 +442,10 @@ impl ShdDfa {
             }
         }
         self.modulator.observe(&mods);
+        let n_params = (c * h + c + h * n_in) as u64;
+        step_ledger.record_plasticity(Phase::Train, n_params);
+        step_ledger.record_mac(Phase::Train, n_params.saturating_add((h * c) as u64));
+        self.arch.ledger.merge(&step_ledger);
     }
 }
 
@@ -408,6 +475,18 @@ impl ShdRlReinforceFb {
         }
     }
 
+    /// Cumulative phase-separated operation ledger recorded in-loop.
+    #[inline]
+    pub fn op_ledger(&self) -> OpLedger {
+        self.arch.ledger
+    }
+
+    /// Reset the operation ledger.
+    #[inline]
+    pub fn reset_op_ledger(&mut self) {
+        self.arch.ledger.reset();
+    }
+
     pub fn train_and_evaluate(
         &mut self,
         epochs: usize,
@@ -432,7 +511,8 @@ impl ShdRlReinforceFb {
     }
 
     fn step(&mut self, ex: &ShdExample) {
-        let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
+        let mut step_ledger = OpLedger::new();
+        let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames, &mut step_ledger);
         let probs = softmax(&logits);
         let a = sample_cat(&probs, &mut self.rng);
         let y = ex.label as usize;
@@ -455,6 +535,10 @@ impl ShdRlReinforceFb {
                 self.arch.win[i * n_in + j] += self.lr * m * e_in[i * n_in + j];
             }
         }
+        let n_params = (c * h + c + h * n_in) as u64;
+        step_ledger.record_plasticity(Phase::Train, n_params);
+        step_ledger.record_mac(Phase::Train, n_params.saturating_add(h as u64));
+        self.arch.ledger.merge(&step_ledger);
     }
 }
 
@@ -475,6 +559,18 @@ impl ShdRlLearnedFb {
             feedback: LearnedReinforceFeedback::new(cfg.hidden, seed, 0.01),
             rng: Rng::new(seed ^ 0xFB54_D0A1_0000_00F2),
         }
+    }
+
+    /// Cumulative phase-separated operation ledger recorded in-loop.
+    #[inline]
+    pub fn op_ledger(&self) -> OpLedger {
+        self.arch.ledger
+    }
+
+    /// Reset the operation ledger.
+    #[inline]
+    pub fn reset_op_ledger(&mut self) {
+        self.arch.ledger.reset();
     }
 
     pub fn train_and_evaluate(
@@ -510,7 +606,8 @@ impl ShdRlLearnedFb {
     }
 
     fn step(&mut self, ex: &ShdExample) {
-        let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
+        let mut step_ledger = OpLedger::new();
+        let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames, &mut step_ledger);
         let probs = softmax(&logits);
         let a = sample_cat(&probs, &mut self.rng);
         let y = ex.label as usize;
@@ -536,6 +633,10 @@ impl ShdRlLearnedFb {
                 self.arch.win[i * n_in + j] += self.lr * m * e_in[i * n_in + j];
             }
         }
+        let n_params = (c * h + c + h * n_in + h) as u64;
+        step_ledger.record_plasticity(Phase::Train, n_params);
+        step_ledger.record_mac(Phase::Train, n_params);
+        self.arch.ledger.merge(&step_ledger);
     }
 }
 
@@ -588,6 +689,18 @@ impl ShdEpropCeiling {
         self.modulator
     }
 
+    /// Cumulative phase-separated operation ledger recorded in-loop.
+    #[inline]
+    pub fn op_ledger(&self) -> OpLedger {
+        self.arch.ledger
+    }
+
+    /// Reset the operation ledger.
+    #[inline]
+    pub fn reset_op_ledger(&mut self) {
+        self.arch.ledger.reset();
+    }
+
     pub fn train_and_evaluate(
         &mut self,
         epochs: usize,
@@ -608,7 +721,8 @@ impl ShdEpropCeiling {
     }
 
     fn step(&mut self, ex: &ShdExample) {
-        let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
+        let mut step_ledger = OpLedger::new();
+        let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames, &mut step_ledger);
         let y = ex.label as usize;
         let probs = softmax(&logits);
         let h = self.arch.hidden;
@@ -658,6 +772,10 @@ impl ShdEpropCeiling {
             }
         }
         self.modulator.observe(&mods);
+        let n_params = (c * h + c + h * n_in) as u64;
+        step_ledger.record_plasticity(Phase::Train, n_params);
+        step_ledger.record_mac(Phase::Train, n_params.saturating_add((h * c) as u64));
+        self.arch.ledger.merge(&step_ledger);
     }
 }
 
@@ -678,6 +796,18 @@ impl ShdSuperSpikeCeiling {
             arch: ShdArch::new(ex.n_in, ex.t, cfg.n_classes, cfg.hidden, cfg.beta, seed),
             lr: cfg.lr,
         }
+    }
+
+    /// Cumulative phase-separated operation ledger recorded in-loop.
+    #[inline]
+    pub fn op_ledger(&self) -> OpLedger {
+        self.arch.ledger
+    }
+
+    /// Reset the operation ledger.
+    #[inline]
+    pub fn reset_op_ledger(&mut self) {
+        self.arch.ledger.reset();
     }
 
     pub fn train_and_evaluate(
@@ -705,7 +835,8 @@ impl ShdSuperSpikeCeiling {
     }
 
     fn step(&mut self, ex: &ShdExample) {
-        let cache = forward_bptt_cache(&self.arch, &ex.frames);
+        let mut step_ledger = OpLedger::new();
+        let cache = forward_bptt_cache(&self.arch, &ex.frames, &mut step_ledger);
         let y = ex.label as usize;
         let probs = softmax(&cache.logits);
         let h = self.arch.hidden;
@@ -730,10 +861,12 @@ impl ShdSuperSpikeCeiling {
                 g_r[i] += self.arch.wout[k * h + i] * delta[k];
             }
         }
+        step_ledger.record_mac(Phase::Train, (2 * c * h) as u64);
 
         let mut du_next = vec![0.0f32; h];
         let mut du = vec![0.0f32; h];
         let mut active: Vec<(usize, f32)> = Vec::with_capacity(64);
+        let mut bwd_macs = 0u64;
         for t in (0..t_len).rev() {
             let base = t * n_in;
             let frame = &ex.frames[base..base + n_in];
@@ -745,6 +878,7 @@ impl ShdSuperSpikeCeiling {
                 // Hard reset: spiked steps do not propagate membrane adjoint.
                 du[i] = ds * surr + alpha * du_next[i] * (1.0 - s_t);
             }
+            bwd_macs = bwd_macs.saturating_add((2 * h) as u64);
             if du.iter().all(|v| v.is_finite()) {
                 active.clear();
                 for (j, &f) in frame.iter().enumerate() {
@@ -752,6 +886,7 @@ impl ShdSuperSpikeCeiling {
                         active.push((j, f));
                     }
                 }
+                bwd_macs = bwd_macs.saturating_add((active.len() * h) as u64);
                 for i in 0..h {
                     let dui = du[i];
                     let row = &mut dwin[i * n_in..(i + 1) * n_in];
@@ -760,6 +895,7 @@ impl ShdSuperSpikeCeiling {
                     }
                 }
             } else {
+                bwd_macs = bwd_macs.saturating_add((n_in * h) as u64);
                 for i in 0..h {
                     for j in 0..n_in {
                         dwin[i * n_in + j] += du[i] * frame[j];
@@ -778,6 +914,10 @@ impl ShdSuperSpikeCeiling {
         for (b, db) in self.arch.bout.iter_mut().zip(dbout.iter()) {
             *b -= self.lr * *db;
         }
+        let n_params = (h * n_in + c * h + c) as u64;
+        step_ledger.record_plasticity(Phase::Train, n_params);
+        step_ledger.record_mac(Phase::Train, bwd_macs.saturating_add(n_params));
+        self.arch.ledger.merge(&step_ledger);
     }
 }
 
@@ -790,7 +930,7 @@ struct BpttCache {
     logits: Vec<f32>,
 }
 
-fn forward_bptt_cache(arch: &ShdArch, frames: &[f32]) -> BpttCache {
+fn forward_bptt_cache(arch: &ShdArch, frames: &[f32], ledger: &mut OpLedger) -> BpttCache {
     let h = arch.hidden;
     let n_in = arch.n_in;
     let t_len = arch.t;
@@ -802,6 +942,9 @@ fn forward_bptt_cache(arch: &ShdArch, frames: &[f32]) -> BpttCache {
     let mut rates = vec![0.0f32; h];
     let win_finite = arch.win.iter().all(|w| w.is_finite());
     let mut active: Vec<(usize, f32)> = Vec::with_capacity(64);
+    let mut ac_ops = 0u64;
+    let mut mac_ops = 0u64;
+    let mut routing = 0u64;
     for t in 0..t_len {
         let base = t * n_in;
         let frame = &frames[base..base + n_in];
@@ -812,6 +955,7 @@ fn forward_bptt_cache(arch: &ShdArch, frames: &[f32]) -> BpttCache {
                     active.push((j, f));
                 }
             }
+            ac_ops = ac_ops.saturating_add((active.len() * h) as u64);
             for i in 0..h {
                 let mut cur = 0.0f32;
                 let row = &arch.win[i * n_in..(i + 1) * n_in];
@@ -819,26 +963,38 @@ fn forward_bptt_cache(arch: &ShdArch, frames: &[f32]) -> BpttCache {
                     cur += row[j] * f;
                 }
                 let ui = arch.alpha * u_mem[i] + cur;
-                let spike = if ui >= theta { 1.0f32 } else { 0.0 };
+                let spike = if ui >= theta {
+                    routing = routing.saturating_add(1);
+                    1.0f32
+                } else {
+                    0.0
+                };
                 u[i * t_len + t] = ui;
                 s[i * t_len + t] = spike;
                 u_mem[i] = if spike > 0.5 { V_RESET } else { ui };
                 rates[i] += spike;
             }
         } else {
+            mac_ops = mac_ops.saturating_add((n_in * h) as u64);
             for i in 0..h {
                 let mut cur = 0.0f32;
                 for j in 0..n_in {
                     cur += arch.win[i * n_in + j] * frame[j];
                 }
                 let ui = arch.alpha * u_mem[i] + cur;
-                let spike = if ui >= theta { 1.0f32 } else { 0.0 };
+                let spike = if ui >= theta {
+                    routing = routing.saturating_add(1);
+                    1.0f32
+                } else {
+                    0.0
+                };
                 u[i * t_len + t] = ui;
                 s[i * t_len + t] = spike;
                 u_mem[i] = if spike > 0.5 { V_RESET } else { ui };
                 rates[i] += spike;
             }
         }
+        mac_ops = mac_ops.saturating_add(h as u64);
     }
     let mut logits = arch.bout.clone();
     for c in 0..arch.n_classes {
@@ -848,6 +1004,11 @@ fn forward_bptt_cache(arch: &ShdArch, frames: &[f32]) -> BpttCache {
         }
         logits[c] = z;
     }
+    mac_ops = mac_ops.saturating_add((arch.n_classes * h) as u64);
+    ledger.record_ac(Phase::Train, ac_ops);
+    ledger.record_mac(Phase::Train, mac_ops);
+    ledger.record_routing(Phase::Train, routing);
+    ledger.record_cell_update(Phase::Train, (t_len * h) as u64);
     BpttCache {
         u,
         s,
@@ -857,7 +1018,11 @@ fn forward_bptt_cache(arch: &ShdArch, frames: &[f32]) -> BpttCache {
 }
 
 /// Forward with SuperSpike-style input eligibility traces.
-fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+fn forward_with_elig(
+    arch: &ShdArch,
+    frames: &[f32],
+    ledger: &mut OpLedger,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let h = arch.hidden;
     let n_in = arch.n_in;
     let t_len = arch.t;
@@ -866,6 +1031,9 @@ fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec
     let mut u = vec![0.0f32; h];
     let mut rates = vec![0.0f32; h];
     let mut e_in = vec![0.0f32; h * n_in];
+    let mut ac_ops = 0u64;
+    let mut mac_ops = 0u64;
+    let mut routing = 0u64;
     let frame_slice = &frames[..t_len * n_in];
     let clean_sparse = arch.win.iter().all(|w| w.is_finite())
         && arch.alpha.is_finite()
@@ -889,6 +1057,7 @@ fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec
                     active.push((j, f));
                 }
             }
+            ac_ops = ac_ops.saturating_add((active.len() * h) as u64);
             let surr_t = &mut surr_log[t * h..(t + 1) * h];
             for i in 0..h {
                 let mut cur = 0.0f32;
@@ -902,10 +1071,16 @@ fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec
                     surr_clean = false;
                 }
                 surr_t[i] = sg;
-                let spike = if ui >= theta { 1.0f32 } else { 0.0 };
+                let spike = if ui >= theta {
+                    routing = routing.saturating_add(1);
+                    1.0f32
+                } else {
+                    0.0
+                };
                 u[i] = if spike > 0.5 { V_RESET } else { ui };
                 rates[i] += spike;
             }
+            mac_ops = mac_ops.saturating_add(h as u64);
         }
         if surr_clean {
             let mut acc = vec![0.0f32; h];
@@ -925,17 +1100,20 @@ fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec
                 for (a, &sg) in acc.iter_mut().zip(s0) {
                     *a = sg * f0;
                 }
+                mac_ops = mac_ops.saturating_add(h as u64);
                 for t in (t0 + 1)..t_len {
                     let f = frame_slice[t * n_in + j];
                     if f == 0.0 {
                         for a in &mut acc {
                             *a *= arch.alpha;
                         }
+                        mac_ops = mac_ops.saturating_add(h as u64);
                     } else {
                         let st = &surr_log[t * h..(t + 1) * h];
                         for (a, &sg) in acc.iter_mut().zip(st) {
                             *a = arch.alpha * *a + sg * f;
                         }
+                        mac_ops = mac_ops.saturating_add((2 * h) as u64);
                     }
                 }
                 for (i, &a) in acc.iter().enumerate() {
@@ -953,6 +1131,7 @@ fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec
                     }
                 }
             }
+            mac_ops = mac_ops.saturating_add((2 * t_len * h * n_in) as u64);
         }
     } else {
         for t in 0..t_len {
@@ -964,7 +1143,12 @@ fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec
                 }
                 let ui = arch.alpha * u[i] + cur;
                 let surr = surrogate(ui - theta, arch.beta);
-                let spike = if ui >= theta { 1.0f32 } else { 0.0 };
+                let spike = if ui >= theta {
+                    routing = routing.saturating_add(1);
+                    1.0f32
+                } else {
+                    0.0
+                };
                 u[i] = if spike > 0.5 { V_RESET } else { ui };
                 rates[i] += spike;
                 for j in 0..n_in {
@@ -973,6 +1157,7 @@ fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec
                 }
             }
         }
+        mac_ops = mac_ops.saturating_add((t_len * h * (3 * n_in + 1)) as u64);
     }
     let mut logits = arch.bout.clone();
     for c in 0..arch.n_classes {
@@ -982,6 +1167,11 @@ fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec
         }
         logits[c] = z;
     }
+    mac_ops = mac_ops.saturating_add((arch.n_classes * h) as u64);
+    ledger.record_ac(Phase::Train, ac_ops);
+    ledger.record_mac(Phase::Train, mac_ops);
+    ledger.record_routing(Phase::Train, routing);
+    ledger.record_cell_update(Phase::Train, (t_len * h) as u64);
     (rates, e_in, logits)
 }
 
@@ -1623,7 +1813,7 @@ mod tests {
             }
             ceil.train_and_evaluate(cfg.epochs, &train, &test);
             let (a, b) = (dfa.modulator_scale(), ceil.modulator_scale());
-            let (r, _, _) = ceil.arch.forward(&test[0].frames);
+            let (r, _, _) = ceil.arch.forward(&test[0].frames, None, Phase::Inference);
             println!(
                 "{label}: hidden rate {:.6}  DFA {:.3e}  e-prop {:.3e}  ratio {:.2}",
                 r.iter().sum::<f32>() / r.len() as f32,
@@ -1694,7 +1884,8 @@ mod tests {
         for (case_idx, ex) in sparse.iter().enumerate() {
             checked += 1;
             let (r_ref, e_ref, l_ref) = dense_forward_with_elig_reference(&arch, &ex.frames);
-            let (r_opt, e_opt, l_opt) = forward_with_elig(&arch, &ex.frames);
+            let mut tmp_ledger = OpLedger::new();
+            let (r_opt, e_opt, l_opt) = forward_with_elig(&arch, &ex.frames, &mut tmp_ledger);
             assert_eq!(
                 r_opt.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 r_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -1711,7 +1902,7 @@ mod tests {
                 "logits mismatch on case {case_idx}"
             );
 
-            let (r_fwd, l_fwd, _) = arch.forward(&ex.frames);
+            let (r_fwd, l_fwd, _) = arch.forward(&ex.frames, None, Phase::Inference);
             assert_eq!(
                 r_fwd.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 r_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -1723,7 +1914,7 @@ mod tests {
                 "arch.forward logits mismatch on case {case_idx}"
             );
 
-            let cache = forward_bptt_cache(&arch, &ex.frames);
+            let cache = forward_bptt_cache(&arch, &ex.frames, &mut tmp_ledger);
             assert_eq!(
                 cache.rates.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 r_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -1731,5 +1922,57 @@ mod tests {
             );
         }
         assert_eq!(checked, 6);
+    }
+
+    #[test]
+    fn shd_baseline_op_ledger_matches_manual_counts_on_fixture() {
+        let n_in = 4usize;
+        let t = 3usize;
+        let hidden = 5usize;
+        let n_classes = 2usize;
+        // Two active input events: (t=0, j=1) and (t=2, j=3).
+        let mut frames = vec![0.0f32; t * n_in];
+        frames[1] = 1.0;
+        frames[2 * n_in + 3] = 1.0;
+        let ex = ShdExample {
+            frames,
+            t,
+            n_in,
+            label: 0,
+        };
+        let cfg = ShdTrainConfig {
+            hidden,
+            n_classes,
+            lr: 0.01,
+            beta: 5.0,
+            epochs: 1,
+        };
+
+        let mut ss = ShdSuperSpikeCeiling::new(&ex, cfg, 42);
+        let _ = ss.train_and_evaluate(1, std::slice::from_ref(&ex), std::slice::from_ref(&ex));
+        let ledger = ss.op_ledger();
+
+        let active_events = 2usize;
+        let expected_inf_ac = (active_events * hidden) as u64;
+        let expected_inf_mac = (t * hidden + n_classes * hidden) as u64;
+        assert_eq!(ledger.inference.ac_ops, expected_inf_ac);
+        assert_eq!(ledger.inference.mac_ops, expected_inf_mac);
+        assert_eq!(ledger.inference.cell_updates, (t * hidden) as u64);
+        assert_eq!(ledger.inference.plasticity_updates, 0);
+
+        let n_params = (hidden * n_in + n_classes * hidden + n_classes) as u64;
+        let expected_train_mac = expected_inf_mac
+            + (2 * n_classes * hidden + t * 2 * hidden + active_events * hidden) as u64
+            + n_params;
+        assert_eq!(ledger.train.ac_ops, expected_inf_ac);
+        assert_eq!(ledger.train.mac_ops, expected_train_mac);
+        assert_eq!(ledger.train.plasticity_updates, n_params);
+
+        let mut dfa = ShdDfa::new(&ex, cfg, 42);
+        let _ = dfa.train_and_evaluate(1, std::slice::from_ref(&ex), std::slice::from_ref(&ex));
+        assert_eq!(dfa.op_ledger().inference.ac_ops, expected_inf_ac);
+        assert_eq!(dfa.op_ledger().inference.mac_ops, expected_inf_mac);
+        assert!(dfa.op_ledger().train.mac_ops > 0);
+        assert_eq!(dfa.op_ledger().train.plasticity_updates, n_params);
     }
 }

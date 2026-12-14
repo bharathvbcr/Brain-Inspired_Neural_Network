@@ -28,10 +28,13 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
+use binn_core::{OpLedger, Phase};
+
 use crate::numerics::Numerics;
 use crate::shd_attention::{
-    attention_forward_presented, attention_gradient, attention_logits, AttentionCache,
-    AttentionConfig, AttentionGradient, AttentionParams, ReadoutVariant,
+    attention_forward_presented_with_ledger, attention_gradient_with_ledger,
+    attention_logits_with_ledger, AttentionCache, AttentionConfig, AttentionGradient,
+    AttentionParams, ReadoutVariant,
 };
 use crate::shd_matched::{
     surrogate_derivative_scaled, MatchedAdam, MatchedForward, MatchedGradient, MatchedShdSample,
@@ -710,6 +713,19 @@ pub fn forward_arm_tau(
     sample: &MatchedShdSample,
     tau_m: f32,
 ) -> Result<(MatchedForward, Option<AttentionCache>), String> {
+    forward_arm_tau_with_ledger(weights, layout, sample, tau_m, None)
+}
+
+/// [`forward_arm_tau`] with optional in-loop [`OpLedger`] accounting.
+///
+/// Passing `None` or `Some(...)` executes the exact same floating-point sequence.
+pub fn forward_arm_tau_with_ledger(
+    weights: &ArmWeights,
+    layout: &ArmWeightLayout,
+    sample: &MatchedShdSample,
+    tau_m: f32,
+    mut ledger: Option<(&mut OpLedger, Phase)>,
+) -> Result<(MatchedForward, Option<AttentionCache>), String> {
     if !(tau_m.is_finite() && tau_m > 0.0) {
         return Err(format!(
             "membrane tau must be finite and positive, got {tau_m}"
@@ -739,6 +755,8 @@ pub fn forward_arm_tau(
     let w_rec_t = &layout.w_rec_t;
     let mut current = vec![0.0_f32; hidden];
     let mut active_previous: Vec<usize> = Vec::with_capacity(hidden);
+    let mut sparse_acs = 0u64;
+    let mut spikes_emitted = 0u64;
 
     for (t, frame) in sample.frames.iter().enumerate() {
         if arm.adaptive {
@@ -756,6 +774,7 @@ pub fn forward_arm_tau(
                 &w_in_t[channel * hidden..(channel + 1) * hidden],
             );
         }
+        sparse_acs = sparse_acs.saturating_add((frame.len() * hidden) as u64);
         if arm.recurrent {
             active_previous.clear();
             for (j, &sp) in previous_s.iter().enumerate() {
@@ -767,6 +786,7 @@ pub fn forward_arm_tau(
                 let spike = previous_s[j];
                 axpy_into(&mut current, spike, &w_rec_t[j * hidden..(j + 1) * hidden]);
             }
+            sparse_acs = sparse_acs.saturating_add((active_previous.len() * hidden) as u64);
         }
         let mem_t = &mut membrane[t * hidden..(t + 1) * hidden];
         let spk_t = &mut spikes[t * hidden..(t + 1) * hidden];
@@ -774,6 +794,9 @@ pub fn forward_arm_tau(
             for h in 0..hidden {
                 let threshold = MATCHED_THRESHOLD + beta_a * adaptation[h];
                 let spike = f32::from(current[h] >= threshold);
+                if spike != 0.0 {
+                    spikes_emitted += 1;
+                }
                 mem_t[h] = current[h];
                 spk_t[h] = spike;
                 previous_u[h] = current[h];
@@ -782,6 +805,9 @@ pub fn forward_arm_tau(
         } else {
             for h in 0..hidden {
                 let spike = f32::from(current[h] >= MATCHED_THRESHOLD);
+                if spike != 0.0 {
+                    spikes_emitted += 1;
+                }
                 mem_t[h] = current[h];
                 spk_t[h] = spike;
                 previous_u[h] = current[h];
@@ -796,11 +822,12 @@ pub fn forward_arm_tau(
         axpy_into(&mut rates, inv_t, &spikes[t * hidden..(t + 1) * hidden]);
     }
     let attention_cache = match &weights.attn {
-        Some(params) => Some(attention_forward_presented(
+        Some(params) => Some(attention_forward_presented_with_ledger(
             params,
             &spikes,
             t_steps,
             sample.hidden_time_permutation.as_deref(),
+            ledger.as_mut().map(|(l, p)| (&mut **l, *p)),
         )?),
         None => None,
     };
@@ -813,12 +840,19 @@ pub fn forward_arm_tau(
         }
     }
     if let (Some(params), Some(cache)) = (&weights.attn, &attention_cache) {
-        for (logit, delta) in logits
-            .iter_mut()
-            .zip(attention_logits(params, cache.pooled()))
-        {
+        for (logit, delta) in logits.iter_mut().zip(attention_logits_with_ledger(
+            params,
+            cache.pooled(),
+            ledger.as_mut().map(|(l, p)| (&mut **l, *p)),
+        )) {
             *logit += delta;
         }
+    }
+    if let Some((l, phase)) = ledger {
+        l.record_ac(phase, sparse_acs);
+        l.record_mac(phase, ((t_steps + base.n_classes) * hidden) as u64);
+        l.record_cell_update(phase, (t_steps * hidden) as u64);
+        l.record_routing(phase, spikes_emitted);
     }
     let prediction = argmax(&logits);
     let probabilities = softmax(&logits);
@@ -847,13 +881,37 @@ pub fn loss_only_and_gradient_arm_tau_with_workspace(
     tau_m: f32,
     workspace: &mut ArmWorkspace,
 ) -> Result<(f32, ArmGradient), String> {
-    let (loss, _prediction, gradient) = run_loss_and_gradient_with_workspace(
+    loss_only_and_gradient_arm_tau_with_workspace_and_ledger(
         weights,
         layout,
         sample,
         surrogate_scale,
         tau_m,
         workspace,
+        None,
+    )
+}
+
+/// [`loss_only_and_gradient_arm_tau_with_workspace`] with optional in-loop [`OpLedger`] accounting.
+///
+/// Passing `None` or `Some(...)` executes the exact same floating-point sequence.
+pub fn loss_only_and_gradient_arm_tau_with_workspace_and_ledger(
+    weights: &ArmWeights,
+    layout: &ArmWeightLayout,
+    sample: &MatchedShdSample,
+    surrogate_scale: f32,
+    tau_m: f32,
+    workspace: &mut ArmWorkspace,
+    ledger: Option<(&mut OpLedger, Phase)>,
+) -> Result<(f32, ArmGradient), String> {
+    let (loss, _prediction, gradient) = run_loss_and_gradient_with_workspace_and_ledger(
+        weights,
+        layout,
+        sample,
+        surrogate_scale,
+        tau_m,
+        workspace,
+        ledger,
     )?;
     Ok((loss, gradient))
 }
@@ -894,6 +952,26 @@ fn run_loss_and_gradient_with_workspace(
     surrogate_scale: f32,
     tau_m: f32,
     workspace: &mut ArmWorkspace,
+) -> Result<(f32, usize, ArmGradient), String> {
+    run_loss_and_gradient_with_workspace_and_ledger(
+        weights,
+        layout,
+        sample,
+        surrogate_scale,
+        tau_m,
+        workspace,
+        None,
+    )
+}
+
+fn run_loss_and_gradient_with_workspace_and_ledger(
+    weights: &ArmWeights,
+    layout: &ArmWeightLayout,
+    sample: &MatchedShdSample,
+    surrogate_scale: f32,
+    tau_m: f32,
+    workspace: &mut ArmWorkspace,
+    mut ledger: Option<(&mut OpLedger, Phase)>,
 ) -> Result<(f32, usize, ArmGradient), String> {
     if !(tau_m.is_finite() && tau_m > 0.0) {
         return Err(format!(
@@ -959,6 +1037,9 @@ fn run_loss_and_gradient_with_workspace(
 
     let w_in_t = &layout.w_in_t;
     let w_rec_t = &layout.w_rec_t;
+    let mut sparse_acs = 0u64;
+    let mut spikes_emitted = 0u64;
+    let mut dense_macs = 0u64;
 
     for (t, frame) in sample.frames.iter().enumerate() {
         if arm.recurrent {
@@ -979,6 +1060,7 @@ fn run_loss_and_gradient_with_workspace(
                 &w_in_t[channel * hidden..(channel + 1) * hidden],
             );
         }
+        sparse_acs = sparse_acs.saturating_add((frame.len() * hidden) as u64);
         if arm.recurrent {
             // The drive must read the previous timestep's spikes, which is
             // what the `previous_spike_log` snapshot taken above holds.
@@ -995,6 +1077,7 @@ fn run_loss_and_gradient_with_workspace(
                 let spike = prev_t[j];
                 axpy_into(current, spike, &w_rec_t[j * hidden..(j + 1) * hidden]);
             }
+            sparse_acs = sparse_acs.saturating_add((active_previous.len() * hidden) as u64);
         }
         let mem_t = &mut membrane[t * hidden..(t + 1) * hidden];
         let spk_t = &mut spikes[t * hidden..(t + 1) * hidden];
@@ -1003,6 +1086,9 @@ fn run_loss_and_gradient_with_workspace(
             for h in 0..hidden {
                 let threshold = MATCHED_THRESHOLD + beta_a * adaptation[h];
                 let spike = f32::from(current[h] >= threshold);
+                if spike != 0.0 {
+                    spikes_emitted += 1;
+                }
                 mem_t[h] = current[h];
                 spk_t[h] = spike;
                 thr_t[h] = threshold;
@@ -1012,6 +1098,9 @@ fn run_loss_and_gradient_with_workspace(
         } else {
             for h in 0..hidden {
                 let spike = f32::from(current[h] >= MATCHED_THRESHOLD);
+                if spike != 0.0 {
+                    spikes_emitted += 1;
+                }
                 mem_t[h] = current[h];
                 spk_t[h] = spike;
                 previous_u[h] = current[h];
@@ -1027,11 +1116,12 @@ fn run_loss_and_gradient_with_workspace(
         axpy_into(rates, inv_t, &spikes[t * hidden..(t + 1) * hidden]);
     }
     let attention_cache = match &weights.attn {
-        Some(params) => Some(attention_forward_presented(
+        Some(params) => Some(attention_forward_presented_with_ledger(
             params,
             spikes,
             t_steps,
             sample.hidden_time_permutation.as_deref(),
+            ledger.as_mut().map(|(l, p)| (&mut **l, *p)),
         )?),
         None => None,
     };
@@ -1046,13 +1136,15 @@ fn run_loss_and_gradient_with_workspace(
         }
     }
     if let (Some(params), Some(cache)) = (&weights.attn, &attention_cache) {
-        for (logit, delta) in logits
-            .iter_mut()
-            .zip(attention_logits(params, cache.pooled()))
-        {
+        for (logit, delta) in logits.iter_mut().zip(attention_logits_with_ledger(
+            params,
+            cache.pooled(),
+            ledger.as_mut().map(|(l, p)| (&mut **l, *p)),
+        )) {
             *logit += delta;
         }
     }
+    dense_macs = dense_macs.saturating_add(((t_steps + base.n_classes) * hidden) as u64);
     let prediction = argmax(logits);
     let mut probabilities = softmax(logits);
     let loss = -probabilities[sample.label as usize].max(1e-30).ln();
@@ -1062,7 +1154,13 @@ fn run_loss_and_gradient_with_workspace(
     gradient.base.b_out.copy_from_slice(&probabilities);
     let ds_attn = match (&weights.attn, &attention_cache) {
         (Some(params), Some(cache)) => {
-            let (attention, ds_attn) = attention_gradient(params, cache, spikes, &probabilities)?;
+            let (attention, ds_attn) = attention_gradient_with_ledger(
+                params,
+                cache,
+                spikes,
+                &probabilities,
+                ledger.as_mut().map(|(l, p)| (&mut **l, *p)),
+            )?;
             gradient.attn = Some(attention);
             ds_attn
         }
@@ -1077,6 +1175,7 @@ fn run_loss_and_gradient_with_workspace(
             direct_spike[h] += base.w_out[row + h] * probability * inv_t;
         }
     }
+    dense_macs = dense_macs.saturating_add((2 * base.n_classes * hidden) as u64);
 
     ArmWorkspace::reset_zeroed(&mut workspace.du_next, hidden);
     ArmWorkspace::reset_zeroed(&mut workspace.da_next, hidden);
@@ -1162,7 +1261,17 @@ fn run_loss_and_gradient_with_workspace(
                     gradient.w_rec[rec_row + j] += unit_drive * prev_t[j];
                 }
             }
+            dense_macs = dense_macs
+                .saturating_add((hidden * hidden) as u64)
+                .saturating_add((hidden * active_previous.len()) as u64);
         }
+        dense_macs = dense_macs
+            .saturating_add((frame.len() * hidden) as u64)
+            .saturating_add(if arm.adaptive {
+                (4 * hidden) as u64
+            } else {
+                (2 * hidden) as u64
+            });
         // `du` is rewritten in full at the top of the next iteration, so the
         // copy `du_next = du` is a pointer swap: `du_next` now holds this
         // step's values and `du` is scratch.
@@ -1180,6 +1289,13 @@ fn run_loss_and_gradient_with_workspace(
         for h in 0..hidden {
             gradient.w_rec[h * hidden + h] = 0.0;
         }
+    }
+
+    if let Some((l, phase)) = ledger {
+        l.record_ac(phase, sparse_acs);
+        l.record_mac(phase, dense_macs);
+        l.record_cell_update(phase, (t_steps * hidden) as u64);
+        l.record_routing(phase, spikes_emitted);
     }
 
     Ok((loss, prediction, gradient))
@@ -3185,5 +3301,96 @@ mod tests {
         let mut dst = vec![0.0_f32; 9];
         axpy_into(&mut dst, -0.0, &[1.0; 9]);
         assert!(dst.iter().all(|v| v.to_bits() == 0.0_f32.to_bits()));
+    }
+
+    #[test]
+    fn forward_and_grad_op_ledger_are_bit_identical_and_exact() {
+        let arm = MatchedArm {
+            recurrent: true,
+            adaptive: true,
+            attention: true,
+        };
+        let base = MatchedWeights::deterministic(6, 4, 3, 7);
+        let w_rec = vec![0.05_f32; 4 * 4];
+        let attn_cfg = AttentionConfig::new(8, 1).unwrap();
+        let attn = AttentionParams::deterministic(4, 3, attn_cfg, 11).unwrap();
+        let weights = ArmWeights::new_attentive(base, arm, w_rec, attn).unwrap();
+        let layout = ArmWeightLayout::prepare(&weights);
+        let sample = MatchedShdSample {
+            label: 1,
+            n_inputs: 6,
+            dt_ms: 2.0,
+            frames: vec![vec![(0, 1.0), (2, 1.0)], vec![(1, 1.0)], vec![(3, 1.0)]],
+            hidden_time_permutation: None,
+        };
+
+        let (fwd_plain, _) =
+            forward_arm_tau(&weights, &layout, &sample, MATCHED_PHYSICAL_TAU_MS).unwrap();
+        let mut ledger = OpLedger::new();
+        let (fwd_led, _) = forward_arm_tau_with_ledger(
+            &weights,
+            &layout,
+            &sample,
+            MATCHED_PHYSICAL_TAU_MS,
+            Some((&mut ledger, Phase::Inference)),
+        )
+        .unwrap();
+        assert_eq!(fwd_plain.loss.to_bits(), fwd_led.loss.to_bits());
+        assert_eq!(fwd_plain.prediction, fwd_led.prediction);
+        assert_eq!(
+            fwd_plain
+                .logits
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            fwd_led
+                .logits
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(ledger.inference.cell_updates, 3 * 4);
+        assert!(ledger.inference.ac_ops >= 4 * 4);
+        assert!(ledger.inference.mac_ops > 0);
+        assert_eq!(ledger.train.total_ops(), 0);
+
+        let mut ws1 = ArmWorkspace::default();
+        let mut ws2 = ArmWorkspace::default();
+        let (loss_plain, grad_plain) = loss_only_and_gradient_arm_tau_with_workspace(
+            &weights,
+            &layout,
+            &sample,
+            1.0,
+            MATCHED_PHYSICAL_TAU_MS,
+            &mut ws1,
+        )
+        .unwrap();
+        let (loss_led, grad_led) = loss_only_and_gradient_arm_tau_with_workspace_and_ledger(
+            &weights,
+            &layout,
+            &sample,
+            1.0,
+            MATCHED_PHYSICAL_TAU_MS,
+            &mut ws2,
+            Some((&mut ledger, Phase::Train)),
+        )
+        .unwrap();
+        assert_eq!(loss_plain.to_bits(), loss_led.to_bits());
+        assert_eq!(
+            grad_plain
+                .base
+                .w_in
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            grad_led
+                .base
+                .w_in
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(ledger.train.cell_updates, 3 * 4);
+        assert!(ledger.train.mac_ops > ledger.inference.mac_ops);
     }
 }

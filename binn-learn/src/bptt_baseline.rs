@@ -9,7 +9,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
-use binn_core::Rng;
+use binn_core::{OpLedger, Phase, Rng};
 
 /// Stable label for C1 / G2 reporting.
 pub const GRADIENT_REFERENCE_LABEL: &str = "BPTT_GRADIENT_REFERENCE";
@@ -39,6 +39,7 @@ pub struct BpttBaseline {
     wh: Vec<f32>,
     wy: Vec<f32>,
     by: f32,
+    ledger: OpLedger,
 }
 
 /// Report produced by [`BpttBaseline::train_coincidence`].
@@ -75,7 +76,20 @@ impl BpttBaseline {
             wh,
             wy,
             by: 0.0,
+            ledger: OpLedger::new(),
         }
+    }
+
+    /// Cumulative phase-separated operation ledger recorded in-loop.
+    #[inline]
+    pub fn op_ledger(&self) -> OpLedger {
+        self.ledger
+    }
+
+    /// Reset the operation ledger.
+    #[inline]
+    pub fn reset_op_ledger(&mut self) {
+        self.ledger.reset();
     }
 
     /// Train on the coincidence/temporal task; return a labeled reference number.
@@ -105,7 +119,7 @@ impl BpttBaseline {
         assert!(!test.is_empty(), "gradient reference needs test data");
         for _ in 0..epochs {
             for (x1, x2, y) in train {
-                let (logit, cache) = self.forward(x1, x2);
+                let (logit, cache) = self.forward(x1, x2, Phase::Train);
                 let p = sigmoid(logit);
                 let dlogit = p - y;
                 let grads = self.backward(&cache, dlogit);
@@ -116,7 +130,7 @@ impl BpttBaseline {
         let mut correct = 0usize;
         let mut loss_sum = 0.0f32;
         for (x1, x2, y) in test {
-            let (logit, _) = self.forward(x1, x2);
+            let (logit, _) = self.forward(x1, x2, Phase::Inference);
             let p = sigmoid(logit);
             loss_sum += bce(p, *y);
             let pred = if p >= 0.5 { 1.0 } else { 0.0 };
@@ -131,7 +145,7 @@ impl BpttBaseline {
         }
     }
 
-    fn forward(&self, x1: &[f32; T], x2: &[f32; T]) -> (f32, ForwardCache) {
+    fn forward(&mut self, x1: &[f32; T], x2: &[f32; T], phase: Phase) -> (f32, ForwardCache) {
         let mut h = [0.0f32; H];
         let mut hs = [[0.0f32; H]; T];
         let mut preacts = [[0.0f32; H]; T];
@@ -147,11 +161,15 @@ impl BpttBaseline {
                 a[i] = s;
                 h_next[i] = a[i].tanh();
             }
+            // Per timestep: H * (2 + H) MACs + H cell updates.
+            self.ledger.record_mac(phase, (H * (2 + H)) as u64);
+            self.ledger.record_cell_update(phase, H as u64);
             h = h_next;
             preacts[t] = a;
             hs[t] = h;
         }
         let logit = matmul_row(&self.wy, &h) + self.by;
+        self.ledger.record_mac(phase, H as u64);
         (
             logit,
             ForwardCache {
@@ -164,7 +182,7 @@ impl BpttBaseline {
     }
 
     /// Reverse-mode through time (GC1-exempt `backward` symbol).
-    fn backward(&self, cache: &ForwardCache, dlogit: f32) -> Grads {
+    fn backward(&mut self, cache: &ForwardCache, dlogit: f32) -> Grads {
         let mut dwx = vec![0.0f32; H * 2];
         let mut dwh = vec![0.0f32; H * H];
         let mut dwy = vec![0.0f32; H];
@@ -179,6 +197,7 @@ impl BpttBaseline {
         for i in 0..H {
             dh[i] = dlogit * self.wy[i];
         }
+        self.ledger.record_mac(Phase::Train, (2 * H) as u64);
 
         for t in (0..T).rev() {
             let h_prev = if t == 0 { [0.0f32; H] } else { cache.hs[t - 1] };
@@ -203,6 +222,9 @@ impl BpttBaseline {
                 }
                 dh_prev[j] = s;
             }
+            // Per backward step: 2*H (sech2+da) + 2*H (dwx) + H*H (dwh) + H*H (dh_prev).
+            self.ledger
+                .record_mac(Phase::Train, (4 * H + 2 * H * H) as u64);
             dh = dh_prev;
             let _ = cache.preacts[t];
         }
@@ -221,6 +243,9 @@ impl BpttBaseline {
             *w -= self.lr * *dw;
         }
         self.by -= self.lr * g.dby;
+        let n_params = (H * 2 + H * H + H + 1) as u64;
+        self.ledger.record_plasticity(Phase::Train, n_params);
+        self.ledger.record_mac(Phase::Train, n_params);
     }
 }
 
@@ -320,13 +345,13 @@ mod tests {
 
     #[test]
     fn analytical_gradient_matches_finite_difference() {
-        let model = BpttBaseline::new(0.01, 0x00F1_A17E);
+        let mut model = BpttBaseline::new(0.01, 0x00F1_A17E);
         let mut x1 = [0.0f32; T];
         let mut x2 = [0.0f32; T];
         x1[1] = 1.0;
         x2[2] = 1.0;
         let y = 1.0;
-        let (logit, cache) = model.forward(&x1, &x2);
+        let (logit, cache) = model.forward(&x1, &x2, Phase::Train);
         let gradients = model.backward(&cache, sigmoid(logit) - y);
         let index = gradients
             .dwx
@@ -340,15 +365,47 @@ mod tests {
         let eps = 1e-2f32;
         let mut plus = model.clone();
         plus.wx[index] += eps;
-        let loss_plus = bce(sigmoid(plus.forward(&x1, &x2).0), y);
+        let loss_plus = bce(sigmoid(plus.forward(&x1, &x2, Phase::Inference).0), y);
         let mut minus = model.clone();
         minus.wx[index] -= eps;
-        let loss_minus = bce(sigmoid(minus.forward(&x1, &x2).0), y);
+        let loss_minus = bce(sigmoid(minus.forward(&x1, &x2, Phase::Inference).0), y);
         let numeric = (loss_plus - loss_minus) / (2.0 * eps);
         let scale = analytic.abs().max(numeric.abs()).max(1e-4);
         assert!(
             (analytic - numeric).abs() / scale < 2e-2,
             "gradient mismatch: analytic={analytic} numeric={numeric}"
         );
+    }
+
+    #[test]
+    fn op_ledger_matches_manual_operation_counts() {
+        let mut model = BpttBaseline::new(0.01, 0xBEEF);
+        let mut x1 = [0.0f32; T];
+        let mut x2 = [0.0f32; T];
+        x1[0] = 1.0;
+        x2[1] = 1.0;
+        let train = vec![(x1, x2, 1.0), (x1, x2, 0.0)];
+        let test = vec![(x1, x2, 1.0)];
+        let epochs = 2usize;
+
+        let _ = model.train_and_evaluate(epochs, &train, &test);
+        let ledger = model.op_ledger();
+
+        let fwd_macs_per_sample = (T * H * (2 + H) + H) as u64;
+        let bwd_macs_per_sample = (2 * H + T * (4 * H + 2 * H * H)) as u64;
+        let n_params = (H * 2 + H * H + H + 1) as u64;
+        let train_samples = (epochs * train.len()) as u64;
+        let test_samples = test.len() as u64;
+
+        assert_eq!(
+            ledger.train.mac_ops,
+            train_samples * (fwd_macs_per_sample + bwd_macs_per_sample + n_params)
+        );
+        assert_eq!(ledger.train.cell_updates, train_samples * (T * H) as u64);
+        assert_eq!(ledger.train.plasticity_updates, train_samples * n_params);
+
+        assert_eq!(ledger.inference.mac_ops, test_samples * fwd_macs_per_sample);
+        assert_eq!(ledger.inference.cell_updates, test_samples * (T * H) as u64);
+        assert_eq!(ledger.inference.plasticity_updates, 0);
     }
 }

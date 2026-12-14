@@ -6,23 +6,27 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use binn_core::{OpLedger, Phase};
 use binn_data::{
-    frame_events, read_event_cache, read_event_cache_count, read_speaker_sidecar, FramedShdSample,
-    FrequencyGeometry, ShdEventContract,
+    frame_events, read_event_cache, read_event_cache_count, read_speaker_sidecar, EnergyModel,
+    FramedShdSample, FrequencyGeometry, ShdEventContract,
 };
-use binn_lab::{authorize_campaign, CampaignKind};
+use binn_lab::{authorize_campaign, peak_rss_bytes, CampaignKind};
 use rayon::prelude::*;
 
 use binn_lab::gradient_clip::{clip_by_global_norm, ClipOutcome};
 use binn_lab::timestamp::{iso8601_utc, unix_seconds};
 use binn_learn::shd_attention::{AttentionConfig, AttentionParams, AttentionProbe, ReadoutVariant};
 use binn_learn::shd_matched_arms::ArmAdam;
+#[cfg(test)]
+use binn_learn::shd_matched_loss_only_and_gradient_arm_tau_with_workspace;
 use binn_learn::Numerics;
 use binn_learn::{apply_temporal, TemporalAudit, TemporalCondition};
 use binn_learn::{
     load_epoch_orders, one_cycle_lr, shd_matched_forward_arm_tau,
-    shd_matched_loss_and_gradient_arm, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    MatchedArm, MatchedShdSample, PortableRng, ShdArmGradient, ShdArmWeightLayout, ShdArmWeights,
+    shd_matched_forward_arm_tau_with_ledger, shd_matched_loss_and_gradient_arm,
+    shd_matched_loss_only_and_gradient_arm_tau_with_workspace_and_ledger, MatchedArm,
+    MatchedShdSample, PortableRng, ShdArmGradient, ShdArmWeightLayout, ShdArmWeights,
     ShdArmWorkspace, ShdMatchedWeights,
 };
 
@@ -323,7 +327,7 @@ fn init(args: &[String]) -> Result<(), String> {
 /// rejects the tuple, and because the shape does not read for itself: the
 /// boolean is a finiteness flag decided inside the evaluation closure, not a
 /// class label.
-type SampleEval = Result<(usize, Vec<f32>, bool), String>;
+type SampleEval = Result<(usize, Vec<f32>, bool, OpLedger), String>;
 
 /// How many samples are in flight at once for the evaluation and probe passes,
 /// and the floor for the training chunk.
@@ -380,6 +384,8 @@ struct TrainDiagnostics {
     /// the same reason as `clipped_steps`: a clipped run must not be readable
     /// as an unclipped one.
     clipped_samples: usize,
+    /// Exact in-loop operation ledger accumulated in batch order during training.
+    op_ledger: OpLedger,
 }
 
 /// Positive control for the temporal-information campaign.
@@ -1213,6 +1219,13 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         None => String::new(),
     };
     let emitted = unix_seconds();
+    let mut cell_ledger = diagnostics.op_ledger;
+    cell_ledger.merge(&evaluation.op_ledger);
+    let telemetry_fields = op_ledger_fields(
+        &cell_ledger,
+        evaluation.mean_firing_rate.clamp(0.0, 1.0),
+        peak_rss_bytes(),
+    );
     let result = format!(
         "{{\"schema\":\"shd-cal-cell-v1\",\"backend\":\"rust\",\"arm\":\"{}\",\"contract\":\"{}\",\
          \"geometry\":\"{}\",\"hidden\":{},\"epochs\":{},\"n_train\":{},\"n_test\":{},\
@@ -1220,7 +1233,7 @@ fn train_cell(args: &[String]) -> Result<(), String> {
          \"mean_firing_rate\":{:.9},\"silent_fraction\":{:.9},\"saturated_fraction\":{:.9},\
          \"mean_loss\":{},\"mean_gradient_norm\":{},\"mean_update_rms\":{},\
          \"non_finite_events\":{},\"non_finite_forward\":{},\"surrogate_scale\":{:.9},\"clip_grad_norm\":{},\"clipped_steps\":{},\"unclippable_steps\":{},\"clip_sample_grad_norm\":{},\"clipped_samples\":{},\"temporal_condition\":\"{}\",\"temporal_audit\":{{\"samples\":{},\"counts_preserved\":{},\"relocated_fraction\":{:.9},\"mean_bin_displacement\":{:.9},\"occupied_bins_before\":{:.9},\"occupied_bins_after\":{:.9},\"max_bin_displacement\":{:.9},\"mean_steps\":{:.9},\"count_before\":{:.1},\"count_after\":{:.1},\"hidden_permutation_relocated\":{:.9}}},\"epoch_mean_loss\":{},\"epoch_mean_gradient_norm\":{},\"epoch_max_gradient_norm\":{},\"epoch_max_gradient_step\":{},\"tail_loss_improvement\":{},\"mechanical_status\":\"COMPLETE\",\
-         \"scientific_status\":\"{}\",\"wall_secs\":{:.6},\"emitted_unix_s\":{},\"emitted_utc\":\"{}\",\"tau_m\":{:.9}{}{}{}{}}}\n",
+         \"scientific_status\":\"{}\",\"wall_secs\":{:.6},\"emitted_unix_s\":{},\"emitted_utc\":\"{}\",\"tau_m\":{:.9}{}{}{}{}{}}}\n",
         weights.arm.label(),
         contract.id(),
         geometry.id(),
@@ -1289,6 +1302,13 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         // reader can tell an exact cell from one that predates the flag only by
         // the field being absent, and absent means exact.
         numerics_fields,
+        // Appended operation-accounting telemetry (`op_ledger`, 45 nm energy
+        // proxy, `activity_sparsity`, `peak_rss_bytes`). None of these keys are
+        // in Gate F's `COMPARED_FIELDS` list, and no floating-point trajectory
+        // is altered; note that rebuilding `shd-instrument` updates its binary
+        // provenance hash in new campaign manifests while preserving bit-exact
+        // Gate F parity on all compared metrics.
+        telemetry_fields,
     );
     atomic_write(&out, result.as_bytes())
 }
@@ -1652,6 +1672,7 @@ fn accumulate_batch_gradient(
             };
             diagnostics.loss_sum += f64::from(sample.loss);
             diagnostics.samples += 1;
+            diagnostics.op_ledger.merge(&sample.op_ledger);
             if !sample.finite {
                 failure = Some(format!(
                     "non-finite training value at optimizer step {global_step}"
@@ -1798,6 +1819,8 @@ struct SampleOutcome {
     /// What per-sample clipping did; `None` when it is off or the sample is not
     /// finite (clipping is never attempted on a non-finite gradient).
     clip: Option<ClipOutcome>,
+    /// Per-sample training operation ledger merged in batch order by the caller.
+    op_ledger: OpLedger,
 }
 
 /// Compute independent sample gradients in parallel while preserving the
@@ -1819,14 +1842,17 @@ fn ordered_sample_gradients(
     indices
         .par_iter()
         .map_init(ShdArmWorkspace::default, |workspace, &index| {
-            let (loss, mut gradient) = shd_matched_loss_only_and_gradient_arm_tau_with_workspace(
-                weights,
-                weight_layout,
-                &train[index],
-                surrogate_scale,
-                tau_m,
-                workspace,
-            )?;
+            let mut op_ledger = OpLedger::new();
+            let (loss, mut gradient) =
+                shd_matched_loss_only_and_gradient_arm_tau_with_workspace_and_ledger(
+                    weights,
+                    weight_layout,
+                    &train[index],
+                    surrogate_scale,
+                    tau_m,
+                    workspace,
+                    Some((&mut op_ledger, Phase::Train)),
+                )?;
             let finite = loss.is_finite() && gradient.all_finite();
             let clip = match clip_sample_grad_norm {
                 Some(threshold) if finite => Some(clip_by_global_norm(&mut gradient, threshold)),
@@ -1837,6 +1863,7 @@ fn ordered_sample_gradients(
                 gradient,
                 finite,
                 clip,
+                op_ledger,
             })
         })
         .collect()
@@ -1872,6 +1899,33 @@ struct Evaluation {
     /// This is the register's dominant failure class — a guard that cannot fire
     /// — in the one field every published number is built from.
     non_finite_forward: usize,
+    op_ledger: OpLedger,
+}
+
+/// Format appended `op_ledger`, 45 nm energy proxy, `activity_sparsity`, and
+/// `peak_rss_bytes` fields for `shd-cal-cell-v1`.
+fn op_ledger_fields(ledger: &OpLedger, activity_sparsity: f64, peak_rss_bytes: u64) -> String {
+    let model = EnergyModel::horowitz_45nm_fp32();
+    let energy = model.estimate_ledger(ledger);
+    format!(
+        ",\"op_ledger\":{{\"train\":{{\"ac_ops\":{},\"mac_ops\":{},\"routing_events\":{},\"cell_updates\":{},\"plasticity_updates\":{}}},\"inference\":{{\"ac_ops\":{},\"mac_ops\":{},\"routing_events\":{},\"cell_updates\":{},\"plasticity_updates\":{}}}}},\"energy_proxy_45nm_pj\":{{\"model\":\"{}\",\"train_pj\":{:.6},\"inference_pj\":{:.6},\"total_pj\":{:.6}}},\"activity_sparsity\":{:.9},\"peak_rss_bytes\":{}",
+        ledger.train.ac_ops,
+        ledger.train.mac_ops,
+        ledger.train.routing_events,
+        ledger.train.cell_updates,
+        ledger.train.plasticity_updates,
+        ledger.inference.ac_ops,
+        ledger.inference.mac_ops,
+        ledger.inference.routing_events,
+        ledger.inference.cell_updates,
+        ledger.inference.plasticity_updates,
+        model.name,
+        energy.train_pj,
+        energy.inference_pj,
+        energy.total_pj,
+        activity_sparsity,
+        peak_rss_bytes,
+    )
 }
 
 fn evaluate(
@@ -1889,6 +1943,7 @@ fn evaluate(
     // the order were not pinned. It feeds `mean_firing_rate`, `silent_fraction`
     // and `saturated_fraction` — three Gate F compared fields.
     let mut non_finite_forward = 0usize;
+    let mut eval_ledger = OpLedger::new();
     for chunk in samples.chunks(PARALLEL_CHUNK) {
         // Finiteness is decided inside the closure, on the logits themselves,
         // and returned as a flag rather than by carrying `logits` out — the
@@ -1898,16 +1953,23 @@ fn evaluate(
         let computed: Vec<SampleEval> = chunk
             .par_iter()
             .map(|sample| {
-                shd_matched_forward_arm_tau(weights, &weight_layout, sample, tau_m).map(
-                    |(forward, _)| {
-                        let finite = forward.logits.iter().all(|value| value.is_finite());
-                        (forward.prediction, forward.rates, finite)
-                    },
+                let mut sample_ledger = OpLedger::new();
+                shd_matched_forward_arm_tau_with_ledger(
+                    weights,
+                    &weight_layout,
+                    sample,
+                    tau_m,
+                    Some((&mut sample_ledger, Phase::Inference)),
                 )
+                .map(|(forward, _)| {
+                    let finite = forward.logits.iter().all(|value| value.is_finite());
+                    (forward.prediction, forward.rates, finite, sample_ledger)
+                })
             })
             .collect();
         for (sample, outcome) in chunk.iter().zip(computed) {
-            let (prediction, rates, logits_finite) = outcome?;
+            let (prediction, rates, logits_finite, sample_ledger) = outcome?;
+            eval_ledger.merge(&sample_ledger);
             if !logits_finite {
                 non_finite_forward += 1;
             }
@@ -1937,6 +1999,7 @@ fn evaluate(
         silent_fraction,
         saturated_fraction,
         non_finite_forward,
+        op_ledger: eval_ledger,
     })
 }
 
@@ -3740,5 +3803,22 @@ mod tests {
                 arm.label()
             );
         }
+    }
+
+    #[test]
+    fn op_ledger_fields_append_valid_telemetry() {
+        let mut ledger = OpLedger::new();
+        ledger.record_ac(Phase::Train, 120);
+        ledger.record_mac(Phase::Train, 40);
+        ledger.record_cell_update(Phase::Train, 32);
+        ledger.record_ac(Phase::Inference, 30);
+        ledger.record_mac(Phase::Inference, 10);
+        let suffix = op_ledger_fields(&ledger, 0.125, 65_536);
+        assert!(suffix.starts_with(",\"op_ledger\":{"));
+        assert!(suffix.contains("\"ac_ops\":120"));
+        assert!(suffix.contains("\"mac_ops\":40"));
+        assert!(suffix.contains("\"energy_proxy_45nm_pj\":{"));
+        assert!(suffix.contains("\"activity_sparsity\":0.125000000"));
+        assert!(suffix.contains("\"peak_rss_bytes\":65536"));
     }
 }
