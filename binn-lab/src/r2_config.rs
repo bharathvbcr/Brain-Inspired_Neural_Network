@@ -55,6 +55,9 @@ pub struct R2Config {
     pub quick: bool,
     /// Explicit kill-gate override acknowledgment.
     pub kill_gate_override: bool,
+    /// Shared falsification control / mechanistic ablation (`ControlSpec::None`
+    /// is excluded from the FNV-1a hash stream so archived hashes stay intact).
+    pub control: crate::control::ControlSpec,
 }
 
 impl R2Config {
@@ -79,6 +82,7 @@ impl R2Config {
             scientific_n_seeds: 8,
             quick: false,
             kill_gate_override: false,
+            control: crate::control::ControlSpec::None,
         }
     }
 
@@ -144,6 +148,10 @@ impl R2Config {
         mix(&mut h, self.degrade_rel_eps.to_bits() as u64);
         mix(&mut h, self.scientific_n_seeds as u64);
         mix(&mut h, u64::from(self.quick));
+        if self.control != crate::control::ControlSpec::None {
+            mix(&mut h, 0xC712_A110_0000_0001);
+            mix(&mut h, self.control.hash_tag());
+        }
         h
     }
 

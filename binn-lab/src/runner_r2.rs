@@ -215,6 +215,54 @@ impl R2Runner {
         );
         md
     }
+
+    /// Render a paired control comparison table comparing baseline R2 scaling
+    /// against each requested control arm on identical seeds.
+    pub fn render_control_table_markdown(
+        baseline: &R2Report,
+        controls: &[(crate::control::ControlSpec, R2Report)],
+    ) -> String {
+        if controls.is_empty() {
+            return String::new();
+        }
+        let final_cap = |rep: &R2Report| -> f32 {
+            rep.points
+                .last()
+                .map(|p| p.mean_capability)
+                .unwrap_or(f32::NAN)
+        };
+        let base_cap = final_cap(baseline);
+        let mut md = String::new();
+        md.push_str("\n## Paired control / ablation matrix\n\n");
+        md.push_str(
+            "| arm | category | config_hash | shape | slope | R² | max_area_cap | delta_cap |\n",
+        );
+        md.push_str("|---|---|---|---|---:|---:|---:|---:|\n");
+        md.push_str(&format!(
+            "| baseline (`none`) | baseline | `{}` | {} | {:.4} | {:.3} | {:.4} | {:+.4} |\n",
+            baseline.config_hash,
+            baseline.shape.as_str(),
+            baseline.fit.slope,
+            baseline.fit.r_squared,
+            base_cap,
+            0.0f32
+        ));
+        for (ctrl, rep) in controls {
+            let cap = final_cap(rep);
+            md.push_str(&format!(
+                "| `{}` | {} | `{}` | {} | {:.4} | {:.3} | {:.4} | {:+.4} |\n",
+                ctrl.as_str(),
+                ctrl.category(),
+                rep.config_hash,
+                rep.shape.as_str(),
+                rep.fit.slope,
+                rep.fit.r_squared,
+                cap,
+                cap - base_cap
+            ));
+        }
+        md
+    }
 }
 
 fn run_scaling_point(config: &R2Config, seed: u64, n_areas: usize) -> (f32, usize) {
@@ -225,9 +273,33 @@ fn run_scaling_point(config: &R2Config, seed: u64, n_areas: usize) -> (f32, usiz
 
     let mut model = ComposedMajority::new(n_areas, config.lr, seed ^ 0xC0A9_0002, &coupling);
     let mut train_rng = Rng::new(seed ^ 0x71A2_0001);
-    for _ in 0..config.n_train {
-        let (bits, label) = draw_majority(&mut train_rng, n_areas);
-        model.observe(&bits, label);
+    match config.control {
+        crate::control::ControlSpec::FrozenWeights => {
+            // Skip all training updates while preserving initial random weights.
+        }
+        crate::control::ControlSpec::ShuffledLabels => {
+            let mut examples: Vec<(Vec<f32>, u32)> = (0..config.n_train)
+                .map(|_| draw_majority(&mut train_rng, n_areas))
+                .collect();
+            let mut shuf_rng = Rng::new(seed ^ 0x5A1F_1AB3 ^ (n_areas as u64));
+            let n = examples.len();
+            for i in 0..n {
+                let j = i + shuf_rng.gen_index(n - i);
+                let li = examples[i].1;
+                let lj = examples[j].1;
+                examples[i].1 = lj;
+                examples[j].1 = li;
+            }
+            for (bits, label) in &examples {
+                model.observe(bits, *label);
+            }
+        }
+        _ => {
+            for _ in 0..config.n_train {
+                let (bits, label) = draw_majority(&mut train_rng, n_areas);
+                model.observe(&bits, label);
+            }
+        }
     }
     let mut test_rng = Rng::new(seed ^ 0x7E52_0001);
     let mut ok = 0usize;

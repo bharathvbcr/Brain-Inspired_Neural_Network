@@ -50,6 +50,12 @@ pub struct C2Config {
     pub quick: bool,
     /// Explicit acknowledgment that this run overrides the v8 G2 kill-gate.
     pub kill_gate_override: bool,
+    /// Shared falsification control / mechanistic ablation (`ControlSpec::None`
+    /// is excluded from the FNV-1a hash stream so archived hashes stay intact).
+    pub control: crate::control::ControlSpec,
+    /// Dendritic integration mode (`DendriteMode::Linear` is excluded from the
+    /// FNV-1a hash stream so archived hashes stay intact).
+    pub dendrite_mode: binn_engine::DendriteMode,
 }
 
 impl C2Config {
@@ -72,6 +78,8 @@ impl C2Config {
             scientific_n_seeds: 10,
             quick: false,
             kill_gate_override: false,
+            control: crate::control::ControlSpec::None,
+            dendrite_mode: binn_engine::DendriteMode::Linear,
         }
     }
 
@@ -136,6 +144,14 @@ impl C2Config {
         mix(&mut h, self.baseline_lr.to_bits() as u64);
         mix(&mut h, self.scientific_n_seeds as u64);
         mix(&mut h, u64::from(self.quick));
+        if self.control != crate::control::ControlSpec::None {
+            mix(&mut h, 0xC712_A110_0000_0001);
+            mix(&mut h, self.control.hash_tag());
+        }
+        if self.dendrite_mode != binn_engine::DendriteMode::Linear {
+            mix(&mut h, 0xDE17_A110_0000_0001);
+            mix(&mut h, self.dendrite_mode.hash_tag());
+        }
         h
     }
 

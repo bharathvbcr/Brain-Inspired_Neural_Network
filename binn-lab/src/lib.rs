@@ -6,6 +6,7 @@ pub mod c3_bptt_config;
 pub mod c3_config;
 pub mod c3_v2_config;
 pub mod config;
+pub mod control;
 pub mod credit_config;
 pub mod credit_depth_dense;
 pub mod dfa_match_config;
@@ -75,6 +76,7 @@ pub use config::{
     C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION, C1_STRUCTURED_FB_TEACH_EXPERIMENT_PREFIX,
     C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION,
 };
+pub use control::{push_unique_control, ControlSpec, ControlSuite};
 pub use credit_config::{
     CreditArm, CreditConfig, CREDIT_DFA_PROTOCOL_VERSION, CREDIT_EPROP_PROTOCOL_VERSION,
     CREDIT_HASH_PREFIX, CREDIT_ISOLATION_CALIBRATED_EXPERIMENT_PREFIX,
@@ -147,10 +149,11 @@ pub use rl_match_config::{
     C1_RL_PROTOCOL_VERSION,
 };
 pub use runner::{
-    freeze_trials, mean, mean_or_nan, mean_var, samples_to_dense_temporal_examples,
-    samples_to_gradient_examples, std_error, temporal_order_to_dense_examples,
-    temporal_order_to_shd_examples, BudgetDisclosure, C1Report, ConditionLabel, FrozenSplit,
-    GateG2Verdict, MacProbeDiagnostics, PairedSummary, RunRecord, Runner, SeedResult,
+    freeze_trials, freeze_trials_shuffled, mean, mean_or_nan, mean_var,
+    samples_to_dense_temporal_examples, samples_to_gradient_examples, std_error,
+    temporal_order_to_dense_examples, temporal_order_to_shd_examples, BudgetDisclosure, C1Report,
+    ConditionLabel, FrozenSplit, GateG2Verdict, MacProbeDiagnostics, PairedSummary, RunRecord,
+    Runner, SeedResult,
 };
 pub use runner_c2::{C2Report, C2Runner, C2SeedResult, GateG3Verdict, OverlapIntervention};
 pub use runner_c3::{

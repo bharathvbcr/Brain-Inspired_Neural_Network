@@ -39,13 +39,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use binn_engine::DendriteMode;
 use binn_lab::{
-    scaled_k_wta, ConditionLabel, Config, DfaMatchConfig, DfaMatchRunner, EventPropMatchConfig,
-    EventPropMatchRunner, MacProbeConfig, MacProbeMode, MatchConfig, MatchRunner, MechConfig,
-    MechRunner, RlMatchConfig, RlMatchRunner, Runner, ShdCalConfig, ShdCalRunner,
-    DFA_LIVE_SIZE_ACC_FLOOR, DFA_LIVE_SIZE_GAP_LCB_CLEAR, FOUNDATION_MICRO_NNZ_HI,
-    FOUNDATION_MICRO_NNZ_LO, FOUNDATION_MICRO_TARGET_NNZ, FOUNDATION_MICRO_WALL_SECS_PER_SEED,
-    MAC_PROBE_FULL_C1_REFUSE_N, MAC_PROBE_K_WTA, MICRO_MAX_FAN_OUT,
+    push_unique_control, scaled_k_wta, ConditionLabel, Config, ControlSpec, ControlSuite,
+    DfaMatchConfig, DfaMatchRunner, EventPropMatchConfig, EventPropMatchRunner, MacProbeConfig,
+    MacProbeMode, MatchConfig, MatchRunner, MechConfig, MechRunner, RlMatchConfig, RlMatchRunner,
+    Runner, ShdCalConfig, ShdCalRunner, DFA_LIVE_SIZE_ACC_FLOOR, DFA_LIVE_SIZE_GAP_LCB_CLEAR,
+    FOUNDATION_MICRO_NNZ_HI, FOUNDATION_MICRO_NNZ_LO, FOUNDATION_MICRO_TARGET_NNZ,
+    FOUNDATION_MICRO_WALL_SECS_PER_SEED, MAC_PROBE_FULL_C1_REFUSE_N, MAC_PROBE_K_WTA,
+    MICRO_MAX_FAN_OUT,
 };
 use binn_learn::MatchedForward;
 
@@ -113,6 +115,8 @@ fn main() -> ExitCode {
     let mut mac_mode = MacProbeMode::Pm1;
     let mut mac_mode_set = false;
     let mut shd_hidden: Option<usize> = None;
+    let mut requested_controls: Vec<ControlSpec> = Vec::new();
+    let mut dendrite_mode: Option<DendriteMode> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -370,6 +374,64 @@ fn main() -> ExitCode {
                     PathBuf::from("results/c1_trace.jsonl")
                 };
                 export_trace = Some(path);
+            }
+            "--control" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!(
+                        "--control requires a value ({})",
+                        ControlSpec::valid_names_help()
+                    );
+                    return ExitCode::from(2);
+                };
+                match ControlSpec::parse(raw) {
+                    Some(ctrl) => push_unique_control(&mut requested_controls, ctrl),
+                    None => {
+                        eprintln!(
+                            "unknown --control `{raw}` (expected one of: {})",
+                            ControlSpec::valid_names_help()
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--control-suite" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("--control-suite requires all|negative|ablations");
+                    return ExitCode::from(2);
+                };
+                match ControlSuite::parse(raw) {
+                    Some(suite) => {
+                        for &ctrl in suite.controls() {
+                            push_unique_control(&mut requested_controls, ctrl);
+                        }
+                    }
+                    None => {
+                        eprintln!(
+                            "unknown --control-suite `{raw}` (expected: all, negative, ablations)"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--dendrite-mode" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!(
+                        "--dendrite-mode requires linear|nonlinear-plateau|single-compartment"
+                    );
+                    return ExitCode::from(2);
+                };
+                match DendriteMode::parse(raw) {
+                    Some(mode) => dendrite_mode = Some(mode),
+                    None => {
+                        eprintln!(
+                            "unknown --dendrite-mode `{raw}` (expected: linear, nonlinear-plateau, single-compartment)"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
             }
             "-h" | "--help" => {
                 print_help();
@@ -781,7 +843,7 @@ fn main() -> ExitCode {
         }
     }
 
-    let config = if mac_probe
+    let mut config = if mac_probe
         || mac_n_hidden.is_some()
         || mac_max_fan_out.is_some()
         || syn_matched
@@ -1179,6 +1241,9 @@ fn main() -> ExitCode {
     } else {
         Config::c1_default()
     };
+    if let Some(mode) = dendrite_mode {
+        config.dendrite_mode = mode;
+    }
 
     // Opt-in JSONL trace for offline viewer (viz only; one seed).
     // Inherited by isolate children via BINN_TRACE_OUT / BINN_TRACE_SEED.
@@ -1262,7 +1327,26 @@ fn main() -> ExitCode {
 
     let mut runner = Runner::new();
     let report = runner.run_c1(&config);
-    let md = Runner::render_results_markdown(&report, &config);
+    let mut md = Runner::render_results_markdown(&report, &config);
+
+    let mut control_reports: Vec<(ControlSpec, binn_lab::C1Report)> = Vec::new();
+    for &ctrl in &requested_controls {
+        let mut ctrl_cfg = config.clone();
+        ctrl_cfg.control = ctrl;
+        println!(
+            "C1 control [{}] config hash: {}",
+            ctrl.as_str(),
+            ctrl_cfg.hash_string()
+        );
+        let ctrl_rep = runner.run_c1(&ctrl_cfg);
+        control_reports.push((ctrl, ctrl_rep));
+    }
+    if !control_reports.is_empty() {
+        md.push_str(&Runner::render_control_table_markdown(
+            &report,
+            &control_reports,
+        ));
+    }
 
     let out_path = out.unwrap_or_else(|| {
         let default_name = if config.is_counterfactual_protocol() {

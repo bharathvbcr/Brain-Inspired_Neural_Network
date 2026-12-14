@@ -37,6 +37,55 @@ pub const INJECT_WEIGHT: f32 = 1.0;
 /// Voltage threshold for dendritic plateau detection.
 pub const PLATEAU_THRESHOLD: f32 = 0.8;
 
+/// Dendritic integration mode for multi-compartment [`Cell`] dynamics.
+///
+/// [`DendriteMode::Linear`] is the default and reproduces all historical
+/// bit-identical dynamics and partitioned-engine parity checks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DendriteMode {
+    /// Linear multi-compartment coupling (`K = 4` branches summed into soma).
+    #[default]
+    Linear,
+    /// Nonlinear dendritic plateau gain via [`Cell::branch_plateau`] and
+    /// [`Cell::dendritic_coincidence_score`], paired with plateau-gated STDP.
+    NonlinearPlateau,
+    /// Single-compartment ablation: all impulses route to branch 0 with
+    /// single-compartment (`K_eff = 1`) soma coupling.
+    SingleCompartment,
+}
+
+impl DendriteMode {
+    /// Canonical kebab-case identifier for CLI and reports.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::NonlinearPlateau => "nonlinear-plateau",
+            Self::SingleCompartment => "single-compartment",
+        }
+    }
+
+    /// Parse a CLI / config string into a [`DendriteMode`].
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "linear" => Some(Self::Linear),
+            "nonlinear-plateau" | "nonlinear" | "plateau" => Some(Self::NonlinearPlateau),
+            "single-compartment" | "single" | "no-dendrites" => Some(Self::SingleCompartment),
+            _ => None,
+        }
+    }
+
+    /// Stable non-zero tag for config hashing (unused for `Linear`).
+    #[inline]
+    pub const fn hash_tag(self) -> u64 {
+        match self {
+            Self::Linear => 0,
+            Self::NonlinearPlateau => 0xDE17_0001,
+            Self::SingleCompartment => 0xDE17_0002,
+        }
+    }
+}
+
 /// Multi-compartment dendritic LIF cell with adaptive somatic threshold.
 ///
 /// Sub-threshold dynamics (piecewise-constant branch currents `I[i]`):
@@ -68,12 +117,15 @@ pub struct Cell {
     pub branches: [f32; K],
     /// Tick of the last state update.
     pub last: Tick,
+    /// Dendritic integration mode (defaults to [`DendriteMode::Linear`]).
+    pub dendrite_mode: DendriteMode,
 }
 
 impl Cell {
     /// Resting cell at tick 0 with the given soma membrane time constant.
     ///
-    /// Dendritic `τ_d` defaults to [`DEFAULT_TAU_D`]; coupling to [`DEFAULT_G_C`].
+    /// Dendritic `τ_d` defaults to [`DEFAULT_TAU_D`]; coupling to [`DEFAULT_G_C`];
+    /// mode to [`DendriteMode::Linear`].
     #[inline]
     pub fn new(tau_m: f32) -> Self {
         Self {
@@ -85,6 +137,7 @@ impl Cell {
             g_c: DEFAULT_G_C,
             branches: [0.0; K],
             last: 0,
+            dendrite_mode: DendriteMode::Linear,
         }
     }
 
@@ -94,9 +147,20 @@ impl Cell {
         Self::new(DEFAULT_TAU_M)
     }
 
+    /// Resting cell with [`DEFAULT_TAU_M`] and an explicit [`DendriteMode`].
+    #[inline]
+    pub fn with_dendrite_mode(mode: DendriteMode) -> Self {
+        let mut c = Self::default_params();
+        c.dendrite_mode = mode;
+        c
+    }
+
     /// Instantaneous somatic coupling drive `Σ g_c · (v_dend[i] − v)`.
     #[inline]
     pub fn coupling_current(&self) -> f32 {
+        if self.dendrite_mode == DendriteMode::SingleCompartment {
+            return self.g_c * (self.v_dend[0] - self.v);
+        }
         let mut s = 0.0f32;
         for &vd in &self.v_dend {
             s += self.g_c * (vd - self.v);
@@ -157,13 +221,19 @@ impl Cell {
             && self.tau_d.is_finite()
             && self.tau_d > 0.0;
 
+        let k_active = if self.dendrite_mode == DendriteMode::SingleCompartment {
+            1usize
+        } else {
+            K
+        };
+
         let (decay_d, sum_i, sum_dev0) = if dend_all_pos_zero {
             (0.0f32, 0.0f32, 0.0f32)
         } else {
             let decay_d = (-dtf / self.tau_d).exp();
             let mut sum_i = 0.0f32;
             let mut sum_dev0 = 0.0f32;
-            for i in 0..K {
+            for i in 0..k_active {
                 let i_branch = self.branches[i];
                 let vd0 = self.v_dend[i];
                 sum_i += i_branch;
@@ -173,7 +243,7 @@ impl Cell {
             (decay_d, sum_i, sum_dev0)
         };
 
-        // Soma: τ_m v' = −v + Σ g_c (v_d − v) = −(1 + K g_c) v + g_c Σ v_d(t)
+        // Soma: τ_m v' = −v + Σ g_c (v_d − v) = −(1 + K_active g_c) v + g_c Σ v_d(t)
         let g = self.g_c;
         if g == 0.0 {
             if !(self.v.to_bits() == 0 && self.tau_m.is_finite() && self.tau_m > 0.0) {
@@ -181,7 +251,7 @@ impl Cell {
                 self.v *= decay_s;
             }
         } else {
-            let k_g = (K as f32) * g;
+            let k_g = (k_active as f32) * g;
             let alpha = (1.0 + k_g) / self.tau_m;
             let scale = g / self.tau_m;
             if !(dend_all_pos_zero
@@ -248,9 +318,28 @@ impl Cell {
         let b = branch as usize;
         assert!(b < K, "branch index {branch} out of range (K={K})");
         assert!(amount.is_finite(), "deposit amount must be finite");
-        self.v_dend[b] += amount;
-        // Instantaneous dendrite→soma coupling of the impulse.
-        self.v += self.g_c * amount;
+        match self.dendrite_mode {
+            DendriteMode::Linear => {
+                self.v_dend[b] += amount;
+                // Instantaneous dendrite→soma coupling of the impulse.
+                self.v += self.g_c * amount;
+            }
+            DendriteMode::SingleCompartment => {
+                // Single-compartment ablation: collapse all branch routing onto compartment 0.
+                self.v_dend[0] += amount;
+                self.v += self.g_c * amount;
+            }
+            DendriteMode::NonlinearPlateau => {
+                self.v_dend[b] += amount;
+                // Nonlinear dendritic plateau boost when the target branch crosses PLATEAU_THRESHOLD.
+                let gain = if self.branch_plateau(branch) {
+                    1.0 + 0.25 * self.dendritic_coincidence_score().min(4.0)
+                } else {
+                    1.0
+                };
+                self.v += self.g_c * amount * gain;
+            }
+        }
         self.try_fire()
     }
 
@@ -658,5 +747,51 @@ mod tests {
             }
         }
         assert_eq!(checked, templates.len() * dts.len());
+    }
+
+    #[test]
+    fn single_compartment_collapses_branch_routing_to_branch_zero() {
+        let mut cell = Cell::with_dendrite_mode(DendriteMode::SingleCompartment);
+        assert_eq!(cell.dendrite_mode, DendriteMode::SingleCompartment);
+        assert!(!cell.deposit(1, 0.25));
+        assert!(!cell.deposit(3, 0.30));
+        assert!((cell.v_dend[0] - 0.55).abs() < 1e-6);
+        assert_eq!(cell.v_dend[1], 0.0);
+        assert_eq!(cell.v_dend[2], 0.0);
+        assert_eq!(cell.v_dend[3], 0.0);
+        assert!((cell.v - 0.55).abs() < 1e-6);
+    }
+
+    #[test]
+    fn nonlinear_plateau_applies_gain_above_plateau_threshold() {
+        let mut linear = Cell::with_dendrite_mode(DendriteMode::Linear);
+        let mut plateau = Cell::with_dendrite_mode(DendriteMode::NonlinearPlateau);
+        // Sub-plateau deposit: identical soma depolarization.
+        linear.theta = 10.0;
+        plateau.theta = 10.0;
+        assert!(!linear.deposit(2, 0.5));
+        assert!(!plateau.deposit(2, 0.5));
+        assert!(!plateau.branch_plateau(2));
+        assert_eq!(linear.v.to_bits(), plateau.v.to_bits());
+
+        // Second deposit pushes branch 2 across PLATEAU_THRESHOLD (0.9 >= 0.8).
+        assert!(!linear.deposit(2, 0.4));
+        assert!(!plateau.deposit(2, 0.4));
+        assert!(plateau.branch_plateau(2));
+        let score = plateau.dendritic_coincidence_score();
+        assert!(score > 0.0);
+        let expected_gain = 1.0 + 0.25 * score.min(4.0);
+        let expected_v = 0.5 + 0.4 * expected_gain;
+        assert!(
+            (plateau.v - expected_v).abs() < 1e-6,
+            "plateau v={} expected={expected_v}",
+            plateau.v
+        );
+        assert!(
+            plateau.v > linear.v,
+            "nonlinear plateau must boost soma voltage above linear ({} vs {})",
+            plateau.v,
+            linear.v
+        );
     }
 }
