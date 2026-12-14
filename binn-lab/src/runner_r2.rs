@@ -88,6 +88,25 @@ pub struct R2Report {
     pub disclosed_max_areas: usize,
 }
 
+/// Per-seed outcome returned by [`R2Runner::run_r2_seed_with_controls`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct R2ControlSeedOutcome {
+    pub mean_capability: f32,
+    pub slope: f32,
+    pub mean_nnz: f32,
+    pub n_test: usize,
+}
+
+/// Deterministically Fisher-Yates shuffle training labels for R2 negative-control runs.
+pub fn shuffle_r2_labels(labels: &mut [u32], seed: u64) {
+    let mut rng = Rng::new(seed ^ 0xA25A_1AB3);
+    let n = labels.len();
+    for i in 0..n {
+        let j = i + rng.gen_index(n - i);
+        labels.swap(i, j);
+    }
+}
+
 /// R2 experiment runner.
 #[derive(Default)]
 pub struct R2Runner;
@@ -95,6 +114,47 @@ pub struct R2Runner;
 impl R2Runner {
     pub fn new() -> Self {
         Self
+    }
+
+    /// Run a single R2 scaling sweep seed under explicit falsification controls.
+    ///
+    /// Keeps [`Self::run_r2`] and [`R2Config::hash`] untouched.
+    pub fn run_r2_seed_with_controls(
+        &self,
+        config: &R2Config,
+        seed: u64,
+        controls: &crate::FalsificationControls,
+    ) -> R2ControlSeedOutcome {
+        assert!(
+            config.kill_gate_override,
+            "R2Runner::run_r2_seed_with_controls requires kill_gate_override"
+        );
+        let counts = config.area_counts();
+        assert!(
+            !counts.is_empty(),
+            "R2 sweep requires at least one area count"
+        );
+        let mut points = Vec::with_capacity(counts.len());
+        let mut caps = Vec::with_capacity(counts.len());
+        let mut nnz_acc = 0.0f32;
+        for &n_areas in &counts {
+            let (cap, nnz) = run_scaling_point_with_controls(config, seed, n_areas, controls);
+            caps.push(cap);
+            nnz_acc += nnz as f32;
+            points.push(ScalingPoint {
+                n_areas,
+                mean_capability: cap,
+                mean_nnz: nnz as f32,
+                seed_capabilities: vec![cap],
+            });
+        }
+        let fit = fit_log_linear(&points);
+        R2ControlSeedOutcome {
+            mean_capability: mean(&caps),
+            slope: fit.slope,
+            mean_nnz: nnz_acc / counts.len().max(1) as f32,
+            n_test: config.n_test * counts.len(),
+        }
     }
 
     /// Run the R2 scaling sweep.
@@ -218,17 +278,72 @@ impl R2Runner {
 }
 
 fn run_scaling_point(config: &R2Config, seed: u64, n_areas: usize) -> (f32, usize) {
-    let hub = Hub::with_central_hub(n_areas, config.cells_per_area, config.k_wta);
+    run_scaling_point_with_controls(
+        config,
+        seed,
+        n_areas,
+        &crate::FalsificationControls::baseline(),
+    )
+}
+
+fn run_scaling_point_with_controls(
+    config: &R2Config,
+    seed: u64,
+    n_areas: usize,
+    controls: &crate::FalsificationControls,
+) -> (f32, usize) {
+    let eff_k = if controls.bypass_kwta {
+        config.cells_per_area
+    } else {
+        config.k_wta
+    };
+    let hub = Hub::with_central_hub(n_areas, config.cells_per_area, eff_k);
     let csr = hub.compose_csr(seed ^ 0xA2EA_0001, config.p_intra, config.p_inter);
     let nnz = csr.nnz();
-    let coupling = hub_coupling_scores(&hub, &csr);
+    let mut coupling = hub_coupling_scores(&hub, &csr);
+    if controls.bypass_kwta {
+        coupling.fill(1.0);
+    }
+    match controls.dendrite_mode {
+        binn_engine::DendriteMode::Linear => {}
+        binn_engine::DendriteMode::SingleCompartment => {
+            let avg = mean(&coupling);
+            coupling.fill(avg);
+        }
+        binn_engine::DendriteMode::NonlinearPlateau => {
+            for c in &mut coupling {
+                *c = (*c * *c).clamp(0.05, 1.0);
+            }
+        }
+    }
 
     let mut model = ComposedMajority::new(n_areas, config.lr, seed ^ 0xC0A9_0002, &coupling);
     let mut train_rng = Rng::new(seed ^ 0x71A2_0001);
+    let mut train_bits = Vec::with_capacity(config.n_train);
+    let mut train_labels = Vec::with_capacity(config.n_train);
     for _ in 0..config.n_train {
         let (bits, label) = draw_majority(&mut train_rng, n_areas);
-        model.observe(&bits, label);
+        train_bits.push(bits);
+        train_labels.push(label);
     }
+    if controls.shuffled_labels {
+        shuffle_r2_labels(&mut train_labels, seed ^ (n_areas as u64));
+    }
+
+    let skip_updates =
+        controls.frozen_weights || controls.disable_eligibility || controls.disable_modulator;
+    if !skip_updates {
+        for (bits, &label) in train_bits.iter().zip(train_labels.iter()) {
+            if let Some(const_m) = controls.constant_modulator {
+                model.observe_constant_modulator(bits, const_m, controls.readout_only);
+            } else if controls.readout_only {
+                model.observe_readout_only(bits, label);
+            } else {
+                model.observe(bits, label);
+            }
+        }
+    }
+
     let mut test_rng = Rng::new(seed ^ 0x7E52_0001);
     let mut ok = 0usize;
     for _ in 0..config.n_test {
@@ -309,6 +424,22 @@ impl ComposedMajority {
             *w += self.lr * err * *b * *c;
         }
         self.bias += self.lr * err;
+    }
+
+    fn observe_readout_only(&mut self, bits: &[f32], label: u32) {
+        let y = label as f32;
+        let p = sigmoid(self.logit(bits));
+        let err = y - p;
+        self.bias += self.lr * err;
+    }
+
+    fn observe_constant_modulator(&mut self, bits: &[f32], constant_m: f32, readout_only: bool) {
+        if !readout_only {
+            for ((w, c), b) in self.w.iter_mut().zip(self.coupling.iter()).zip(bits.iter()) {
+                *w += self.lr * constant_m * *b * *c;
+            }
+        }
+        self.bias += self.lr * constant_m;
     }
 
     fn predict(&self, bits: &[f32]) -> u32 {

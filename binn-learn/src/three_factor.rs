@@ -24,10 +24,12 @@
 //! without entering the pairing table. Forward dynamics stay bit-identical; only
 //! the trace the credit signal multiplies gets richer.
 
-use binn_core::{Csc, Csr, Tick};
-use binn_engine::{CellId, Engine};
+use std::ops::Range;
 
-use crate::eligibility::{self, Eligibility};
+use binn_core::{Csc, Csr, Tick};
+use binn_engine::{Cell, CellId, Engine, K};
+
+use crate::eligibility::{self, Eligibility, PlateauGatedEligibility};
 use crate::modulators::Modulators;
 use crate::CreditSignal;
 
@@ -69,6 +71,10 @@ pub struct ThreeFactor {
     pub tau_e: f32,
     use_eligibility: bool,
     use_modulator: bool,
+    frozen_weights: bool,
+    readout_only_posts: Option<Range<CellId>>,
+    constant_modulator: Option<f32>,
+    plateau_threshold: Option<f32>,
     last_update: Tick,
     spike_cursor: usize,
     last_spike: Vec<Option<Tick>>,
@@ -86,6 +92,10 @@ impl ThreeFactor {
             tau_e,
             use_eligibility: true,
             use_modulator: true,
+            frozen_weights: false,
+            readout_only_posts: None,
+            constant_modulator: None,
+            plateau_threshold: None,
             last_update: 0,
             spike_cursor: 0,
             last_spike: Vec::new(),
@@ -104,6 +114,41 @@ impl ThreeFactor {
     #[inline]
     pub fn without_modulator(mut self) -> Self {
         self.use_modulator = false;
+        self
+    }
+
+    /// Control: freeze all synaptic weights (bypass plasticity updates).
+    #[inline]
+    pub fn with_frozen_weights(mut self) -> Self {
+        self.frozen_weights = true;
+        self
+    }
+
+    /// Control: restrict weight updates to synapses whose postsynaptic cell
+    /// falls within `post_range` (readout-only plasticity).
+    #[inline]
+    pub fn with_readout_only_mask(mut self, post_range: Range<CellId>) -> Self {
+        self.readout_only_posts = Some(post_range);
+        self
+    }
+
+    /// Ablation: replace the neuromodulatory credit signal with a constant
+    /// scalar (e.g. `M = 1.0`).
+    #[inline]
+    pub fn with_constant_modulator(mut self, value: f32) -> Self {
+        self.constant_modulator = Some(value);
+        self
+    }
+
+    /// Mechanistic mode: gate STDP eligibility updates by postsynaptic
+    /// dendritic branch plateau (`v_dend[edge % K] >= plateau_threshold`).
+    #[inline]
+    pub fn with_plateau_gated_eligibility(mut self, plateau_threshold: f32) -> Self {
+        assert!(
+            plateau_threshold > 0.0,
+            "plateau_threshold must be positive"
+        );
+        self.plateau_threshold = Some(plateau_threshold);
         self
     }
 
@@ -192,6 +237,36 @@ impl ThreeFactor {
         let elig = Eligibility::new(self.tau_e);
 
         if self.pending_candidates.is_empty() {
+            if let Some(threshold) = self.plateau_threshold {
+                let plateau = PlateauGatedEligibility::new(self.tau_e, threshold);
+                let (spike_log, cells, conn, conn_rev, syn) =
+                    engine.spikes_cells_and_topology_with_syn_mut();
+                let spikes = spike_log.as_slice();
+                if self.spike_cursor > spikes.len() {
+                    self.spike_cursor = 0;
+                }
+                let tail = &spikes[self.spike_cursor..];
+                self.spike_cursor = spikes.len();
+                let mut new_spikes: Vec<(CellId, Tick)> =
+                    tail.iter().map(|sp| (sp.cell, sp.t)).collect();
+                if !tail.windows(2).all(|w| w[0].t <= w[1].t) {
+                    new_spikes.sort_by_key(|&(_, t)| t);
+                }
+                for (cell, t) in new_spikes {
+                    apply_spike_stdp_plateau(
+                        syn,
+                        cells,
+                        conn,
+                        conn_rev,
+                        &mut self.last_spike,
+                        &elig,
+                        &plateau,
+                        cell,
+                        t,
+                    );
+                }
+                return;
+            }
             let (spike_log, conn, conn_rev, syn) = engine.spikes_and_topology_with_syn_mut();
             let spikes = spike_log.as_slice();
             if self.spike_cursor > spikes.len() {
@@ -268,18 +343,30 @@ impl ThreeFactor {
     }
 
     fn apply_weights<S: CreditSignal>(&self, engine: &mut Engine, signal: &S, now: Tick) -> u64 {
+        if self.frozen_weights {
+            return 0;
+        }
         let elig = Eligibility::new(self.tau_e);
         let posts = &engine.conn.col;
         let edge_w = &mut engine.edge_w;
         assert_eq!(engine.syn.len(), edge_w.len());
         assert_eq!(posts.len(), edge_w.len());
         let n = edge_w.len() as u64;
-        let zero_elig_noop =
-            self.eta.is_finite() && (!self.use_modulator || signal.is_guaranteed_finite());
+        let effective_mod_finite = if let Some(c) = self.constant_modulator {
+            c.is_finite()
+        } else {
+            !self.use_modulator || signal.is_guaranteed_finite()
+        };
+        let zero_elig_noop = self.eta.is_finite() && effective_mod_finite;
 
         if zero_elig_noop && engine.syn.can_sparse_apply_weights() {
             engine.syn.apply_dirty_elig_weights(now, |i, syn| {
                 elig.decay_to(syn, now);
+                if let Some(ref post_range) = self.readout_only_posts {
+                    if !post_range.contains(&posts[i]) {
+                        return;
+                    }
+                }
                 let e = if self.use_eligibility {
                     syn.eligibility
                 } else {
@@ -299,7 +386,9 @@ impl ThreeFactor {
                 } else {
                     0.0
                 };
-                let gate = if self.use_modulator {
+                let gate = if let Some(c) = self.constant_modulator {
+                    c
+                } else if self.use_modulator {
                     signal.for_post(posts[i])
                 } else {
                     0.0
@@ -329,6 +418,11 @@ impl ThreeFactor {
             }
             // Decay to weight-apply time from last STDP/touch.
             elig.decay_to(syn, now);
+            if let Some(ref post_range) = self.readout_only_posts {
+                if !post_range.contains(&posts[i]) {
+                    return;
+                }
+            }
             let e = if self.use_eligibility {
                 syn.eligibility
             } else {
@@ -351,7 +445,9 @@ impl ThreeFactor {
             } else {
                 0.0
             };
-            let gate = if self.use_modulator {
+            let gate = if let Some(c) = self.constant_modulator {
+                c
+            } else if self.use_modulator {
                 signal.for_post(posts[i])
             } else {
                 0.0
@@ -398,6 +494,63 @@ impl Learner for ThreeFactor {
     fn update(&mut self, engine: &mut Engine, m: Modulators) {
         let _ = self.update_counted(engine, m);
     }
+}
+
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn apply_spike_stdp_plateau(
+    syns: &mut binn_engine::Synapses,
+    cells: &[Cell],
+    conn: &Csr,
+    conn_rev: &Csc,
+    last_spike: &mut [Option<Tick>],
+    elig: &Eligibility,
+    plateau: &PlateauGatedEligibility,
+    cell: CellId,
+    t: Tick,
+) {
+    let c = cell as usize;
+    assert!(c < last_spike.len());
+
+    if c < conn.nrows() {
+        let start = conn.row_ptr[c] as usize;
+        let end = conn.row_ptr[c + 1] as usize;
+        for e in start..end {
+            let post = conn.col[e] as usize;
+            let branch = e % K;
+            let branch_v = cells[post].v_dend[branch];
+            if let Some(t_post) = last_spike[post] {
+                let syn = syns.touch_elig(e);
+                elig.decay_to(syn, t);
+                plateau.add_stdp_gated(syn, t, t_post, branch_v);
+            } else if syns.is_elig_dirty(e) {
+                let syn = syns.touch_elig(e);
+                elig.decay_to(syn, t);
+            } else {
+                syns.stamp_clean_elig_time(e, t);
+            }
+        }
+    }
+
+    if c < conn_rev.ncols() {
+        let post_cell = &cells[c];
+        for (pre, edge) in conn_rev.incoming(c) {
+            let e = edge as usize;
+            let branch = e % K;
+            let branch_v = post_cell.v_dend[branch];
+            if let Some(t_pre) = last_spike[pre as usize] {
+                let syn = syns.touch_elig(e);
+                elig.decay_to(syn, t);
+                plateau.add_stdp_gated(syn, t_pre, t, branch_v);
+            } else if syns.is_elig_dirty(e) {
+                let syn = syns.touch_elig(e);
+                elig.decay_to(syn, t);
+            } else {
+                syns.stamp_clean_elig_time(e, t);
+            }
+        }
+    }
+
+    last_spike[c] = Some(t);
 }
 
 #[allow(clippy::needless_range_loop)]
@@ -1253,5 +1406,58 @@ mod tests {
         learner.apply_weights(&mut fast_nan, &nan_mod, 25);
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
+    }
+
+    #[test]
+    fn frozen_weights_and_readout_only_and_constant_modulator_hooks() {
+        // 3 cells: 0 -> 1 (hidden) and 1 -> 2 (readout)
+        let csr = Csr::from_adjacency(&[vec![1], vec![2], vec![]]);
+        let build_engine = || {
+            let mut eng = Engine::with_cells(3);
+            eng.set_connectivity(csr.clone(), vec![0.5, 0.5]);
+            eng.force_spike(0, 1);
+            eng.force_spike(1, 3);
+            eng.force_spike(2, 5);
+            let _ = eng.step_until(10);
+            eng
+        };
+
+        // Frozen weights: neither edge changes.
+        let mut eng_frozen = build_engine();
+        let mut frozen = ThreeFactor::new(0.2, 0.01, 20.0).with_frozen_weights();
+        let apps = frozen.update_counted(&mut eng_frozen, Modulators::reward(1.0));
+        assert_eq!(apps, 0);
+        assert_eq!(eng_frozen.edge_w, vec![0.5, 0.5]);
+
+        // Readout-only mask (post in 2..3): edge 0->1 stays 0.5, edge 1->2 updates.
+        let mut eng_ro = build_engine();
+        let mut ro = ThreeFactor::new(0.2, 0.0, 20.0).with_readout_only_mask(2..3);
+        let _ = ro.update_counted(&mut eng_ro, Modulators::reward(1.0));
+        assert_eq!(eng_ro.edge_w[0], 0.5);
+        assert!(eng_ro.edge_w[1] > 0.5);
+
+        // Constant modulator (M = 1.0): overrides negative reward to positive update.
+        let mut eng_const = build_engine();
+        let mut cm = ThreeFactor::new(0.2, 0.0, 20.0).with_constant_modulator(1.0);
+        let _ = cm.update_counted(&mut eng_const, Modulators::reward(-1.0));
+        assert!(eng_const.edge_w[0] > 0.5);
+        assert!(eng_const.edge_w[1] > 0.5);
+
+        // Plateau-gated eligibility: below plateau threshold -> zero eligibility;
+        // above plateau threshold -> nonzero eligibility.
+        let mut eng_low = build_engine();
+        eng_low.cell_mut(1).v_dend = [0.1; K];
+        eng_low.cell_mut(2).v_dend = [0.1; K];
+        let mut pg_low = ThreeFactor::new(0.2, 0.0, 20.0).with_plateau_gated_eligibility(0.8);
+        let _ = pg_low.update_counted(&mut eng_low, Modulators::reward(1.0));
+        assert_eq!(eng_low.edge_w, vec![0.5, 0.5]);
+
+        let mut eng_high = build_engine();
+        eng_high.cell_mut(1).v_dend = [1.0; K];
+        eng_high.cell_mut(2).v_dend = [1.0; K];
+        let mut pg_high = ThreeFactor::new(0.2, 0.0, 20.0).with_plateau_gated_eligibility(0.8);
+        let _ = pg_high.update_counted(&mut eng_high, Modulators::reward(1.0));
+        assert!(eng_high.edge_w[0] > 0.5);
+        assert!(eng_high.edge_w[1] > 0.5);
     }
 }

@@ -36,6 +36,26 @@ pub const DEFAULT_G_C: f32 = 1.0;
 pub const INJECT_WEIGHT: f32 = 1.0;
 /// Voltage threshold for dendritic plateau detection.
 pub const PLATEAU_THRESHOLD: f32 = 0.8;
+/// Supralinear soma boost scale when a dendritic branch enters plateau in
+/// [`DendriteMode::NonlinearPlateau`].
+pub const PLATEAU_COINCIDENCE_GAIN: f32 = 0.25;
+
+/// Dendritic integration mode for [`Cell`].
+///
+/// Defaults to [`DendriteMode::Linear`] so existing engine unit tests and
+/// partitioned parity checks remain bit-identical.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DendriteMode {
+    /// Linear dendrite-to-soma coupling across all `K` branches (default).
+    #[default]
+    Linear,
+    /// Nonlinear dendritic plateau coupling: activates [`Cell::branch_plateau`]
+    /// and [`Cell::dendritic_coincidence_score`] during synaptic deposits.
+    NonlinearPlateau,
+    /// Single-compartment ablation: collapses all synaptic deposits and tonic
+    /// branch currents onto branch 0.
+    SingleCompartment,
+}
 
 /// Multi-compartment dendritic LIF cell with adaptive somatic threshold.
 ///
@@ -68,6 +88,8 @@ pub struct Cell {
     pub branches: [f32; K],
     /// Tick of the last state update.
     pub last: Tick,
+    /// Dendritic integration mode (defaults to [`DendriteMode::Linear`]).
+    pub dendrite_mode: DendriteMode,
 }
 
 impl Cell {
@@ -85,6 +107,7 @@ impl Cell {
             g_c: DEFAULT_G_C,
             branches: [0.0; K],
             last: 0,
+            dendrite_mode: DendriteMode::Linear,
         }
     }
 
@@ -119,7 +142,11 @@ impl Cell {
         let b = branch as usize;
         assert!(b < K, "branch index {branch} out of range (K={K})");
         assert!(current.is_finite(), "branch current must be finite");
-        self.branches[b] = current;
+        let target = match self.dendrite_mode {
+            DendriteMode::SingleCompartment => 0,
+            DendriteMode::Linear | DendriteMode::NonlinearPlateau => b,
+        };
+        self.branches[target] = current;
     }
 
     /// Exact lazy integrate of dendrites, soma coupling, and adaptive threshold
@@ -248,9 +275,27 @@ impl Cell {
         let b = branch as usize;
         assert!(b < K, "branch index {branch} out of range (K={K})");
         assert!(amount.is_finite(), "deposit amount must be finite");
-        self.v_dend[b] += amount;
-        // Instantaneous dendrite→soma coupling of the impulse.
-        self.v += self.g_c * amount;
+        match self.dendrite_mode {
+            DendriteMode::Linear => {
+                self.v_dend[b] += amount;
+                // Instantaneous dendrite→soma coupling of the impulse.
+                self.v += self.g_c * amount;
+            }
+            DendriteMode::SingleCompartment => {
+                // Collapse all synaptic deposits onto compartment 0.
+                self.v_dend[0] += amount;
+                self.v += self.g_c * amount;
+            }
+            DendriteMode::NonlinearPlateau => {
+                self.v_dend[b] += amount;
+                let plateau_boost = if self.branch_plateau(branch) {
+                    PLATEAU_COINCIDENCE_GAIN * self.dendritic_coincidence_score().min(4.0)
+                } else {
+                    0.0
+                };
+                self.v += self.g_c * (amount + plateau_boost);
+            }
+        }
         self.try_fire()
     }
 
@@ -554,6 +599,39 @@ mod tests {
         assert!(!c.branch_plateau(0));
         assert!(c.branch_plateau(1));
         assert!(!c.branch_plateau(99)); // out of bounds check
+    }
+
+    #[test]
+    fn dendrite_mode_single_compartment_collapses_to_branch_zero() {
+        let mut c = Cell::new(DEFAULT_TAU_M);
+        c.dendrite_mode = DendriteMode::SingleCompartment;
+        assert!(!c.deposit(2, 0.3));
+        assert!(!c.deposit(3, 0.25));
+        assert!((c.v_dend[0] - 0.55).abs() < 1e-6);
+        assert_eq!(c.v_dend[2], 0.0);
+        assert_eq!(c.v_dend[3], 0.0);
+    }
+
+    #[test]
+    fn dendrite_mode_nonlinear_plateau_boosts_soma_on_coincidence() {
+        let mut linear = Cell::new(DEFAULT_TAU_M);
+        let mut plateau = Cell::new(DEFAULT_TAU_M);
+        plateau.dendrite_mode = DendriteMode::NonlinearPlateau;
+
+        // Pre-charge branch 1 to just below plateau threshold.
+        linear.v_dend[1] = 0.6;
+        plateau.v_dend[1] = 0.6;
+        // Deposit 0.3 on branch 1 → v_dend[1] = 0.9 >= PLATEAU_THRESHOLD (0.8).
+        let fired_lin = linear.deposit(1, 0.3);
+        let fired_plat = plateau.deposit(1, 0.3);
+        assert!(!fired_lin);
+        assert!(!fired_plat);
+        assert!(
+            plateau.v > linear.v,
+            "NonlinearPlateau must boost soma voltage when branch crosses plateau: {} vs {}",
+            plateau.v,
+            linear.v
+        );
     }
 
     fn advance_to_unshortcircuited_reference(cell: &mut Cell, t: Tick) {

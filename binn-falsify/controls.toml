@@ -1,0 +1,23 @@
+# Declarative BINN falsification control manifest for Gates G2–G5.
+#
+# Running post-G2 exploratory gates (G3, G4, G5) requires explicit
+# acknowledgment via `override_g2_for` inside this manifest.
+
+quick = false
+bootstrap_resamples = 1000
+alpha = 0.05
+override_g2_for = ["g3", "g4", "g5"]
+
+gates = ["g2", "g3", "g4", "g5"]
+
+controls = [
+  "shuffled-labels",
+  "frozen-weights",
+  "readout-only",
+  "no-kwta",
+  "single-compartment",
+  "nonlinear-dendrite",
+  "no-eligibility",
+  "no-modulator",
+  "constant-modulator",
+]
