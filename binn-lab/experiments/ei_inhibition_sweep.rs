@@ -27,6 +27,7 @@ use std::process::ExitCode;
 use binn_areas::InhibitoryInterneuronArea;
 use binn_core::Rng;
 use binn_lab::guards::Verdict;
+use binn_lab::logging::{Alignment, ReportBuilder};
 
 const PROTOCOL_VERSION: u64 = 135;
 const EXPERIMENT_NAME: &str = "ei-inhibition-sweep";
@@ -199,56 +200,91 @@ fn main() -> ExitCode {
     let v2 = Verdict::evaluate_mean(f32::from(c2_ok), 1.0, N_SEEDS, N_SEEDS, true);
     let v3 = Verdict::evaluate_mean(f32::from(c3_ok), 1.0, N_SEEDS, N_SEEDS, true);
 
-    let rows = points
-        .iter()
-        .map(|p| {
-            let ok = p.competition_spread >= COMPETITION_MIN_SPREAD;
-            format!(
-                "| {}:1 | {:.1} | {:.4} | {:.6} | {:.4} | {} |",
-                p.e_ratio,
-                p.weight_i_to_e,
-                p.mean_inhibition,
-                p.competition_spread,
-                p.temporal_cv,
-                Verdict::evaluate_mean(f32::from(ok), 1.0, N_SEEDS, N_SEEDS, true).label(),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let summary = format!(
-        "# Dynamic E-I Interneuron Sweeps Report\n\n\
-        **Protocol Version:** {PROTOCOL_VERSION}  \n\
-        **Experiment:** {EXPERIMENT_NAME}  \n\
-        **Seeds per point:** {N_SEEDS}; **steps per seed:** {N_STEPS}  \n\
-        **Drive:** heterogeneous sparse activity (10% strongly driven, 90% weak background)\n\n\
-        ## Sweep\n\n\
-        `Competition spread` is `(max − min) / mean` of the inhibitory current across \
-        excitatory cells. Uniform gain control gives 0; genuine competition requires \
-        ≥ {COMPETITION_MIN_SPREAD}.\n\n\
-        | E:I ratio | W(I→E) | Mean inhibition | Competition spread | Temporal CV | Per-point verdict |\n\
-        |---|---:|---:|---:|---:|---|\n\
-        {rows}\n\n\
-        ## Criteria\n\n\
-        | Criterion | Statement | Verdict |\n\
-        |---|---|---|\n\
-        | C1 | Mean inhibition increases with W(I→E) at fixed E:I | {} |\n\
-        | C2 | Mean inhibition increases with E:I ratio at fixed W(I→E) | {} |\n\
-        | C3 | Inhibition is differential across excitatory cells (soft-WTA competition) | {} |\n\n\
-        ## Verdict\n\n\
-        - Graded, monotone gain control: **{}**\n\
-        - Soft-WTA *competition*: **{}**\n\n\
-        ## Mechanism disclosure\n\n\
-        `InhibitoryInterneuronArea` uses deterministic heterogeneous E→I receptive fields \
-        and I→E projections. Projection normalization is population-level rather than \
-        per-cell, so individual excitatory cells receive distinct inhibitory currents. \
-        C3 still comes from the measured spread above; it is not assumed from the design.\n",
-        v1.label(),
-        v2.label(),
-        v3.label(),
-        if c1_ok && c2_ok { "supported" } else { "not supported" },
-        if c3_ok { "supported" } else { "NOT supported" },
+    let mut rb = ReportBuilder::new();
+    rb.title("Dynamic E-I Interneuron Sweeps Report");
+    rb.paragraph(format!(
+        "**Protocol Version:** {PROTOCOL_VERSION}  \n\
+         **Experiment:** {EXPERIMENT_NAME}  \n\
+         **Seeds per point:** {N_SEEDS}; **steps per seed:** {N_STEPS}  \n\
+         **Drive:** heterogeneous sparse activity (10% strongly driven, 90% weak background)"
+    ));
+    rb.h2("Sweep");
+    rb.paragraph(format!(
+        "`Competition spread` is `(max − min) / mean` of the inhibitory current across \
+         excitatory cells. Uniform gain control gives 0; genuine competition requires \
+         ≥ {COMPETITION_MIN_SPREAD}."
+    ));
+    rb.table(
+        &[
+            ("E:I ratio", Alignment::Left),
+            ("W(I→E)", Alignment::Right),
+            ("Mean inhibition", Alignment::Right),
+            ("Competition spread", Alignment::Right),
+            ("Temporal CV", Alignment::Right),
+            ("Per-point verdict", Alignment::Left),
+        ],
+        |t| {
+            for p in &points {
+                let ok = p.competition_spread >= COMPETITION_MIN_SPREAD;
+                let pv = Verdict::evaluate_mean(f32::from(ok), 1.0, N_SEEDS, N_SEEDS, true);
+                t.row([
+                    format!("{}:1", p.e_ratio),
+                    format!("{:.1}", p.weight_i_to_e),
+                    format!("{:.4}", p.mean_inhibition),
+                    format!("{:.6}", p.competition_spread),
+                    format!("{:.4}", p.temporal_cv),
+                    pv.label().to_string(),
+                ]);
+            }
+        },
     );
+    rb.h2("Criteria");
+    rb.table(
+        &[
+            ("Criterion", Alignment::Left),
+            ("Statement", Alignment::Left),
+            ("Verdict", Alignment::Left),
+        ],
+        |t| {
+            t.row([
+                "C1",
+                "Mean inhibition increases with W(I→E) at fixed E:I",
+                v1.label(),
+            ]);
+            t.row([
+                "C2",
+                "Mean inhibition increases with E:I ratio at fixed W(I→E)",
+                v2.label(),
+            ]);
+            t.row([
+                "C3",
+                "Inhibition is differential across excitatory cells (soft-WTA competition)",
+                v3.label(),
+            ]);
+        },
+    );
+    rb.h2("Verdict");
+    rb.bullet(format!(
+        "Graded, monotone gain control: **{}**",
+        if c1_ok && c2_ok {
+            "supported"
+        } else {
+            "not supported"
+        }
+    ));
+    rb.bullet(format!(
+        "Soft-WTA *competition*: **{}**",
+        if c3_ok { "supported" } else { "NOT supported" }
+    ));
+    rb.blank_line();
+    rb.h2("Mechanism disclosure");
+    rb.paragraph(
+        "`InhibitoryInterneuronArea` uses deterministic heterogeneous E→I receptive fields \
+         and I→E projections. Projection normalization is population-level rather than \
+         per-cell, so individual excitatory cells receive distinct inhibitory currents. \
+         C3 still comes from the measured spread above; it is not assumed from the design.",
+    );
+    let summary = rb.finish();
 
     println!("\n{summary}");
 

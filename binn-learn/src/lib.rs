@@ -32,6 +32,9 @@ pub mod shd_temporal;
 pub mod surrogate_lif_baseline;
 pub mod three_factor;
 
+pub use binn_core::eval::{
+    ActivityDiagnostics, Degeneracy, EvaluatedArm, ReadoutAudit, StimulusProbe, Verdict,
+};
 pub use multi_area_learn::{winners_to_activity, MultiAreaLearner};
 
 pub use bptt_baseline::{

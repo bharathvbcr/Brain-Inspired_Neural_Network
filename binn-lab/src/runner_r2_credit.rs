@@ -11,6 +11,7 @@ use binn_areas::Hub;
 use binn_core::Rng;
 use binn_learn::{reinforce_term, FixedRandomFeedback, ReinforceFeedback};
 
+use crate::logging::{Alignment, ReportBuilder};
 use crate::r2_credit_config::{R2CreditArm, R2CreditConfig, R2_CREDIT_PROTOCOL_VERSION};
 use crate::runner::mean;
 use crate::runner_r2::{
@@ -107,93 +108,108 @@ impl R2CreditRunner {
 
     /// Render results markdown (banner: does not reopen G4 / G2).
     pub fn render_results_markdown(report: &R2CreditReport, config: &R2CreditConfig) -> String {
-        let mut md = String::new();
-        md.push_str("# R2-credit — directed-credit mitigation probe\n\n");
-        md.push_str(&format!(
+        let mut rb = ReportBuilder::new();
+        rb.title("R2-credit — directed-credit mitigation probe");
+        rb.paragraph(format!(
             "**Does not reopen Gate G4 NO-GO** under frozen `{FROZEN_R2_G4_HASH}`, \
              nor Gate G2 FAIL under `{FROZEN_G2_HASH}`. This is a **separate** \
              directed-credit hypothesis (`r2-credit-*`): same disclosed #areas \
              grid as R2, credit arms = graded DFA / REINFORCE×frozen B \
-             (optional 1-seed ±1 smoke). Frozen R2 is **not** remassaged.\n\n",
+             (optional 1-seed ±1 smoke). Frozen R2 is **not** remassaged.",
         ));
-        md.push_str(
+        rb.paragraph(
             "**Kill-gate override:** exploratory post-G2 branch; requires \
-             `--enable-r2 --credit` (or `--override-g2-for r2`).\n\n",
+             `--enable-r2 --credit` (or `--override-g2-for r2`).",
         );
-        md.push_str(&format!("- config hash: `{}`\n", report.config_hash));
-        md.push_str(&format!(
-            "- protocol version: {}\n",
-            report.protocol_version
-        ));
-        md.push_str(&format!("- quick/PILOT: {}\n", config.quick));
-        md.push_str(&format!("- directed seeds: {}\n", config.n_seeds));
-        md.push_str(&format!(
-            "- disclosed sweep: {}..= {} step {} (matches frozen R2 grid)\n",
+        rb.bullet(format!("config hash: `{}`", report.config_hash));
+        rb.bullet(format!("protocol version: {}", report.protocol_version));
+        rb.bullet(format!("quick/PILOT: {}", config.quick));
+        rb.bullet(format!("directed seeds: {}", config.n_seeds));
+        rb.bullet(format!(
+            "disclosed sweep: {}..= {} step {} (matches frozen R2 grid)",
             config.min_areas, config.max_areas, config.area_step
         ));
-        md.push_str(&format!(
-            "- mitigation reading: **{}**\n\n",
+        rb.bullet(format!(
+            "mitigation reading: **{}**",
             report.mitigation_reading
         ));
+        rb.blank_line();
         if report.pilot {
-            md.push_str(
+            rb.paragraph(
                 "> PILOT only: the quick schedule validates the harness and cannot \
-                 alone support a scientific mitigation claim.\n\n",
+                 alone support a scientific mitigation claim.",
             );
         }
 
         for curve in &report.directed {
-            append_arm_section(&mut md, curve);
+            append_arm_section(&mut rb, curve);
         }
         if let Some(smoke) = &report.pm1_smoke {
-            md.push_str("## Optional ±1 smoke control (1 seed)\n\n");
-            md.push_str(
+            rb.h2("Optional ±1 smoke control (1 seed)");
+            rb.paragraph(
                 "_Harness sanity only — not a remassage of frozen G4. Expected \
-                 to still degrade under broadcast credit._\n\n",
+                 to still degrade under broadcast credit._",
             );
-            append_arm_section(&mut md, smoke);
+            append_arm_section(&mut rb, smoke);
         }
 
-        md.push_str(
-            "## Interpretation\n\n\
-             | directed shape | reading |\n|---|---|\n\
-             | healthy | directed credit recovers capability as #areas grow |\n\
-             | plateau | directed credit flattens the degrade curve |\n\
-             | degrade | directed credit still degrades (no mitigation) |\n\n\
-             Either outcome is informative; neither reopens frozen G4 NO-GO.\n\n",
+        rb.h2("Interpretation");
+        rb.table(
+            &[
+                ("directed shape", Alignment::Left),
+                ("reading", Alignment::Left),
+            ],
+            |t| {
+                t.row([
+                    "healthy",
+                    "directed credit recovers capability as #areas grow",
+                ]);
+                t.row(["plateau", "directed credit flattens the degrade curve"]);
+                t.row(["degrade", "directed credit still degrades (no mitigation)"]);
+            },
         );
-        md.push_str(
-            "## How to run\n\n\
-             ```bash\n\
+        rb.paragraph("Either outcome is informative; neither reopens frozen G4 NO-GO.");
+        rb.h2("How to run");
+        rb.raw(
+            "```bash\n\
              cargo run --locked --release -p binn-lab --bin r2 -- \\\n\
                --enable-r2 --credit --quick --out results/r2_credit_scaling_quick.md\n\
              cargo run --locked --release -p binn-lab --bin r2 -- \\\n\
                --enable-r2 --credit --out results/r2_credit_scaling.md\n\
              ```\n",
         );
-        md
+        rb.finish()
     }
 }
 
-fn append_arm_section(md: &mut String, curve: &R2CreditArmCurve) {
-    md.push_str(&format!(
-        "## Arm `{}` (n_seeds={})\n\n",
+fn append_arm_section(rb: &mut ReportBuilder, curve: &R2CreditArmCurve) {
+    rb.h2(format!(
+        "Arm `{}` (n_seeds={})",
         curve.arm.as_str(),
         curve.n_seeds_used
     ));
-    md.push_str(&format!(
-        "- fit: capability ≈ {:.4} · ln(n) + {:.4}  (R²={:.3})\n",
+    rb.bullet(format!(
+        "fit: capability ≈ {:.4} · ln(n) + {:.4}  (R²={:.3})",
         curve.fit.slope, curve.fit.intercept, curve.fit.r_squared
     ));
-    md.push_str(&format!("- curve shape: **{}**\n\n", curve.shape.as_str()));
-    md.push_str("| n_areas | mean capability | mean nnz |\n|---:|---:|---:|\n");
-    for p in &curve.points {
-        md.push_str(&format!(
-            "| {} | {:.4} | {:.0} |\n",
-            p.n_areas, p.mean_capability, p.mean_nnz
-        ));
-    }
-    md.push('\n');
+    rb.bullet(format!("curve shape: **{}**", curve.shape.as_str()));
+    rb.blank_line();
+    rb.table(
+        &[
+            ("n_areas", Alignment::Right),
+            ("mean capability", Alignment::Right),
+            ("mean nnz", Alignment::Right),
+        ],
+        |t| {
+            for p in &curve.points {
+                t.row([
+                    p.n_areas.to_string(),
+                    format!("{:.4}", p.mean_capability),
+                    format!("{:.0}", p.mean_nnz),
+                ]);
+            }
+        },
+    );
 }
 
 fn mitigation_reading(directed: &[R2CreditArmCurve], pilot: bool) -> String {

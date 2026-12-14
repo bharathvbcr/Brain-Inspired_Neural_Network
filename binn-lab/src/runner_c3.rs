@@ -135,86 +135,100 @@ impl C3Runner {
 
     /// Render a results markdown note.
     pub fn render_results_markdown(report: &C3Report, config: &C3Config) -> String {
-        let mut md = String::new();
-        md.push_str("# C3 / U15 — credit assignment vs compositional depth\n\n");
-        md.push_str(
-            "**Kill-gate override:** this run is an **exploratory post-G2 branch**. \
-             Gate G2 FAIL under `c1-118207fbc3eaba53` still stands. C3 does **not** \
-             reopen the v8 kill-gate; it requires `--enable-c3` / `--override-g2-for c3`.\n\n",
-        );
-        md.push_str(&format!("- config hash: `{}`\n", report.config_hash));
-        md.push_str(&format!(
-            "- protocol version: {}\n",
-            report.protocol_version
-        ));
-        md.push_str(&format!("- quick/PILOT: {}\n", config.quick));
-        md.push_str(&format!("- seeds: {}\n", config.n_seeds));
-        md.push_str(&format!(
-            "- depth sweep: {}..= {}\n",
-            config.min_depth, config.max_depth
-        ));
-        md.push_str(&format!(
-            "- states / operations: {} / {}\n",
-            config.n_states, config.n_operations
-        ));
-        md.push_str(&format!(
-            "- train / test per depth×seed: {} / {}\n",
-            config.n_train, config.n_test
-        ));
-        md.push_str(&format!(
-            "- baseline: `{}` (lr={})\n",
-            report.baseline_label, config.gradient_lr
-        ));
-        md.push_str(&format!(
-            "- D* accuracy floor: {:.3}\n",
-            config.accuracy_floor
-        ));
-        md.push_str(&format!(
-            "- measured D* (local): **{}**\n",
-            opt_depth(report.d_star)
-        ));
-        md.push_str(&format!(
-            "- measured D* (gradient ref): **{}**\n",
-            opt_depth(report.d_star_gradient)
-        ));
-        md.push_str(&format!("- verdict: **{}**\n\n", report.verdict.as_str()));
+        use crate::logging::{Alignment, ReportBuilder};
+        let mut rb = ReportBuilder::new();
+        rb.title("C3 / U15 — credit assignment vs compositional depth")
+            .paragraph(
+                "**Kill-gate override:** this run is an **exploratory post-G2 branch**. \
+                 Gate G2 FAIL under `c1-118207fbc3eaba53` still stands. C3 does **not** \
+                 reopen the v8 kill-gate; it requires `--enable-c3` / `--override-g2-for c3`.",
+            )
+            .bullet(format!("config hash: `{}`", report.config_hash))
+            .bullet(format!("protocol version: {}", report.protocol_version))
+            .bullet(format!("quick/PILOT: {}", config.quick))
+            .bullet(format!("seeds: {}", config.n_seeds))
+            .bullet(format!(
+                "depth sweep: {}..= {}",
+                config.min_depth, config.max_depth
+            ))
+            .bullet(format!(
+                "states / operations: {} / {}",
+                config.n_states, config.n_operations
+            ))
+            .bullet(format!(
+                "train / test per depth×seed: {} / {}",
+                config.n_train, config.n_test
+            ))
+            .bullet(format!(
+                "baseline: `{}` (lr={})",
+                report.baseline_label, config.gradient_lr
+            ))
+            .bullet(format!("D* accuracy floor: {:.3}", config.accuracy_floor))
+            .bullet(format!(
+                "measured D* (local): **{}**",
+                opt_depth(report.d_star)
+            ))
+            .bullet(format!(
+                "measured D* (gradient ref): **{}**",
+                opt_depth(report.d_star_gradient)
+            ))
+            .blank_line()
+            .verdict_line(&report.verdict);
         if config.quick {
-            md.push_str(
+            rb.paragraph(
                 "> PILOT only: the quick schedule validates the harness and cannot \
-                 support a scientific depth claim.\n\n",
+                 support a scientific depth claim.",
             );
         }
-        md.push_str("## Accuracy versus depth\n\n");
-        md.push_str(
-            "| depth | local mean | local var | oracle mean | chance |\n\
-             |---:|---:|---:|---:|---:|\n",
-        );
         let chance = 1.0 / config.n_states.max(1) as f32;
-        for r in &report.depth_results {
-            md.push_str(&format!(
-                "| {} | {:.4} | {:.6} | {:.4} | {:.4} |\n",
-                r.depth, r.mean_accuracy_local, r.variance_local, r.mean_accuracy_gradient, chance
-            ));
-        }
-        md.push_str(
-            "\n## Protocol\n\n\
-             Local path: each layer chooses a next state from locally stored \
-             transition synapses. The only teaching signal is terminal `+1/-1` \
-             reward; earlier layers receive exponentially decayed eligibility \
-             (three-factor style). No target transport across layers.\n\n\
-             Oracle reference (`C3_V1_ORACLE_TEACHER_FORCED_REFERENCE`): \
-             disclosed teacher-forced updates with the true next-state at every \
-             layer. This is a tabular oracle control, not a gradient run on the \
-             production learner or event graph.\n\n",
-        );
-        md.push_str(
-            "## Full scientific schedule\n\n\
-             ```bash\n\
-             cargo run -p binn-lab --release --bin c3 -- --enable-c3 \\\n\
-               --out results/c3_credit_depth.md\n\
-             ```\n",
-        );
-        md
+        rb.h2("Accuracy versus depth")
+            .table(
+                &[
+                    ("depth", Alignment::Right),
+                    ("local mean", Alignment::Right),
+                    ("local var", Alignment::Right),
+                    ("oracle mean", Alignment::Right),
+                    ("chance", Alignment::Right),
+                ],
+                |t| {
+                    for r in &report.depth_results {
+                        t.row([
+                            r.depth.to_string(),
+                            format!("{:.4}", r.mean_accuracy_local),
+                            format!("{:.6}", r.variance_local),
+                            format!("{:.4}", r.mean_accuracy_gradient),
+                            format!("{chance:.4}"),
+                        ]);
+                    }
+                },
+            )
+            .h2("Protocol")
+            .paragraph(
+                "Local path: each layer chooses a next state from locally stored \
+                 transition synapses. The only teaching signal is terminal `+1/-1` \
+                 reward; earlier layers receive exponentially decayed eligibility \
+                 (three-factor style). No target transport across layers.",
+            )
+            .paragraph(
+                "Oracle reference (`C3_V1_ORACLE_TEACHER_FORCED_REFERENCE`): \
+                 disclosed teacher-forced updates with the true next-state at every \
+                 layer. This is a tabular oracle control, not a gradient run on the \
+                 production learner or event graph.",
+            )
+            .h2("Full scientific schedule")
+            .raw(
+                "```bash\n\
+                 cargo run -p binn-lab --release --bin c3 -- --enable-c3 \\\n\
+                   --out results/c3_credit_depth.md\n\
+                 ```\n",
+            );
+        rb.finish()
+    }
+}
+
+impl crate::logging::ReportVerdict for C3Verdict {
+    fn verdict_label(&self) -> &'static str {
+        self.as_str()
     }
 }
 

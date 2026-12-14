@@ -35,6 +35,7 @@ use binn_core::Rng;
 use binn_data::{Sample, SynthConfig, SyntheticStream};
 use binn_engine::{CellId, Engine};
 use binn_lab::guards::{ReadoutAudit, StimulusProbe, Verdict};
+use binn_lab::{Alignment, ReportBuilder};
 
 /// Preregistered accuracy floor for the live readout arm.
 const ACCURACY_FLOOR: f32 = 0.65;
@@ -141,8 +142,8 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .cloned();
 
-    let mut report_lines = Vec::new();
-    report_lines.push("# Live Spiking Engine Report\n\n".to_string());
+    let mut rb = ReportBuilder::new();
+    rb.title("Live Spiking Engine Report");
 
     if eval_enhanced {
         println!("=== Evaluating Live Spiking Engine (stimulus-driven readout) ===");
@@ -215,30 +216,36 @@ fn main() {
 
         let verdict = Verdict::evaluate(&audit, ACCURACY_FLOOR, true);
 
-        report_lines.push(format!(
-            "## Live readout (stimulus-driven)\n\n\
-             - **Test accuracy**: {:.4} (95% CI [{:.4}, {:.4}], n={})\n\
-             - **Constant-predictor baseline**: {:.4}\n\
-             - **Beats constant predictor (95%)**: {}\n\
-             - **Distinct pre-readout states**: {} / {} samples\n\
-             - **Accuracy floor**: {ACCURACY_FLOOR:.2}\n\
-             - **Verdict**: {}\n\
-             - **Execution time**: {:.3}s\n\n",
-            audit.accuracy,
-            audit.accuracy_lcb95,
-            audit.accuracy_ucb95,
-            audit.n,
-            audit.constant_predictor_accuracy,
-            audit.beats_constant_predictor(),
-            probe.n_distinct_states(),
-            probe.n_observed(),
-            verdict.label(),
-            elapsed,
-        ));
-
-        report_lines.push("### Readout audit\n\n".to_string());
-        report_lines.push(format!("{}\n", ReadoutAudit::markdown_header()));
-        report_lines.push(format!("{}\n\n", audit.markdown_row("live-engine-readout")));
+        rb.h2("Live readout (stimulus-driven)")
+            .kv(
+                "Test accuracy",
+                format!(
+                    "{:.4} (95% CI [{:.4}, {:.4}], n={})",
+                    audit.accuracy, audit.accuracy_lcb95, audit.accuracy_ucb95, audit.n
+                ),
+            )
+            .kv(
+                "Constant-predictor baseline",
+                format!("{:.4}", audit.constant_predictor_accuracy),
+            )
+            .kv(
+                "Beats constant predictor (95%)",
+                audit.beats_constant_predictor(),
+            )
+            .kv(
+                "Distinct pre-readout states",
+                format!(
+                    "{} / {} samples",
+                    probe.n_distinct_states(),
+                    probe.n_observed()
+                ),
+            )
+            .kv("Accuracy floor", format!("{ACCURACY_FLOOR:.2}"))
+            .kv("Verdict", verdict.label())
+            .kv("Execution time", format!("{elapsed:.3}s"))
+            .blank_line()
+            .h3("Readout audit")
+            .audit_table([("live-engine-readout", &audit)]);
     }
 
     if bench_spmv || args.len() == 1 {
@@ -258,71 +265,72 @@ fn main() {
             vec![1000, 5000, 10000]
         };
 
-        report_lines.push("## SpMV throughput\n\n".to_string());
+        rb.h2("SpMV throughput");
         if arms.len() < 2 {
-            report_lines.push(format!(
+            rb.paragraph(format!(
                 "> Only one backend is available (**{}**), so no cross-substrate speedup is \
                  reported. Metal GPU is unavailable on this build/host \
                  (`Backend::MetalGpu.is_available() == false`); the harness refuses to emit a \
-                 GPU column produced by CPU code.\n\n",
+                 GPU column produced by CPU code.",
                 arms[0].label()
             ));
         }
 
-        let mut header = String::from("| Network size (N) | nnz |");
-        let mut sep = String::from("|---:|---:|");
+        let mut col_labels: Vec<String> = vec!["Network size (N)".into(), "nnz".into()];
         for a in &arms {
-            header.push_str(&format!(" {} (ms/iter) |", a.label()));
-            sep.push_str("---:|");
+            col_labels.push(format!("{} (ms/iter)", a.label()));
         }
-        report_lines.push(format!("{header}\n{sep}\n"));
+        let cols: Vec<(&str, Alignment)> = col_labels
+            .iter()
+            .map(|c| (c.as_str(), Alignment::Right))
+            .collect();
 
-        for n in sizes {
-            let density = 0.05;
-            let nnz_per_row = ((n as f32) * density) as usize;
-            let mut adj = vec![Vec::new(); n];
-            for r in 0..n {
-                for i in 0..nnz_per_row {
-                    adj[r].push(((r + i * 3) % n) as u32);
+        rb.table(&cols, |t| {
+            for n in sizes {
+                let density = 0.05;
+                let nnz_per_row = ((n as f32) * density) as usize;
+                let mut adj = vec![Vec::new(); n];
+                for r in 0..n {
+                    for i in 0..nnz_per_row {
+                        adj[r].push(((r + i * 3) % n) as u32);
+                    }
                 }
-            }
-            let csr = Csr::from_adjacency(&adj);
-            let weights = vec![0.1f32; csr.nnz()];
-            let x = vec![1.0f32; n];
-            let iterations = if is_quick { 50 } else { 200 };
+                let csr = Csr::from_adjacency(&adj);
+                let weights = vec![0.1f32; csr.nnz()];
+                let x = vec![1.0f32; n];
+                let iterations = if is_quick { 50 } else { 200 };
 
-            let mut row = format!("| N = {n} | {} |", csr.nnz());
-            for &arm in &arms {
-                let backend = SpmvBackend::new(SpmvBackendConfig {
-                    backend: arm,
-                    batch_size: 1024,
-                });
-                let op = backend
-                    .prepare_sparse(&csr, &weights)
-                    .expect("valid sparse plan");
-                // Warm-up so the first arm does not absorb allocation costs.
-                let mut y = vec![0.0f32; n];
-                op.spmv(&x, &mut y).expect("resident SpMV warmup");
+                let mut cells = vec![format!("N = {n}"), csr.nnz().to_string()];
+                for &arm in &arms {
+                    let backend = SpmvBackend::new(SpmvBackendConfig {
+                        backend: arm,
+                        batch_size: 1024,
+                    });
+                    let op = backend
+                        .prepare_sparse(&csr, &weights)
+                        .expect("valid sparse plan");
+                    // Warm-up so the first arm does not absorb allocation costs.
+                    let mut y = vec![0.0f32; n];
+                    op.spmv(&x, &mut y).expect("resident SpMV warmup");
 
-                let mut y = vec![0.0f32; n];
-                let start = Instant::now();
-                for _ in 0..iterations {
-                    op.spmv(&x, &mut y).expect("resident SpMV");
+                    let mut y = vec![0.0f32; n];
+                    let start = Instant::now();
+                    for _ in 0..iterations {
+                        op.spmv(&x, &mut y).expect("resident SpMV");
+                    }
+                    let ms = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+                    println!("N = {n:5}: {} = {ms:.3} ms/iter", backend.label());
+                    cells.push(format!("{ms:.3}"));
                 }
-                let ms = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
-                println!("N = {n:5}: {} = {ms:.3} ms/iter", backend.label());
-                row.push_str(&format!(" {ms:.3} |"));
+                t.row(cells);
             }
-            report_lines.push(format!("{row}\n"));
-        }
-        report_lines.push("\n".to_string());
+        });
     }
 
     if let Some(path) = out_path {
         let mut file = File::create(&path).expect("failed to create report output file");
-        for line in &report_lines {
-            file.write_all(line.as_bytes()).expect("write report error");
-        }
+        file.write_all(rb.finish().as_bytes())
+            .expect("write report error");
         println!("\nReport written to: {path}");
     }
 }

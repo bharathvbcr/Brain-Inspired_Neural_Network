@@ -60,7 +60,7 @@ use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 
 use crate::matched_deep_gradient::ModulatorScale;
 use crate::shd_attention::{attention_forward, AttentionConfig, AttentionParams};
-use crate::shd_eprop_baseline::{shd_out_scale, ShdArmReport, ShdExample};
+use crate::shd_eprop_baseline::{shd_out_scale, ShdExample};
 
 /// Stable arm labels.
 pub const SHD_ALIF_DFA_LABEL: &str = "SHD_ALIF_DFA";
@@ -669,7 +669,7 @@ impl ShdAlifArch {
 
     pub fn evaluate(&self, test: &[ShdExample]) -> (f32, f32) {
         let e = self.evaluate_detailed(test);
-        (e.accuracy, e.loss)
+        (e.accuracy(), e.loss)
     }
 
     /// Per-example predictions for paired confirmatory statistics.
@@ -698,15 +698,25 @@ impl ShdAlifArch {
     /// that is indistinguishable from "recurrence does not help" — which would
     /// invert the conclusion of the architecture ablation. `n_distinct_predicted`
     /// and `mean_activity` make the difference visible.
-    pub fn evaluate_detailed(&self, test: &[ShdExample]) -> AlifEval {
-        let mut correct = 0usize;
+    pub fn evaluate_detailed(&self, test: &[ShdExample]) -> binn_core::eval::EvaluatedArm {
+        self.evaluate_audited("shd-alif", test)
+    }
+
+    pub fn evaluate_audited(
+        &self,
+        label: &'static str,
+        test: &[ShdExample],
+    ) -> binn_core::eval::EvaluatedArm {
+        let mut probe = binn_core::eval::StimulusProbe::new();
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
         let mut loss_sum = 0.0f32;
         let mut activity_sum = 0.0f32;
-        let mut pred_counts = vec![0usize; self.n_classes];
         let mut ws = AlifWorkspace::default();
 
         for ex in test {
             let activity = self.forward_into(&ex.frames, false, &mut ws);
+            probe.observe_f32(&ws.features);
             activity_sum += activity;
             softmax_into(&ws.logits, &mut ws.probs);
             let mut pred = 0usize;
@@ -717,97 +727,24 @@ impl ShdAlifArch {
                     pred = i;
                 }
             }
-            pred_counts[pred] += 1;
+            predictions.push(pred as u32);
+            truths.push(ex.label);
             loss_sum += -ws.probs[ex.label as usize].max(1e-12).ln();
-            if pred == ex.label as usize {
-                correct += 1;
-            }
         }
 
         let n = test.len().max(1) as f32;
-        let n_distinct_predicted = pred_counts.iter().filter(|&&c| c > 0).count();
-        let majority = pred_counts.iter().copied().max().unwrap_or(0);
-        AlifEval {
-            accuracy: correct as f32 / n,
-            loss: loss_sum / n,
-            n_distinct_predicted,
-            majority_pred_frac: majority as f32 / n,
-            mean_activity: activity_sum / n,
-            diverged: false,
-        }
+        let audit =
+            binn_core::eval::ReadoutAudit::new_multiclass(&predictions, &truths, Some(&probe));
+        binn_core::eval::EvaluatedArm::new(label, audit, loss_sum / n)
+            .with_activity(activity_sum / n, false)
+            .with_predictions(predictions)
     }
 }
 
-/// Evaluation result plus degeneracy diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AlifEval {
-    pub accuracy: f32,
-    pub loss: f32,
-    /// How many distinct classes the arm ever predicted. `1` means collapse.
-    pub n_distinct_predicted: usize,
-    /// Fraction of test samples assigned to the single most-predicted class.
-    pub majority_pred_frac: f32,
-    /// Mean spikes per neuron per timestep at evaluation time.
-    pub mean_activity: f32,
-    /// Training produced non-finite weights or activity.
-    ///
-    /// Reported rather than panicked so that one diverging cell of a
-    /// learning-rate sweep does not destroy the rest of the sweep. A diverged
-    /// arm is always degenerate, so it can never be selected or cited.
-    pub diverged: bool,
-}
+/// Evaluation result plus degeneracy diagnostics (canonical [`binn_core::eval::EvaluatedArm`]).
+pub type AlifEval = binn_core::eval::EvaluatedArm;
 
-impl AlifEval {
-    /// Sentinel for a run that blew up. Accuracy is zeroed rather than left at
-    /// whatever a NaN forward pass happened to argmax to.
-    pub fn diverged() -> Self {
-        Self {
-            accuracy: 0.0,
-            loss: f32::INFINITY,
-            n_distinct_predicted: 0,
-            majority_pred_frac: 1.0,
-            mean_activity: f32::NAN,
-            diverged: true,
-        }
-    }
-}
-
-/// Healthy spiking band. Outside this the arm is dead or saturated, and its
-/// accuracy says nothing about the credit rule.
-pub const ACTIVITY_MIN: f32 = 0.001;
-pub const ACTIVITY_MAX: f32 = 0.500;
-
-/// Fraction of test samples in one predicted class above which the arm counts
-/// as collapsed to a constant predictor.
-pub const MAJORITY_PRED_MAX: f32 = 0.95;
-
-impl AlifEval {
-    /// Reasons this arm's accuracy is not interpretable, empty when healthy.
-    pub fn defects(&self) -> Vec<&'static str> {
-        let mut v = Vec::new();
-        if self.diverged {
-            v.push("DIVERGED (non-finite weights or activity during training)");
-            return v;
-        }
-        if self.n_distinct_predicted <= 1 {
-            v.push("COLLAPSED (predicts a single class)");
-        } else if self.majority_pred_frac > MAJORITY_PRED_MAX {
-            v.push("NEAR-COLLAPSED (>95% of predictions in one class)");
-        }
-        if !self.mean_activity.is_finite() {
-            v.push("NON-FINITE ACTIVITY");
-        } else if self.mean_activity < ACTIVITY_MIN {
-            v.push("SILENT (hidden layer barely spikes)");
-        } else if self.mean_activity > ACTIVITY_MAX {
-            v.push("SATURATED (runaway recurrent activity)");
-        }
-        v
-    }
-
-    pub fn is_degenerate(&self) -> bool {
-        !self.defects().is_empty()
-    }
-}
+pub use binn_core::eval::{ACTIVITY_MAX, ACTIVITY_MIN, MAJORITY_PRED_MAX};
 
 /// One trainable arm: architecture + credit rule + scale bookkeeping.
 #[derive(Clone, Debug)]
@@ -872,13 +809,8 @@ impl ShdAlifArm {
         epochs: usize,
         train: &[ShdExample],
         test: &[ShdExample],
-    ) -> ShdArmReport {
-        let e = self.train_and_evaluate_detailed(epochs, train, test);
-        ShdArmReport {
-            label: self.rule.label(),
-            accuracy: e.accuracy,
-            loss: e.loss,
-        }
+    ) -> binn_core::eval::EvaluatedArm {
+        self.train_and_evaluate_detailed(epochs, train, test)
     }
 
     /// Train and evaluate, returning degeneracy diagnostics alongside accuracy.
@@ -896,7 +828,7 @@ impl ShdAlifArm {
         epochs: usize,
         train: &[ShdExample],
         test: &[ShdExample],
-    ) -> AlifEval {
+    ) -> binn_core::eval::EvaluatedArm {
         assert!(!train.is_empty(), "SHD ALIF arm needs training data");
         assert!(!test.is_empty(), "SHD ALIF arm needs test data");
 
@@ -911,11 +843,11 @@ impl ShdAlifArm {
             // burn the remaining epochs and then argmax a NaN logit vector into
             // a plausible-looking accuracy.
             if !self.last_activity.is_finite() || !self.weights_finite() {
-                return AlifEval::diverged();
+                return binn_core::eval::EvaluatedArm::diverged(self.rule.label());
             }
         }
 
-        self.arch.evaluate_detailed(test)
+        self.arch.evaluate_audited(self.rule.label(), test)
     }
 
     fn weights_finite(&self) -> bool {
@@ -1167,17 +1099,17 @@ mod tests {
                 // The contract `AlifEval::diverged` documents but nothing tested:
                 // "A diverged arm is always degenerate, so it can never be
                 // selected or cited."
-                if r.diverged {
+                if r.is_diverged() {
                     assert!(
                         r.is_degenerate(),
                         "{label} diverged but reports no defect - it could be cited"
                     );
-                    assert_eq!(r.accuracy, 0.0, "{label} diverged with a live accuracy");
+                    assert_eq!(r.accuracy(), 0.0, "{label} diverged with a live accuracy");
                     continue;
                 }
 
-                assert!(r.accuracy.is_finite(), "{label} produced NaN");
-                assert!((0.0..=1.0).contains(&r.accuracy));
+                assert!(r.accuracy().is_finite(), "{label} produced NaN");
+                assert!((0.0..=1.0).contains(&r.accuracy()));
                 if r.is_degenerate() {
                     // Allowed, but it must say so rather than pass silently.
                     assert!(
@@ -1187,10 +1119,10 @@ mod tests {
                 } else {
                     // A healthy cell must actually use its output layer.
                     assert!(
-                        r.n_distinct_predicted > 1,
+                        r.audit.n_distinct_predictions > 1,
                         "{label} is called healthy while predicting one class"
                     );
-                    assert!(r.majority_pred_frac <= MAJORITY_PRED_MAX);
+                    assert!(r.audit.majority_pred_frac <= MAJORITY_PRED_MAX);
                     interpretable += 1;
                 }
             }
@@ -1232,7 +1164,7 @@ mod tests {
                 .collect();
             assert!(!before.is_empty());
             let report = arm.train_and_evaluate(config.epochs, &train, &test);
-            assert!(report.accuracy.is_finite());
+            assert!(report.accuracy().is_finite());
             let after: Vec<u32> = arm
                 .arch()
                 .attn
@@ -1575,46 +1507,43 @@ mod tests {
     /// help" — inverting the ablation's conclusion.
     #[test]
     fn collapsed_and_saturated_arms_are_flagged() {
-        let collapsed = AlifEval {
-            accuracy: 0.05,
-            loss: 3.0,
-            n_distinct_predicted: 1,
-            majority_pred_frac: 1.0,
-            mean_activity: 0.05,
-            diverged: false,
-        };
+        use binn_core::eval::ReadoutAudit;
+        let targets: Vec<u32> = (0..40).map(|i| (i % 10) as u32).collect();
+        let diverse_preds: Vec<u32> = (0..40).map(|i| (i % 8) as u32).collect();
+        let collapsed_preds = vec![0u32; 40];
+
+        let collapsed = AlifEval::new(
+            "collapsed",
+            ReadoutAudit::new_multiclass(&collapsed_preds, &targets, None),
+            3.0,
+        )
+        .with_activity(0.05, false);
         assert!(collapsed.is_degenerate());
         assert!(collapsed.defects().iter().any(|d| d.contains("COLLAPSED")));
 
-        let saturated = AlifEval {
-            accuracy: 0.05,
-            loss: 3.0,
-            n_distinct_predicted: 8,
-            majority_pred_frac: 0.2,
-            mean_activity: 0.9,
-            diverged: false,
-        };
+        let saturated = AlifEval::new(
+            "saturated",
+            ReadoutAudit::new_multiclass(&diverse_preds, &targets, None),
+            3.0,
+        )
+        .with_activity(0.9, false);
         assert!(saturated.is_degenerate());
         assert!(saturated.defects().iter().any(|d| d.contains("SATURATED")));
 
-        let silent = AlifEval {
-            accuracy: 0.05,
-            loss: 3.0,
-            n_distinct_predicted: 3,
-            majority_pred_frac: 0.5,
-            mean_activity: 0.0,
-            diverged: false,
-        };
+        let silent = AlifEval::new(
+            "silent",
+            ReadoutAudit::new_multiclass(&diverse_preds, &targets, None),
+            3.0,
+        )
+        .with_activity(0.0, false);
         assert!(silent.defects().iter().any(|d| d.contains("SILENT")));
 
-        let healthy = AlifEval {
-            accuracy: 0.42,
-            loss: 2.0,
-            n_distinct_predicted: 12,
-            majority_pred_frac: 0.3,
-            mean_activity: 0.05,
-            diverged: false,
-        };
+        let healthy = AlifEval::new(
+            "healthy",
+            ReadoutAudit::new_multiclass(&targets, &targets, None),
+            2.0,
+        )
+        .with_activity(0.05, false);
         assert!(!healthy.is_degenerate(), "{:?}", healthy.defects());
     }
 
@@ -1622,11 +1551,15 @@ mod tests {
     /// A learning-rate sweep that includes a rate which blows up has to survive.
     #[test]
     fn divergence_is_reported_not_panicked() {
-        let d = AlifEval::diverged();
-        assert!(d.diverged);
+        let d = AlifEval::diverged("diverged");
+        assert!(d.is_diverged());
         assert!(d.is_degenerate());
         assert!(d.defects().iter().any(|x| x.contains("DIVERGED")));
-        assert_eq!(d.accuracy, 0.0, "a diverged arm must not carry an accuracy");
+        assert_eq!(
+            d.accuracy(),
+            0.0,
+            "a diverged arm must not carry an accuracy"
+        );
 
         // End to end: an absurd learning rate must return rather than unwind.
         let train = toy(30, 16, 9, 4, 51);
@@ -1661,17 +1594,17 @@ mod tests {
         let c = cfg(24, 4);
         let mut arm = ShdAlifArm::new(&train[0], &c, ShdAlifRule::Dfa, 37);
         let e = arm.train_and_evaluate_detailed(c.epochs, &train, &test);
-        assert!(e.accuracy.is_finite() && (0.0..=1.0).contains(&e.accuracy));
-        assert!(e.n_distinct_predicted >= 1 && e.n_distinct_predicted <= 4);
-        assert!((0.0..=1.0).contains(&e.majority_pred_frac));
+        assert!(e.accuracy().is_finite() && (0.0..=1.0).contains(&e.accuracy()));
+        assert!(e.audit.n_distinct_predictions >= 1 && e.audit.n_distinct_predictions <= 4);
+        assert!((0.0..=1.0).contains(&e.audit.majority_pred_frac));
         assert!(
-            e.mean_activity > 0.0,
+            e.mean_activity().unwrap_or(0.0) > 0.0,
             "fixture produced a silent network; raise the drive"
         );
         // Consistency with the simple wrapper.
         let mut arm2 = ShdAlifArm::new(&train[0], &c, ShdAlifRule::Dfa, 37);
         let r = arm2.train_and_evaluate(c.epochs, &train, &test);
-        assert!((r.accuracy - e.accuracy).abs() < 1e-6);
+        assert!((r.accuracy() - e.accuracy()).abs() < 1e-6);
     }
 
     /// Recurrence must not blow up at the shipped init scale. A saturated
@@ -1684,11 +1617,12 @@ mod tests {
         let c = cfg(32, 4).with_recurrent(true).with_adaptive(true);
         let mut arm = ShdAlifArm::new(&train[0], &c, ShdAlifRule::Dfa, 43);
         let e = arm.train_and_evaluate_detailed(c.epochs, &train, &test);
+        let act = e.mean_activity().unwrap_or(0.0);
         assert!(
-            e.mean_activity >= ACTIVITY_MIN && e.mean_activity <= ACTIVITY_MAX,
+            (ACTIVITY_MIN..=ACTIVITY_MAX).contains(&act),
             "recurrent activity {:.4} outside [{ACTIVITY_MIN}, {ACTIVITY_MAX}] — \
              adjust rec_scale before trusting the ablation",
-            e.mean_activity
+            act
         );
     }
 
@@ -1730,10 +1664,10 @@ mod tests {
         let r = arm.train_and_evaluate(c.epochs, &shuffled, &test);
         let chance = 1.0 / n_classes as f32;
         assert!(
-            r.accuracy < chance + 0.30,
+            r.accuracy() < chance + 0.30,
             "shuffled-label control reached {:.4} (chance {chance:.4}) — \
              the pipeline has a leak",
-            r.accuracy
+            r.accuracy()
         );
     }
 

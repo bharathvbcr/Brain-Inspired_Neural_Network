@@ -14,6 +14,7 @@ use binn_learn::{
     SHD_SUPERSPIKE_CEILING_LABEL,
 };
 
+use crate::logging::{Alignment, ReportBuilder};
 use crate::shd_cal_config::{
     ShdCalConfig, C1_SHD_FULL_PROTOCOL_VERSION, C1_SHD_FULL_SCIENTIFIC_HASH,
 };
@@ -131,7 +132,7 @@ impl ShdCalRunner {
             dfa_modulator.merge(&dfa.modulator_scale());
             let r_rlb = if config.include_rl_fb {
                 let mut rlb = ShdRlReinforceFb::new(&train[0], cfg, seed ^ 0xF1B0);
-                rlb.train_and_evaluate(cfg.epochs, &train, &test).accuracy
+                rlb.train_and_evaluate(cfg.epochs, &train, &test).accuracy()
             } else {
                 f32::NAN
             };
@@ -139,18 +140,20 @@ impl ShdCalRunner {
                 let mut ss = ShdSuperSpikeCeiling::new(&train[0], cfg, seed ^ 0x5055);
                 (
                     f32::NAN,
-                    ss.train_and_evaluate(cfg.epochs, &train, &test).accuracy,
+                    ss.train_and_evaluate(cfg.epochs, &train, &test).accuracy(),
                 )
             } else {
                 let mut eprop = ShdEpropCeiling::new(&train[0], cfg, seed ^ 0xE940);
-                let acc = eprop.train_and_evaluate(cfg.epochs, &train, &test).accuracy;
+                let acc = eprop
+                    .train_and_evaluate(cfg.epochs, &train, &test)
+                    .accuracy();
                 eprop_modulator.merge(&eprop.modulator_scale());
                 (acc, f32::NAN)
             };
             seeds.push(ShdCalSeedResult {
                 seed,
-                broadcast_pm1: r_pm1.accuracy,
-                dfa: r_dfa.accuracy,
+                broadcast_pm1: r_pm1.accuracy(),
+                dfa: r_dfa.accuracy(),
                 rl_reinforce_fb: r_rlb,
                 eprop_ceiling: r_ep,
                 superspike_ceiling: r_ss,
@@ -250,180 +253,192 @@ impl ShdCalRunner {
     }
 
     pub fn render_markdown(report: &ShdCalReport, config: &ShdCalConfig) -> String {
-        let mut md = String::new();
+        let mut rb = ReportBuilder::new();
         let title = if config.protocol_version == C1_SHD_FULL_PROTOCOL_VERSION {
-            "# BINN SHD full-corpus + SuperSpike ceiling (C1-SHD-FULL)\n\n"
+            "BINN SHD full-corpus + SuperSpike ceiling (C1-SHD-FULL)"
         } else {
-            "# BINN SHD calibration (C1-SHD-CAL)\n\n"
+            "BINN SHD calibration (C1-SHD-CAL)"
         };
-        md.push_str(title);
-        md.push_str(
+        rb.title(title);
+        rb.paragraph(
             "**claim_axis:** Standard-benchmark calibration\n\
              **object_under_test:** Multiclass passthrough-spike LIF under local credit rules\n\
              **may_claim:** Software-harness calibration vs chance (1/20) with disclosed ceiling\n\
              **must_not_claim:** Gate G2; neuromorphic SOTA; Zenke SuperSpike drop-in on recurrent nets; \
              “local learning impossible”; overnight p27 e-prop ceiling reinterpretation; \
-             proto-135 5-class sweep mix-in\n\n",
+             proto-135 5-class sweep mix-in",
         );
-        md.push_str(&format!(
-            "- schedule: **{}**\n\
-             - config hash: `{}`\n\
-             - protocol version: {}\n\
-             - seeds: {}\n\
-             - dims: N_IN={}, T={}, n_classes={} (chance={:.4})\n\
-             - subset: n_train={}, n_test={} (caps max_train={}, max_test={}; 0=uncapped)\n\
-             - hidden / epochs / lr: {} / {} / {:.4}\n\
-             - fixture: {}\n\
-             - note: {}\n\n",
+        rb.bullet(format!(
+            "schedule: **{}**",
             if report.pilot {
                 "PILOT (development / fixture — not a scientific SHD verdict)"
             } else {
                 "SCIENTIFIC"
-            },
-            report.config_hash,
-            report.protocol_version,
-            config.base.n_seeds,
-            report.n_in,
-            report.t,
-            report.n_classes,
-            report.chance_baseline,
-            report.n_train,
-            report.n_test,
-            config.max_train,
-            config.max_test,
-            config.shd_hidden,
-            config.shd_epochs,
-            config.shd_lr,
-            report.fixture,
-            report.note,
-        ));
-
-        md.push_str("## Results\n\n");
-        if config.include_superspike {
-            if config.include_rl_fb {
-                md.push_str(&format!(
-                    "| arm | mean accuracy |\n\
-                     |---|---:|\n\
-                     | `{SHD_BROADCAST_PM1_LABEL}` | {:.4} |\n\
-                     | `{SHD_DFA_LABEL}` | {:.4} |\n\
-                     | `{SHD_RL_REINFORCE_FB_LABEL}` (REINFORCE×B) | {:.4} |\n\
-                     | `{SHD_SUPERSPIKE_CEILING_LABEL}` (ceiling) | {:.4} |\n\
-                     | chance (1/20) | {:.4} |\n\n",
-                    report.mean_broadcast_pm1,
-                    report.mean_dfa,
-                    report.mean_rl_reinforce_fb,
-                    report.mean_superspike_ceiling,
-                    SHD_CHANCE,
-                ));
-            } else {
-                md.push_str(&format!(
-                    "| arm | mean accuracy |\n\
-                     |---|---:|\n\
-                     | `{SHD_BROADCAST_PM1_LABEL}` | {:.4} |\n\
-                     | `{SHD_DFA_LABEL}` | {:.4} |\n\
-                     | `{SHD_SUPERSPIKE_CEILING_LABEL}` (ceiling) | {:.4} |\n\
-                     | chance (1/20) | {:.4} |\n\n",
-                    report.mean_broadcast_pm1,
-                    report.mean_dfa,
-                    report.mean_superspike_ceiling,
-                    SHD_CHANCE,
-                ));
             }
-            md.push_str(
+        ));
+        rb.bullet(format!("config hash: `{}`", report.config_hash));
+        rb.bullet(format!("protocol version: {}", report.protocol_version));
+        rb.bullet(format!("seeds: {}", config.base.n_seeds));
+        rb.bullet(format!(
+            "dims: N_IN={}, T={}, n_classes={} (chance={:.4})",
+            report.n_in, report.t, report.n_classes, report.chance_baseline
+        ));
+        rb.bullet(format!(
+            "subset: n_train={}, n_test={} (caps max_train={}, max_test={}; 0=uncapped)",
+            report.n_train, report.n_test, config.max_train, config.max_test
+        ));
+        rb.bullet(format!(
+            "hidden / epochs / lr: {} / {} / {:.4}",
+            config.shd_hidden, config.shd_epochs, config.shd_lr
+        ));
+        rb.bullet(format!("fixture: {}", report.fixture));
+        rb.bullet(format!("note: {}", report.note));
+        rb.blank_line();
+
+        rb.h2("Results");
+        rb.table(
+            &[
+                ("arm", Alignment::Left),
+                ("mean accuracy", Alignment::Right),
+            ],
+            |t| {
+                t.row([
+                    format!("`{SHD_BROADCAST_PM1_LABEL}`"),
+                    format!("{:.4}", report.mean_broadcast_pm1),
+                ]);
+                t.row([
+                    format!("`{SHD_DFA_LABEL}`"),
+                    format!("{:.4}", report.mean_dfa),
+                ]);
+                if config.include_rl_fb {
+                    t.row([
+                        format!("`{SHD_RL_REINFORCE_FB_LABEL}` (REINFORCE×B)"),
+                        format!("{:.4}", report.mean_rl_reinforce_fb),
+                    ]);
+                }
+                if config.include_superspike {
+                    t.row([
+                        format!("`{SHD_SUPERSPIKE_CEILING_LABEL}` (ceiling)"),
+                        format!("{:.4}", report.mean_superspike_ceiling),
+                    ]);
+                } else {
+                    t.row([
+                        format!("`{SHD_EPROP_CEILING_LABEL}` (ceiling)"),
+                        format!("{:.4}", report.mean_eprop_ceiling),
+                    ]);
+                }
+                t.row(["chance (1/20)".to_string(), format!("{SHD_CHANCE:.4}")]);
+            },
+        );
+        if config.include_superspike {
+            rb.paragraph(
                 "**Ceiling disclosure:** true SuperSpike reverse-mode BPTT on the same \
                  feed-forward hard-reset LIF used by the local arms (no `W_rec`). \
                  Surrogate `σ'(u)=1/(1+β|u|)²`; hard reset cuts the membrane adjoint. \
                  This is the nearest feasible BPTT ceiling at SHD scale in this crate — \
                  **not** a Zenke SuperSpike drop-in on a recurrent net, and **not** the \
-                 overnight capped e-prop ceiling (~0.09–0.10 under p27 2000/500).\n\n",
+                 overnight capped e-prop ceiling (~0.09–0.10 under p27 2000/500).",
             );
         } else if config.include_rl_fb {
-            md.push_str(&format!(
-                "| arm | mean accuracy |\n\
-                 |---|---:|\n\
-                 | `{SHD_BROADCAST_PM1_LABEL}` | {:.4} |\n\
-                 | `{SHD_DFA_LABEL}` | {:.4} |\n\
-                 | `{SHD_RL_REINFORCE_FB_LABEL}` (REINFORCE×B) | {:.4} |\n\
-                 | `{SHD_EPROP_CEILING_LABEL}` (ceiling) | {:.4} |\n\
-                 | chance (1/20) | {:.4} |\n\n",
-                report.mean_broadcast_pm1,
-                report.mean_dfa,
-                report.mean_rl_reinforce_fb,
-                report.mean_eprop_ceiling,
-                SHD_CHANCE,
-            ));
-            md.push_str(
+            rb.paragraph(
                 "**Ceiling disclosure:** true surrogate e-prop / truncated local BPTT analogue. \
                  Full SuperSpike BPTT is available under protocol-29 `c1-shd-full-*` \
-                 (feed-forward reverse-mode). Do not read the p27 e-prop ceiling as matched SuperSpike.\n\n",
+                 (feed-forward reverse-mode). Do not read the p27 e-prop ceiling as matched SuperSpike.",
             );
         } else {
-            md.push_str(&format!(
-                "| arm | mean accuracy |\n\
-                 |---|---:|\n\
-                 | `{SHD_BROADCAST_PM1_LABEL}` | {:.4} |\n\
-                 | `{SHD_DFA_LABEL}` | {:.4} |\n\
-                 | `{SHD_EPROP_CEILING_LABEL}` (ceiling) | {:.4} |\n\
-                 | chance (1/20) | {:.4} |\n\n",
-                report.mean_broadcast_pm1, report.mean_dfa, report.mean_eprop_ceiling, SHD_CHANCE,
-            ));
-            md.push_str(
+            rb.paragraph(
                 "_Protocol 26 archive: RL×B arm not included. Use default `--shd-cal` \
-                 (protocol 27) for REINFORCE×B parity with matched mech._\n\n",
+                 (protocol 27) for REINFORCE×B parity with matched mech._",
             );
-            md.push_str(
+            rb.paragraph(
                 "**Ceiling disclosure:** true surrogate e-prop / truncated local BPTT analogue. \
-                 See protocol-29 for SuperSpike BPTT on full splits.\n\n",
+                 See protocol-29 for SuperSpike BPTT on full splits.",
             );
         }
 
-        md.push_str("## Per-seed\n\n");
+        rb.h2("Per-seed");
         if config.include_superspike {
             if config.include_rl_fb {
-                md.push_str(
-                    "| seed | broadcast_pm1 | dfa | rl_reinforce_fb | superspike_ceiling |\n\
-                     |---:|---:|---:|---:|---:|\n",
+                rb.table(
+                    &[
+                        ("seed", Alignment::Right),
+                        ("broadcast_pm1", Alignment::Right),
+                        ("dfa", Alignment::Right),
+                        ("rl_reinforce_fb", Alignment::Right),
+                        ("superspike_ceiling", Alignment::Right),
+                    ],
+                    |t| {
+                        for s in &report.seeds {
+                            t.row([
+                                s.seed.to_string(),
+                                format!("{:.4}", s.broadcast_pm1),
+                                format!("{:.4}", s.dfa),
+                                format!("{:.4}", s.rl_reinforce_fb),
+                                format!("{:.4}", s.superspike_ceiling),
+                            ]);
+                        }
+                    },
                 );
-                for s in &report.seeds {
-                    md.push_str(&format!(
-                        "| {} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
-                        s.seed, s.broadcast_pm1, s.dfa, s.rl_reinforce_fb, s.superspike_ceiling
-                    ));
-                }
             } else {
-                md.push_str(
-                    "| seed | broadcast_pm1 | dfa | superspike_ceiling |\n\
-                     |---:|---:|---:|---:|\n",
+                rb.table(
+                    &[
+                        ("seed", Alignment::Right),
+                        ("broadcast_pm1", Alignment::Right),
+                        ("dfa", Alignment::Right),
+                        ("superspike_ceiling", Alignment::Right),
+                    ],
+                    |t| {
+                        for s in &report.seeds {
+                            t.row([
+                                s.seed.to_string(),
+                                format!("{:.4}", s.broadcast_pm1),
+                                format!("{:.4}", s.dfa),
+                                format!("{:.4}", s.superspike_ceiling),
+                            ]);
+                        }
+                    },
                 );
-                for s in &report.seeds {
-                    md.push_str(&format!(
-                        "| {} | {:.4} | {:.4} | {:.4} |\n",
-                        s.seed, s.broadcast_pm1, s.dfa, s.superspike_ceiling
-                    ));
-                }
             }
         } else if config.include_rl_fb {
-            md.push_str(
-                "| seed | broadcast_pm1 | dfa | rl_reinforce_fb | eprop_ceiling |\n\
-                 |---:|---:|---:|---:|---:|\n",
+            rb.table(
+                &[
+                    ("seed", Alignment::Right),
+                    ("broadcast_pm1", Alignment::Right),
+                    ("dfa", Alignment::Right),
+                    ("rl_reinforce_fb", Alignment::Right),
+                    ("eprop_ceiling", Alignment::Right),
+                ],
+                |t| {
+                    for s in &report.seeds {
+                        t.row([
+                            s.seed.to_string(),
+                            format!("{:.4}", s.broadcast_pm1),
+                            format!("{:.4}", s.dfa),
+                            format!("{:.4}", s.rl_reinforce_fb),
+                            format!("{:.4}", s.eprop_ceiling),
+                        ]);
+                    }
+                },
             );
-            for s in &report.seeds {
-                md.push_str(&format!(
-                    "| {} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
-                    s.seed, s.broadcast_pm1, s.dfa, s.rl_reinforce_fb, s.eprop_ceiling
-                ));
-            }
         } else {
-            md.push_str(
-                "| seed | broadcast_pm1 | dfa | eprop_ceiling |\n\
-                 |---:|---:|---:|---:|\n",
+            rb.table(
+                &[
+                    ("seed", Alignment::Right),
+                    ("broadcast_pm1", Alignment::Right),
+                    ("dfa", Alignment::Right),
+                    ("eprop_ceiling", Alignment::Right),
+                ],
+                |t| {
+                    for s in &report.seeds {
+                        t.row([
+                            s.seed.to_string(),
+                            format!("{:.4}", s.broadcast_pm1),
+                            format!("{:.4}", s.dfa),
+                            format!("{:.4}", s.eprop_ceiling),
+                        ]);
+                    }
+                },
             );
-            for s in &report.seeds {
-                md.push_str(&format!(
-                    "| {} | {:.4} | {:.4} | {:.4} |\n",
-                    s.seed, s.broadcast_pm1, s.dfa, s.eprop_ceiling
-                ));
-            }
         }
 
         let repro = if config.protocol_version == C1_SHD_FULL_PROTOCOL_VERSION {
@@ -460,42 +475,55 @@ impl ShdCalRunner {
                 config.hash_string()
             )
         };
-        md.push_str(&format!(
-            "\n## Reproduce\n\n\
-             ```bash\n\
+        rb.h2("Reproduce");
+        rb.raw(format!(
+            "```bash\n\
              # Rust SHD convert (no Python / h5py):\n\
              PKG_CONFIG_PATH=\"$(brew --prefix hdf5)/lib/pkgconfig:${{PKG_CONFIG_PATH:-}}\" \\\n\
                cargo run --locked --release -p binn-data --features shd-convert --bin convert-shd -- \\\n\
                  --cache-dir data/shd\n\
              {repro}\n\
-             ```\n"
+             ```\n\n"
         ));
 
         // ---- Ceiling health (2026-07-25) ----
-        md.push_str("\n## Ceiling health\n\n");
-        md.push_str(&format!(
-            "| Quantity | Value |\n|---|---:|\n\
-             | DFA hidden-modulator RMS | {:.4e} |\n\
-             | E-prop hidden-modulator RMS | {:.4e} |\n\
-             | RMS ratio (larger / smaller) | {:.2} |\n\
-             | Parity tolerance | {MODULATOR_PARITY_TOLERANCE:.2} |\n\n",
-            report.dfa_modulator_rms, report.eprop_modulator_rms, report.modulator_rms_ratio,
-        ));
+        rb.h2("Ceiling health");
+        rb.table(
+            &[("Quantity", Alignment::Left), ("Value", Alignment::Right)],
+            |t| {
+                t.row([
+                    "DFA hidden-modulator RMS".to_string(),
+                    format!("{:.4e}", report.dfa_modulator_rms),
+                ]);
+                t.row([
+                    "E-prop hidden-modulator RMS".to_string(),
+                    format!("{:.4e}", report.eprop_modulator_rms),
+                ]);
+                t.row([
+                    "RMS ratio (larger / smaller)".to_string(),
+                    format!("{:.2}", report.modulator_rms_ratio),
+                ]);
+                t.row([
+                    "Parity tolerance".to_string(),
+                    format!("{MODULATOR_PARITY_TOLERANCE:.2}"),
+                ]);
+            },
+        );
         if report.modulator_rms_ratio > MODULATOR_PARITY_TOLERANCE {
-            md.push_str(&format!(
+            rb.paragraph(format!(
                 "> **MODULATOR-SCALE MISMATCH.** The DFA arm and the ceiling apply hidden-layer \
                  updates differing by {:.1}× in magnitude at a shared learning rate \
                  (lr = {:.4}). The comparison measures effective step size, not \
-                 credit-assignment quality, and must not be reported as a ceiling result.\n\n",
+                 credit-assignment quality, and must not be reported as a ceiling result.",
                 report.modulator_rms_ratio, config.shd_lr,
             ));
         }
         if report.ceiling_inverted {
-            md.push_str(&format!(
+            rb.paragraph(format!(
                 "> **CEILING INVERTED.** The ceiling arm ({:.4}) scored below the DFA \
                  treatment ({:.4}) it is meant to bound. A ceiling below its own treatment \
                  invalidates the comparison; do not cite a DFA-vs-ceiling conclusion from \
-                 this run.\n\n",
+                 this run.",
                 if config.include_superspike {
                     report.mean_superspike_ceiling
                 } else {
@@ -505,16 +533,16 @@ impl ShdCalRunner {
             ));
         }
 
-        md.push_str(
-            "\n## Non-claims\n\n\
-             - **Not Gate G2** and does not reopen `c1-118207fbc3eaba53`.\n\
-             - **Not** overnight capped p27 (`c1-shd-cal-eb3cb5d93417a638` / h256) remassage.\n\
-             - **Not** proto-135 5-class exploratory sweep.\n\
-             - **Not** neuromorphic hardware SOTA without compute / substrate disclosure.\n\
-             - SuperSpike here = feed-forward reverse-mode BPTT with SuperSpike surrogate — \
-               disclose wall time and feasibility; do not claim biology.\n",
+        rb.h2("Non-claims");
+        rb.bullet("**Not Gate G2** and does not reopen `c1-118207fbc3eaba53`.");
+        rb.bullet("**Not** overnight capped p27 (`c1-shd-cal-eb3cb5d93417a638` / h256) remassage.");
+        rb.bullet("**Not** proto-135 5-class exploratory sweep.");
+        rb.bullet("**Not** neuromorphic hardware SOTA without compute / substrate disclosure.");
+        rb.bullet(
+            "SuperSpike here = feed-forward reverse-mode BPTT with SuperSpike surrogate — \
+             disclose wall time and feasibility; do not claim biology.",
         );
-        md
+        rb.finish()
     }
 }
 

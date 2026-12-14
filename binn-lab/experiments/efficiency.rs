@@ -14,7 +14,7 @@ use std::time::Instant;
 use binn_core::Csr;
 use binn_data::{Metrics, WorkCosts};
 use binn_engine::{Engine, ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
-use binn_lab::{ConditionLabel, Config, Runner};
+use binn_lab::{Alignment, ConditionLabel, Config, ReportBuilder, Runner};
 use binn_learn::forward_scan_training;
 
 fn main() -> ExitCode {
@@ -121,119 +121,179 @@ fn main() -> ExitCode {
         0.0
     };
 
-    let markdown = format!(
-        "# U18-U20 / Gate G5 — throughput and efficiency\n\n\
-         **Exploratory post-G2 override.** C1 Gate G2 FAIL remains unchanged.\n\n\
-         - schedule: {}\n\
-         - C1 config hash: `{}`\n\
-         - verdict: **{}**\n\
-         - activity sparsity: {:.4}\n\
-         - local accuracy: {:.4}\n\
-         - parameter-matched dense accuracy: {}\n\n\
-         ## U18 partitioned delta engine (F1 adaptive)\n\n\
-         | parity with sequential | graph cut edges | sequential seconds | adaptive partitioned seconds | always-rayon seconds |\n\
-         |---|---:|---:|---:|---:|\n\
-         | {} | {} | {:.6} | {:.6} | {:.6} |\n\n\
-         Parallel threshold: `PARALLEL_CELL_THRESHOLD={}` distinct cells/tick.\n\n\
-         ## U19 reset-aware scan training (F1 barriers)\n\n\
-         | scanned steps | reset-free segments | sequential reset barriers | mean seg len | max seg len | barrier fraction | scan headroom | wall seconds |\n\
-         |---:|---:|---:|---:|---:|---:|---:|---:|\n\
-         | {} | {} | {} | {:.2} | {} | {:.6} | {:.6} | {:.6} |\n\n\
-         ## U20 measured work disclosure\n\n\
-         | condition | accuracy | modeled work/accuracy | wall seconds | peak RSS bytes |\n\
-         |---|---:|---:|---:|---:|\n\
-         | local assembly | {:.4} | {:.4} | {:.6} | {} |\n\
-         | dense local | {:.4} | {:.4} | {:.6} | {} |\n\
-         | dense parameter-matched | {} | {} | {} | {} |\n\n\
-         ## F5 activity≠compute accounting\n\n\
-         | condition | activity sparsity | event_work | naive_activity_work (N×a) | work_vs_activity_ratio | source_spikes | synaptic_deliveries |\n\
-         |---|---:|---:|---:|---:|---:|---:|\n\
-         | local assembly | {:.4} | {:.1} | {:.1} | {:.2} | {} | {} |\n\
-         | dense local | {:.4} | {:.1} | {:.1} | {:.2} | {} | {} |\n\
-         | dense parameter-matched | {} | {} | {} | {} | {} | {} |\n\n\
-         Modeled work uses disjoint source-spike, delivery, cell-update, and \
-         plasticity-update counters. It is a work proxy, **not hardware energy**. \
-         Gate G5 requires lower work/accuracy at matched accuracy and disclosed sparsity. \
-         F5 ratio ≫ 1 means sparse activity understates event/queue work.\n",
-        if quick { "PILOT" } else { "scientific" },
-        config.hash_string(),
-        if quick {
-            "PILOT"
-        } else if g5_pass {
-            "PASS"
-        } else {
-            "FAIL"
-        },
-        report.mean_activity_sparsity,
-        report.summary.mean_local,
-        matched_accuracy
-            .map(|accuracy| format!("{accuracy:.4}"))
-            .unwrap_or_else(|| "not-run".into()),
-        parallel_parity,
-        cut_edges,
-        sequential_secs,
-        partitioned_secs,
-        always_par_secs,
-        PARALLEL_CELL_THRESHOLD,
-        scan_steps,
-        scan_trace.segments,
-        scan_trace.reset_barriers,
-        scan_trace.mean_segment_len,
-        scan_trace.max_segment_len,
-        scan_trace.barrier_fraction,
-        scan_trace.scan_headroom,
-        scan_secs,
-        report.summary.mean_local,
-        local.work_per_accuracy,
-        local.wall_secs,
-        local.peak_rss_bytes,
-        report.summary.mean_dense,
-        dense.work_per_accuracy,
-        dense.wall_secs,
-        dense.peak_rss_bytes,
-        matched_accuracy
-            .map(|accuracy| format!("{accuracy:.4}"))
-            .unwrap_or_else(|| "not-run".into()),
-        matched
-            .map(|b| format!("{:.4}", b.work_per_accuracy))
-            .unwrap_or_else(|| "not-run".into()),
-        matched
-            .map(|b| format!("{:.6}", b.wall_secs))
-            .unwrap_or_else(|| "not-run".into()),
-        matched
-            .map(|b| b.peak_rss_bytes.to_string())
-            .unwrap_or_else(|| "not-run".into()),
-        report.mean_activity_sparsity,
-        local_f5.event_work,
-        local_f5.naive_activity_work,
-        local_f5.work_vs_activity_ratio,
-        local.work.source_spikes,
-        local.work.synaptic_deliveries,
-        dense_sparsity,
-        dense_f5.event_work,
-        dense_f5.naive_activity_work,
-        dense_f5.work_vs_activity_ratio,
-        dense.work.source_spikes,
-        dense.work.synaptic_deliveries,
-        matched_accuracy
-            .map(|_| format!("{dense_sparsity:.4}"))
-            .unwrap_or_else(|| "not-run".into()),
-        matched_f5
-            .map(|a| format!("{:.1}", a.event_work))
-            .unwrap_or_else(|| "not-run".into()),
-        matched_f5
-            .map(|a| format!("{:.1}", a.naive_activity_work))
-            .unwrap_or_else(|| "not-run".into()),
-        matched_f5
-            .map(|a| format!("{:.2}", a.work_vs_activity_ratio))
-            .unwrap_or_else(|| "not-run".into()),
-        matched
-            .map(|b| b.work.source_spikes.to_string())
-            .unwrap_or_else(|| "not-run".into()),
-        matched
-            .map(|b| b.work.synaptic_deliveries.to_string())
-            .unwrap_or_else(|| "not-run".into()),
-    );
+    let schedule_label = if quick { "PILOT" } else { "scientific" };
+    let g5_verdict_label = if quick {
+        "PILOT"
+    } else if g5_pass {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    let matched_acc_str = matched_accuracy
+        .map(|accuracy| format!("{accuracy:.4}"))
+        .unwrap_or_else(|| "not-run".into());
+
+    let mut rb = ReportBuilder::new();
+    rb.title("U18-U20 / Gate G5 — throughput and efficiency")
+        .paragraph("**Exploratory post-G2 override.** C1 Gate G2 FAIL remains unchanged.")
+        .bullet(format!("schedule: {schedule_label}"))
+        .bullet(format!("C1 config hash: `{}`", config.hash_string()))
+        .bullet(format!("verdict: **{g5_verdict_label}**"))
+        .bullet(format!(
+            "activity sparsity: {:.4}",
+            report.mean_activity_sparsity
+        ))
+        .bullet(format!("local accuracy: {:.4}", report.summary.mean_local))
+        .bullet(format!(
+            "parameter-matched dense accuracy: {matched_acc_str}"
+        ))
+        .blank_line()
+        .h2("U18 partitioned delta engine (F1 adaptive)")
+        .table(
+            &[
+                ("parity with sequential", Alignment::Left),
+                ("graph cut edges", Alignment::Right),
+                ("sequential seconds", Alignment::Right),
+                ("adaptive partitioned seconds", Alignment::Right),
+                ("always-rayon seconds", Alignment::Right),
+            ],
+            |t| {
+                t.row([
+                    parallel_parity.to_string(),
+                    cut_edges.to_string(),
+                    format!("{sequential_secs:.6}"),
+                    format!("{partitioned_secs:.6}"),
+                    format!("{always_par_secs:.6}"),
+                ]);
+            },
+        )
+        .paragraph(format!(
+            "Parallel threshold: `PARALLEL_CELL_THRESHOLD={PARALLEL_CELL_THRESHOLD}` distinct cells/tick."
+        ))
+        .h2("U19 reset-aware scan training (F1 barriers)")
+        .table(
+            &[
+                ("scanned steps", Alignment::Right),
+                ("reset-free segments", Alignment::Right),
+                ("sequential reset barriers", Alignment::Right),
+                ("mean seg len", Alignment::Right),
+                ("max seg len", Alignment::Right),
+                ("barrier fraction", Alignment::Right),
+                ("scan headroom", Alignment::Right),
+                ("wall seconds", Alignment::Right),
+            ],
+            |t| {
+                t.row([
+                    scan_steps.to_string(),
+                    scan_trace.segments.to_string(),
+                    scan_trace.reset_barriers.to_string(),
+                    format!("{:.2}", scan_trace.mean_segment_len),
+                    scan_trace.max_segment_len.to_string(),
+                    format!("{:.6}", scan_trace.barrier_fraction),
+                    format!("{:.6}", scan_trace.scan_headroom),
+                    format!("{scan_secs:.6}"),
+                ]);
+            },
+        )
+        .h2("U20 measured work disclosure")
+        .table(
+            &[
+                ("condition", Alignment::Left),
+                ("accuracy", Alignment::Right),
+                ("modeled work/accuracy", Alignment::Right),
+                ("wall seconds", Alignment::Right),
+                ("peak RSS bytes", Alignment::Right),
+            ],
+            |t| {
+                t.row([
+                    "local assembly".into(),
+                    format!("{:.4}", report.summary.mean_local),
+                    format!("{:.4}", local.work_per_accuracy),
+                    format!("{:.6}", local.wall_secs),
+                    local.peak_rss_bytes.to_string(),
+                ]);
+                t.row([
+                    "dense local".into(),
+                    format!("{:.4}", report.summary.mean_dense),
+                    format!("{:.4}", dense.work_per_accuracy),
+                    format!("{:.6}", dense.wall_secs),
+                    dense.peak_rss_bytes.to_string(),
+                ]);
+                t.row([
+                    "dense parameter-matched".into(),
+                    matched_acc_str.clone(),
+                    matched
+                        .map(|b| format!("{:.4}", b.work_per_accuracy))
+                        .unwrap_or_else(|| "not-run".into()),
+                    matched
+                        .map(|b| format!("{:.6}", b.wall_secs))
+                        .unwrap_or_else(|| "not-run".into()),
+                    matched
+                        .map(|b| b.peak_rss_bytes.to_string())
+                        .unwrap_or_else(|| "not-run".into()),
+                ]);
+            },
+        )
+        .h2("F5 activity≠compute accounting")
+        .table(
+            &[
+                ("condition", Alignment::Left),
+                ("activity sparsity", Alignment::Right),
+                ("event_work", Alignment::Right),
+                ("naive_activity_work (N×a)", Alignment::Right),
+                ("work_vs_activity_ratio", Alignment::Right),
+                ("source_spikes", Alignment::Right),
+                ("synaptic_deliveries", Alignment::Right),
+            ],
+            |t| {
+                t.row([
+                    "local assembly".into(),
+                    format!("{:.4}", report.mean_activity_sparsity),
+                    format!("{:.1}", local_f5.event_work),
+                    format!("{:.1}", local_f5.naive_activity_work),
+                    format!("{:.2}", local_f5.work_vs_activity_ratio),
+                    local.work.source_spikes.to_string(),
+                    local.work.synaptic_deliveries.to_string(),
+                ]);
+                t.row([
+                    "dense local".into(),
+                    format!("{dense_sparsity:.4}"),
+                    format!("{:.1}", dense_f5.event_work),
+                    format!("{:.1}", dense_f5.naive_activity_work),
+                    format!("{:.2}", dense_f5.work_vs_activity_ratio),
+                    dense.work.source_spikes.to_string(),
+                    dense.work.synaptic_deliveries.to_string(),
+                ]);
+                t.row([
+                    "dense parameter-matched".into(),
+                    matched_accuracy
+                        .map(|_| format!("{dense_sparsity:.4}"))
+                        .unwrap_or_else(|| "not-run".into()),
+                    matched_f5
+                        .map(|a| format!("{:.1}", a.event_work))
+                        .unwrap_or_else(|| "not-run".into()),
+                    matched_f5
+                        .map(|a| format!("{:.1}", a.naive_activity_work))
+                        .unwrap_or_else(|| "not-run".into()),
+                    matched_f5
+                        .map(|a| format!("{:.2}", a.work_vs_activity_ratio))
+                        .unwrap_or_else(|| "not-run".into()),
+                    matched
+                        .map(|b| b.work.source_spikes.to_string())
+                        .unwrap_or_else(|| "not-run".into()),
+                    matched
+                        .map(|b| b.work.synaptic_deliveries.to_string())
+                        .unwrap_or_else(|| "not-run".into()),
+                ]);
+            },
+        )
+        .paragraph(
+            "Modeled work uses disjoint source-spike, delivery, cell-update, and \
+             plasticity-update counters. It is a work proxy, **not hardware energy**. \
+             Gate G5 requires lower work/accuracy at matched accuracy and disclosed sparsity. \
+             F5 ratio ≫ 1 means sparse activity understates event/queue work.",
+        );
+    let markdown = rb.finish();
     if let Some(parent) = out.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -242,103 +302,159 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let systems_note = format!(
-        "# Engine F1 / F5 systems (P2 engineering)\n\n\
-         **Non-claims:** engineering measurement only — not biology, not a G2/G4 reopen, \
-         not a neuromorphic energy claim. Modeled work is a software work proxy.\n\n\
-         - schedule: {}\n\
-         - companion U18–U20 note: `{}`\n\
-         - C1 config hash: `{}` (unchanged kill-gate family)\n\n\
-         ## F1 — reset-barrier / parallelism headroom\n\n\
-         ### Same-tick engine delta buckets\n\n\
-         | metric | value |\n\
-         |---|---:|\n\
-         | sequential wall (s) | {:.6} |\n\
-         | adaptive partitioned wall (s) | {:.6} |\n\
-         | always-rayon partitioned wall (s) | {:.6} |\n\
-         | adaptive / sequential speedup | {:.3} |\n\
-         | always-rayon / sequential speedup | {:.3} |\n\
-         | parity with sequential | {} |\n\
-         | ticks with events | {} |\n\
-         | parallel ticks (≥ threshold) | {} |\n\
-         | sequential thin ticks | {} |\n\
-         | mean width (distinct cells/tick) | {:.2} |\n\
-         | max width | {} |\n\
-         | width headroom (mean/threshold, cap 1) | {:.3} |\n\
-         | PARALLEL_CELL_THRESHOLD | {} |\n\n\
-         **Reading:** width headroom near 1 means many buckets meet the parallel \
+    let mut sb = ReportBuilder::new();
+    sb.title("Engine F1 / F5 systems (P2 engineering)")
+        .paragraph(
+        "**Non-claims:** engineering measurement only — not biology, not a G2/G4 reopen, \
+         not a neuromorphic energy claim. Modeled work is a software work proxy.",
+    )
+    .bullet(format!("schedule: {schedule_label}"))
+    .bullet(format!("companion U18–U20 note: `{}`", out.display()))
+    .bullet(format!(
+        "C1 config hash: `{}` (unchanged kill-gate family)",
+        config.hash_string()
+    ))
+    .blank_line()
+    .h2("F1 — reset-barrier / parallelism headroom")
+    .h3("Same-tick engine delta buckets")
+    .table(
+        &[("metric", Alignment::Left), ("value", Alignment::Right)],
+        |t| {
+            t.row(["sequential wall (s)".into(), format!("{sequential_secs:.6}")]);
+            t.row([
+                "adaptive partitioned wall (s)".into(),
+                format!("{partitioned_secs:.6}"),
+            ]);
+            t.row([
+                "always-rayon partitioned wall (s)".into(),
+                format!("{always_par_secs:.6}"),
+            ]);
+            t.row([
+                "adaptive / sequential speedup".into(),
+                format!("{speedup:.3}"),
+            ]);
+            t.row([
+                "always-rayon / sequential speedup".into(),
+                format!("{always_par_speedup:.3}"),
+            ]);
+            t.row([
+                "parity with sequential".into(),
+                parallel_parity.to_string(),
+            ]);
+            t.row([
+                "ticks with events".into(),
+                profile.ticks_with_events.to_string(),
+            ]);
+            t.row([
+                "parallel ticks (≥ threshold)".into(),
+                profile.parallel_ticks.to_string(),
+            ]);
+            t.row([
+                "sequential thin ticks".into(),
+                profile.sequential_ticks.to_string(),
+            ]);
+            t.row([
+                "mean width (distinct cells/tick)".into(),
+                format!("{:.2}", profile.mean_width()),
+            ]);
+            t.row(["max width".into(), profile.max_width.to_string()]);
+            t.row([
+                "width headroom (mean/threshold, cap 1)".into(),
+                format!("{:.3}", profile.width_headroom()),
+            ]);
+            t.row([
+                "PARALLEL_CELL_THRESHOLD".into(),
+                PARALLEL_CELL_THRESHOLD.to_string(),
+            ]);
+        },
+    )
+    .paragraph(
+        "**Reading:** width headroom near 1 means many buckets meet the parallel \
          threshold; values ≪ 1 mean the stream is thin-tick dominated. Cross-tick \
          spike reset / fan-out remains a sequential barrier. Adaptive path skips \
-         rayon on thin ticks (safe; determinism preserved).\n\n\
-         ### Reset-aware scan (U19)\n\n\
-         | metric | value |\n\
-         |---|---:|\n\
-         | steps | {} |\n\
-         | reset barriers | {} |\n\
-         | segments | {} |\n\
-         | mean segment length | {:.2} |\n\
-         | max segment length | {} |\n\
-         | parallelizable steps (len > chunk) | {} |\n\
-         | barrier fraction | {:.6} |\n\
-         | scan headroom (1 − barrier fraction) | {:.6} |\n\
-         | wall seconds | {:.6} |\n\n\
-         ## F5 — activity ≠ compute\n\n\
-         | condition | activity | event_work | naive N×a | ratio |\n\
-         |---|---:|---:|---:|---:|\n\
-         | local | {:.4} | {:.1} | {:.1} | {:.2} |\n\
-         | dense-local | {:.4} | {:.1} | {:.1} | {:.2} |\n\n\
-         Ratio ≫ 1: counting active cells understates queue/delivery/update work.\n\n\
-         ## How to reproduce\n\n\
-         ```bash\n\
+         rayon on thin ticks (safe; determinism preserved).",
+    )
+    .h3("Reset-aware scan (U19)")
+    .table(
+        &[("metric", Alignment::Left), ("value", Alignment::Right)],
+        |t| {
+            t.row(["steps".into(), scan_steps.to_string()]);
+            t.row(["reset barriers".into(), scan_trace.reset_barriers.to_string()]);
+            t.row(["segments".into(), scan_trace.segments.to_string()]);
+            t.row([
+                "mean segment length".into(),
+                format!("{:.2}", scan_trace.mean_segment_len),
+            ]);
+            t.row([
+                "max segment length".into(),
+                scan_trace.max_segment_len.to_string(),
+            ]);
+            t.row([
+                "parallelizable steps (len > chunk)".into(),
+                scan_trace.parallelizable_steps.to_string(),
+            ]);
+            t.row([
+                "barrier fraction".into(),
+                format!("{:.6}", scan_trace.barrier_fraction),
+            ]);
+            t.row([
+                "scan headroom (1 − barrier fraction)".into(),
+                format!("{:.6}", scan_trace.scan_headroom),
+            ]);
+            t.row(["wall seconds".into(), format!("{scan_secs:.6}")]);
+        },
+    )
+    .h2("F5 — activity ≠ compute")
+    .table(
+        &[
+            ("condition", Alignment::Left),
+            ("activity", Alignment::Right),
+            ("event_work", Alignment::Right),
+            ("naive N×a", Alignment::Right),
+            ("ratio", Alignment::Right),
+        ],
+        |t| {
+            t.row([
+                "local".into(),
+                format!("{:.4}", report.mean_activity_sparsity),
+                format!("{:.1}", local_f5.event_work),
+                format!("{:.1}", local_f5.naive_activity_work),
+                format!("{:.2}", local_f5.work_vs_activity_ratio),
+            ]);
+            t.row([
+                "dense-local".into(),
+                format!("{dense_sparsity:.4}"),
+                format!("{:.1}", dense_f5.event_work),
+                format!("{:.1}", dense_f5.naive_activity_work),
+                format!("{:.2}", dense_f5.work_vs_activity_ratio),
+            ]);
+        },
+    )
+    .paragraph("Ratio ≫ 1: counting active cells understates queue/delivery/update work.")
+    .h2("How to reproduce")
+    .raw(
+        "```bash\n\
          cargo run --release -p binn-lab --bin efficiency -- --enable-efficiency --out results/u20_efficiency.md\n\
          cargo bench -p binn-engine --bench f1_parallelism\n\
          cargo test -p binn-engine -p binn-learn --lib\n\
          cargo test -p binn-lab --test override_refuse\n\
          # optional Polars summary:\n\
          cargo test -p binn-lab --features tables harvest -- --nocapture\n\
-         ```\n\n\
-         ## Remaining limits\n\n\
-         - Cross-tick causality (synaptic delay + spike reset) is still sequential.\n\
-         - Scan headroom is a timeline fraction, not measured wall-clock speedup.\n\
-         - Adaptive rayon helps thin streams vs always-rayon; delta-bucket grouping \
-           still costs vs bare `step_until`, so sequential often remains fastest on CPU.\n\
-         - Synaptic fan-out can widen ticks and erase thin-tick headroom — F1 timing \
-           microbench uses a no-cascade schedule to isolate the barrier.\n\
-         - G5 FAIL / G2 FAIL stand; this note does not reinterpret kill gates.\n",
-        if quick { "PILOT" } else { "scientific" },
-        out.display(),
-        config.hash_string(),
-        sequential_secs,
-        partitioned_secs,
-        always_par_secs,
-        speedup,
-        always_par_speedup,
-        parallel_parity,
-        profile.ticks_with_events,
-        profile.parallel_ticks,
-        profile.sequential_ticks,
-        profile.mean_width(),
-        profile.max_width,
-        profile.width_headroom(),
-        PARALLEL_CELL_THRESHOLD,
-        scan_steps,
-        scan_trace.reset_barriers,
-        scan_trace.segments,
-        scan_trace.mean_segment_len,
-        scan_trace.max_segment_len,
-        scan_trace.parallelizable_steps,
-        scan_trace.barrier_fraction,
-        scan_trace.scan_headroom,
-        scan_secs,
-        report.mean_activity_sparsity,
-        local_f5.event_work,
-        local_f5.naive_activity_work,
-        local_f5.work_vs_activity_ratio,
-        dense_sparsity,
-        dense_f5.event_work,
-        dense_f5.naive_activity_work,
-        dense_f5.work_vs_activity_ratio,
-    );
+         ```\n\n",
+    )
+    .h2("Remaining limits")
+    .bullet("Cross-tick causality (synaptic delay + spike reset) is still sequential.")
+    .bullet("Scan headroom is a timeline fraction, not measured wall-clock speedup.")
+    .bullet(
+        "Adaptive rayon helps thin streams vs always-rayon; delta-bucket grouping \
+         still costs vs bare `step_until`, so sequential often remains fastest on CPU.",
+    )
+    .bullet(
+        "Synaptic fan-out can widen ticks and erase thin-tick headroom — F1 timing \
+         microbench uses a no-cascade schedule to isolate the barrier.",
+    )
+    .bullet("G5 FAIL / G2 FAIL stand; this note does not reinterpret kill gates.");
+    let systems_note = sb.finish();
     if let Some(parent) = f1f5_out.parent() {
         let _ = fs::create_dir_all(parent);
     }

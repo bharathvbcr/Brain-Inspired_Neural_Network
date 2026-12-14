@@ -138,79 +138,101 @@ impl C3BpttRunner {
     }
 
     pub fn render_markdown(report: &C3BpttReport, config: &C3BpttConfig) -> String {
-        let mut md = String::new();
-        md.push_str("# C3 BPTT — real surrogate backprop on production credit-depth\n\n");
-        md.push_str(
-            "**Exploratory post-G2 preregistration.** Canonical C1 protocol-v2 \
-             hash `c1-118207fbc3eaba53` remains a FAIL. Frozen `c3v2-*` \
-             [`matched-forward-oracle-gradient-reference`] is **not** BPTT — it \
-             injects oracle target pulses after forward. This family (`c3-bptt-*`) \
-             tests true SuperSpike surrogate BPTT through layer transitions.\n\n",
-        );
-        md.push_str("## Mechanism disclosure\n\n");
-        md.push_str(&format!(
-            "| arm | label | learning path |\n\
-             |---|---|---|\n\
-             | `{C3_BPTT_SUPERSPIKE_REFERENCE}` | superspike-bptt | backward unroll \
-             through layer scores; `Δw` on CSR edges; **no** oracle correction pulses |\n\
-             | `{C3_BPTT_ORACLE_PULSES_CONTRAST}` | oracle-pulses | oracle \
-             `force_spike` target pulses + STDP credit (same idea as c3v2 matched \
-             reference; **not BPTT**) |\n\n",
-        ));
-        md.push_str(&format!(
-            "- protocol version: {}\n\
-             - verdict: **{}**\n\
-             - seeds: {}\n\
-             - depth: {}..={}\n\
-             - train/test per depth×seed: {}/{}\n\
-             - surrogate β: {:.1}\n\
-             - D* accuracy floor: {:.3}\n\n",
-            report.protocol_version,
-            report.verdict.as_str(),
-            config.n_seeds,
-            config.min_depth,
-            config.max_depth,
-            config.n_train,
-            config.n_test,
-            config.surrogate_beta,
-            config.accuracy_floor,
-        ));
+        use crate::logging::{Alignment, ReportBuilder};
+        let mut rb = ReportBuilder::new();
+        rb.title("C3 BPTT — real surrogate backprop on production credit-depth")
+            .paragraph(
+                "**Exploratory post-G2 preregistration.** Canonical C1 protocol-v2 \
+                 hash `c1-118207fbc3eaba53` remains a FAIL. Frozen `c3v2-*` \
+                 [`matched-forward-oracle-gradient-reference`] is **not** BPTT — it \
+                 injects oracle target pulses after forward. This family (`c3-bptt-*`) \
+                 tests true SuperSpike surrogate BPTT through layer transitions.",
+            )
+            .h2("Mechanism disclosure")
+            .table(
+                &[
+                    ("arm", Alignment::Left),
+                    ("label", Alignment::Left),
+                    ("learning path", Alignment::Left),
+                ],
+                |t| {
+                    t.row([
+                        format!("`{C3_BPTT_SUPERSPIKE_REFERENCE}`"),
+                        "superspike-bptt".to_string(),
+                        "backward unroll through layer scores; `Δw` on CSR edges; **no** oracle correction pulses".to_string(),
+                    ]);
+                    t.row([
+                        format!("`{C3_BPTT_ORACLE_PULSES_CONTRAST}`"),
+                        "oracle-pulses".to_string(),
+                        "oracle `force_spike` target pulses + STDP credit (same idea as c3v2 matched reference; **not BPTT**)".to_string(),
+                    ]);
+                },
+            )
+            .bullet(format!("protocol version: {}", report.protocol_version))
+            .bullet(format!("seeds: {}", config.n_seeds))
+            .bullet(format!("depth: {}..={}", config.min_depth, config.max_depth))
+            .bullet(format!(
+                "train/test per depth×seed: {}/{}",
+                config.n_train, config.n_test
+            ))
+            .bullet(format!("surrogate β: {:.1}", config.surrogate_beta))
+            .bullet(format!("D* accuracy floor: {:.3}", config.accuracy_floor))
+            .blank_line()
+            .verdict_line(&report.verdict);
         if report.verdict == C3BpttVerdict::Pilot {
-            md.push_str(
-                "> PILOT only: development seeds validate mechanics and cannot support a scientific D* claim.\n\n",
+            rb.paragraph(
+                "> PILOT only: development seeds validate mechanics and cannot support a scientific D* claim.",
             );
         }
+        rb.h2("Arm hashes and D*")
+            .table(
+                &[
+                    ("arm", Alignment::Left),
+                    ("hash", Alignment::Left),
+                    ("D*", Alignment::Right),
+                ],
+                |t| {
+                    for result in &report.arm_results {
+                        t.row([
+                            format!("`{}`", result.arm.as_str()),
+                            format!("`{}`", result.config_hash),
+                            opt_depth(result.d_star),
+                        ]);
+                    }
+                },
+            )
+            .h2("Accuracy by depth")
+            .table(
+                &[
+                    ("depth", Alignment::Right),
+                    ("arm", Alignment::Left),
+                    ("mean", Alignment::Right),
+                    ("variance", Alignment::Right),
+                ],
+                |t| {
+                    for result in &report.depth_results {
+                        t.row([
+                            result.depth.to_string(),
+                            format!("`{}`", result.arm.as_str()),
+                            format!("{:.4}", result.mean_accuracy),
+                            format!("{:.6}", result.variance_accuracy),
+                        ]);
+                    }
+                },
+            )
+            .h2("Interpretation contract")
+            .bullet(
+                "SuperSpike BPTT is the scientifically meaningful gradient reference on \
+                 this graph; oracle pulses are a labeled contrast only.",
+            )
+            .bullet("Outcomes do not reopen frozen `c3v2-*` or canonical C1 G2.");
+        rb.finish()
+    }
+}
 
-        md.push_str("## Arm hashes and D*\n\n");
-        md.push_str("| arm | hash | D* |\n|---|---|---:|\n");
-        for result in &report.arm_results {
-            md.push_str(&format!(
-                "| `{}` | `{}` | {} |\n",
-                result.arm.as_str(),
-                result.config_hash,
-                opt_depth(result.d_star)
-            ));
-        }
-
-        md.push_str("\n## Accuracy by depth\n\n");
-        md.push_str("| depth | arm | mean | variance |\n|---:|---|---:|---:|\n");
-        for result in &report.depth_results {
-            md.push_str(&format!(
-                "| {} | `{}` | {:.4} | {:.6} |\n",
-                result.depth,
-                result.arm.as_str(),
-                result.mean_accuracy,
-                result.variance_accuracy
-            ));
-        }
-
-        md.push_str(
-            "\n## Interpretation contract\n\n\
-             - SuperSpike BPTT is the scientifically meaningful gradient reference on \
-             this graph; oracle pulses are a labeled contrast only.\n\
-             - Outcomes do not reopen frozen `c3v2-*` or canonical C1 G2.\n",
-        );
-        md
+impl crate::logging::ReportVerdict for C3BpttVerdict {
+    fn verdict_label(&self) -> &'static str {
+        self.as_str()
     }
 }
 

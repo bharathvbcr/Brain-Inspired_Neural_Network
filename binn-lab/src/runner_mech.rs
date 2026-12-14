@@ -56,98 +56,105 @@ impl MechRunner {
     }
 
     pub fn render_markdown(report: &MechReport, config: &MechConfig) -> String {
-        let mut md = String::new();
-        md.push_str("# BINN credit mechanism diagnostic (C1-MECH)\n\n");
-        md.push_str(
-            "**claim_axis:** Mechanism measurement (recording)\n\
-             **object_under_test:** One-step update usefulness on frozen matched dense-LIF\n\
-             **may_claim:** Relative loss-drop / eligibility-energy across credit rules\n\
-             **must_not_claim:** Gate G2 reopen; neuromorphic SOTA; “local learning impossible”\n\n",
-        );
-        md.push_str(
-            "Does **not** mutate frozen hashes `c1-118207fbc3eaba53`, \
-             `c1-match-5dc6822e71229e9e`, `c1-dfa-*`, or `c1-rl-*`.\n\n",
-        );
-        md.push_str(&format!(
-            "- schedule: **{}**\n\
-             - config hash: `{}`\n\
-             - protocol version: {}\n\
-             - seeds: {}\n\
-             - probes/seed: {}\n\
-             - hidden / β: {} / {:.1}\n\
-             - forward: feed-forward matched dense-LIF (wrec=0)\n\
-             - warm-start: 30 SuperSpike epochs on probe set, then freeze\n\n",
-            if report.pilot {
-                "PILOT (development only — not a scientific verdict)"
-            } else {
-                "SCIENTIFIC"
-            },
-            report.config_hash,
-            report.protocol_version,
-            config.base.n_seeds,
-            config.n_probe,
-            config.base.n_hidden,
-            config.base.surrogate_beta,
-        ));
-
-        md.push_str("## Primary metrics (means)\n\n");
-        md.push_str(
-            "| arm | loss_drop | loss_drop_rotate | elig_energy_capture |\n\
-             |---|---:|---:|---:|\n",
-        );
+        use crate::logging::{Alignment, ReportBuilder};
+        let mut rb = ReportBuilder::new();
+        rb.title("BINN credit mechanism diagnostic (C1-MECH)")
+            .paragraph(
+                "**claim_axis:** Mechanism measurement (recording)\n\
+                 **object_under_test:** One-step update usefulness on frozen matched dense-LIF\n\
+                 **may_claim:** Relative loss-drop / eligibility-energy across credit rules\n\
+                 **must_not_claim:** Gate G2 reopen; neuromorphic SOTA; “local learning impossible”",
+            )
+            .paragraph(
+                "Does **not** mutate frozen hashes `c1-118207fbc3eaba53`, \
+                 `c1-match-5dc6822e71229e9e`, `c1-dfa-*`, or `c1-rl-*`.",
+            )
+            .bullet(format!(
+                "schedule: **{}**",
+                if report.pilot {
+                    "PILOT (development only — not a scientific verdict)"
+                } else {
+                    "SCIENTIFIC"
+                }
+            ))
+            .bullet(format!("config hash: `{}`", report.config_hash))
+            .bullet(format!("protocol version: {}", report.protocol_version))
+            .bullet(format!("seeds: {}", config.base.n_seeds))
+            .bullet(format!("probes/seed: {}", config.n_probe))
+            .bullet(format!(
+                "hidden / β: {} / {:.1}",
+                config.base.n_hidden, config.base.surrogate_beta
+            ))
+            .bullet("forward: feed-forward matched dense-LIF (wrec=0)")
+            .bullet("warm-start: 30 SuperSpike epochs on probe set, then freeze")
+            .blank_line()
+            .h2("Primary metrics (means)")
+            .table(
+                &[
+                    ("arm", Alignment::Left),
+                    ("loss_drop", Alignment::Right),
+                    ("loss_drop_rotate", Alignment::Right),
+                    ("elig_energy_capture", Alignment::Right),
+                ],
+                |t| {
+                    for a in &report.mean_arms {
+                        t.row([
+                            format!("`{}`", a.arm),
+                            format!("{:.6}", a.loss_drop),
+                            format!("{:.6}", a.loss_drop_rotate),
+                            format!("{:.4}", a.elig_energy_capture),
+                        ]);
+                    }
+                },
+            )
+            .paragraph(
+                "`loss_drop` = BCE decrease after a **unit-norm** one-step `win` update. \
+                 `loss_drop_rotate` shuffles the same-norm vector (direction control). \
+                 `elig_energy_capture` = fraction of SuperSpike ‖∇L‖² on synapses with |E|>ε \
+                 (shared E; identical across arms).",
+            )
+            .h2("Secondary (not headline)")
+            .table(
+                &[
+                    ("arm", Alignment::Left),
+                    ("cosine(Δw, −∇L_SS)", Alignment::Right),
+                    ("sign_agree", Alignment::Right),
+                ],
+                |t| {
+                    for a in &report.mean_arms {
+                        t.row([
+                            format!("`{}`", a.arm),
+                            format!("{:.4}", a.cosine_vs_ss),
+                            format!("{:.4}", a.sign_agree_vs_ss),
+                        ]);
+                    }
+                },
+            )
+            .h2("Per-seed loss_drop");
+        let mut cols: Vec<(&str, Alignment)> = vec![("seed", Alignment::Right)];
         for a in &report.mean_arms {
-            md.push_str(&format!(
-                "| `{}` | {:.6} | {:.6} | {:.4} |\n",
-                a.arm, a.loss_drop, a.loss_drop_rotate, a.elig_energy_capture
-            ));
+            cols.push((a.arm, Alignment::Right));
         }
-        md.push_str(
-            "\n`loss_drop` = BCE decrease after a **unit-norm** one-step `win` update. \
-             `loss_drop_rotate` shuffles the same-norm vector (direction control). \
-             `elig_energy_capture` = fraction of SuperSpike ‖∇L‖² on synapses with |E|>ε \
-             (shared E; identical across arms).\n\n",
-        );
-
-        md.push_str("## Secondary (not headline)\n\n");
-        md.push_str(
-            "| arm | cosine(Δw, −∇L_SS) | sign_agree |\n\
-             |---|---:|---:|\n",
-        );
-        for a in &report.mean_arms {
-            md.push_str(&format!(
-                "| `{}` | {:.4} | {:.4} |\n",
-                a.arm, a.cosine_vs_ss, a.sign_agree_vs_ss
-            ));
-        }
-
-        md.push_str("\n## Per-seed loss_drop\n\n");
-        md.push_str("| seed");
-        for a in &report.mean_arms {
-            md.push_str(&format!(" | {}", a.arm));
-        }
-        md.push_str(" |\n|---:");
-        for _ in &report.mean_arms {
-            md.push_str("|---:");
-        }
-        md.push_str("|\n");
-        for s in &report.seeds {
-            md.push_str(&format!("| {}", s.seed));
-            for a in &s.arms {
-                md.push_str(&format!(" | {:.6}", a.loss_drop));
+        rb.table(&cols, |t| {
+            for s in &report.seeds {
+                let mut cells = Vec::with_capacity(s.arms.len() + 1);
+                cells.push(s.seed.to_string());
+                for a in &s.arms {
+                    cells.push(format!("{:.6}", a.loss_drop));
+                }
+                t.row(cells);
             }
-            md.push_str(" |\n");
-        }
-
-        md.push_str(
-            "\n## Reproduce\n\n\
-             ```bash\n\
+        })
+        .h2("Reproduce")
+        .raw(
+            "```bash\n\
              cargo run --locked --release -p binn-lab --bin c1 -- --matched-mech --quick \\\n\
                --out results/c1_credit_mech.md\n\
              cargo run --locked --release -p binn-lab --bin c1 -- --matched-mech \\\n\
                --out results/c1_credit_mech.md\n\
              ```\n",
         );
-        md
+        rb.finish()
     }
 }
 

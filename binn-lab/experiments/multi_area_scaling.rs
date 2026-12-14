@@ -39,6 +39,7 @@ use binn_core::Rng;
 use binn_data::{Sample, SynthConfig, SyntheticStream};
 use binn_engine::{CellId, Engine};
 use binn_lab::guards::{ReadoutAudit, StimulusProbe, Verdict};
+use binn_lab::{Alignment, ReportBuilder};
 use binn_learn::multi_area_learn::{winners_to_activity, MultiAreaLearner};
 
 /// Preregistered accuracy floor.
@@ -201,8 +202,8 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .cloned();
 
-    let mut report_lines = Vec::new();
-    report_lines.push("# Multi-Area Structural Scaling Report\n\n".to_string());
+    let mut rb = ReportBuilder::new();
+    rb.title("Multi-Area Structural Scaling Report");
 
     if eval_scaling {
         println!("=== Evaluating Multi-Area Structural Scaling ===");
@@ -227,21 +228,15 @@ fn main() {
         let n_features = dataset[0].values.len();
         let w_stim = stimulus_projection(n_features, DATASET_SEED);
 
-        report_lines.push(format!(
-            "## Learning accuracy across multi-area depths\n\n\
-             Dataset seed fixed at `{DATASET_SEED}` across all area counts \
-             (n_train={}, n_test={}); area count is the only independent variable.\n\n",
-            train_samples.len(),
-            test_samples.len()
-        ));
-        report_lines.push(
-            "| Area count (M) | Total cells | Train accuracy | Test accuracy | 95% CI | \
-             Constant-predictor baseline | Verdict |\n\
-             |---:|---:|---:|---:|---|---:|---|\n"
-                .to_string(),
-        );
+        rb.h2("Learning accuracy across multi-area depths")
+            .paragraph(format!(
+                "Dataset seed fixed at `{DATASET_SEED}` across all area counts \
+                 (n_train={}, n_test={}); area count is the only independent variable.",
+                train_samples.len(),
+                test_samples.len()
+            ));
 
-        let mut audits = Vec::new();
+        let mut summary_rows: Vec<(usize, usize, f32, ReadoutAudit, Verdict)> = Vec::new();
 
         for n_areas in area_counts {
             let annealer = WtaAnnealer::new(2.0, 0.1, n_epochs);
@@ -361,35 +356,57 @@ fn main() {
             println!("Areas M={n_areas:2} | {total_cells:4} cells | train={final_train_acc:.4} | {audit}");
             audit.assert_non_degenerate(&format!("multi-area-M{n_areas}"));
             let verdict = Verdict::evaluate(&audit, ACCURACY_FLOOR, true);
-
-            report_lines.push(format!(
-                "| M = {n_areas} | {total_cells} | {final_train_acc:.4} | {:.4} | [{:.4}, {:.4}] | {:.4} | {} |\n",
-                audit.accuracy,
-                audit.accuracy_lcb95,
-                audit.accuracy_ucb95,
-                audit.constant_predictor_accuracy,
-                verdict.label(),
-            ));
-            audits.push((n_areas, audit));
+            summary_rows.push((n_areas, total_cells, final_train_acc, audit, verdict));
         }
 
-        report_lines.push("\n### Readout audit\n\n".to_string());
-        report_lines.push(format!("{}\n", ReadoutAudit::markdown_header()));
-        for (m, audit) in &audits {
-            report_lines.push(format!("{}\n", audit.markdown_row(&format!("M = {m}"))));
-        }
+        rb.table(
+            &[
+                ("Area count (M)", Alignment::Right),
+                ("Total cells", Alignment::Right),
+                ("Train accuracy", Alignment::Right),
+                ("Test accuracy", Alignment::Right),
+                ("95% CI", Alignment::Left),
+                ("Constant-predictor baseline", Alignment::Right),
+                ("Verdict", Alignment::Left),
+            ],
+            |t| {
+                for (n_areas, total_cells, final_train_acc, audit, verdict) in &summary_rows {
+                    t.row_with_verdict(
+                        [
+                            format!("M = {n_areas}"),
+                            total_cells.to_string(),
+                            format!("{final_train_acc:.4}"),
+                            format!("{:.4}", audit.accuracy),
+                            format!("[{:.4}, {:.4}]", audit.accuracy_lcb95, audit.accuracy_ucb95),
+                            format!("{:.4}", audit.constant_predictor_accuracy),
+                        ],
+                        verdict,
+                    );
+                }
+            },
+        );
+
+        let audit_labels: Vec<(String, &ReadoutAudit)> = summary_rows
+            .iter()
+            .map(|(m, _, _, audit, _)| (format!("M = {m}"), audit))
+            .collect();
+        rb.h3("Readout audit").audit_table(
+            audit_labels
+                .iter()
+                .map(|(label, audit)| (label.as_str(), *audit)),
+        );
 
         // Scaling is a claim about differences between area counts. State
         // explicitly whether the CIs even permit such a claim.
-        if audits.len() >= 2 {
-            let (m_lo, a_lo) = &audits[0];
-            let (m_hi, a_hi) = &audits[audits.len() - 1];
+        if summary_rows.len() >= 2 {
+            let (m_lo, _, _, a_lo, _) = &summary_rows[0];
+            let (m_hi, _, _, a_hi, _) = &summary_rows[summary_rows.len() - 1];
             let separated = a_hi.accuracy_lcb95 > a_lo.accuracy_ucb95
                 || a_lo.accuracy_lcb95 > a_hi.accuracy_ucb95;
-            report_lines.push(format!(
-                "\n**Scaling separation (M = {m_lo} vs M = {m_hi}):** {}. \
+            rb.paragraph(format!(
+                "**Scaling separation (M = {m_lo} vs M = {m_hi}):** {}. \
                  M={m_lo} 95% CI [{:.4}, {:.4}]; M={m_hi} 95% CI [{:.4}, {:.4}]. \
-                 A scaling claim requires non-overlapping intervals.\n\n",
+                 A scaling claim requires non-overlapping intervals.",
                 if separated {
                     "intervals are disjoint"
                 } else {
@@ -417,73 +434,78 @@ fn main() {
         let counts = if is_quick { vec![2, 4] } else { vec![4, 8, 16] };
         let cells_per_area = 500;
 
-        report_lines.push("## Multi-area throughput\n\n".to_string());
+        rb.h2("Multi-area throughput");
         if arms.len() < 2 {
-            report_lines.push(format!(
+            rb.paragraph(format!(
                 "> Only one backend is available (**{}**). Metal GPU is unavailable on this \
                  build/host (`Backend::MetalGpu.is_available() == false`), so no GPU column is \
-                 emitted.\n\n",
+                 emitted.",
                 arms[0].label()
             ));
         }
 
-        let mut header = String::from("| Area count (M) | Total cells | nnz |");
-        let mut sep = String::from("|---:|---:|---:|");
+        let mut col_labels: Vec<String> =
+            vec!["Area count (M)".into(), "Total cells".into(), "nnz".into()];
         for a in &arms {
-            header.push_str(&format!(" {} (ms/step) |", a.label()));
-            sep.push_str("---:|");
+            col_labels.push(format!("{} (ms/step)", a.label()));
         }
-        report_lines.push(format!("{header}\n{sep}\n"));
+        let cols: Vec<(&str, Alignment)> = col_labels
+            .iter()
+            .map(|c| (c.as_str(), Alignment::Right))
+            .collect();
 
-        for m in counts {
-            let total_cells = m * cells_per_area;
-            let density = 0.05;
-            let nnz_per_row = ((total_cells as f32) * density) as usize;
-            let mut adj = vec![Vec::new(); total_cells];
-            for r in 0..total_cells {
-                for i in 0..nnz_per_row {
-                    adj[r].push(((r + i * 3) % total_cells) as u32);
+        rb.table(&cols, |t| {
+            for m in counts {
+                let total_cells = m * cells_per_area;
+                let density = 0.05;
+                let nnz_per_row = ((total_cells as f32) * density) as usize;
+                let mut adj = vec![Vec::new(); total_cells];
+                for r in 0..total_cells {
+                    for i in 0..nnz_per_row {
+                        adj[r].push(((r + i * 3) % total_cells) as u32);
+                    }
                 }
-            }
-            let csr = Csr::from_adjacency(&adj);
-            let weights = vec![0.1f32; csr.nnz()];
-            let x = vec![1.0f32; total_cells];
-            let iterations = if is_quick { 30 } else { 100 };
+                let csr = Csr::from_adjacency(&adj);
+                let weights = vec![0.1f32; csr.nnz()];
+                let x = vec![1.0f32; total_cells];
+                let iterations = if is_quick { 30 } else { 100 };
 
-            let mut row = format!("| M = {m} | {total_cells} | {} |", csr.nnz());
-            for &arm in &arms {
-                let backend = SpmvBackend::new(SpmvBackendConfig {
-                    backend: arm,
-                    batch_size: 1024,
-                });
-                let op = backend
-                    .prepare_sparse(&csr, &weights)
-                    .expect("valid sparse plan");
-                let mut y = vec![0.0f32; total_cells];
-                op.spmv(&x, &mut y).expect("resident SpMV warmup");
+                let mut cells = vec![
+                    format!("M = {m}"),
+                    total_cells.to_string(),
+                    csr.nnz().to_string(),
+                ];
+                for &arm in &arms {
+                    let backend = SpmvBackend::new(SpmvBackendConfig {
+                        backend: arm,
+                        batch_size: 1024,
+                    });
+                    let op = backend
+                        .prepare_sparse(&csr, &weights)
+                        .expect("valid sparse plan");
+                    let mut y = vec![0.0f32; total_cells];
+                    op.spmv(&x, &mut y).expect("resident SpMV warmup");
 
-                let mut y = vec![0.0f32; total_cells];
-                let start = Instant::now();
-                for _ in 0..iterations {
-                    op.spmv(&x, &mut y).expect("resident SpMV");
+                    let mut y = vec![0.0f32; total_cells];
+                    let start = Instant::now();
+                    for _ in 0..iterations {
+                        op.spmv(&x, &mut y).expect("resident SpMV");
+                    }
+                    let ms = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+                    println!(
+                        "M = {m:2} ({total_cells:5} cells): {} = {ms:.3} ms/step",
+                        backend.label()
+                    );
+                    cells.push(format!("{ms:.3}"));
                 }
-                let ms = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
-                println!(
-                    "M = {m:2} ({total_cells:5} cells): {} = {ms:.3} ms/step",
-                    backend.label()
-                );
-                row.push_str(&format!(" {ms:.3} |"));
+                t.row(cells);
             }
-            report_lines.push(format!("{row}\n"));
-        }
-        report_lines.push("\n".to_string());
+        });
     }
 
     if let Some(path) = out_path {
         let mut file = File::create(&path).expect("failed to create report file");
-        for line in &report_lines {
-            file.write_all(line.as_bytes()).expect("write error");
-        }
+        file.write_all(rb.finish().as_bytes()).expect("write error");
         println!("\nReport written to: {path}");
     }
 }

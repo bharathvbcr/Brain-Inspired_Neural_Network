@@ -102,16 +102,17 @@ pub use eventprop_match_config::{
     C1_EVENTPROP_HASH_PREFIX, C1_EVENTPROP_PROTOCOL_VERSION,
 };
 pub use guards::{
-    gap_closed_clamped, gap_closed_exceeds_ceiling, wilson_interval, Degeneracy, ReadoutAudit,
-    StimulusProbe, Verdict, CONSTANT_PREDICTOR_EPS, MIN_EVAL_SAMPLES, Z_95,
+    gap_closed_clamped, gap_closed_exceeds_ceiling, wilson_interval, ActivityDiagnostics,
+    Degeneracy, EvaluatedArm, ReadoutAudit, StimulusProbe, Verdict, ACTIVITY_MAX, ACTIVITY_MIN,
+    CONSTANT_PREDICTOR_EPS, MAJORITY_PRED_MAX, MIN_EVAL_SAMPLES, MIN_STATE_DIVERSITY, Z_95,
 };
 pub use instrument_status::{
     authorize_campaign, CampaignKind, InstrumentState, SHD_INSTRUMENT_STATE,
 };
 pub use logging::{
-    json_escape, trace_export_seed, trace_out_path, write_report, EmitError, RunLog,
-    StructuredLogger, TraceArea, TraceEligEdge, TraceProjection, TraceRecorder, TraceScore,
-    TraceWeightEdge, TRACE_OUT_ENV, TRACE_SEED_ENV,
+    json_escape, trace_export_seed, trace_out_path, write_report, Alignment, EmitError,
+    ReportBuilder, ReportVerdict, RunLog, StructuredLogger, TableBuilder, TraceArea, TraceEligEdge,
+    TraceProjection, TraceRecorder, TraceScore, TraceWeightEdge, TRACE_OUT_ENV, TRACE_SEED_ENV,
 };
 pub use mac_probe_config::{
     effective_init_w, readout_boost_and_gain, scaled_k_wta, syn_matched_fan_out, MacProbeConfig,

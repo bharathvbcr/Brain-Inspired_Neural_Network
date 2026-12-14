@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use binn_lab::guards::{gap_closed_clamped, gap_closed_exceeds_ceiling, CeilingHealth, Verdict};
+use binn_lab::logging::{Alignment, ReportBuilder};
 use binn_lab::{freeze_trials, mean, samples_to_gradient_examples, std_error, Config};
 use binn_learn::{
     MatchedGradient, MatchedRlFlat, MatchedRlLearnedFb, MatchedRlReinforceFb, DEFAULT_MATCHED_BETA,
@@ -139,20 +140,20 @@ fn main() -> ExitCode {
 
         results.push(TransferSeedResult {
             seed,
-            flat_acc: r_flat.accuracy,
-            frozen_rfb_acc: r_frozen.accuracy,
-            learned_rfb_acc: r_learned.accuracy,
-            gradient_acc: r_grad.accuracy,
+            flat_acc: r_flat.accuracy(),
+            frozen_rfb_acc: r_frozen.accuracy(),
+            learned_rfb_acc: r_learned.accuracy(),
+            gradient_acc: r_grad.accuracy(),
         });
 
         println!(
             "Seed {:2}/{}: Flat={:.4} | FrozenRFB={:.4} | LearnedRFB={:.4} | Grad={:.4}",
             s_idx + 1,
             n_seeds,
-            r_flat.accuracy,
-            r_frozen.accuracy,
-            r_learned.accuracy,
-            r_grad.accuracy
+            r_flat.accuracy(),
+            r_frozen.accuracy(),
+            r_learned.accuracy(),
+            r_grad.accuracy()
         );
     }
 
@@ -269,41 +270,92 @@ fn main() -> ExitCode {
         )
     };
 
-    let summary = format!(
-        "# Matched Online-FB Schedule Contrast Report\n\n\
-        **Protocol Version:** {PROTOCOL_VERSION}  \n\
-        **Experiment ID:** {EXPERIMENT_NAME} (historical name; **matched-only**)  \n\
-        **Schedule:** {} (n={n_seeds})  \n\
-        **Substrate:** matched dense-LIF — **not** live Engine / muted-θ / k-WTA  \n\
-        **claim_axis:** exploratory matched schedule (not MUST live-transfer)  \n\
-        **must_not_claim:** live k-WTA PASS; Gate G2 cleared on live C1; breaks transfer barrier  \n\n\
-        **Gap-closed:** clamped to `[0, 1]` via `binn_lab::guards::gap_closed_clamped`, \
-        identical to the C1 runner.  \n\n\
-        ## Matched Accuracy Summary (Mean ± SE)\n\n\
-        | Arm | Mean Accuracy | SE | Gap Closed Mean | Gap Closed LCB (95%) | Floor (≥{ACCURACY_FLOOR}) | Verdict |\n\
-        |---|---:|---:|---:|---:|---|---|\n\
-        | Baseline Flat (±1 Broadcast) | {m_flat:.4} | {se_flat:.4} | — | — | {} | {} |\n\
-        | Frozen REINFORCE×B_i (v12) | {m_frozen:.4} | {se_frozen:.4} | — | — | {} | {} |\n\
-        | **Online Learned B_i Alignment** | **{m_learned:.4}** | **{se_learned:.4}** | **{gap_learned_m:.4}** | **{gap_learned_lcb:.4}** | **{}** | **{}** |\n\
-        | Gradient Reference Ceiling | {m_grad:.4} | {se_grad:.4} | 1.0000 | 1.0000 | reference | reference |\n\n\
-        ## Harness health\n\n\
-        {harness_note}\n\n\
-        ## Scientific Verdict\n\n\
-        - Accuracy floor (≥{ACCURACY_FLOOR}): **{}**\n\
-        - Gap-closed LCB (>{GAP_LCB_THRESHOLD}): **{}**\n\
-        - Online Learned B_i Alignment (matched-only): {}\n\
-        - Live transfer package remains v13–v24 **FAIL** (see PUBLISHABLE_CLAIMS §2b–2c).\n",
-        if quick { "QUICK / PILOT" } else { "FULL SCIENTIFIC" },
-        v_flat.label(),
-        v_flat.label(),
-        v_frozen.label(),
-        v_frozen.label(),
-        v_learned_floor.label(),
-        learned_overall.label(),
-        v_learned_floor.label(),
-        v_learned_gap.label(),
-        matched_threshold_note,
+    let mut rb = ReportBuilder::new();
+    rb.title("Matched Online-FB Schedule Contrast Report");
+    rb.paragraph(format!(
+        "**Protocol Version:** {PROTOCOL_VERSION}  \n\
+         **Experiment ID:** {EXPERIMENT_NAME} (historical name; **matched-only**)  \n\
+         **Schedule:** {} (n={n_seeds})  \n\
+         **Substrate:** matched dense-LIF — **not** live Engine / muted-θ / k-WTA  \n\
+         **claim_axis:** exploratory matched schedule (not MUST live-transfer)  \n\
+         **must_not_claim:** live k-WTA PASS; Gate G2 cleared on live C1; breaks transfer barrier",
+        if quick {
+            "QUICK / PILOT"
+        } else {
+            "FULL SCIENTIFIC"
+        }
+    ));
+    rb.paragraph(
+        "**Gap-closed:** clamped to `[0, 1]` via `binn_lab::guards::gap_closed_clamped`, \
+         identical to the C1 runner.",
     );
+    rb.h2("Matched Accuracy Summary (Mean ± SE)");
+    let floor_col = format!("Floor (≥{ACCURACY_FLOOR})");
+    rb.table(
+        &[
+            ("Arm", Alignment::Left),
+            ("Mean Accuracy", Alignment::Right),
+            ("SE", Alignment::Right),
+            ("Gap Closed Mean", Alignment::Right),
+            ("Gap Closed LCB (95%)", Alignment::Right),
+            (floor_col.as_str(), Alignment::Left),
+            ("Verdict", Alignment::Left),
+        ],
+        |t| {
+            t.row([
+                "Baseline Flat (±1 Broadcast)".to_string(),
+                format!("{m_flat:.4}"),
+                format!("{se_flat:.4}"),
+                "—".to_string(),
+                "—".to_string(),
+                v_flat.label().to_string(),
+                v_flat.label().to_string(),
+            ]);
+            t.row([
+                "Frozen REINFORCE×B_i (v12)".to_string(),
+                format!("{m_frozen:.4}"),
+                format!("{se_frozen:.4}"),
+                "—".to_string(),
+                "—".to_string(),
+                v_frozen.label().to_string(),
+                v_frozen.label().to_string(),
+            ]);
+            t.row([
+                "**Online Learned B_i Alignment**".to_string(),
+                format!("**{m_learned:.4}**"),
+                format!("**{se_learned:.4}**"),
+                format!("**{gap_learned_m:.4}**"),
+                format!("**{gap_learned_lcb:.4}**"),
+                format!("**{}**", v_learned_floor.label()),
+                format!("**{}**", learned_overall.label()),
+            ]);
+            t.row([
+                "Gradient Reference Ceiling".to_string(),
+                format!("{m_grad:.4}"),
+                format!("{se_grad:.4}"),
+                "1.0000".to_string(),
+                "1.0000".to_string(),
+                "reference".to_string(),
+                "reference".to_string(),
+            ]);
+        },
+    );
+    rb.h2("Harness health");
+    rb.paragraph(&harness_note);
+    rb.h2("Scientific Verdict");
+    rb.bullet(format!(
+        "Accuracy floor (≥{ACCURACY_FLOOR}): **{}**",
+        v_learned_floor.label()
+    ));
+    rb.bullet(format!(
+        "Gap-closed LCB (>{GAP_LCB_THRESHOLD}): **{}**",
+        v_learned_gap.label()
+    ));
+    rb.bullet(format!(
+        "Online Learned B_i Alignment (matched-only): {matched_threshold_note}"
+    ));
+    rb.bullet("Live transfer package remains v13–v24 **FAIL** (see PUBLISHABLE_CLAIMS §2b–2c).");
+    let summary = rb.finish();
 
     println!("\n{summary}");
 

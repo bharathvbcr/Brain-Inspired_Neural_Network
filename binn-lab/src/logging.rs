@@ -5,6 +5,7 @@
 //!
 //! Trace export is stdlib-only JSON (no `serde`); one object per line.
 
+use binn_core::eval::{EvaluatedArm, ReadoutAudit, Verdict};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -563,6 +564,320 @@ pub fn trace_export_seed() -> Option<u64> {
         .and_then(|s| s.parse().ok())
 }
 
+// ---------------------------------------------------------------------------
+// Typed Markdown report builder
+// ---------------------------------------------------------------------------
+
+/// Column alignment in a Markdown table rendered by [`ReportBuilder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alignment {
+    Left,
+    Right,
+}
+
+impl Alignment {
+    #[inline]
+    fn separator(self) -> &'static str {
+        match self {
+            Alignment::Left => "---",
+            Alignment::Right => "---:",
+        }
+    }
+}
+
+/// Typed verdict that can be rendered by [`ReportBuilder`] without hand-written
+/// verdict string literals in report templates.
+pub trait ReportVerdict {
+    /// Short canonical label (e.g., `"PASS"`, `"FAIL"`, `"DEGENERATE"`).
+    fn verdict_label(&self) -> &'static str;
+
+    /// Optional one-line rationale or detail accompanying the verdict.
+    fn verdict_detail(&self) -> Option<String> {
+        None
+    }
+}
+
+impl ReportVerdict for Verdict {
+    fn verdict_label(&self) -> &'static str {
+        self.label()
+    }
+}
+
+/// Row builder for a Markdown table inside [`ReportBuilder::table`].
+pub struct TableBuilder<'a> {
+    out: &'a mut String,
+    n_cols: usize,
+}
+
+impl<'a> TableBuilder<'a> {
+    /// Append a row of stringified cells.
+    pub fn row<I, S>(&mut self, cells: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.out.push('|');
+        let mut count = 0usize;
+        for cell in cells {
+            self.out.push(' ');
+            self.out.push_str(cell.as_ref());
+            self.out.push_str(" |");
+            count += 1;
+        }
+        debug_assert_eq!(
+            count, self.n_cols,
+            "TableBuilder::row cell count ({count}) != header column count ({})",
+            self.n_cols
+        );
+        self.out.push('\n');
+        self
+    }
+
+    /// Append a row whose final column is a typed [`ReportVerdict`].
+    pub fn row_with_verdict<I, S, V>(&mut self, prefix_cells: I, verdict: &V) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        V: ReportVerdict,
+    {
+        self.out.push('|');
+        let mut count = 0usize;
+        for cell in prefix_cells {
+            self.out.push(' ');
+            self.out.push_str(cell.as_ref());
+            self.out.push_str(" |");
+            count += 1;
+        }
+        self.out.push(' ');
+        self.out.push_str(verdict.verdict_label());
+        self.out.push_str(" |\n");
+        count += 1;
+        debug_assert_eq!(
+            count, self.n_cols,
+            "TableBuilder::row_with_verdict cell count ({count}) != header column count ({})",
+            self.n_cols
+        );
+        self
+    }
+}
+
+/// Centralized Markdown report builder that renders tables, [`ReadoutAudit`]
+/// diagnostics, [`EvaluatedArm`] summaries, and typed [`ReportVerdict`] blocks
+/// without hand-formatted verdict templates.
+#[derive(Clone, Debug, Default)]
+pub struct ReportBuilder {
+    out: String,
+}
+
+impl ReportBuilder {
+    /// Create an empty report builder.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append a level-1 document title (`# ...`).
+    pub fn title(&mut self, text: impl AsRef<str>) -> &mut Self {
+        let _ = writeln!(&mut self.out, "# {}\n", text.as_ref());
+        self
+    }
+
+    /// Append a level-2 section heading (`## ...`).
+    pub fn h2(&mut self, text: impl AsRef<str>) -> &mut Self {
+        let _ = writeln!(&mut self.out, "## {}\n", text.as_ref());
+        self
+    }
+
+    /// Append a level-3 subsection heading (`### ...`).
+    pub fn h3(&mut self, text: impl AsRef<str>) -> &mut Self {
+        let _ = writeln!(&mut self.out, "### {}\n", text.as_ref());
+        self
+    }
+
+    /// Append a paragraph followed by a blank line.
+    pub fn paragraph(&mut self, text: impl AsRef<str>) -> &mut Self {
+        let _ = writeln!(&mut self.out, "{}\n", text.as_ref());
+        self
+    }
+
+    /// Append a single line terminated by `\n`.
+    pub fn line(&mut self, text: impl AsRef<str>) -> &mut Self {
+        let _ = writeln!(&mut self.out, "{}", text.as_ref());
+        self
+    }
+
+    /// Append a blank line.
+    pub fn blank_line(&mut self) -> &mut Self {
+        self.out.push('\n');
+        self
+    }
+
+    /// Append a bullet item (`- ...`).
+    pub fn bullet(&mut self, text: impl AsRef<str>) -> &mut Self {
+        let _ = writeln!(&mut self.out, "- {}", text.as_ref());
+        self
+    }
+
+    /// Append a bullet key-value item (`- **key:** value`).
+    pub fn kv(&mut self, key: impl AsRef<str>, value: impl std::fmt::Display) -> &mut Self {
+        let _ = writeln!(&mut self.out, "- **{}:** {}", key.as_ref(), value);
+        self
+    }
+
+    /// Append raw Markdown content without modification.
+    pub fn raw(&mut self, text: impl AsRef<str>) -> &mut Self {
+        self.out.push_str(text.as_ref());
+        self
+    }
+
+    /// Render a Markdown table with typed column alignments.
+    pub fn table<F>(&mut self, columns: &[(&str, Alignment)], build: F) -> &mut Self
+    where
+        F: FnOnce(&mut TableBuilder<'_>),
+    {
+        self.out.push('|');
+        for (name, _) in columns {
+            self.out.push(' ');
+            self.out.push_str(name);
+            self.out.push_str(" |");
+        }
+        self.out.push('\n');
+        self.out.push('|');
+        for (_, align) in columns {
+            self.out.push_str(align.separator());
+            self.out.push('|');
+        }
+        self.out.push('\n');
+        let mut tb = TableBuilder {
+            out: &mut self.out,
+            n_cols: columns.len(),
+        };
+        build(&mut tb);
+        self.out.push('\n');
+        self
+    }
+
+    /// Render the canonical [`ReadoutAudit`] diagnostics table.
+    pub fn audit_table<'a, I>(&mut self, rows: I) -> &mut Self
+    where
+        I: IntoIterator<Item = (&'a str, &'a ReadoutAudit)>,
+    {
+        let _ = writeln!(&mut self.out, "{}", ReadoutAudit::markdown_header());
+        for (arm, audit) in rows {
+            let _ = writeln!(&mut self.out, "{}", audit.markdown_row(arm));
+        }
+        self.out.push('\n');
+        self
+    }
+
+    /// Render a typed summary table directly from [`EvaluatedArm`] and [`Verdict`].
+    pub fn evaluated_arms_table<'a, I>(&mut self, rows: I) -> &mut Self
+    where
+        I: IntoIterator<Item = (&'a str, &'a EvaluatedArm, Verdict)>,
+    {
+        self.table(
+            &[
+                ("Arm", Alignment::Left),
+                ("Accuracy", Alignment::Right),
+                ("95% CI", Alignment::Left),
+                ("Constant baseline", Alignment::Right),
+                ("Loss", Alignment::Right),
+                ("Distinct preds", Alignment::Right),
+                ("Distinct states", Alignment::Right),
+                ("Defects", Alignment::Left),
+                ("Verdict", Alignment::Left),
+            ],
+            |t| {
+                for (name, arm, verdict) in rows {
+                    let a = &arm.audit;
+                    let defects = arm.defects();
+                    let defect_str = if defects.is_empty() {
+                        if a.defects.is_empty() {
+                            "none".to_string()
+                        } else {
+                            a.defects
+                                .iter()
+                                .map(|d| format!("{d:?}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        }
+                    } else {
+                        defects.join("; ")
+                    };
+                    let states = a
+                        .n_distinct_states
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "n/a".to_string());
+                    let loss_str = if arm.loss.is_finite() {
+                        format!("{:.4}", arm.loss)
+                    } else {
+                        "NaN".to_string()
+                    };
+                    t.row_with_verdict(
+                        [
+                            name.to_string(),
+                            format!("{:.4}", a.accuracy),
+                            format!("[{:.4}, {:.4}]", a.accuracy_lcb95, a.accuracy_ucb95),
+                            format!("{:.4}", a.constant_predictor_accuracy),
+                            loss_str,
+                            a.n_distinct_predictions.to_string(),
+                            states,
+                            defect_str,
+                        ],
+                        &verdict,
+                    );
+                }
+            },
+        )
+    }
+
+    /// Render a standalone typed verdict line (`**Verdict:** **<label>**`).
+    pub fn verdict_line<V: ReportVerdict>(&mut self, verdict: &V) -> &mut Self {
+        let _ = writeln!(
+            &mut self.out,
+            "**Verdict:** **{}**\n",
+            verdict.verdict_label()
+        );
+        if let Some(detail) = verdict.verdict_detail() {
+            let _ = writeln!(&mut self.out, "{detail}\n");
+        }
+        self
+    }
+
+    /// Render a titled verdict section with optional rationale text.
+    pub fn verdict_block<V: ReportVerdict>(
+        &mut self,
+        heading: &str,
+        verdict: &V,
+        detail: Option<&str>,
+    ) -> &mut Self {
+        self.h2(heading);
+        let _ = writeln!(
+            &mut self.out,
+            "**Verdict:** **{}**\n",
+            verdict.verdict_label()
+        );
+        if let Some(d) = detail {
+            let _ = writeln!(&mut self.out, "{d}\n");
+        } else if let Some(d) = verdict.verdict_detail() {
+            let _ = writeln!(&mut self.out, "{d}\n");
+        }
+        self
+    }
+
+    /// Borrow the rendered Markdown so far.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.out
+    }
+
+    /// Consume the builder and return the rendered Markdown report.
+    #[inline]
+    pub fn finish(self) -> String {
+        self.out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,5 +1060,35 @@ mod tests {
         assert!(file_lines[0].contains(r#""type":"meta""#));
         assert!(file_lines[1].contains(r#""type":"spike""#));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn report_builder_renders_evaluated_arms_and_verdict() {
+        use binn_core::eval::StimulusProbe;
+        let targets: Vec<u32> = (0..60).map(|i| (i % 3) as u32).collect();
+        let mut probe = StimulusProbe::new();
+        for i in 0..60usize {
+            probe.observe_f32(&[i as f32, (i * 2) as f32]);
+        }
+        let audit = ReadoutAudit::new_multiclass(&targets, &targets, Some(&probe));
+        let arm = EvaluatedArm::new("healthy", audit, 0.12);
+        let verdict = arm.verdict(0.50, true);
+        assert_eq!(verdict, Verdict::Pass);
+
+        let mut rb = ReportBuilder::new();
+        rb.title("Test Report")
+            .kv("seed", 42)
+            .blank_line()
+            .h2("Results")
+            .evaluated_arms_table([("healthy", &arm, verdict)])
+            .h2("Readout Diagnostics")
+            .audit_table([("healthy", &arm.audit)])
+            .verdict_block("Verdict", &verdict, Some("Cleared floor."));
+        let md = rb.finish();
+        assert!(md.contains("# Test Report"));
+        assert!(md.contains("| healthy | 1.0000 |"));
+        assert!(md.contains("| PASS |"));
+        assert!(md.contains("**Verdict:** **PASS**"));
+        assert!(md.contains("Cleared floor."));
     }
 }

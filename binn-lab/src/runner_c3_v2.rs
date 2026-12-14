@@ -194,102 +194,126 @@ impl C3V2Runner {
     }
 
     pub fn render_markdown(report: &C3V2Report, config: &C3V2Config) -> String {
-        let mut md = String::new();
-        md.push_str("# C3 v2 — production-engine credit assignment versus depth\n\n");
-        md.push_str(
-            "**Exploratory post-G2 preregistration.** Canonical C1 protocol-v2 \
-             hash `c1-118207fbc3eaba53` remains a FAIL. C3 v1 remains preserved \
-             as a tabular terminal-reward proxy and is not evidence about the \
-             production `ThreeFactor` learner.\n\n",
-        );
-        md.push_str(&format!(
-            "- protocol version: {}\n- verdict: **{}**\n- seeds: {}\n\
-             - depth: {}..={}\n- train/test per depth×seed: {}/{}\n\
-             - D* accuracy floor: {:.3}\n- production forward parity: **{}**\n\n",
-            report.protocol_version,
-            report.verdict.as_str(),
-            config.n_seeds,
-            config.min_depth,
-            config.max_depth,
-            config.n_train,
-            config.n_test,
-            config.accuracy_floor,
-            if report.parity.all_pass() {
-                "PASS"
-            } else {
-                "FAIL"
-            }
-        ));
+        use crate::logging::{Alignment, ReportBuilder};
+        let mut rb = ReportBuilder::new();
+        rb.title("C3 v2 — production-engine credit assignment versus depth")
+            .paragraph(
+                "**Exploratory post-G2 preregistration.** Canonical C1 protocol-v2 \
+                 hash `c1-118207fbc3eaba53` remains a FAIL. C3 v1 remains preserved \
+                 as a tabular terminal-reward proxy and is not evidence about the \
+                 production `ThreeFactor` learner.",
+            )
+            .bullet(format!("protocol version: {}", report.protocol_version))
+            .bullet(format!("seeds: {}", config.n_seeds))
+            .bullet(format!(
+                "depth: {}..={}",
+                config.min_depth, config.max_depth
+            ))
+            .bullet(format!(
+                "train/test per depth×seed: {}/{}",
+                config.n_train, config.n_test
+            ))
+            .bullet(format!("D* accuracy floor: {:.3}", config.accuracy_floor))
+            .bullet(format!(
+                "production forward parity: **{}**",
+                if report.parity.all_pass() {
+                    "PASS"
+                } else {
+                    "FAIL"
+                }
+            ))
+            .blank_line()
+            .verdict_line(&report.verdict);
         if report.verdict == C3V2Verdict::Pilot {
-            md.push_str(
-                "> PILOT only: development seeds validate mechanics and cannot support a scientific D* claim.\n\n",
+            rb.paragraph(
+                "> PILOT only: development seeds validate mechanics and cannot support a scientific D* claim.",
             );
         }
+        rb.h2("Arm hashes and D*")
+            .table(
+                &[
+                    ("arm", Alignment::Left),
+                    ("hash", Alignment::Left),
+                    ("D*", Alignment::Right),
+                ],
+                |t| {
+                    for result in &report.arm_results {
+                        t.row([
+                            format!("`{}`", result.arm.as_str()),
+                            format!("`{}`", result.config_hash),
+                            opt_depth(result.d_star),
+                        ]);
+                    }
+                },
+            )
+            .h2("Accuracy by depth")
+            .table(
+                &[
+                    ("depth", Alignment::Right),
+                    ("arm", Alignment::Left),
+                    ("mean", Alignment::Right),
+                    ("variance", Alignment::Right),
+                ],
+                |t| {
+                    for result in &report.depth_results {
+                        t.row([
+                            result.depth.to_string(),
+                            format!("`{}`", result.arm.as_str()),
+                            format!("{:.4}", result.mean_accuracy),
+                            format!("{:.6}", result.variance_accuracy),
+                        ]);
+                    }
+                },
+            )
+            .h2("Forward and leakage contract")
+            .table(
+                &[("check", Alignment::Left), ("passed", Alignment::Left)],
+                |t| {
+                    for (label, passed) in [
+                        ("topology", report.parity.topology_equal),
+                        ("initial weights", report.parity.initialization_equal),
+                        ("frozen examples", report.parity.frozen_examples_equal),
+                        (
+                            "initial predictions",
+                            report.parity.initial_predictions_equal,
+                        ),
+                        ("initial winners", report.parity.initial_winners_equal),
+                        ("initial charges", report.parity.initial_charges_equal),
+                        (
+                            "forward target independence",
+                            report.parity.target_independent_forward,
+                        ),
+                        ("no test updates", report.parity.test_updates_absent),
+                    ] {
+                        t.row([label.to_string(), passed.to_string()]);
+                    }
+                },
+            )
+            .h2("Protocol")
+            .paragraph(
+                "Each layer is a real event-engine transition area. A forced \
+                 `(state, operation)` source spike deposits through CSR synapses; \
+                 membrane charge selects one hard k-WTA state winner; the winner is \
+                 force-spiked so production STDP eligibility records the selected \
+                 transition. Broadcast and RPE arms receive only terminal reward. \
+                 E-prop transports current downstream-weight signals, DFA uses an \
+                 immutable random projection, and the matched reference receives \
+                 oracle per-layer target pulses only after the shared forward rollout.",
+            )
+            .paragraph(
+                "Every arm shares topology, initialization, frozen examples, forward \
+                 predictions/winners/charges at initialization, target-independent \
+                 forward execution, and test non-update checks. Oracle correction \
+                 pulses are executed after prediction in every training arm; only \
+                 the matched reference learns from them.",
+            );
+        rb.finish()
+    }
+}
 
-        md.push_str("## Arm hashes and D*\n\n");
-        md.push_str("| arm | hash | D* |\n|---|---|---:|\n");
-        for result in &report.arm_results {
-            md.push_str(&format!(
-                "| `{}` | `{}` | {} |\n",
-                result.arm.as_str(),
-                result.config_hash,
-                opt_depth(result.d_star)
-            ));
-        }
-
-        md.push_str("\n## Accuracy by depth\n\n");
-        md.push_str("| depth | arm | mean | variance |\n|---:|---|---:|---:|\n");
-        for result in &report.depth_results {
-            md.push_str(&format!(
-                "| {} | `{}` | {:.4} | {:.6} |\n",
-                result.depth,
-                result.arm.as_str(),
-                result.mean_accuracy,
-                result.variance_accuracy
-            ));
-        }
-
-        md.push_str(
-            "\n## Forward and leakage contract\n\n\
-             | check | passed |\n\
-             |---|---|\n",
-        );
-        for (label, passed) in [
-            ("topology", report.parity.topology_equal),
-            ("initial weights", report.parity.initialization_equal),
-            ("frozen examples", report.parity.frozen_examples_equal),
-            (
-                "initial predictions",
-                report.parity.initial_predictions_equal,
-            ),
-            ("initial winners", report.parity.initial_winners_equal),
-            ("initial charges", report.parity.initial_charges_equal),
-            (
-                "forward target independence",
-                report.parity.target_independent_forward,
-            ),
-            ("no test updates", report.parity.test_updates_absent),
-        ] {
-            md.push_str(&format!("| {label} | {passed} |\n"));
-        }
-
-        md.push_str(
-            "\n## Protocol\n\n\
-             Each layer is a real event-engine transition area. A forced \
-             `(state, operation)` source spike deposits through CSR synapses; \
-             membrane charge selects one hard k-WTA state winner; the winner is \
-             force-spiked so production STDP eligibility records the selected \
-             transition. Broadcast and RPE arms receive only terminal reward. \
-             E-prop transports current downstream-weight signals, DFA uses an \
-             immutable random projection, and the matched reference receives \
-             oracle per-layer target pulses only after the shared forward rollout.\n\n\
-             Every arm shares topology, initialization, frozen examples, forward \
-             predictions/winners/charges at initialization, target-independent \
-             forward execution, and test non-update checks. Oracle correction \
-             pulses are executed after prediction in every training arm; only \
-             the matched reference learns from them.\n",
-        );
-        md
+impl crate::logging::ReportVerdict for C3V2Verdict {
+    fn verdict_label(&self) -> &'static str {
+        self.as_str()
     }
 }
 

@@ -42,15 +42,7 @@ pub struct BpttBaseline {
 }
 
 /// Report produced by [`BpttBaseline::train_coincidence`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct GradientReferenceReport {
-    /// Always [`GRADIENT_REFERENCE_LABEL`].
-    pub label: &'static str,
-    /// Hold-out accuracy in `[0, 1]`.
-    pub accuracy: f32,
-    /// Mean binary cross-entropy on the hold-out set.
-    pub loss: f32,
-}
+pub type GradientReferenceReport = binn_core::eval::EvaluatedArm;
 
 /// One fixed-length temporal example accepted by the gradient reference.
 pub type GradientExample = ([f32; T], [f32; T], f32);
@@ -79,7 +71,7 @@ impl BpttBaseline {
     }
 
     /// Train on the coincidence/temporal task; return a labeled reference number.
-    pub fn train_coincidence(&mut self, epochs: usize, seed: u64) -> GradientReferenceReport {
+    pub fn train_coincidence(&mut self, epochs: usize, seed: u64) -> binn_core::eval::EvaluatedArm {
         let mut rng = Rng::new(seed ^ 0xB177_0000_00B7);
         let train_n = 128usize;
         let test_n = 64usize;
@@ -100,7 +92,7 @@ impl BpttBaseline {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         assert!(!train.is_empty(), "gradient reference needs training data");
         assert!(!test.is_empty(), "gradient reference needs test data");
         for _ in 0..epochs {
@@ -113,22 +105,28 @@ impl BpttBaseline {
             }
         }
 
-        let mut correct = 0usize;
+        let mut probe = binn_core::eval::StimulusProbe::new();
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut pred_labels = Vec::with_capacity(test.len());
         let mut loss_sum = 0.0f32;
         for (x1, x2, y) in test {
-            let (logit, _) = self.forward(x1, x2);
+            let (logit, cache) = self.forward(x1, x2);
+            probe.observe_f32(&cache.hs[T - 1]);
             let p = sigmoid(logit);
             loss_sum += bce(p, *y);
-            let pred = if p >= 0.5 { 1.0 } else { 0.0 };
-            if (pred - y).abs() < 0.5 {
-                correct += 1;
-            }
+            let pred = p >= 0.5;
+            predictions.push(pred);
+            pred_labels.push(u32::from(pred));
+            truths.push(*y >= 0.5);
         }
-        GradientReferenceReport {
-            label: GRADIENT_REFERENCE_LABEL,
-            accuracy: correct as f32 / test.len() as f32,
-            loss: loss_sum / test.len() as f32,
-        }
+        let audit = binn_core::eval::ReadoutAudit::new(&predictions, &truths, Some(&probe));
+        binn_core::eval::EvaluatedArm::new(
+            GRADIENT_REFERENCE_LABEL,
+            audit,
+            loss_sum / test.len() as f32,
+        )
+        .with_predictions(pred_labels)
     }
 
     fn forward(&self, x1: &[f32; T], x2: &[f32; T]) -> (f32, ForwardCache) {
@@ -310,10 +308,12 @@ mod tests {
         let report = bptt.train_coincidence(80, 0xC01C_1DEA);
         assert_eq!(report.label, GRADIENT_REFERENCE_LABEL);
         assert!(
-            report.accuracy >= 0.65,
+            report.accuracy() >= 0.65,
             "BPTT reference should learn coincidence; accuracy={}",
-            report.accuracy
+            report.accuracy()
         );
+        assert!(report.audit.n > 0);
+        assert!(report.audit.n_distinct_states.unwrap_or(0) > 1);
         assert!(report.loss.is_finite());
         assert!(report.loss >= 0.0);
     }

@@ -23,16 +23,7 @@ pub struct InputRateConfig {
 }
 
 /// Evaluation products retained for paired bootstrap and degeneracy gates.
-#[derive(Clone, Debug, PartialEq)]
-pub struct InputRateReport {
-    pub label: &'static str,
-    pub accuracy: f32,
-    pub loss: f32,
-    pub predictions: Vec<u32>,
-    pub n_distinct_predicted: usize,
-    pub majority_pred_frac: f32,
-    pub no_test_update: bool,
-}
+pub type InputRateReport = binn_core::eval::EvaluatedArm;
 
 /// Linear softmax readout over raw input rates.
 #[derive(Clone, Debug)]
@@ -68,41 +59,37 @@ impl InputRateClassifier {
         }
     }
 
-    pub fn evaluate(&self, test: &[ShdExample]) -> InputRateReport {
+    pub fn evaluate(&self, test: &[ShdExample]) -> binn_core::eval::EvaluatedArm {
         assert!(!test.is_empty());
         let before = self.parameter_fingerprint();
+        let mut probe = binn_core::eval::StimulusProbe::new();
         let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
         let mut loss = 0.0;
-        let mut correct = 0usize;
-        let mut counts = vec![0usize; self.cfg.n_classes];
         for ex in test {
             let features = rate_features(ex, self.cfg.n_in);
+            probe.observe_f32(&features);
             let logits = self.logits(&features);
             let probs = softmax(&logits);
             let pred = argmax(&probs);
             predictions.push(pred as u32);
-            counts[pred] += 1;
-            correct += usize::from(pred == ex.label as usize);
+            truths.push(ex.label);
             loss += -probs[ex.label as usize].max(1e-12).ln();
         }
         let after = self.parameter_fingerprint();
         let n = test.len() as f32;
-        InputRateReport {
-            label: INPUT_RATE_CONTROL_LABEL,
-            accuracy: correct as f32 / n,
-            loss: loss / n,
-            predictions,
-            n_distinct_predicted: counts.iter().filter(|&&count| count > 0).count(),
-            majority_pred_frac: counts.iter().copied().max().unwrap_or(0) as f32 / n,
-            no_test_update: before == after,
-        }
+        let audit =
+            binn_core::eval::ReadoutAudit::new_multiclass(&predictions, &truths, Some(&probe));
+        binn_core::eval::EvaluatedArm::new(INPUT_RATE_CONTROL_LABEL, audit, loss / n)
+            .with_predictions(predictions)
+            .with_no_test_update(before == after)
     }
 
     pub fn train_and_evaluate(
         &mut self,
         train: &[ShdExample],
         test: &[ShdExample],
-    ) -> InputRateReport {
+    ) -> binn_core::eval::EvaluatedArm {
         self.train(train);
         self.evaluate(test)
     }
@@ -307,9 +294,10 @@ mod tests {
             7,
         );
         let report = model.train_and_evaluate(&train, &test);
-        assert!(report.accuracy > 0.95);
+        assert!(report.accuracy() > 0.95);
         assert!(report.no_test_update);
-        assert_eq!(report.n_distinct_predicted, 3);
+        assert_eq!(report.audit.n_distinct_predictions, 3);
+        assert!(report.audit.n_distinct_states.unwrap_or(0) > 1);
     }
 
     #[test]

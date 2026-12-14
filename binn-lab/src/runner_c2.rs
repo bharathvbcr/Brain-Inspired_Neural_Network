@@ -171,87 +171,114 @@ impl C2Runner {
 
     /// Render a results markdown note.
     pub fn render_results_markdown(report: &C2Report, config: &C2Config) -> String {
-        let mut md = String::new();
-        md.push_str("# C2 / Gate G3 — class-incremental continual learning\n\n");
-        md.push_str(
-            "**Kill-gate override:** this run is an **exploratory post-G2 branch**. \
-             Gate G2 FAIL under `c1-118207fbc3eaba53` still stands. C2 does **not** \
-             reopen the v8 kill-gate; it requires `--enable-c2` / `--override-g2-for c2`.\n\n",
-        );
-        md.push_str(&format!("- config hash: `{}`\n", report.config_hash));
-        md.push_str(&format!(
-            "- protocol version: {}\n",
-            report.protocol_version
-        ));
-        md.push_str(&format!("- quick/PILOT: {}\n", config.quick));
-        md.push_str(&format!("- seeds: {}\n", config.n_seeds));
-        md.push_str(&format!(
-            "- stream: {} classes, {} train/class, {} test/class\n",
-            config.stream.n_classes, config.stream.train_per_class, config.stream.test_per_class
-        ));
-        md.push_str(&format!(
-            "- baseline: `{}` (replay_capacity={}, lr={})\n",
-            report.baseline_label, config.baseline_replay_capacity, config.baseline_lr
-        ));
-        md.push_str(&format!(
-            "- G3 verdict: **{}**\n\n",
-            report.verdict.as_str()
-        ));
+        use crate::logging::{Alignment, ReportBuilder};
+        let mut rb = ReportBuilder::new();
+        rb.title("C2 / Gate G3 — class-incremental continual learning")
+            .paragraph(
+                "**Kill-gate override:** this run is an **exploratory post-G2 branch**. \
+                 Gate G2 FAIL under `c1-118207fbc3eaba53` still stands. C2 does **not** \
+                 reopen the v8 kill-gate; it requires `--enable-c2` / `--override-g2-for c2`.",
+            )
+            .bullet(format!("config hash: `{}`", report.config_hash))
+            .bullet(format!("protocol version: {}", report.protocol_version))
+            .bullet(format!("quick/PILOT: {}", config.quick))
+            .bullet(format!("seeds: {}", config.n_seeds))
+            .bullet(format!(
+                "stream: {} classes, {} train/class, {} test/class",
+                config.stream.n_classes,
+                config.stream.train_per_class,
+                config.stream.test_per_class
+            ))
+            .bullet(format!(
+                "baseline: `{}` (replay_capacity={}, lr={})",
+                report.baseline_label, config.baseline_replay_capacity, config.baseline_lr
+            ))
+            .blank_line()
+            .verdict_line(&report.verdict)
+            .h2("Summary")
+            .table(
+                &[("metric", Alignment::Left), ("value", Alignment::Right)],
+                |t| {
+                    t.row([
+                        "mean forgetting (local)".to_string(),
+                        format!("{:.4}", report.mean_forgetting_local),
+                    ]);
+                    t.row([
+                        "mean forgetting (replay baseline)".to_string(),
+                        format!("{:.4}", report.mean_forgetting_baseline),
+                    ]);
+                    t.row([
+                        "local below baseline".to_string(),
+                        report.below_baseline.to_string(),
+                    ]);
+                    t.row([
+                        "forgetting force-high".to_string(),
+                        format!("{:.4}", report.mean_forgetting_high),
+                    ]);
+                    t.row([
+                        "forgetting force-low".to_string(),
+                        format!("{:.4}", report.mean_forgetting_low),
+                    ]);
+                    t.row([
+                        "forgetting shuffle".to_string(),
+                        format!("{:.4}", report.mean_forgetting_shuffle),
+                    ]);
+                    t.row([
+                        "intervention direction (high > low)".to_string(),
+                        report.intervention_direction_ok.to_string(),
+                    ]);
+                },
+            )
+            .h2("Per-seed")
+            .table(
+                &[
+                    ("seed", Alignment::Right),
+                    ("forget_local", Alignment::Right),
+                    ("forget_baseline", Alignment::Right),
+                    ("high", Alignment::Right),
+                    ("low", Alignment::Right),
+                    ("shuffle", Alignment::Right),
+                    ("overlap", Alignment::Right),
+                    ("acc_local", Alignment::Right),
+                    ("acc_base", Alignment::Right),
+                ],
+                |t| {
+                    for s in &report.seeds {
+                        t.row([
+                            s.seed.to_string(),
+                            format!("{:.4}", s.mean_forgetting_local),
+                            format!("{:.4}", s.mean_forgetting_baseline),
+                            format!("{:.4}", s.forgetting_force_high),
+                            format!("{:.4}", s.forgetting_force_low),
+                            format!("{:.4}", s.forgetting_shuffle),
+                            format!("{:.4}", s.mean_assembly_overlap),
+                            format!("{:.4}", s.final_accuracy_local),
+                            format!("{:.4}", s.final_accuracy_baseline),
+                        ]);
+                    }
+                },
+            )
+            .h2("Preregistered interventions")
+            .paragraph(
+                "- `force-high` / `force-low`: bias k-WTA toward / away from earlier class assemblies \
+                 while holding activity `k` fixed.\n\
+                 - `shuffle-overlap`: randomly reassign the reserved set at the same cardinality.\n\
+                 Predicted direction: **force-high forgetting > force-low forgetting**.",
+            )
+            .h2("Full scientific schedule")
+            .raw(
+                "```bash\n\
+                 cargo run -p binn-lab --release --bin c2 -- --enable-c2 \\\n\
+                   --out results/c2_g3.md\n\
+                 ```\n",
+            );
+        rb.finish()
+    }
+}
 
-        md.push_str("## Summary\n\n");
-        md.push_str(&format!(
-            "| metric | value |\n|---|---:|\n\
-             | mean forgetting (local) | {:.4} |\n\
-             | mean forgetting (replay baseline) | {:.4} |\n\
-             | local below baseline | {} |\n\
-             | forgetting force-high | {:.4} |\n\
-             | forgetting force-low | {:.4} |\n\
-             | forgetting shuffle | {:.4} |\n\
-             | intervention direction (high > low) | {} |\n\n",
-            report.mean_forgetting_local,
-            report.mean_forgetting_baseline,
-            report.below_baseline,
-            report.mean_forgetting_high,
-            report.mean_forgetting_low,
-            report.mean_forgetting_shuffle,
-            report.intervention_direction_ok
-        ));
-
-        md.push_str("## Per-seed\n\n");
-        md.push_str(
-            "| seed | forget_local | forget_baseline | high | low | shuffle | overlap | acc_local | acc_base |\n",
-        );
-        md.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
-        for s in &report.seeds {
-            md.push_str(&format!(
-                "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
-                s.seed,
-                s.mean_forgetting_local,
-                s.mean_forgetting_baseline,
-                s.forgetting_force_high,
-                s.forgetting_force_low,
-                s.forgetting_shuffle,
-                s.mean_assembly_overlap,
-                s.final_accuracy_local,
-                s.final_accuracy_baseline
-            ));
-        }
-        md.push('\n');
-        md.push_str(
-            "## Preregistered interventions\n\n\
-             - `force-high` / `force-low`: bias k-WTA toward / away from earlier class assemblies \
-             while holding activity `k` fixed.\n\
-             - `shuffle-overlap`: randomly reassign the reserved set at the same cardinality.\n\
-             Predicted direction: **force-high forgetting > force-low forgetting**.\n\n",
-        );
-        md.push_str(
-            "## Full scientific schedule\n\n\
-             ```bash\n\
-             cargo run -p binn-lab --release --bin c2 -- --enable-c2 \\\n\
-               --out results/c2_g3.md\n\
-             ```\n",
-        );
-        md
+impl crate::logging::ReportVerdict for GateG3Verdict {
+    fn verdict_label(&self) -> &'static str {
+        self.as_str()
     }
 }
 

@@ -177,80 +177,91 @@ impl R1Runner {
 
     /// Render results markdown.
     pub fn render_results_markdown(report: &R1Report, config: &R1Config) -> String {
-        let mut md = String::new();
-        md.push_str("# R1 / U16 — multi-area composition\n\n");
-        md.push_str(
-            "**Kill-gate override:** this run is an **exploratory post-G2 branch**. \
-             Gate G2 FAIL under `c1-118207fbc3eaba53` still stands. R1 does **not** \
-             reopen the v8 kill-gate; it requires `--enable-r1` / `--override-g2-for r1`.\n\n",
-        );
-        md.push_str(&format!("- config hash: `{}`\n", report.config_hash));
-        md.push_str(&format!(
-            "- protocol version: {}\n",
-            report.protocol_version
-        ));
-        md.push_str(&format!("- quick/PILOT: {}\n", config.quick));
-        md.push_str(&format!("- seeds: {}\n", config.n_seeds));
-        md.push_str(&format!(
-            "- area sweep: {}..= {}\n",
-            config.min_areas, config.max_areas
-        ));
-        md.push_str(&format!(
-            "- cells/area × k-WTA: {} × {}\n",
-            config.cells_per_area, config.k_wta
-        ));
-        md.push_str(&format!(
-            "- train / test per point: {} / {}\n",
-            report.train_per_point, report.test_per_point
-        ));
-        md.push_str(&format!(
-            "- compound margin: {:.3}\n",
-            config.compound_margin
-        ));
-        md.push_str(&format!(
-            "- compound fraction: {:.3}\n",
-            report.compound_fraction
-        ));
-        md.push_str(&format!("- verdict: **{}**\n\n", report.verdict.as_str()));
+        use crate::logging::{Alignment, ReportBuilder};
+        let mut rb = ReportBuilder::new();
+        rb.title("R1 / U16 — multi-area composition")
+            .paragraph(
+                "**Kill-gate override:** this run is an **exploratory post-G2 branch**. \
+                 Gate G2 FAIL under `c1-118207fbc3eaba53` still stands. R1 does **not** \
+                 reopen the v8 kill-gate; it requires `--enable-r1` / `--override-g2-for r1`.",
+            )
+            .bullet(format!("config hash: `{}`", report.config_hash))
+            .bullet(format!("protocol version: {}", report.protocol_version))
+            .bullet(format!("quick/PILOT: {}", config.quick))
+            .bullet(format!("seeds: {}", config.n_seeds))
+            .bullet(format!(
+                "area sweep: {}..= {}",
+                config.min_areas, config.max_areas
+            ))
+            .bullet(format!(
+                "cells/area × k-WTA: {} × {}",
+                config.cells_per_area, config.k_wta
+            ))
+            .bullet(format!(
+                "train / test per point: {} / {}",
+                report.train_per_point, report.test_per_point
+            ))
+            .bullet(format!("compound margin: {:.3}", config.compound_margin))
+            .bullet(format!(
+                "compound fraction: {:.3}",
+                report.compound_fraction
+            ))
+            .blank_line()
+            .verdict_line(&report.verdict);
         if config.quick {
-            md.push_str(
+            rb.paragraph(
                 "> PILOT only: the quick schedule validates the harness and cannot \
-                 alone license a scientific composition claim.\n\n",
+                 alone license a scientific composition claim.",
             );
         }
-        md.push_str("## Composition vs additive\n\n");
-        md.push_str(
-            "| n_areas | composed | additive | compounds | mean nnz | locality |\n\
-             |---:|---:|---:|---|---:|---:|\n",
-        );
-        for p in &report.points {
-            md.push_str(&format!(
-                "| {} | {:.4} | {:.4} | {} | {:.0} | {:.3} |\n",
-                p.n_areas,
-                p.mean_composed,
-                p.mean_additive,
-                p.compounds,
-                p.mean_nnz,
-                p.mean_locality
-            ));
-        }
-        md.push_str(
-            "\n## Protocol\n\n\
-             Task: noisy majority of `n_areas` latent bits (compositional pooling). \
-             **Composed** path: hub-routed linear readout (coupling from hub CSR). \
-             **Additive** path: identical learner with uniform coupling (no hub \
-             structure; matched train/test and learning rates).\n\n\
-             Budgets disclosed: cells = `n_areas × cells_per_area`, nnz from hub CSR, \
-             train/test counts above.\n\n",
-        );
-        md.push_str(
-            "## Full scientific schedule\n\n\
-             ```bash\n\
-             cargo run -p binn-lab --release --bin r1 -- --enable-r1 \\\n\
-               --out results/r1_composition.md\n\
-             ```\n",
-        );
-        md
+        rb.h2("Composition vs additive")
+            .table(
+                &[
+                    ("n_areas", Alignment::Right),
+                    ("composed", Alignment::Right),
+                    ("additive", Alignment::Right),
+                    ("compounds", Alignment::Left),
+                    ("mean nnz", Alignment::Right),
+                    ("locality", Alignment::Right),
+                ],
+                |t| {
+                    for p in &report.points {
+                        t.row([
+                            p.n_areas.to_string(),
+                            format!("{:.4}", p.mean_composed),
+                            format!("{:.4}", p.mean_additive),
+                            p.compounds.to_string(),
+                            format!("{:.0}", p.mean_nnz),
+                            format!("{:.3}", p.mean_locality),
+                        ]);
+                    }
+                },
+            )
+            .h2("Protocol")
+            .paragraph(
+                "Task: noisy majority of `n_areas` latent bits (compositional pooling). \
+                 **Composed** path: hub-routed linear readout (coupling from hub CSR). \
+                 **Additive** path: identical learner with uniform coupling (no hub \
+                 structure; matched train/test and learning rates).",
+            )
+            .paragraph(
+                "Budgets disclosed: cells = `n_areas × cells_per_area`, nnz from hub CSR, \
+                 train/test counts above.",
+            )
+            .h2("Full scientific schedule")
+            .raw(
+                "```bash\n\
+                 cargo run -p binn-lab --release --bin r1 -- --enable-r1 \\\n\
+                   --out results/r1_composition.md\n\
+                 ```\n",
+            );
+        rb.finish()
+    }
+}
+
+impl crate::logging::ReportVerdict for R1Verdict {
+    fn verdict_label(&self) -> &'static str {
+        self.as_str()
     }
 }
 

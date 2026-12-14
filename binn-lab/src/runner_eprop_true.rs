@@ -98,80 +98,103 @@ impl EpropTrueRunner {
     }
 
     pub fn render_markdown(report: &EpropTrueReport, config: &EpropTrueConfig) -> String {
-        let mut md = String::new();
-        md.push_str("# BINN true surrogate e-prop on exact-forward C1\n\n");
-        md.push_str(
-            "**Canonical C1 is immutable:** protocol-v2 hash `c1-118207fbc3eaba53` \
-             and every G2 threshold remain unchanged. This is a **separate** protocol \
-             family (`c1x-eprop-true-*`) and does **not** reopen frozen hybrid \
-             `c1x-eprop-exact-forward-fcedc76a80ff0f0e`.\n\n",
-        );
-        md.push_str("## Mechanism disclosure\n\n");
-        md.push_str(&format!(
-            "| arm | label | eligibility construction |\n\
-             |---|---|---|\n\
-             | `{TRUE_SURROGATE_EPROP_REFERENCE}` | true-surrogate | \
-             `e ∝ σ'(score − cutoff) · pre_activity`; `Δw = η · δ · e` with δ from \
-             output error transported through readout weights; **no** \
-             `ThreeFactor::absorb_spikes` / STDP pairing |\n\
-             | `{HYBRID_STDP_EPROP_CONTRAST}` | hybrid-stdp (contrast) | production \
-             STDP eligibility × output-weight-transported M (same as frozen \
-             `c1x-eprop-exact-forward-*`) |\n\n",
-        ));
-        md.push_str(&format!(
-            "- protocol version: {}\n\
-             - schedule: **{}**\n\
-             - seeds: {}\n\
-             - matched epochs: {}\n\
-             - surrogate β: {:.1}\n\
-             - positive control mean: {:.4}\n\
-             - mean activity sparsity: {:.4}\n\n",
-            report.protocol_version,
-            if report.pilot { "PILOT" } else { "SCIENTIFIC" },
-            config.base.n_seeds,
-            config.matched_epochs,
-            config.surrogate_beta,
-            report.positive_control_mean,
-            report.mean_activity_sparsity,
-        ));
-
-        md.push_str("## Arm hashes\n\n");
-        md.push_str("| arm | hash | mean accuracy | variance |\n|---|---|---:|---:|\n");
-        for summary in &report.summaries {
-            md.push_str(&format!(
-                "| `{}` | `{}` | {:.4} | {:.6} |\n",
-                summary.arm.as_str(),
-                summary.config_hash,
-                summary.mean_accuracy,
-                summary.variance_accuracy
-            ));
-        }
-
-        md.push_str("\n## Per-seed\n\n");
-        md.push_str(
-            "| seed | true-surrogate | hybrid-stdp | true updates | hybrid updates |\n\
-             |---:|---:|---:|---:|---:|\n",
-        );
-        for seed in &report.seeds {
-            md.push_str(&format!(
-                "| {} | {:.4} | {:.4} | {} | {} |\n",
-                seed.seed,
-                seed.true_surrogate_accuracy,
-                seed.hybrid_stdp_accuracy,
-                seed.true_surrogate_updates,
-                seed.hybrid_stdp_updates
-            ));
-        }
-
-        md.push_str(
-            "\n## Interpretation contract\n\n\
-             - True surrogate e-prop tests whether explicit σ′ eligibility (not STDP \
-             absorb) can assign credit on the exact-forward graph.\n\
-             - Hybrid STDP×M is included only as a labeled contrast to frozen \
-             `c1x-eprop-exact-forward-*`; outcomes are not comparable across hash families.\n\
-             - No outcome reopens canonical protocol-v2 G2.\n",
-        );
-        md
+        use crate::logging::{Alignment, ReportBuilder};
+        let mut rb = ReportBuilder::new();
+        rb.title("BINN true surrogate e-prop on exact-forward C1")
+            .paragraph(
+                "**Canonical C1 is immutable:** protocol-v2 hash `c1-118207fbc3eaba53` \
+                 and every G2 threshold remain unchanged. This is a **separate** protocol \
+                 family (`c1x-eprop-true-*`) and does **not** reopen frozen hybrid \
+                 `c1x-eprop-exact-forward-fcedc76a80ff0f0e`.",
+            )
+            .h2("Mechanism disclosure")
+            .table(
+                &[
+                    ("arm", Alignment::Left),
+                    ("label", Alignment::Left),
+                    ("eligibility construction", Alignment::Left),
+                ],
+                |t| {
+                    t.row([
+                        format!("`{TRUE_SURROGATE_EPROP_REFERENCE}`"),
+                        "true-surrogate".to_string(),
+                        "`e ∝ σ'(score − cutoff) · pre_activity`; `Δw = η · δ · e` with δ from output error transported through readout weights; **no** `ThreeFactor::absorb_spikes` / STDP pairing".to_string(),
+                    ]);
+                    t.row([
+                        format!("`{HYBRID_STDP_EPROP_CONTRAST}`"),
+                        "hybrid-stdp (contrast)".to_string(),
+                        "production STDP eligibility × output-weight-transported M (same as frozen `c1x-eprop-exact-forward-*`)".to_string(),
+                    ]);
+                },
+            )
+            .bullet(format!("protocol version: {}", report.protocol_version))
+            .bullet(format!(
+                "schedule: **{}**",
+                if report.pilot { "PILOT" } else { "SCIENTIFIC" }
+            ))
+            .bullet(format!("seeds: {}", config.base.n_seeds))
+            .bullet(format!("matched epochs: {}", config.matched_epochs))
+            .bullet(format!("surrogate β: {:.1}", config.surrogate_beta))
+            .bullet(format!(
+                "positive control mean: {:.4}",
+                report.positive_control_mean
+            ))
+            .bullet(format!(
+                "mean activity sparsity: {:.4}",
+                report.mean_activity_sparsity
+            ))
+            .blank_line()
+            .h2("Arm hashes")
+            .table(
+                &[
+                    ("arm", Alignment::Left),
+                    ("hash", Alignment::Left),
+                    ("mean accuracy", Alignment::Right),
+                    ("variance", Alignment::Right),
+                ],
+                |t| {
+                    for summary in &report.summaries {
+                        t.row([
+                            format!("`{}`", summary.arm.as_str()),
+                            format!("`{}`", summary.config_hash),
+                            format!("{:.4}", summary.mean_accuracy),
+                            format!("{:.6}", summary.variance_accuracy),
+                        ]);
+                    }
+                },
+            )
+            .h2("Per-seed")
+            .table(
+                &[
+                    ("seed", Alignment::Right),
+                    ("true-surrogate", Alignment::Right),
+                    ("hybrid-stdp", Alignment::Right),
+                    ("true updates", Alignment::Right),
+                    ("hybrid updates", Alignment::Right),
+                ],
+                |t| {
+                    for seed in &report.seeds {
+                        t.row([
+                            seed.seed.to_string(),
+                            format!("{:.4}", seed.true_surrogate_accuracy),
+                            format!("{:.4}", seed.hybrid_stdp_accuracy),
+                            seed.true_surrogate_updates.to_string(),
+                            seed.hybrid_stdp_updates.to_string(),
+                        ]);
+                    }
+                },
+            )
+            .h2("Interpretation contract")
+            .bullet(
+                "True surrogate e-prop tests whether explicit σ′ eligibility (not STDP \
+                 absorb) can assign credit on the exact-forward graph.",
+            )
+            .bullet(
+                "Hybrid STDP×M is included only as a labeled contrast to frozen \
+                 `c1x-eprop-exact-forward-*`; outcomes are not comparable across hash families.",
+            )
+            .bullet("No outcome reopens canonical protocol-v2 G2.");
+        rb.finish()
     }
 }
 

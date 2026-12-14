@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use binn_data::{default_shd_dir, load_fixture, load_shd_split_capped, SHD_CHANCE};
-use binn_lab::{mean_or_nan, shd_sample_to_example};
+use binn_lab::{mean_or_nan, shd_sample_to_example, ReportBuilder};
 use binn_learn::{
     hierarchical_bootstrap, shuffle_labels, InputRateClassifier, InputRateConfig,
     PairedPredictions, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdExample, ShdSuperSpikeCeiling,
@@ -138,15 +138,18 @@ fn run() -> Result<(), String> {
         decisions.push(run_comparison(comparison, quick, extend, &out_dir)?);
     }
     if !quick && decisions.len() == 2 && decisions.iter().all(|(_, equivalent)| *equivalent) {
-        fs::write(
-            out_dir.join("SHD_0C1_DECISION.md"),
-            "# SHD 0c-1 decision\n\n\
-             **PASS — raw-rate shortcut confirmed against both frozen comparators.**\n\n\
-             The SHD claim axis is superseded. Stop SHD activity tuning, feedback parity, \
-             and additional architecture ablations. Historical reports remain byte-for-byte \
-             unchanged and must be read through this status artifact.\n",
-        )
-        .map_err(|error| error.to_string())?;
+        let decision_verdict =
+            "PASS — raw-rate shortcut confirmed against both frozen comparators.";
+        let mut rb = ReportBuilder::new();
+        rb.title("SHD 0c-1 decision")
+            .paragraph(format!("**{decision_verdict}**"))
+            .paragraph(
+                "The SHD claim axis is superseded. Stop SHD activity tuning, feedback parity, \
+                 and additional architecture ablations. Historical reports remain byte-for-byte \
+                 unchanged and must be read through this status artifact.",
+            );
+        fs::write(out_dir.join("SHD_0C1_DECISION.md"), rb.finish())
+            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -225,7 +228,7 @@ fn run_comparison(
                 if predictions != hidden_model.predictions(&test) {
                     return Err("ALIF test prediction replay failed".into());
                 }
-                (report.accuracy, predictions)
+                (report.accuracy(), predictions)
             }
             Comparison::FullSuperSpike => {
                 let config = ShdTrainConfig {
@@ -241,7 +244,7 @@ fn run_comparison(
                 if predictions != hidden_model.predictions(&test) {
                     return Err("SuperSpike test prediction replay failed".into());
                 }
-                (report.accuracy, predictions)
+                (report.accuracy(), predictions)
             }
         };
 
@@ -249,10 +252,10 @@ fn run_comparison(
         let mut shuffled_input = InputRateClassifier::new(input_cfg, seed);
         let shuffled_label_accuracy = shuffled_input
             .train_and_evaluate(&shuffled_train, &test)
-            .accuracy;
+            .accuracy();
         records.push(SeedRecord {
             seed,
-            input_accuracy: input_report.accuracy,
+            input_accuracy: input_report.accuracy(),
             hidden_accuracy,
             shuffled_label_accuracy,
             input_predictions: input_report.predictions,
@@ -314,46 +317,54 @@ fn run_comparison(
         effective_lr,
         quick,
     );
-    let report = format!(
-        "# SHD paired input-rate control\n\n\
-         **Protocol:** v{PROTOCOL_VERSION}  \n\
-         **Hash:** `shd-0c1-{hash:016x}`  \n\
-         **Comparison:** {}  \n\
-         **Schedule:** {n_train}/{n_test}, {epochs} epochs, lr {:.3}, {n_seeds} seeds  \n\
-         **Data:** {}  \n\
-         **Verdict:** **{verdict}**\n\n\
-         Input-only accuracy: {:.4}. Hidden accuracy: {:.4}.  \n\
-         Hidden − input-only: mean {:.4}, hierarchical-bootstrap 95% CI [{:.4}, {:.4}].  \n\
-         Shuffled-label input control: {:.4}. Input degenerate: {}. Hidden degenerate: {}.  \n\
-         No test-time updates and deterministic prediction replay: **yes**.\n\n\
-         Equivalence requires mean < 0.02 and upper 95% bound < 0.05. \
-         The unregistered pilot is not used in this verdict.\n",
-        comparison.name(),
-        effective_lr,
-        if split.fixture {
-            "fixture / non-citable"
-        } else {
-            "official SHD"
-        },
-        mean_or_nan(
-            &records
-                .iter()
-                .map(|record| record.input_accuracy)
-                .collect::<Vec<_>>()
-        ),
-        mean_or_nan(
-            &records
-                .iter()
-                .map(|record| record.hidden_accuracy)
-                .collect::<Vec<_>>()
-        ),
-        summary.mean_hidden_minus_input,
-        summary.lower_95,
-        summary.upper_95,
-        shuffled_label_mean,
-        yes_no(input_degenerate),
-        yes_no(hidden_degenerate),
-    );
+    let mut rb = ReportBuilder::new();
+    rb.title("SHD paired input-rate control")
+        .line(format!("**Protocol:** v{PROTOCOL_VERSION}  "))
+        .line(format!("**Hash:** `shd-0c1-{hash:016x}`  "))
+        .line(format!("**Comparison:** {}  ", comparison.name()))
+        .line(format!(
+            "**Schedule:** {n_train}/{n_test}, {epochs} epochs, lr {effective_lr:.3}, {n_seeds} seeds  "
+        ))
+        .line(format!(
+            "**Data:** {}  ",
+            if split.fixture {
+                "fixture / non-citable"
+            } else {
+                "official SHD"
+            }
+        ))
+        .line(format!("**Verdict:** **{verdict}**"))
+        .blank_line()
+        .line(format!(
+            "Input-only accuracy: {:.4}. Hidden accuracy: {:.4}.  ",
+            mean_or_nan(
+                &records
+                    .iter()
+                    .map(|record| record.input_accuracy)
+                    .collect::<Vec<_>>()
+            ),
+            mean_or_nan(
+                &records
+                    .iter()
+                    .map(|record| record.hidden_accuracy)
+                    .collect::<Vec<_>>()
+            ),
+        ))
+        .line(format!(
+            "Hidden − input-only: mean {:.4}, hierarchical-bootstrap 95% CI [{:.4}, {:.4}].  ",
+            summary.mean_hidden_minus_input, summary.lower_95, summary.upper_95,
+        ))
+        .line(format!(
+            "Shuffled-label input control: {shuffled_label_mean:.4}. Input degenerate: {}. Hidden degenerate: {}.  ",
+            yes_no(input_degenerate),
+            yes_no(hidden_degenerate),
+        ))
+        .paragraph("No test-time updates and deterministic prediction replay: **yes**.")
+        .paragraph(
+            "Equivalence requires mean < 0.02 and upper 95% bound < 0.05. \
+             The unregistered pilot is not used in this verdict.",
+        );
+    let report = rb.finish();
     let report_path = out_dir.join(format!("{}.md", comparison.name()));
     fs::write(&report_path, &report).map_err(|error| error.to_string())?;
     let prediction_path = out_dir.join(format!("{}-predictions.tsv", comparison.name()));

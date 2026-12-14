@@ -153,67 +153,89 @@ impl R2Runner {
 
     /// Render results markdown.
     pub fn render_results_markdown(report: &R2Report, config: &R2Config) -> String {
-        let mut md = String::new();
-        md.push_str("# R2 / U17 — scaling curve (Gate G4 DECISION)\n\n");
-        md.push_str(
-            "**Kill-gate override:** this run is an **exploratory post-G2 branch**. \
-             Gate G2 FAIL under `c1-118207fbc3eaba53` still stands. R2 does **not** \
-             reopen the v8 kill-gate; it requires `--enable-r2` / `--override-g2-for r2`.\n\n",
-        );
-        md.push_str(
-            "**Gate G4 is DECISION, not kill.** A GO (healthy, non-plateauing) \
-             justifies exploring the *next order of magnitude* of areas. It is \
-             **not** proof the curve continues to 10⁴–10⁶ areas (v7 F6 / v8 U17).\n\n",
-        );
-        md.push_str(&format!("- config hash: `{}`\n", report.config_hash));
-        md.push_str(&format!(
-            "- protocol version: {}\n",
-            report.protocol_version
-        ));
-        md.push_str(&format!("- quick/PILOT: {}\n", config.quick));
-        md.push_str(&format!("- seeds: {}\n", config.n_seeds));
-        md.push_str(&format!(
-            "- disclosed sweep: {}..= {} step {}\n",
-            config.min_areas, config.max_areas, config.area_step
-        ));
-        md.push_str(&format!(
-            "- fit: capability ≈ {:.4} · ln(n) + {:.4}  (R²={:.3})\n",
-            report.fit.slope, report.fit.intercept, report.fit.r_squared
-        ));
-        md.push_str(&format!("- curve shape: **{}**\n", report.shape.as_str()));
-        md.push_str(&format!(
-            "- G4 decision: **{}**\n\n",
-            report.decision.as_str()
-        ));
+        use crate::logging::{Alignment, ReportBuilder};
+        let mut rb = ReportBuilder::new();
+        rb.title("R2 / U17 — scaling curve (Gate G4 DECISION)")
+            .paragraph(
+                "**Kill-gate override:** this run is an **exploratory post-G2 branch**. \
+                 Gate G2 FAIL under `c1-118207fbc3eaba53` still stands. R2 does **not** \
+                 reopen the v8 kill-gate; it requires `--enable-r2` / `--override-g2-for r2`.",
+            )
+            .paragraph(
+                "**Gate G4 is DECISION, not kill.** A GO (healthy, non-plateauing) \
+                 justifies exploring the *next order of magnitude* of areas. It is \
+                 **not** proof the curve continues to 10⁴–10⁶ areas (v7 F6 / v8 U17).",
+            )
+            .bullet(format!("config hash: `{}`", report.config_hash))
+            .bullet(format!("protocol version: {}", report.protocol_version))
+            .bullet(format!("quick/PILOT: {}", config.quick))
+            .bullet(format!("seeds: {}", config.n_seeds))
+            .bullet(format!(
+                "disclosed sweep: {}..= {} step {}",
+                config.min_areas, config.max_areas, config.area_step
+            ))
+            .bullet(format!(
+                "fit: capability ≈ {:.4} · ln(n) + {:.4}  (R²={:.3})",
+                report.fit.slope, report.fit.intercept, report.fit.r_squared
+            ))
+            .bullet(format!("curve shape: **{}**", report.shape.as_str()))
+            .blank_line()
+            .verdict_line(&report.decision);
         if config.quick {
-            md.push_str(
+            rb.paragraph(
                 "> PILOT only: the quick schedule validates the harness and cannot \
-                 alone support a scientific G4 GO/NO-GO.\n\n",
+                 alone support a scientific G4 GO/NO-GO.",
             );
         }
-        md.push_str("## Capability vs #areas\n\n");
-        md.push_str("| n_areas | mean capability | mean nnz |\n|---:|---:|---:|\n");
-        for p in &report.points {
-            md.push_str(&format!(
-                "| {} | {:.4} | {:.0} |\n",
-                p.n_areas, p.mean_capability, p.mean_nnz
-            ));
-        }
-        md.push_str(
-            "\n## Go / no-go interpretation\n\n\
-             | shape | G4 reading |\n|---|---|\n\
-             | healthy | GO — justify next OOM of areas (still post-G2 exploratory) |\n\
-             | plateau | NO-GO — redirect toward edge / continual-learning product |\n\
-             | degrade | NO-GO — composition cost dominates; do not scale further |\n\n",
-        );
-        md.push_str(
-            "## Fuller sweep (still disclosed; not 10⁴)\n\n\
-             ```bash\n\
-             cargo run -p binn-lab --release --bin r2 -- --enable-r2 \\\n\
-               --out results/r2_scaling.md\n\
-             ```\n",
-        );
-        md
+        rb.h2("Capability vs #areas")
+            .table(
+                &[
+                    ("n_areas", Alignment::Right),
+                    ("mean capability", Alignment::Right),
+                    ("mean nnz", Alignment::Right),
+                ],
+                |t| {
+                    for p in &report.points {
+                        t.row([
+                            p.n_areas.to_string(),
+                            format!("{:.4}", p.mean_capability),
+                            format!("{:.0}", p.mean_nnz),
+                        ]);
+                    }
+                },
+            )
+            .h2("Go / no-go interpretation")
+            .table(
+                &[("shape", Alignment::Left), ("G4 reading", Alignment::Left)],
+                |t| {
+                    t.row([
+                        "healthy",
+                        "GO — justify next OOM of areas (still post-G2 exploratory)",
+                    ]);
+                    t.row([
+                        "plateau",
+                        "NO-GO — redirect toward edge / continual-learning product",
+                    ]);
+                    t.row([
+                        "degrade",
+                        "NO-GO — composition cost dominates; do not scale further",
+                    ]);
+                },
+            )
+            .h2("Fuller sweep (still disclosed; not 10⁴)")
+            .raw(
+                "```bash\n\
+                 cargo run -p binn-lab --release --bin r2 -- --enable-r2 \\\n\
+                   --out results/r2_scaling.md\n\
+                 ```\n",
+            );
+        rb.finish()
+    }
+}
+
+impl crate::logging::ReportVerdict for GateG4Decision {
+    fn verdict_label(&self) -> &'static str {
+        self.as_str()
     }
 }
 

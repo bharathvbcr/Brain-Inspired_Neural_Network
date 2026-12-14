@@ -38,6 +38,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use binn_core::Rng;
+use binn_lab::logging::{Alignment, ReportBuilder};
 use binn_lab::{mean, std_error};
 use binn_learn::{
     ShdBroadcastPm1, ShdDfa, ShdEpropCeiling, ShdExample, ShdRlLearnedFb, ShdRlReinforceFb,
@@ -173,15 +174,15 @@ fn main() -> ExitCode {
         let mut eprop = ShdEpropCeiling::new(&train[0], cfg, seed);
         let r_eprop = eprop.train_and_evaluate(epochs, &train, &test);
 
-        bcast_accs.push(r_bcast.accuracy);
-        dfa_accs.push(r_dfa.accuracy);
-        rfb_accs.push(r_rfb.accuracy);
-        learned_accs.push(r_learned.accuracy);
-        eprop_accs.push(r_eprop.accuracy);
+        bcast_accs.push(r_bcast.accuracy());
+        dfa_accs.push(r_dfa.accuracy());
+        rfb_accs.push(r_rfb.accuracy());
+        learned_accs.push(r_learned.accuracy());
+        eprop_accs.push(r_eprop.accuracy());
 
         println!("Seed {:2}/{}: Bcast={:.4} | DFA={:.4} | FrozenRFB={:.4} | LearnedFB={:.4} | Eprop={:.4}",
             s_idx + 1, n_seeds,
-            r_bcast.accuracy, r_dfa.accuracy, r_rfb.accuracy, r_learned.accuracy, r_eprop.accuracy);
+            r_bcast.accuracy(), r_dfa.accuracy(), r_rfb.accuracy(), r_learned.accuracy(), r_eprop.accuracy());
     }
 
     let m_bcast = mean(&bcast_accs);
@@ -198,51 +199,83 @@ fn main() -> ExitCode {
 
     let chance = 1.0 / n_classes as f32;
 
-    let summary = format!(
-        "# Multi-Seed Local-Rule Sweep Report (SYNTHETIC DATA)\n\n\
-        > **This report is not about SHD.** No Spiking Heidelberg Digits sample \
-        was loaded. The data are fabricated by `generate_synthetic_frames`: \
-        {n_classes} classes, {n_in} channels, {t_frames} timesteps, 100 train / \
-        50 test per seed, with each label firing only in its own three reserved \
-        channels. The task is linearly separable from per-channel spike counts \
-        and contains no temporal structure, so nothing below is evidence about \
-        SHD, temporal credit assignment, or locality.\n\n\
-        **Protocol Version:** {PROTOCOL_VERSION}  \n\
-        **Experiment:** {EXPERIMENT_NAME}  \n\
-        **Schedule:** {} (n={n_seeds}, classes={n_classes})  \n\n\
-        ## Accuracy Summary (Mean ± SE vs Chance={chance:.4})\n\n\
-        | Arm | Mean Accuracy | SE | Beats Chance ({chance:.2})? |\n\
-        |---|---:|---:|---|\n\
-        | Broadcast ±1 Three-Factor | {m_bcast:.4} | {se_bcast:.4} | {} |\n\
-        | Graded DFA | {m_dfa:.4} | {se_dfa:.4} | {} |\n\
-        | Frozen REINFORCE×B_i | {m_rfb:.4} | {se_rfb:.4} | {} |\n\
-        | **Online Learned FB Alignment** | **{m_learned:.4}** | **{se_learned:.4}** | **{}** |\n\
-        | True E-prop Ceiling | {m_eprop:.4} | {se_eprop:.4} | ✓ |\n\n\
-        ## Verdict\n\n\
-        - Online Learned FB Alignment: {}\n",
+    let beats = |acc: f32| if acc > chance + 0.05 { "✓" } else { "FAIL" };
+
+    let mut rb = ReportBuilder::new();
+    rb.title("Multi-Seed Local-Rule Sweep Report (SYNTHETIC DATA)");
+    rb.paragraph(format!(
+        "> **This report is not about SHD.** No Spiking Heidelberg Digits sample \
+         was loaded. The data are fabricated by `generate_synthetic_frames`: \
+         {n_classes} classes, {n_in} channels, {t_frames} timesteps, 100 train / \
+         50 test per seed, with each label firing only in its own three reserved \
+         channels. The task is linearly separable from per-channel spike counts \
+         and contains no temporal structure, so nothing below is evidence about \
+         SHD, temporal credit assignment, or locality."
+    ));
+    rb.paragraph(format!(
+        "**Protocol Version:** {PROTOCOL_VERSION}  \n\
+         **Experiment:** {EXPERIMENT_NAME}  \n\
+         **Schedule:** {} (n={n_seeds}, classes={n_classes})",
         if quick {
             "QUICK / PILOT"
         } else {
             "FULL SCIENTIFIC"
+        }
+    ));
+    rb.h2(format!(
+        "Accuracy Summary (Mean ± SE vs Chance={chance:.4})"
+    ));
+    let chance_col = format!("Beats Chance ({chance:.2})?");
+    rb.table(
+        &[
+            ("Arm", Alignment::Left),
+            ("Mean Accuracy", Alignment::Right),
+            ("SE", Alignment::Right),
+            (chance_col.as_str(), Alignment::Left),
+        ],
+        |t| {
+            t.row([
+                "Broadcast ±1 Three-Factor".to_string(),
+                format!("{m_bcast:.4}"),
+                format!("{se_bcast:.4}"),
+                beats(m_bcast).to_string(),
+            ]);
+            t.row([
+                "Graded DFA".to_string(),
+                format!("{m_dfa:.4}"),
+                format!("{se_dfa:.4}"),
+                beats(m_dfa).to_string(),
+            ]);
+            t.row([
+                "Frozen REINFORCE×B_i".to_string(),
+                format!("{m_rfb:.4}"),
+                format!("{se_rfb:.4}"),
+                beats(m_rfb).to_string(),
+            ]);
+            t.row([
+                "**Online Learned FB Alignment**".to_string(),
+                format!("**{m_learned:.4}**"),
+                format!("**{se_learned:.4}**"),
+                format!("**{}**", beats(m_learned)),
+            ]);
+            t.row([
+                "True E-prop Ceiling".to_string(),
+                format!("{m_eprop:.4}"),
+                format!("{se_eprop:.4}"),
+                beats(m_eprop).to_string(),
+            ]);
         },
-        if m_bcast > chance + 0.05 {
-            "✓"
-        } else {
-            "FAIL"
-        },
-        if m_dfa > chance + 0.05 { "✓" } else { "FAIL" },
-        if m_rfb > chance + 0.05 { "✓" } else { "FAIL" },
-        if m_learned > chance + 0.05 {
-            "✓"
-        } else {
-            "FAIL"
-        },
+    );
+    rb.h2("Verdict");
+    rb.bullet(format!(
+        "Online Learned FB Alignment: {}",
         if m_learned > chance + 0.05 {
             "above chance on the synthetic task — not an SHD result"
         } else {
             "at or below chance on the synthetic task"
-        },
-    );
+        }
+    ));
+    let summary = rb.finish();
 
     println!("\n{summary}");
 

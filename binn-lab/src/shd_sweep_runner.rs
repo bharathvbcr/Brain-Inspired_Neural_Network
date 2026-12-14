@@ -34,16 +34,27 @@ impl ShdSweepReport {
     }
 
     pub fn render_markdown(&self) -> String {
-        let mut out = String::from("# Advanced SHD Research Sweep Report\n\n");
-        out.push_str("| Hidden Size | Arm | Mean Acc | Std Dev |\n");
-        out.push_str("|---|---|---:|---:|\n");
-        for r in &self.results {
-            out.push_str(&format!(
-                "| {} | {} | {:.4} | {:.4} |\n",
-                r.hidden_size, r.arm_name, r.mean_accuracy, r.std_accuracy
-            ));
-        }
-        out
+        use crate::logging::{Alignment, ReportBuilder};
+        let mut rb = ReportBuilder::new();
+        rb.title("Advanced SHD Research Sweep Report").table(
+            &[
+                ("Hidden Size", Alignment::Left),
+                ("Arm", Alignment::Left),
+                ("Mean Acc", Alignment::Right),
+                ("Std Dev", Alignment::Right),
+            ],
+            |t| {
+                for r in &self.results {
+                    t.row([
+                        r.hidden_size.to_string(),
+                        r.arm_name.clone(),
+                        format!("{:.4}", r.mean_accuracy),
+                        format!("{:.4}", r.std_accuracy),
+                    ]);
+                }
+            },
+        );
+        rb.finish()
     }
 }
 

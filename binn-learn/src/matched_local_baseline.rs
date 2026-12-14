@@ -267,21 +267,33 @@ impl MatchedArch {
     }
 
     pub(crate) fn evaluate(&self, test: &[GradientExample]) -> (f32, f32) {
-        let mut correct = 0usize;
+        let arm = self.evaluate_audited(MATCHED_GRADIENT_LABEL, test);
+        (arm.accuracy(), arm.loss)
+    }
+
+    pub(crate) fn evaluate_audited(
+        &self,
+        label: &'static str,
+        test: &[GradientExample],
+    ) -> binn_core::eval::EvaluatedArm {
+        let mut probe = binn_core::eval::StimulusProbe::new();
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut pred_labels = Vec::with_capacity(test.len());
         let mut loss_sum = 0.0f32;
         for (x1, x2, y) in test {
             let cache = self.forward(x1, x2);
+            probe.observe_f32(&cache.rates);
             let p = sigmoid(cache.logit);
             loss_sum += bce(p, *y);
-            let pred = if p >= 0.5 { 1.0 } else { 0.0 };
-            if (pred - y).abs() < 0.5 {
-                correct += 1;
-            }
+            let pred = p >= 0.5;
+            predictions.push(pred);
+            pred_labels.push(u32::from(pred));
+            truths.push(*y >= 0.5);
         }
-        (
-            correct as f32 / test.len().max(1) as f32,
-            loss_sum / test.len().max(1) as f32,
-        )
+        let audit = binn_core::eval::ReadoutAudit::new(&predictions, &truths, Some(&probe));
+        binn_core::eval::EvaluatedArm::new(label, audit, loss_sum / test.len().max(1) as f32)
+            .with_predictions(pred_labels)
     }
 }
 
@@ -320,7 +332,7 @@ impl MatchedGradient {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         assert!(!train.is_empty(), "matched gradient needs training data");
         assert!(!test.is_empty(), "matched gradient needs test data");
         for _ in 0..epochs {
@@ -330,12 +342,7 @@ impl MatchedGradient {
                 self.backward_step(&cache, dlogit);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
-        GradientReferenceReport {
-            label: MATCHED_GRADIENT_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch.evaluate_audited(MATCHED_GRADIENT_LABEL, test)
     }
 
     pub fn evaluate(&self, test: &[GradientExample]) -> f32 {
@@ -437,7 +444,7 @@ impl MatchedLocal {
         epochs: usize,
         train: &[GradientExample],
         test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    ) -> binn_core::eval::EvaluatedArm {
         assert!(!train.is_empty(), "matched local needs training data");
         assert!(!test.is_empty(), "matched local needs test data");
         for _ in 0..epochs {
@@ -445,12 +452,7 @@ impl MatchedLocal {
                 self.local_step(x1, x2, *y);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
-        GradientReferenceReport {
-            label: MATCHED_LOCAL_LABEL,
-            accuracy,
-            loss,
-        }
+        self.arch.evaluate_audited(MATCHED_LOCAL_LABEL, test)
     }
 
     /// One online three-factor update on a single example.
@@ -699,9 +701,9 @@ mod tests {
         let r = g.train_and_evaluate(150, &train, &test);
         assert_eq!(r.label, MATCHED_GRADIENT_LABEL);
         assert!(
-            r.accuracy >= 0.65,
+            r.accuracy() >= 0.65,
             "matched gradient ceiling must learn coincidence; acc={}",
-            r.accuracy
+            r.accuracy()
         );
     }
 
@@ -799,7 +801,7 @@ mod tests {
         let test = gen_examples(40, 22);
         let r = l.train_and_evaluate(80, &train, &test);
         assert_eq!(r.label, MATCHED_LOCAL_LABEL);
-        assert!(r.accuracy.is_finite() && (0.0..=1.0).contains(&r.accuracy));
+        assert!(r.accuracy().is_finite() && (0.0..=1.0).contains(&r.accuracy()));
         assert!(r.loss.is_finite() && r.loss >= 0.0);
     }
 }

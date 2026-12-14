@@ -1,5 +1,6 @@
 //! Protocol-v147 local temporal-eligibility mechanism diagnostic.
 
+use binn_lab::logging::{Alignment, ReportBuilder};
 use binn_lab::{mean_or_nan, temporal_order_to_dense_examples, write_report};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -192,49 +193,23 @@ fn run() -> Result<(), String> {
         "FAIL — mechanism missed the frozen learning gate; stop and reassess"
     };
 
-    let mut rows = String::new();
-    for result in &results {
-        rows.push_str(&format!(
-            "| {} | {:.4} | {:.4} | {}/4 | {:.3} | {:.3e} | {:.3e} | {:.3e} | {:.3e} | {:.4} | {:.4} | {}/4 | {} |\n",
-            result.seed,
-            result.rfb_train,
-            result.rfb_test.accuracy,
-            result.rfb_test.classes,
-            result.rfb_test.majority,
-            result.rfb_scale.hidden_gradient_rms,
-            result.rfb_scale.hidden_step_rms,
-            result.rfb_scale.readout_gradient_rms,
-            result.rfb_scale.readout_step_rms,
-            result.bptt_train,
-            result.bptt_test.accuracy,
-            result.bptt_test.classes,
-            yes_no(result.replay),
-        ));
-    }
-    let report = format!(
-        "# Temporal eligibility mechanism diagnostic\n\n\
-         **Protocol:** v{PROTOCOL_VERSION}\n\
+    let mut rb = ReportBuilder::new();
+    rb.title("Temporal eligibility mechanism diagnostic");
+    rb.paragraph(format!(
+        "**Protocol:** v{PROTOCOL_VERSION}\n\
          **Hash:** `temporal-elig-v147-{:016x}`\n\
          **Difficulty:** `(jitter=0, distractors=4)` only\n\
          **Schedule:** {DIAGNOSTIC_SEEDS} fresh seeds, {N_TRAIN}/{N_TEST}, \
          {EPOCHS} epochs, hidden={HIDDEN}, lr={LR:.3}\n\
-         **Verdict:** **{verdict}**\n\n\
-         ## Mandatory pre-calibration overfit gate\n\n\
-         Training accuracy {:.4}; predicted classes {}/4; majority {:.3}; \
+         **Verdict:** **{verdict}**",
+        protocol_hash()
+    ));
+    rb.h2("Mandatory pre-calibration overfit gate");
+    rb.paragraph(format!(
+        "Training accuracy {:.4}; predicted classes {}/4; majority {:.3}; \
          hidden gradient RMS {:.3e}; hidden step RMS {:.3e}; \
          readout gradient RMS {:.3e}; readout step RMS {:.3e}; replay {}.\n\
-         Gate (> {:.2} with all classes, live gradients/steps, and exact replay): **{}**.\n\n\
-         ## Frozen easiest-candidate diagnostic\n\n\
-         | Seed | RFB train | RFB test | RFB classes | Majority | Hidden grad RMS | Hidden step RMS | Readout grad RMS | Readout step RMS | BPTT train | BPTT test | BPTT classes | Replay |\n\
-         |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n\
-         {rows}\n\
-         Means: RFB train {mean_rfb_train:.4}, RFB test {mean_rfb_test:.4}; \
-         BPTT train {mean_bptt_train:.4}, BPTT test {mean_bptt_test:.4}.\n\
-         RFB learning requires mean test >= {LEARNING_FLOOR:.2}; \
-         chance-like stop is <= {CHANCE_LIKE_MAX:.2} while BPTT >= {BPTT_NEAR_PERFECT:.2}.\n\n\
-         This is a mechanism diagnostic, not a replacement calibration. It runs \
-         no optimizer sweep and no difficulty sweep. Protocols v145/v146 remain blocked.\n",
-        protocol_hash(),
+         Gate (> {OVERFIT_FLOOR:.2} with all classes, live gradients/steps, and exact replay): **{}**.",
         overfit_health.accuracy,
         overfit_health.classes,
         overfit_health.majority,
@@ -243,9 +218,56 @@ fn run() -> Result<(), String> {
         overfit_scale.readout_gradient_rms,
         overfit_scale.readout_step_rms,
         yes_no(overfit_replay_ok),
-        OVERFIT_FLOOR,
         yes_no(overfit_gate),
+    ));
+    rb.h2("Frozen easiest-candidate diagnostic");
+    rb.table(
+        &[
+            ("Seed", Alignment::Right),
+            ("RFB train", Alignment::Right),
+            ("RFB test", Alignment::Right),
+            ("RFB classes", Alignment::Right),
+            ("Majority", Alignment::Right),
+            ("Hidden grad RMS", Alignment::Right),
+            ("Hidden step RMS", Alignment::Right),
+            ("Readout grad RMS", Alignment::Right),
+            ("Readout step RMS", Alignment::Right),
+            ("BPTT train", Alignment::Right),
+            ("BPTT test", Alignment::Right),
+            ("BPTT classes", Alignment::Right),
+            ("Replay", Alignment::Left),
+        ],
+        |t| {
+            for result in &results {
+                t.row([
+                    result.seed.to_string(),
+                    format!("{:.4}", result.rfb_train),
+                    format!("{:.4}", result.rfb_test.accuracy),
+                    format!("{}/4", result.rfb_test.classes),
+                    format!("{:.3}", result.rfb_test.majority),
+                    format!("{:.3e}", result.rfb_scale.hidden_gradient_rms),
+                    format!("{:.3e}", result.rfb_scale.hidden_step_rms),
+                    format!("{:.3e}", result.rfb_scale.readout_gradient_rms),
+                    format!("{:.3e}", result.rfb_scale.readout_step_rms),
+                    format!("{:.4}", result.bptt_train),
+                    format!("{:.4}", result.bptt_test.accuracy),
+                    format!("{}/4", result.bptt_test.classes),
+                    yes_no(result.replay).to_string(),
+                ]);
+            }
+        },
     );
+    rb.paragraph(format!(
+        "Means: RFB train {mean_rfb_train:.4}, RFB test {mean_rfb_test:.4}; \
+         BPTT train {mean_bptt_train:.4}, BPTT test {mean_bptt_test:.4}.\n\
+         RFB learning requires mean test >= {LEARNING_FLOOR:.2}; \
+         chance-like stop is <= {CHANCE_LIKE_MAX:.2} while BPTT >= {BPTT_NEAR_PERFECT:.2}."
+    ));
+    rb.paragraph(
+        "This is a mechanism diagnostic, not a replacement calibration. It runs \
+         no optimizer sweep and no difficulty sweep. Protocols v145/v146 remain blocked.",
+    );
+    let report = rb.finish();
     write_report(&out, &report)?;
     let decision = if learns {
         "# v147 decision\n\n**ADVANCE.** The corrected matched-feedback treatment learned \

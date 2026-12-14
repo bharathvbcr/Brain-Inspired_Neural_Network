@@ -68,11 +68,9 @@ const KNOWN_UNAUDITED: &[&str] = &[
     // only honest place for them until they gain one. `deep_snn_scaling.rs` is
     // the reason this matters: its depth-4 row printed `ok` for a constant
     // predictor, and a readout audit is what would have said so first.
-    "experiments/credit_depth_scaling.rs",
     "experiments/deep_snn_scaling.rs",
     "experiments/live_transfer_rescue.rs",
     "experiments/multi_channel_neuromod.rs",
-    "experiments/shd_depth_scaling.rs",
     "experiments/temporal_deep_campaign.rs",
     "experiments/temporal_optimizer_control.rs",
     "experiments/track_b_rescue.rs",

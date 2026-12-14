@@ -168,106 +168,164 @@ impl DfaSpikeRunner {
     }
 
     pub fn render_markdown(report: &DfaSpikeReport, config: &DfaSpikeConfig) -> String {
-        let mut md = String::new();
-        md.push_str("# BINN spiking-path DFA rescue (`c1x-dfa-spike-*`)\n\n");
-        md.push_str(
-            "**Canonical C1 is immutable:** protocol-v2 hash `c1-118207fbc3eaba53` \
-             and every G2 threshold remain unchanged. This is a **separate** protocol \
-             family (`c1x-dfa-spike-*`) and does **not** reopen frozen \
-             `c1x-dfa-exact-forward-*` / `c1x-iso-s-dfa-*` or dense-LIF `c1-dfa-*`.\n\n",
-        );
-        md.push_str("## Mechanism disclosure\n\n");
-        md.push_str(&format!(
-            "| arm | label | update |\n\
-             |---|---|---|\n\
-             | `{TRUE_DFA_SPIKE_REFERENCE}` | true-dfa (primary) | graded output error × \
-             fixed-random DFA feedback × σ′(score) · pre; **no** STDP absorb |\n\
-             | `{HYBRID_STDP_DFA_CONTRAST}` | hybrid-stdp-dfa | production STDP eligibility × \
-             DFA-projected credit (frozen credit-DFA mechanism) |\n\
-             | `{SURROGATE_GRADIENT_SPIKE_CEILING}` | surrogate-gradient | same-forward \
-             straight-through ceiling for gap / harness |\n\n",
-        ));
-        md.push_str("## Substrate rescue knobs (disclosed)\n\n");
-        md.push_str(&format!(
-            "| knob | value | role |\n\
-             |---|---|---|\n\
-             | multi-pass (`matched_epochs`) | {} | exposure parity with BPTT schedule |\n\
-             | richer encoder (`burst_count` × `burst_stride`) | {} × {} ticks | \
-             repeated latency spikes into membrane k-WTA |\n\
-             | calibrated k-WTA | winner-floor (all finite `v`) | reliable scores after reset |\n\
-             | denser assembly (`p_sparse`) | {:.2} | more pathways under hard WTA |\n\
-             | η / λ (DFA arms) | {:.2} / {:.2} | graded-DFA recipe (not production 0.35) |\n\
-             | surrogate η (ceiling) | {:.2} | production-scale for harness validity |\n\
-             | trial isolation | pairing clear + full membrane reset | no cross-trial residue |\n\n",
-            config.matched_epochs,
-            config.burst_count,
-            config.burst_stride,
-            config.base.p_sparse,
-            config.base.eta,
-            config.base.lambda,
-            config.surrogate_eta,
-        ));
-        md.push_str(&format!(
-            "- protocol version: {}\n\
-             - schedule: **{}**\n\
-             - seeds: {}\n\
-             - positive control mean: {:.4}\n\
-             - mean activity sparsity: {:.4} (band [{:.4}, {:.4}])\n\
-             - true-dfa mean / gap LCB: {:.4} / {:.4}\n\
-             - surrogate-gradient mean: {:.4}\n\
-             - hybrid-stdp-dfa mean: {:.4}\n\
-             - **verdict: {}**\n\n",
-            report.protocol_version,
-            if report.pilot { "PILOT" } else { "SCIENTIFIC" },
-            config.base.n_seeds,
-            report.positive_control_mean,
-            report.mean_activity_sparsity,
-            config.base.activity_sparsity_min,
-            config.base.activity_sparsity_max,
-            report.mean_true_dfa,
-            report.gap_closed_dfa_lower_95,
-            report.mean_surrogate_gradient,
-            report.mean_hybrid_stdp_dfa,
-            report.verdict.as_str(),
-        ));
-
-        md.push_str("## Arm hashes\n\n");
-        md.push_str("| arm | hash | mean accuracy | variance |\n|---|---|---:|---:|\n");
-        for summary in &report.summaries {
-            md.push_str(&format!(
-                "| `{}` | `{}` | {:.4} | {:.6} |\n",
-                summary.arm.as_str(),
-                summary.config_hash,
-                summary.mean_accuracy,
-                summary.variance_accuracy
-            ));
-        }
-
-        md.push_str("\n## Per-seed\n\n");
-        md.push_str(
-            "| seed | true-dfa | hybrid-stdp-dfa | surrogate-grad | gap_closed |\n\
-             |---:|---:|---:|---:|---:|\n",
-        );
-        for seed in &report.seeds {
-            md.push_str(&format!(
-                "| {} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
-                seed.seed,
-                seed.true_dfa_accuracy,
-                seed.hybrid_stdp_dfa_accuracy,
-                seed.surrogate_gradient_accuracy,
-                seed.gap_closed_dfa
-            ));
-        }
-
-        md.push_str("\n## Interpretation contract\n\n");
-        md.push_str(
-            "- True graded DFA tests whether the matched dense-LIF recipe can \
-             express on LatencyEncoder + k-WTA after disclosed substrate knobs.\n\
-             - Hybrid STDP×DFA is a labeled contrast to frozen `c1x-dfa-exact-forward-*`.\n\
-             - Gap uses chance baseline `(dfa − 0.5)/(grad − 0.5)` with unchanged G2 bars.\n\
-             - No outcome reopens canonical protocol-v2 G2 or mutates `c1-dfa-*`.\n",
-        );
-        md
+        use crate::logging::{Alignment, ReportBuilder};
+        let mut rb = ReportBuilder::new();
+        rb.title("BINN spiking-path DFA rescue (`c1x-dfa-spike-*`)")
+            .paragraph(
+                "**Canonical C1 is immutable:** protocol-v2 hash `c1-118207fbc3eaba53` \
+                 and every G2 threshold remain unchanged. This is a **separate** protocol \
+                 family (`c1x-dfa-spike-*`) and does **not** reopen frozen \
+                 `c1x-dfa-exact-forward-*` / `c1x-iso-s-dfa-*` or dense-LIF `c1-dfa-*`.",
+            )
+            .h2("Mechanism disclosure")
+            .table(
+                &[
+                    ("arm", Alignment::Left),
+                    ("label", Alignment::Left),
+                    ("update", Alignment::Left),
+                ],
+                |t| {
+                    t.row([
+                        format!("`{TRUE_DFA_SPIKE_REFERENCE}`"),
+                        "true-dfa (primary)".to_string(),
+                        "graded output error × fixed-random DFA feedback × σ′(score) · pre; **no** STDP absorb".to_string(),
+                    ]);
+                    t.row([
+                        format!("`{HYBRID_STDP_DFA_CONTRAST}`"),
+                        "hybrid-stdp-dfa".to_string(),
+                        "production STDP eligibility × DFA-projected credit (frozen credit-DFA mechanism)".to_string(),
+                    ]);
+                    t.row([
+                        format!("`{SURROGATE_GRADIENT_SPIKE_CEILING}`"),
+                        "surrogate-gradient".to_string(),
+                        "same-forward straight-through ceiling for gap / harness".to_string(),
+                    ]);
+                },
+            )
+            .h2("Substrate rescue knobs (disclosed)")
+            .table(
+                &[
+                    ("knob", Alignment::Left),
+                    ("value", Alignment::Left),
+                    ("role", Alignment::Left),
+                ],
+                |t| {
+                    t.row([
+                        "multi-pass (`matched_epochs`)".to_string(),
+                        config.matched_epochs.to_string(),
+                        "exposure parity with BPTT schedule".to_string(),
+                    ]);
+                    t.row([
+                        "richer encoder (`burst_count` × `burst_stride`)".to_string(),
+                        format!("{} × {} ticks", config.burst_count, config.burst_stride),
+                        "repeated latency spikes into membrane k-WTA".to_string(),
+                    ]);
+                    t.row([
+                        "calibrated k-WTA".to_string(),
+                        "winner-floor (all finite `v`)".to_string(),
+                        "reliable scores after reset".to_string(),
+                    ]);
+                    t.row([
+                        "denser assembly (`p_sparse`)".to_string(),
+                        format!("{:.2}", config.base.p_sparse),
+                        "more pathways under hard WTA".to_string(),
+                    ]);
+                    t.row([
+                        "η / λ (DFA arms)".to_string(),
+                        format!("{:.2} / {:.2}", config.base.eta, config.base.lambda),
+                        "graded-DFA recipe (not production 0.35)".to_string(),
+                    ]);
+                    t.row([
+                        "surrogate η (ceiling)".to_string(),
+                        format!("{:.2}", config.surrogate_eta),
+                        "production-scale for harness validity".to_string(),
+                    ]);
+                    t.row([
+                        "trial isolation".to_string(),
+                        "pairing clear + full membrane reset".to_string(),
+                        "no cross-trial residue".to_string(),
+                    ]);
+                },
+            )
+            .bullet(format!("protocol version: {}", report.protocol_version))
+            .bullet(format!(
+                "schedule: **{}**",
+                if report.pilot { "PILOT" } else { "SCIENTIFIC" }
+            ))
+            .bullet(format!("seeds: {}", config.base.n_seeds))
+            .bullet(format!(
+                "positive control mean: {:.4}",
+                report.positive_control_mean
+            ))
+            .bullet(format!(
+                "mean activity sparsity: {:.4} (band [{:.4}, {:.4}])",
+                report.mean_activity_sparsity,
+                config.base.activity_sparsity_min,
+                config.base.activity_sparsity_max
+            ))
+            .bullet(format!(
+                "true-dfa mean / gap LCB: {:.4} / {:.4}",
+                report.mean_true_dfa, report.gap_closed_dfa_lower_95
+            ))
+            .bullet(format!(
+                "surrogate-gradient mean: {:.4}",
+                report.mean_surrogate_gradient
+            ))
+            .bullet(format!(
+                "hybrid-stdp-dfa mean: {:.4}",
+                report.mean_hybrid_stdp_dfa
+            ))
+            .blank_line()
+            .verdict_line(&report.verdict)
+            .h2("Arm hashes")
+            .table(
+                &[
+                    ("arm", Alignment::Left),
+                    ("hash", Alignment::Left),
+                    ("mean accuracy", Alignment::Right),
+                    ("variance", Alignment::Right),
+                ],
+                |t| {
+                    for summary in &report.summaries {
+                        t.row([
+                            format!("`{}`", summary.arm.as_str()),
+                            format!("`{}`", summary.config_hash),
+                            format!("{:.4}", summary.mean_accuracy),
+                            format!("{:.6}", summary.variance_accuracy),
+                        ]);
+                    }
+                },
+            )
+            .h2("Per-seed")
+            .table(
+                &[
+                    ("seed", Alignment::Right),
+                    ("true-dfa", Alignment::Right),
+                    ("hybrid-stdp-dfa", Alignment::Right),
+                    ("surrogate-grad", Alignment::Right),
+                    ("gap_closed", Alignment::Right),
+                ],
+                |t| {
+                    for seed in &report.seeds {
+                        t.row([
+                            seed.seed.to_string(),
+                            format!("{:.4}", seed.true_dfa_accuracy),
+                            format!("{:.4}", seed.hybrid_stdp_dfa_accuracy),
+                            format!("{:.4}", seed.surrogate_gradient_accuracy),
+                            format!("{:.4}", seed.gap_closed_dfa),
+                        ]);
+                    }
+                },
+            )
+            .h2("Interpretation contract")
+            .bullet(
+                "True graded DFA tests whether the matched dense-LIF recipe can \
+                 express on LatencyEncoder + k-WTA after disclosed substrate knobs.",
+            )
+            .bullet("Hybrid STDP×DFA is a labeled contrast to frozen `c1x-dfa-exact-forward-*`.")
+            .bullet("Gap uses chance baseline `(dfa − 0.5)/(grad − 0.5)` with unchanged G2 bars.")
+            .bullet("No outcome reopens canonical protocol-v2 G2 or mutates `c1-dfa-*`.");
+        rb.finish()
     }
 }
 
