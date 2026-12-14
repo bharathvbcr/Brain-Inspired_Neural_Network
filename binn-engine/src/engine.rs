@@ -8,7 +8,7 @@ use binn_core::sparse::{Csc, Csr};
 use binn_core::time::Tick;
 use rayon::prelude::*;
 
-use crate::cell::{Cell, CellId, INJECT_WEIGHT, K};
+use crate::cell::{Cell, CellId, DendriteMode, INJECT_WEIGHT, K};
 use crate::parallel::{ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
 use crate::queue::{Event, TimingWheel};
 use crate::spikelog::SpikeLog;
@@ -623,6 +623,28 @@ impl Engine {
     #[inline]
     pub fn spikes(&self) -> &SpikeLog {
         &self.spikes
+    }
+
+    /// Set the dendritic integration mode on every cell in the engine.
+    pub fn set_dendrite_mode(&mut self, mode: DendriteMode) {
+        for cell in &mut self.cells {
+            cell.dendrite_mode = mode;
+        }
+    }
+
+    /// Split-borrow spike log, cells, connectivity matrices, and mutable
+    /// synapses together (used by plateau-gated plasticity).
+    #[inline]
+    pub fn spikes_cells_and_topology_with_syn_mut(
+        &mut self,
+    ) -> (&SpikeLog, &[Cell], &Csr, &Csc, &mut Synapses) {
+        (
+            &self.spikes,
+            &self.cells,
+            &self.conn,
+            &self.conn_rev,
+            &mut self.syn,
+        )
     }
 
     /// Split-borrow the immutable spike log and connectivity matrices alongside

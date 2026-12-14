@@ -230,6 +230,16 @@ pub struct FrozenSplit {
     pub test: Vec<(Vec<Sample>, u32)>,
 }
 
+/// Per-seed outcome returned by [`Runner::run_c1_seed_with_controls`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct C1ControlSeedOutcome {
+    pub accuracy: f32,
+    pub activity_sparsity: f32,
+    pub n_params: usize,
+    pub budget: BudgetDisclosure,
+    pub n_test: usize,
+}
+
 /// Multi-seed experiment runner.
 #[derive(Clone, Debug, Default)]
 pub struct Runner {
@@ -254,6 +264,33 @@ impl Runner {
         let split = freeze_trials(config, seed);
         let outcome = run_labeled_condition(config, seed, label, &split, match_nnz);
         outcome.budget
+    }
+
+    /// Run a single C1 spiking seed under explicit falsification/ablation controls.
+    ///
+    /// Keeps default [`Self::run_c1`] and [`Config::hash`] untouched.
+    pub fn run_c1_seed_with_controls(
+        &self,
+        config: &Config,
+        seed: u64,
+        assembly: bool,
+        controls: &crate::FalsificationControls,
+    ) -> C1ControlSeedOutcome {
+        let split = if controls.shuffled_labels {
+            freeze_trials_shuffled(config, seed)
+        } else {
+            freeze_trials(config, seed)
+        };
+        let out = run_spiking_condition_with_controls(
+            config, seed, assembly, false, &split, None, controls,
+        );
+        C1ControlSeedOutcome {
+            accuracy: out.accuracy,
+            activity_sparsity: out.activity_sparsity,
+            n_params: out.n_params,
+            budget: out.budget,
+            n_test: split.test.len(),
+        }
     }
 
     /// Compact JSON line for isolate-child stdout (no serde dependency).
@@ -938,8 +975,9 @@ pub fn freeze_trials(config: &Config, seed: u64) -> FrozenSplit {
     FrozenSplit { train, test }
 }
 
-#[cfg(test)]
-fn freeze_trials_shuffled(config: &Config, seed: u64) -> FrozenSplit {
+/// Freeze C1 train/test trials with training labels deterministically shuffled
+/// (features and test labels preserved).
+pub fn freeze_trials_shuffled(config: &Config, seed: u64) -> FrozenSplit {
     let mut split = freeze_trials(config, seed);
     let mut rng = Rng::new(seed ^ 0x5A1F_1AB3);
     // Fisher–Yates shuffle of train labels only (features unchanged).
@@ -1450,9 +1488,29 @@ fn run_spiking_condition(
     config: &Config,
     seed: u64,
     assembly: bool,
+    easy: bool,
+    split: &FrozenSplit,
+    match_nnz: Option<usize>,
+) -> CondOutcome {
+    run_spiking_condition_with_controls(
+        config,
+        seed,
+        assembly,
+        easy,
+        split,
+        match_nnz,
+        &crate::FalsificationControls::baseline(),
+    )
+}
+
+fn run_spiking_condition_with_controls(
+    config: &Config,
+    seed: u64,
+    assembly: bool,
     _easy: bool,
     split: &FrozenSplit,
     match_nnz: Option<usize>,
+    controls: &crate::FalsificationControls,
 ) -> CondOutcome {
     let n_in = 2usize;
     let n_hidden = config.n_hidden;
@@ -1464,6 +1522,9 @@ fn run_spiking_condition(
     let rss0 = peak_rss_bytes();
 
     let mut eng = Engine::with_cells(n_cells);
+    if controls.dendrite_mode != binn_engine::DendriteMode::Linear {
+        eng.set_dendrite_mode(controls.dendrite_mode);
+    }
     let (conn, base_init_w) = if assembly {
         build_sparse_assembly(config, seed, n_in, n_hidden, readout_0, readout_1)
     } else {
@@ -1505,6 +1566,25 @@ fn run_spiking_condition(
 
     let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, config.k_wta);
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
+    if controls.disable_eligibility {
+        learner = learner.without_eligibility();
+    }
+    if controls.disable_modulator {
+        learner = learner.without_modulator();
+    }
+    if let Some(c) = controls.constant_modulator {
+        learner = learner.with_constant_modulator(c);
+    }
+    if controls.frozen_weights {
+        learner = learner.with_frozen_weights();
+    }
+    if controls.readout_only {
+        learner = learner.with_readout_only_mask(readout_0..(readout_1 + 1));
+    }
+    if controls.dendrite_mode == binn_engine::DendriteMode::NonlinearPlateau {
+        learner = learner.with_plateau_gated_eligibility(binn_engine::PLATEAU_THRESHOLD);
+    }
+    let bypass_kwta = controls.bypass_kwta;
     // Spike / project protocols also isolate trial boundaries so new mechanisms
     // are not confounded by sticky last_spike / dendrite residue.
     let trial_isolation = config.is_isolation_protocol()
@@ -1702,6 +1782,7 @@ fn run_spiking_condition(
                 soft_wta_temp,
                 seed ^ (global_step as u64),
                 counterfactual,
+                bypass_kwta,
                 trial_trace.as_mut(),
             );
             plasticity_updates = plasticity_updates.saturating_add(trial_work.plasticity_apps);
@@ -1782,6 +1863,7 @@ fn run_spiking_condition(
             soft_wta_temp,
             seed ^ 0x7E57_0000,
             counterfactual,
+            bypass_kwta,
             trial_trace.as_mut(),
         );
         if pred_ok {
@@ -2076,6 +2158,7 @@ fn run_trial(
     soft_wta_temp: Option<f32>,
     soft_wta_seed: u64,
     counterfactual: Option<CounterfactualCredit>,
+    bypass_kwta: bool,
     mut trace: Option<&mut TraceTrialHook<'_>>,
 ) -> (bool, SparsitySample, TrialWork) {
     // True temporal input: encode every frame (no peak collapse).
@@ -2195,7 +2278,9 @@ fn run_trial(
                 })
                 .collect()
         };
-        let active_cells = if let Some(temp) = soft_wta_temp {
+        let active_cells = if bypass_kwta {
+            scores.iter().map(|&(cell, _)| cell).collect()
+        } else if let Some(temp) = soft_wta_temp {
             soft_k_wta(&scores, area.effective_k(), temp, soft_wta_seed ^ t0)
         } else {
             k_wta(&scores, area.effective_k())
@@ -3968,6 +4053,7 @@ mod tests {
                 None,
                 0,
                 None,
+                false,
                 None,
             );
             t_cursor = eng.time() + 20;

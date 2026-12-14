@@ -110,6 +110,38 @@ pub struct C2Report {
     pub verdict: GateG3Verdict,
 }
 
+/// Per-seed outcome returned by [`C2Runner::run_c2_seed_with_controls`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct C2ControlSeedOutcome {
+    pub final_accuracy: f32,
+    pub mean_forgetting: f32,
+    pub mean_overlap: f32,
+    pub n_params: usize,
+    pub n_test: usize,
+}
+
+/// Deterministically shuffle class labels across `0..n_classes` for C2
+/// negative-control runs while preserving input sequences.
+pub fn shuffle_c2_batch_labels(batch: &mut [ClassIncExample], n_classes: usize, seed: u64) {
+    if batch.is_empty() || n_classes == 0 {
+        return;
+    }
+    let mut rng = Rng::new(seed ^ 0xC25A_1AB3);
+    // Assign balanced class labels then Fisher-Yates shuffle so no single
+    // phase's label correlates with its features.
+    let mut labels: Vec<u32> = (0..batch.len()).map(|i| (i % n_classes) as u32).collect();
+    for i in 0..labels.len() {
+        let j = i + rng.gen_index(labels.len() - i);
+        labels.swap(i, j);
+    }
+    for (ex, lbl) in batch.iter_mut().zip(labels) {
+        ex.label = lbl;
+        for s in &mut ex.sequence {
+            s.label = Some(lbl);
+        }
+    }
+}
+
 /// C2 experiment runner.
 #[derive(Default)]
 pub struct C2Runner;
@@ -117,6 +149,30 @@ pub struct C2Runner;
 impl C2Runner {
     pub fn new() -> Self {
         Self
+    }
+
+    /// Run a single C2 local-continual seed under explicit falsification controls.
+    ///
+    /// Keeps [`Self::run_c2`] and [`C2Config::hash`] untouched.
+    pub fn run_c2_seed_with_controls(
+        &self,
+        config: &C2Config,
+        seed: u64,
+        controls: &crate::FalsificationControls,
+    ) -> C2ControlSeedOutcome {
+        assert!(
+            config.kill_gate_override,
+            "C2Runner::run_c2_seed_with_controls requires kill_gate_override"
+        );
+        let (out, n_test) =
+            run_local_continual_with_controls(config, seed, OverlapIntervention::None, controls);
+        C2ControlSeedOutcome {
+            final_accuracy: out.final_accuracy,
+            mean_forgetting: out.mean_forgetting,
+            mean_overlap: out.mean_overlap,
+            n_params: out.n_params,
+            n_test,
+        }
     }
 
     /// Run the full C2 schedule for `config`.
@@ -355,6 +411,21 @@ fn run_local_continual(
     seed: u64,
     intervention: OverlapIntervention,
 ) -> ContinualOutcome {
+    run_local_continual_with_controls(
+        config,
+        seed,
+        intervention,
+        &crate::FalsificationControls::baseline(),
+    )
+    .0
+}
+
+fn run_local_continual_with_controls(
+    config: &C2Config,
+    seed: u64,
+    intervention: OverlapIntervention,
+    controls: &crate::FalsificationControls,
+) -> (ContinualOutcome, usize) {
     let mut stream_cfg = config.stream.clone();
     stream_cfg.seed ^= seed;
     let mut stream = ClassIncrementalStream::new(stream_cfg);
@@ -366,6 +437,9 @@ fn run_local_continual(
     let n_cells = n_in + n_hidden + n_classes;
 
     let mut eng = Engine::with_cells(n_cells);
+    if controls.dendrite_mode != binn_engine::DendriteMode::Linear {
+        eng.set_dendrite_mode(controls.dendrite_mode);
+    }
     let (conn, init_w) = build_multiclass_sparse(config, seed, n_in, n_hidden, n_classes);
     let nnz = conn.nnz();
     eng.set_connectivity(conn, vec![init_w; nnz]);
@@ -374,6 +448,25 @@ fn run_local_continual(
 
     let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, config.k_wta);
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
+    if controls.disable_eligibility {
+        learner = learner.without_eligibility();
+    }
+    if controls.disable_modulator {
+        learner = learner.without_modulator();
+    }
+    if let Some(c) = controls.constant_modulator {
+        learner = learner.with_constant_modulator(c);
+    }
+    if controls.frozen_weights {
+        learner = learner.with_frozen_weights();
+    }
+    if controls.readout_only {
+        learner = learner.with_readout_only_mask(readout0..(readout0 + n_classes as CellId));
+    }
+    if controls.dendrite_mode == binn_engine::DendriteMode::NonlinearPlateau {
+        learner = learner.with_plateau_gated_eligibility(binn_engine::PLATEAU_THRESHOLD);
+    }
+    let bypass_kwta = controls.bypass_kwta;
     let enc = LatencyEncoder::new(n_in, (config.stream.sequence_len as Tick).max(1), 0);
 
     let mut class_assemblies: Vec<Vec<CellId>> = vec![Vec::new(); n_classes];
@@ -384,7 +477,10 @@ fn run_local_continual(
 
     while !stream.exhausted() {
         let class = stream.phase();
-        let batch = stream.drain_phase_train();
+        let mut batch = stream.drain_phase_train();
+        if controls.shuffled_labels {
+            shuffle_c2_batch_labels(&mut batch, n_classes, seed ^ ((class as u64) << 16));
+        }
         let mut assembly_hits: Vec<usize> = vec![0; n_hidden];
 
         for ex in &batch {
@@ -409,6 +505,7 @@ fn run_local_continual(
                 t_cursor,
                 true,
                 reserved.as_ref(),
+                bypass_kwta,
             );
             for &cell in &active {
                 let idx = cell as usize - n_in;
@@ -444,6 +541,7 @@ fn run_local_continual(
             readout0,
             n_classes,
             &mut t_cursor,
+            bypass_kwta,
         );
 
         for (earlier, &initial) in acc_after_learn.iter().enumerate().take(class) {
@@ -457,6 +555,7 @@ fn run_local_continual(
                 readout0,
                 n_classes,
                 &mut t_cursor,
+                bypass_kwta,
             );
             forgettings.push(Metrics::forgetting(initial as f64, after as f64) as f32);
         }
@@ -467,8 +566,10 @@ fn run_local_continual(
     }
 
     let mut final_acc = 0.0f32;
+    let mut final_n_test = 0usize;
     for c in 0..n_classes {
         let p = stream.probe_class(c as u32);
+        final_n_test += p.len();
         final_acc += eval_local(
             &mut eng,
             &mut learner,
@@ -478,6 +579,7 @@ fn run_local_continual(
             readout0,
             n_classes,
             &mut t_cursor,
+            bypass_kwta,
         );
     }
     final_acc /= n_classes.max(1) as f32;
@@ -491,12 +593,15 @@ fn run_local_continual(
         }
     }
 
-    ContinualOutcome {
-        mean_forgetting: mean_f32(forgettings.into_iter()),
-        mean_overlap: mean_f32(overlaps.into_iter()),
-        final_accuracy: final_acc,
-        n_params: nnz,
-    }
+    (
+        ContinualOutcome {
+            mean_forgetting: mean_f32(forgettings.into_iter()),
+            mean_overlap: mean_f32(overlaps.into_iter()),
+            final_accuracy: final_acc,
+            n_params: nnz,
+        },
+        final_n_test,
+    )
 }
 
 fn reserved_set(
@@ -560,6 +665,7 @@ fn eval_local(
     readout0: CellId,
     n_classes: usize,
     t_cursor: &mut Tick,
+    bypass_kwta: bool,
 ) -> f32 {
     if probe.is_empty() {
         return 0.0;
@@ -578,6 +684,7 @@ fn eval_local(
             *t_cursor,
             false,
             None,
+            bypass_kwta,
         );
         if correct {
             ok += 1;
@@ -600,6 +707,7 @@ fn run_multiclass_trial(
     t0: Tick,
     train: bool,
     reserved: Option<&ReservedPolicy>,
+    bypass_kwta: bool,
 ) -> (Vec<CellId>, bool) {
     let frame_stride = enc.max_delay().saturating_add(1);
     let hidden_cells: Vec<CellId> = area.cells.clone().collect();
@@ -656,7 +764,11 @@ fn run_multiclass_trial(
         }
     }
 
-    let active_cells = k_wta(&scores, area.effective_k());
+    let active_cells = if bypass_kwta {
+        scores.iter().map(|&(cell, _)| cell).collect()
+    } else {
+        k_wta(&scores, area.effective_k())
+    };
     let active = active_cells.len();
     area.log_activity(active);
 

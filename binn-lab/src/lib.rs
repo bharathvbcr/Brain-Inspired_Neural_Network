@@ -12,6 +12,7 @@ pub mod dfa_match_config;
 pub mod dfa_spike_config;
 pub mod eprop_true_config;
 pub mod eventprop_match_config;
+pub mod falsification_hooks;
 pub mod gradient_clip;
 pub mod guards;
 #[cfg(feature = "tables")]
@@ -101,6 +102,7 @@ pub use eventprop_match_config::{
     EventPropMatchConfig, C1_EVENTPROP_CHANCE_BASELINE, C1_EVENTPROP_EXPERIMENT,
     C1_EVENTPROP_HASH_PREFIX, C1_EVENTPROP_PROTOCOL_VERSION,
 };
+pub use falsification_hooks::FalsificationControls;
 pub use guards::{
     gap_closed_clamped, gap_closed_exceeds_ceiling, wilson_interval, Degeneracy, ReadoutAudit,
     StimulusProbe, Verdict, CONSTANT_PREDICTOR_EPS, MIN_EVAL_SAMPLES, Z_95,
@@ -147,12 +149,16 @@ pub use rl_match_config::{
     C1_RL_PROTOCOL_VERSION,
 };
 pub use runner::{
-    freeze_trials, mean, mean_or_nan, mean_var, samples_to_dense_temporal_examples,
-    samples_to_gradient_examples, std_error, temporal_order_to_dense_examples,
-    temporal_order_to_shd_examples, BudgetDisclosure, C1Report, ConditionLabel, FrozenSplit,
-    GateG2Verdict, MacProbeDiagnostics, PairedSummary, RunRecord, Runner, SeedResult,
+    freeze_trials, freeze_trials_shuffled, mean, mean_or_nan, mean_var,
+    samples_to_dense_temporal_examples, samples_to_gradient_examples, std_error,
+    temporal_order_to_dense_examples, temporal_order_to_shd_examples, BudgetDisclosure,
+    C1ControlSeedOutcome, C1Report, ConditionLabel, FrozenSplit, GateG2Verdict,
+    MacProbeDiagnostics, PairedSummary, RunRecord, Runner, SeedResult,
 };
-pub use runner_c2::{C2Report, C2Runner, C2SeedResult, GateG3Verdict, OverlapIntervention};
+pub use runner_c2::{
+    shuffle_c2_batch_labels, C2ControlSeedOutcome, C2Report, C2Runner, C2SeedResult, GateG3Verdict,
+    OverlapIntervention,
+};
 pub use runner_c3::{
     C3Report, C3Runner, C3Verdict, DepthResult, C3_GRADIENT_CREDIT_REFERENCE,
     C3_ORACLE_TEACHER_FORCED_REFERENCE,
@@ -184,7 +190,10 @@ pub use runner_eventprop_match::{
 pub use runner_match::{gap_closed_matched, MatchReport, MatchRunner, MatchSeedResult};
 pub use runner_mech::{MechReport, MechRunner, MechSeedResult};
 pub use runner_r1::{AreaSweepPoint, R1Report, R1Runner, R1Verdict};
-pub use runner_r2::{CurveShape, GateG4Decision, LogLinearFit, R2Report, R2Runner, ScalingPoint};
+pub use runner_r2::{
+    shuffle_r2_labels, CurveShape, GateG4Decision, LogLinearFit, R2ControlSeedOutcome, R2Report,
+    R2Runner, ScalingPoint,
+};
 pub use runner_r2_credit::{
     R2CreditArmCurve, R2CreditReport, R2CreditRunner, FROZEN_G2_HASH, FROZEN_R2_G4_HASH,
 };

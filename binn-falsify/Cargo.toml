@@ -1,0 +1,16 @@
+[package]
+name = "binn-falsify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dedicated BINN falsification runner with GateAdapter trait and automated gate verdict checks"
+
+[dependencies]
+binn-core = { workspace = true }
+binn-engine = { workspace = true }
+binn-data = { workspace = true }
+binn-lab = { workspace = true }
+
+[[bin]]
+name = "binn-falsify"
+path = "src/main.rs"
