@@ -360,7 +360,7 @@ impl ExactGraph {
         engine.set_connectivity(conn, vec![init_w; nnz]);
         let readout_boost = (1.15 / init_w.max(1e-3)).clamp(1.0, 12.0);
         boost_readout_incoming(&mut engine, readout_0, readout_1, readout_boost);
-        let initial_weight_fingerprint = fingerprint_weights(&engine.edge_w);
+        let initial_weight_fingerprint = fingerprint_weights(engine.edge_weights());
         Self {
             area: Area::new(
                 n_in as CellId..(n_in + n_hidden) as CellId,
@@ -589,10 +589,10 @@ impl ExactGraph {
         signal.set(self.readout_1, errors[1]);
         for hidden in self.area.cells.clone() {
             let w0 = edge_index(&self.engine.conn, hidden, self.readout_0)
-                .map(|edge| self.engine.edge_w[edge])
+                .map(|edge| self.engine.edge_weights()[edge])
                 .unwrap_or(0.0);
             let w1 = edge_index(&self.engine.conn, hidden, self.readout_1)
-                .map(|edge| self.engine.edge_w[edge])
+                .map(|edge| self.engine.edge_weights()[edge])
                 .unwrap_or(0.0);
             signal.set(hidden, errors[0] * w0 + errors[1] * w1);
         }
@@ -617,15 +617,15 @@ impl ExactGraph {
             .iter()
             .map(|(_, score)| *score)
             .fold(0.0f32, f32::max);
-        let mut updates = vec![0.0f32; self.engine.edge_w.len()];
+        let mut updates = vec![0.0f32; self.engine.edge_weights().len()];
         let lr = self.learner.eta;
 
         for hidden in self.area.cells.clone() {
             let w0 = edge_index(&self.engine.conn, hidden, self.readout_0)
-                .map(|edge| self.engine.edge_w[edge])
+                .map(|edge| self.engine.edge_weights()[edge])
                 .unwrap_or(0.0);
             let w1 = edge_index(&self.engine.conn, hidden, self.readout_1)
-                .map(|edge| self.engine.edge_w[edge])
+                .map(|edge| self.engine.edge_weights()[edge])
                 .unwrap_or(0.0);
             let hidden_error = errors[0] * w0 + errors[1] * w1;
             let score = score_map.get(&hidden).copied().unwrap_or(0.0);
@@ -651,9 +651,8 @@ impl ExactGraph {
             if delta.abs() <= f32::EPSILON {
                 continue;
             }
-            let weight = (self.engine.edge_w[edge] + delta).clamp(-8.0, 8.0);
-            self.engine.edge_w[edge] = weight;
-            self.engine.syn.set_weight_keeping_delay(edge, weight);
+            let weight = (self.engine.edge_weights()[edge] + delta).clamp(-8.0, 8.0);
+            self.engine.syn.set_weight(edge, weight);
             changed = changed.saturating_add(1);
         }
         changed
@@ -716,7 +715,7 @@ fn run_condition(
         }
     }
 
-    let weights_before_test = fingerprint_weights(&graph.engine.edge_w);
+    let weights_before_test = fingerprint_weights(graph.engine.edge_weights());
     let mut correct = 0usize;
     let mut active = 0usize;
     let mut population = 0usize;
@@ -727,12 +726,12 @@ fn run_condition(
         population += graph.n_hidden;
         let _ = graph.finish_trial(trace, arm, false, config.surrogate_beta);
     }
-    let weights_after_test = fingerprint_weights(&graph.engine.edge_w);
+    let weights_after_test = fingerprint_weights(graph.engine.edge_weights());
     CreditConditionOutcome {
         arm,
         accuracy: correct as f32 / split.test.len().max(1) as f32,
         activity_sparsity: Metrics::sparsity(active.min(population), population.max(1)),
-        n_params: graph.engine.edge_w.len(),
+        n_params: graph.engine.edge_weights().len(),
         training_exposures,
         topology_fingerprint,
         initial_weight_fingerprint,

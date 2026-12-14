@@ -12,7 +12,7 @@ use crate::cell::{Cell, CellId, INJECT_WEIGHT, K};
 use crate::parallel::{ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
 use crate::queue::{Event, TimingWheel};
 use crate::spikelog::SpikeLog;
-use crate::synapse::Synapses;
+use crate::synapse::{DelayStorage, Synapses};
 
 /// Disjoint event-work counters for U12 / U13 efficiency disclosure.
 ///
@@ -65,10 +65,8 @@ pub struct Engine {
     /// edges without a second world object. Generation lives in `binn-areas::wire`.
     pub conn: Csr,
     /// Reverse adjacency (CSC) over `conn` for O(fan-in) postsynaptic lookup.
-    /// Edge indices point into CSR nnz / synapse / `edge_w` order.
+    /// Edge indices point into CSR nnz / synapse order.
     pub conn_rev: Csc,
-    /// Per-edge weights aligned with [`Csr::col`] / `conn.nnz()` order.
-    pub edge_w: Vec<f32>,
     queue: TimingWheel,
     /// Current simulation time (last processed event tick, or `step_until` target).
     t: Tick,
@@ -105,7 +103,6 @@ impl Engine {
             syn: Synapses::new(),
             conn: Csr::empty(0),
             conn_rev: Csc::empty(0),
-            edge_w: Vec::new(),
             queue: TimingWheel::new(),
             t: 0,
             spikes: SpikeLog::new(),
@@ -126,7 +123,6 @@ impl Engine {
         eng.last_step_charge.resize(n, 0.0);
         eng.conn = Csr::empty(n);
         eng.conn_rev = Csc::empty(n);
-        eng.edge_w.clear();
         eng
     }
 
@@ -158,9 +154,22 @@ impl Engine {
         }
         self.conn_rev = Csc::from_csr(&conn);
         self.conn = conn;
-        self.edge_w = weights;
-        // Keep synapse table (eligibility storage) aligned with CSR nnz order.
-        self.syn.rebuild_from_weights(&self.edge_w, 1);
+        // Keep synapse table (canonical weights + eligibility storage) aligned
+        // with CSR nnz order.
+        self.syn.rebuild_from_weights_vec(weights, 1);
+    }
+
+    /// Borrow canonical per-edge synaptic weights aligned with CSR nnz order.
+    #[inline]
+    pub fn edge_weights(&self) -> &[f32] {
+        self.syn.weights()
+    }
+
+    /// Mutably borrow canonical per-edge synaptic weights aligned with CSR nnz
+    /// order without invalidating synaptic delay summaries.
+    #[inline]
+    pub fn edge_weights_mut(&mut self) -> &mut [f32] {
+        self.syn.weights_mut()
     }
 
     /// Install connectivity with unit weights on every edge.
@@ -169,12 +178,12 @@ impl Engine {
         self.set_connectivity(conn, w);
     }
 
-    /// Potentiate one existing CSR edge while keeping both weight views aligned.
+    /// Potentiate one existing CSR edge.
     pub fn potentiate_edge(&mut self, edge: usize, delta: f32) {
-        assert!(edge < self.edge_w.len(), "edge index out of range");
+        assert!(edge < self.syn.len(), "edge index out of range");
         assert!(delta.is_finite(), "weight delta must be finite");
-        self.edge_w[edge] += delta;
-        self.syn.set_weight_keeping_delay(edge, self.edge_w[edge]);
+        let next = self.syn.weight(edge) + delta;
+        self.syn.set_weight(edge, next);
     }
 
     /// Largest installed synaptic delay, or zero when disconnected.
@@ -713,6 +722,16 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_len_for_test(&self) -> usize {
+        self.queue.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_bucket_capacity_for_test(&self, at: Tick) -> usize {
+        self.queue.bucket_capacity_for(at)
+    }
+
     fn schedule_fan_out(&mut self, pre: CellId, at: Tick) {
         if self.conn.nrows() == 0 {
             return;
@@ -725,31 +744,18 @@ impl Engine {
             self.conn.nnz(),
             "synapses must align with CSR"
         );
+        if start == end {
+            return;
+        }
 
-        // Take both spans as slices once, so the per-edge bounds check and the
-        // `Option` branch from `self.syn.get(edge).expect(..)` collapse into a
-        // single check here. The `assert_eq!` above already guarantees
-        // `end <= syn.len()`.
-        //
-        // Note this still strides the 32-byte AoS `Synapse` to read 12 bytes of
-        // payload (`weight`, `delay`) — 2 synapses per cache line instead of 5.
-        // `edge_w` already holds the weights in SoA form; splitting `delay` out
-        // too would let this loop stream two dense arrays. Left for a measured
-        // pass, see results/PERF_AUDIT_2026-08-02.md §5.
         let cols = &self.conn.col[start..end];
-        if let Some(d) = self.syn.uniform_delay() {
-            let delivery_at = at.checked_add(d).expect("synaptic delay overflow");
-            if self.syn.is_edge_w_synced() && self.edge_w.len() == self.syn.len() {
-                let weights = &self.edge_w[start..end];
-                debug_assert!(
-                    weights
-                        .iter()
-                        .zip(&self.syn.as_slice()[start..end])
-                        .all(|(w, s)| w.to_bits() == s.weight.to_bits()),
-                    "Engine::edge_w diverged from Synapses while marked synced"
-                );
-                self.queue.insert_batch_at(
+        let weights = &self.syn.weights()[start..end];
+        match self.syn.delays() {
+            DelayStorage::Uniform { delay, .. } => {
+                let delivery_at = at.checked_add(*delay).expect("synaptic delay overflow");
+                self.queue.insert_batch_at_with_hint(
                     delivery_at,
+                    weights.len(),
                     cols.iter()
                         .zip(weights.iter())
                         .enumerate()
@@ -759,30 +765,23 @@ impl Engine {
                             encode_event(post, branch, weight, false)
                         }),
                 );
-            } else {
-                let syns = &self.syn.as_slice()[start..end];
-                self.queue.insert_batch_at(
-                    delivery_at,
-                    cols.iter()
-                        .zip(syns.iter())
-                        .enumerate()
-                        .filter(|&(_, (_, syn))| syn.weight != 0.0)
-                        .map(|(offset, (&post, syn))| {
-                            let branch = ((start + offset) % K) as u8;
-                            encode_event(post, branch, syn.weight, false)
-                        }),
-                );
             }
-        } else {
-            let syns = &self.syn.as_slice()[start..end];
-            for (offset, (&post, syn)) in cols.iter().zip(syns.iter()).enumerate() {
-                if syn.weight == 0.0 {
-                    continue;
+            DelayStorage::PerEdge(all_delays) => {
+                let delays = &all_delays[start..end];
+                for (offset, ((&post, &weight), &delay)) in cols
+                    .iter()
+                    .zip(weights.iter())
+                    .zip(delays.iter())
+                    .enumerate()
+                {
+                    if weight == 0.0 {
+                        continue;
+                    }
+                    let delivery_at = at.checked_add(delay).expect("synaptic delay overflow");
+                    let branch = ((start + offset) % K) as u8;
+                    self.queue
+                        .insert(delivery_at, encode_event(post, branch, weight, false));
                 }
-                let delivery_at = at.checked_add(syn.delay).expect("synaptic delay overflow");
-                let branch = ((start + offset) % K) as u8;
-                self.queue
-                    .insert(delivery_at, encode_event(post, branch, syn.weight, false));
             }
         }
     }
@@ -889,8 +888,8 @@ mod tests {
         let mut eng = Engine::with_cells(3);
         let conn = Csr::from_adjacency(&[vec![1], vec![2], vec![]]);
         eng.set_connectivity(conn, vec![1.0, 1.0]);
-        eng.syn.get_mut(0).expect("0→1 synapse").delay = 2;
-        eng.syn.get_mut(1).expect("1→2 synapse").delay = 3;
+        eng.syn.set_delay(0, 2);
+        eng.syn.set_delay(1, 3);
 
         eng.force_spike(0, 5);
         let produced = eng.step_until(20);
@@ -1108,10 +1107,10 @@ mod tests {
         }
         assert!((eng.cell(extra).tau_m - 15.0).abs() <= 1e-6);
 
-        // Trial 2: dense touches (> 50% dirty) via partitioned stepping + unsynced Synapses.
+        // Trial 2: dense touches (> 50% dirty) via partitioned stepping + eligibility edit.
         let plan = PartitionPlan::degree_balanced(&conn_ext, 4);
-        eng.syn.as_mut_slice_keeping_delays()[0].eligibility = 0.5;
-        assert!(!eng.syn.is_edge_w_synced());
+        eng.syn.eligibility_mut()[0] = 0.5;
+        assert_eq!(eng.syn.uniform_delay(), Some(1));
         for c in 0..40u32 {
             eng.inject_weighted(c, (c as usize % K) as u8, 1, 1.1);
         }
@@ -1124,8 +1123,7 @@ mod tests {
             );
         }
 
-        // Trial 3: re-synced edge_w must produce bit-identical spikes to fresh engine.
-        eng.syn.mark_edge_w_synced();
+        // Trial 3: canonical weights must produce bit-identical spikes to fresh engine.
         let mut fresh = Engine::with_cells(n);
         let mut fresh_custom = Cell::new(15.0);
         fresh_custom.reset();
@@ -1143,5 +1141,36 @@ mod tests {
             assert_eq!(eng.cell(id).v.to_bits(), fresh.cell(id).v.to_bits());
             assert_eq!(eng.cell(id).theta.to_bits(), fresh.cell(id).theta.to_bits());
         }
+    }
+
+    #[test]
+    fn engine_per_edge_memory_footprint_is_33_bytes_uniform_and_41_bytes_heterogeneous() {
+        let n_cells = 128usize;
+        let fanout = 32usize;
+        let adj: Vec<Vec<u32>> = (0..n_cells)
+            .map(|r| (1..=fanout).map(|k| ((r + k) % n_cells) as u32).collect())
+            .collect();
+        let conn = Csr::from_adjacency(&adj);
+        let nnz = conn.nnz();
+        assert_eq!(nnz, n_cells * fanout);
+
+        let mut eng = Engine::with_cells(n_cells);
+        eng.set_connectivity(conn, vec![0.1f32; nnz]);
+
+        let csr_edge_bytes = eng.conn.col.capacity() * std::mem::size_of::<u32>();
+        let csc_edge_bytes = eng.conn_rev.row.capacity() * std::mem::size_of::<u32>()
+            + eng.conn_rev.edge_idx.capacity() * std::mem::size_of::<u32>();
+        let dirty_flag_bytes = eng.syn.elig_dirty_flag_heap_bytes();
+        let uniform_total =
+            csr_edge_bytes + csc_edge_bytes + dirty_flag_bytes + eng.syn.column_heap_bytes();
+        assert_eq!(eng.syn.column_heap_bytes(), nnz * 20);
+        assert_eq!(uniform_total, nnz * 33);
+
+        // Promote delays to heterogeneous.
+        eng.syn.set_delay(0, 3);
+        let hetero_total =
+            csr_edge_bytes + csc_edge_bytes + dirty_flag_bytes + eng.syn.column_heap_bytes();
+        assert_eq!(eng.syn.column_heap_bytes(), nnz * 28);
+        assert_eq!(hetero_total, nnz * 41);
     }
 }

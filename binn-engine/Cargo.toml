@@ -29,3 +29,8 @@ harness = false
 name = "f1_parallelism"
 path = "benches/f1_parallelism.rs"
 harness = false
+
+[[bench]]
+name = "synapse_fanout"
+path = "benches/synapse_fanout.rs"
+harness = false

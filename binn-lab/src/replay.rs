@@ -91,8 +91,12 @@ impl ReplayExport {
     ) -> Self {
         let mut edges = Vec::with_capacity(eng.conn.nnz());
         for (i, (pre, post)) in eng.conn.edges().enumerate() {
-            let w = eng.edge_w.get(i).copied().unwrap_or(0.0);
-            let d = eng.syn.get(i).map(|s| s.delay).unwrap_or(1);
+            let w = eng.edge_weights().get(i).copied().unwrap_or(0.0);
+            let d = if i < eng.syn.len() {
+                eng.syn.delay(i)
+            } else {
+                1
+            };
             edges.push((pre, post, w, d));
         }
         let spikes = eng

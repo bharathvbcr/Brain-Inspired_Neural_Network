@@ -38,13 +38,13 @@ fn plasticity_update(c: &mut Criterion) {
             let mut engine = coincidence_engine(0.1);
             let mut learner = ThreeFactor::new(0.2, 0.0, 30.0);
             run_coincidence_trial(&mut engine, &mut learner, Modulators::reward(1.0), 10);
-            black_box(engine.edge_w);
+            black_box(engine.edge_weights()[0]);
         });
     });
 
     // Sparse network plasticity step (1% active cells across ~64k synapses).
     let mut sparse_engine = build_sparse_engine(1024, 64);
-    let nnz = sparse_engine.edge_w.len() as u64;
+    let nnz = sparse_engine.edge_weights().len() as u64;
     let mut sparse_learner = ThreeFactor::new(0.05, 1e-4, 30.0);
     let mut tick = 10u64;
     let mut group = c.benchmark_group("sparse_three_factor");
@@ -58,7 +58,7 @@ fn plasticity_update(c: &mut Criterion) {
             sparse_engine.step_until(tick + 2);
             sparse_learner.update(&mut sparse_engine, Modulators::reward(1.0));
             tick += 5;
-            black_box(sparse_engine.edge_w[0]);
+            black_box(sparse_engine.edge_weights()[0]);
         });
     });
     group.finish();

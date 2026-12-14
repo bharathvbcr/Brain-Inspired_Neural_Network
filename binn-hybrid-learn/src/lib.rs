@@ -339,16 +339,15 @@ impl HybridLearner {
         edge: usize,
         features: CreditFeatures,
     ) -> Result<f32, ArtifactError> {
-        if edge >= engine.edge_w.len() {
+        if edge >= engine.edge_weights().len() {
             return Err(ArtifactError::EdgeOutOfBounds {
                 edge,
-                len: engine.edge_w.len(),
+                len: engine.edge_weights().len(),
             });
         }
         let delta = self.predict_delta(features)?;
-        let updated = (engine.edge_w[edge] + delta).clamp(-8.0, 8.0);
-        engine.edge_w[edge] = updated;
-        engine.syn.set_weight_keeping_delay(edge, updated);
+        let updated = (engine.edge_weights()[edge] + delta).clamp(-8.0, 8.0);
+        engine.syn.set_weight(edge, updated);
         Ok(delta)
     }
 
@@ -513,7 +512,7 @@ mod tests {
             )
             .expect("apply");
         assert!(delta > 0.0);
-        assert_eq!(engine.edge_w[0], engine.syn.as_slice()[0].weight);
+        assert_eq!(engine.edge_weights()[0], engine.syn.weight(0));
     }
 
     #[test]

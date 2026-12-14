@@ -54,9 +54,8 @@ pub fn prune(
         target_sparsity.is_finite() && (0.0..=1.0).contains(&target_sparsity),
         "target_sparsity must be in [0, 1]"
     );
-    assert_eq!(engine.edge_w.len(), engine.syn.len());
     let mut candidates: Vec<usize> = engine
-        .edge_w
+        .edge_weights()
         .iter()
         .enumerate()
         .filter_map(|(i, &weight)| (weight != 0.0).then_some(i))
@@ -66,39 +65,31 @@ pub fn prune(
     let requested = requested.min(active_before);
 
     match strategy {
-        PruningStrategy::Magnitude => candidates.sort_by(|&a, &b| {
-            engine.edge_w[a]
-                .abs()
-                .partial_cmp(&engine.edge_w[b].abs())
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.cmp(&b))
-        }),
-        PruningStrategy::Age => {
-            engine.syn.flush_elig_floor_tick();
-            candidates.sort_by_key(|&i| {
-                (
-                    engine.syn.get(i).expect("aligned synapse").last_elig_update,
-                    i,
-                )
+        PruningStrategy::Magnitude => {
+            let weights = engine.edge_weights();
+            candidates.sort_by(|&a, &b| {
+                weights[a]
+                    .abs()
+                    .partial_cmp(&weights[b].abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
             });
         }
-        PruningStrategy::Eligibility => candidates.sort_by(|&a, &b| {
-            let ea = engine
-                .syn
-                .get(a)
-                .expect("aligned synapse")
-                .eligibility
-                .abs();
-            let eb = engine
-                .syn
-                .get(b)
-                .expect("aligned synapse")
-                .eligibility
-                .abs();
-            ea.partial_cmp(&eb)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.cmp(&b))
-        }),
+        PruningStrategy::Age => {
+            engine.syn.flush_elig_floor_tick();
+            let last_upd = engine.syn.last_elig_update();
+            candidates.sort_by_key(|&i| (last_upd[i], i));
+        }
+        PruningStrategy::Eligibility => {
+            let elig = engine.syn.eligibility();
+            candidates.sort_by(|&a, &b| {
+                let ea = elig[a].abs();
+                let eb = elig[b].abs();
+                ea.partial_cmp(&eb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
+            });
+        }
         PruningStrategy::Random => {
             let mut rng = Rng::new(seed ^ 0xA11C_E5E0_0000_0001);
             for i in 0..candidates.len() {
@@ -109,9 +100,8 @@ pub fn prune(
     }
 
     for &index in candidates.iter().take(requested) {
-        engine.edge_w[index] = 0.0;
-        engine.syn.set_weight_keeping_delay(index, 0.0);
-        engine.syn.touch_elig(index).eligibility = 0.0;
+        engine.syn.set_weight(index, 0.0);
+        *engine.syn.touch_elig_parts(index).0 = 0.0;
     }
     let active_after = active_before - requested;
     PruneReport {
@@ -138,9 +128,10 @@ mod tests {
         let weights = vec![0.8, 0.1, 0.4, 0.7, 0.2, 0.6, 0.3, 0.9];
         let mut engine = Engine::with_cells(4);
         engine.set_connectivity(conn, weights);
-        for (i, synapse) in engine.syn.as_mut_slice().iter_mut().enumerate() {
-            synapse.eligibility = i as f32 / 10.0;
-            synapse.last_elig_update = i as u64;
+        let (elig, last_upd) = engine.syn.elig_parts_mut();
+        for i in 0..elig.len() {
+            elig[i] = i as f32 / 10.0;
+            last_upd[i] = i as u64;
         }
         engine
     }
@@ -160,17 +151,17 @@ mod tests {
             assert_eq!(report.active_after, 4);
             assert_eq!(
                 engine
-                    .edge_w
+                    .edge_weights()
                     .iter()
                     .filter(|&&weight| weight != 0.0)
                     .count(),
                 4
             );
             assert!(engine
-                .edge_w
+                .edge_weights()
                 .iter()
-                .zip(engine.syn.as_slice())
-                .all(|(edge, synapse)| *edge == synapse.weight));
+                .zip(engine.syn.weights())
+                .all(|(edge, synapse)| *edge == *synapse));
         }
     }
 
@@ -178,8 +169,8 @@ mod tests {
     fn magnitude_removes_smallest_weights() {
         let mut engine = engine();
         prune(&mut engine, PruningStrategy::Magnitude, 0.25, 0);
-        assert_eq!(engine.edge_w[1], 0.0);
-        assert_eq!(engine.edge_w[4], 0.0);
+        assert_eq!(engine.edge_weights()[1], 0.0);
+        assert_eq!(engine.edge_weights()[4], 0.0);
     }
 
     #[test]
@@ -188,6 +179,6 @@ mod tests {
         let mut b = engine();
         prune(&mut a, PruningStrategy::Random, 0.5, 99);
         prune(&mut b, PruningStrategy::Random, 0.5, 99);
-        assert_eq!(a.edge_w, b.edge_w);
+        assert_eq!(a.edge_weights(), b.edge_weights());
     }
 }

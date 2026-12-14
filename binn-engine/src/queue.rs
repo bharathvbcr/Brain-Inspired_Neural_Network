@@ -267,7 +267,9 @@ impl TimingWheel {
         });
     }
 
-    /// Schedule a batch of events that all share the same delivery tick `at`.
+    /// Schedule a batch of events that all share the same delivery tick `at`,
+    /// pre-allocating at least `capacity_hint` additional entries in the target
+    /// bucket before pushing.
     ///
     /// Resolves `(level, slot)` and updates occupancy / `slot_min` / `earliest`
     /// once for the entire batch while preserving exact FIFO insertion order.
@@ -275,7 +277,12 @@ impl TimingWheel {
     /// # Panics
     ///
     /// Panics if `at < self.now()` (even when `events` is empty).
-    pub fn insert_batch_at(&mut self, at: Tick, events: impl IntoIterator<Item = Event>) {
+    pub fn insert_batch_at_with_hint(
+        &mut self,
+        at: Tick,
+        capacity_hint: usize,
+        events: impl IntoIterator<Item = Event>,
+    ) {
         let delta = at.checked_sub(self.now).unwrap_or_else(|| {
             panic!(
                 "TimingWheel::insert requires at >= now (at={at}, now={})",
@@ -285,32 +292,58 @@ impl TimingWheel {
         let level = level_for(delta);
         let shift = (level as u32) * SLOT_BITS;
         let slot = ((at >> shift) as usize) & (SLOTS - 1);
+        let mut iter = events.into_iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
         let idx = Self::bucket_idx(level, slot);
-        let iter = events.into_iter();
         let (lower, _) = iter.size_hint();
+        let reserve_count = capacity_hint.max(lower.saturating_add(1));
         let was_empty = self.levels[idx].is_empty();
-        if lower > 0 {
-            self.levels[idx].reserve(lower);
+        if reserve_count > 0 {
+            self.levels[idx].reserve(reserve_count);
         }
-        let mut added = 0usize;
+        self.levels[idx].push_back(Entry { at, event: first });
+        let mut added = 1usize;
         for event in iter {
             self.levels[idx].push_back(Entry { at, event });
             added += 1;
         }
         // Mutation site 1b of 4 for the occupancy and slot_min invariants.
-        if added > 0 {
-            if was_empty {
-                self.mark_occupied(level, slot);
-                self.slot_min[level][slot] = at;
-            } else if at < self.slot_min[level][slot] {
-                self.slot_min[level][slot] = at;
-            }
-            self.len += added;
-            self.earliest = Some(match self.earliest {
-                Some(e) => e.min(at),
-                None => at,
-            });
+        if was_empty {
+            self.mark_occupied(level, slot);
+            self.slot_min[level][slot] = at;
+        } else if at < self.slot_min[level][slot] {
+            self.slot_min[level][slot] = at;
         }
+        self.len += added;
+        self.earliest = Some(match self.earliest {
+            Some(e) => e.min(at),
+            None => at,
+        });
+    }
+
+    /// Schedule a batch of events that all share the same delivery tick `at`.
+    ///
+    /// Resolves `(level, slot)` and updates occupancy / `slot_min` / `earliest`
+    /// once for the entire batch while preserving exact FIFO insertion order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `at < self.now()` (even when `events` is empty).
+    pub fn insert_batch_at(&mut self, at: Tick, events: impl IntoIterator<Item = Event>) {
+        self.insert_batch_at_with_hint(at, 0, events);
+    }
+
+    /// Bucket capacity for a future tick `at` (test-only helper for verifying
+    /// single-allocation batch pre-reservation).
+    #[cfg(test)]
+    pub(crate) fn bucket_capacity_for(&self, at: Tick) -> usize {
+        let delta = at.saturating_sub(self.now);
+        let level = level_for(delta);
+        let shift = (level as u32) * SLOT_BITS;
+        let slot = ((at >> shift) as usize) & (SLOTS - 1);
+        self.levels[Self::bucket_idx(level, slot)].capacity()
     }
 
     /// Remove and return the earliest event, or `None` if empty.
@@ -1178,6 +1211,69 @@ mod tests {
             batched.assert_occupancy_invariant();
         }
         assert_eq!(batched.pop_earliest(), None);
+    }
+
+    #[test]
+    fn filtered_fan_out_reserves_bucket_capacity_in_single_allocation() {
+        use crate::engine::Engine;
+        use binn_core::Csr;
+
+        // 1. Direct verification on `TimingWheel::insert_batch_at_with_hint`:
+        //    a filtered zero-weight slice has `size_hint().0 == 0`, yet
+        //    providing the exact `non_zero` hint reserves once to the final
+        //    capacity with zero incremental growth.
+        let weights: Vec<f32> = (0..1_024)
+            .map(|i| if i % 4 == 0 { 0.0 } else { 0.25 })
+            .collect();
+        let non_zero = weights.iter().filter(|&&w| w != 0.0).count();
+        assert_eq!(non_zero, 768);
+
+        let mut expected_deque = VecDeque::<Entry>::new();
+        expected_deque.reserve(non_zero);
+        let single_alloc_cap = expected_deque.capacity();
+
+        let filtered = weights
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| w != 0.0)
+            .map(|(i, &w)| Event::with_amount(i as u64, w));
+        assert_eq!(
+            filtered.size_hint().0,
+            0,
+            "filtered iterator must report 0 lower bound"
+        );
+
+        let mut wheel = TimingWheel::new();
+        wheel.insert_batch_at_with_hint(7, non_zero, filtered);
+        assert_eq!(wheel.len(), non_zero);
+        assert_eq!(
+            wheel.bucket_capacity_for(7),
+            single_alloc_cap,
+            "insert_batch_at_with_hint must reserve exact single-allocation capacity"
+        );
+        wheel.assert_occupancy_invariant();
+
+        // 2. End-to-end verification through `Engine::schedule_fan_out`:
+        //    firing cell 0 at tick 5 with uniform delay 2 schedules 768
+        //    non-zero events at tick 7 in a single bucket allocation.
+        let n_cells = 1_025usize;
+        let mut adj = vec![Vec::new(); n_cells];
+        adj[0] = (1..n_cells as u32).collect();
+        let conn = Csr::from_adjacency(&adj);
+        let mut eng = Engine::with_cells(n_cells);
+        eng.set_connectivity(conn, weights);
+        eng.syn
+            .rebuild_from_weights(eng.edge_weights().to_vec().as_slice(), 2);
+        eng.force_spike(0, 5);
+        // Step through tick 5 only so fan-out runs at tick 5 and schedules tick 7.
+        let _ = eng.step_until(5);
+        let row_single_alloc_cap = VecDeque::<Entry>::with_capacity(n_cells - 1).capacity();
+        assert_eq!(eng.queue_len_for_test(), non_zero);
+        assert_eq!(
+            eng.queue_bucket_capacity_for_test(7),
+            row_single_alloc_cap,
+            "Engine::schedule_fan_out must reserve TimingWheel bucket in a single allocation"
+        );
     }
 
     proptest! {

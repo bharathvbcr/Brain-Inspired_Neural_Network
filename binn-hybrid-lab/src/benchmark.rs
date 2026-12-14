@@ -275,7 +275,8 @@ impl C3CompositionModel {
             let mut next = state;
             for (post, next_value) in next.iter_mut().enumerate() {
                 for (pre, &pre_value) in state.iter().enumerate() {
-                    *next_value += self.engine.edge_w[self.edge(operation, pre, post)] * pre_value;
+                    *next_value +=
+                        self.engine.edge_weights()[self.edge(operation, pre, post)] * pre_value;
                 }
             }
             state = next;
@@ -308,7 +309,7 @@ impl C3CompositionModel {
         for (state, probability) in probabilities.iter().copied().enumerate() {
             downstream[state] = f32::from(state == terminal_label) - probability;
         }
-        let mut edge_deltas = vec![0.0f32; self.engine.edge_w.len()];
+        let mut edge_deltas = vec![0.0f32; self.engine.edge_weights().len()];
         let mut post_credit = [0.0f32; C3_STATES];
         for step in (0..trace.operations.len()).rev() {
             let operation = trace.operations[step];
@@ -325,8 +326,8 @@ impl C3CompositionModel {
             let mut previous_credit = downstream;
             for (pre, credit) in previous_credit.iter_mut().enumerate() {
                 for (post, &downstream_value) in downstream.iter().enumerate() {
-                    *credit +=
-                        self.engine.edge_w[self.edge(operation, pre, post)] * downstream_value;
+                    *credit += self.engine.edge_weights()[self.edge(operation, pre, post)]
+                        * downstream_value;
                 }
             }
             downstream = previous_credit;
@@ -365,7 +366,7 @@ impl C3CompositionModel {
                 post_trace[operation][post] += next[post];
             }
         }
-        let mut features = Vec::with_capacity(self.engine.edge_w.len());
+        let mut features = Vec::with_capacity(self.engine.edge_weights().len());
         for operation in 0..C3_OPERATIONS {
             let divisor = counts[operation].max(1) as f32;
             for pre in 0..C3_STATES {
@@ -377,7 +378,7 @@ impl C3CompositionModel {
                         pre_trace: pre_value,
                         post_trace: post_value,
                         eligibility: eligibility[operation][pre][post] / divisor,
-                        weight: self.engine.edge_w[edge],
+                        weight: self.engine.edge_weights()[edge],
                         pre_membrane: pre_value,
                         post_membrane: post_value,
                         pre_threshold: 0.0,
@@ -406,11 +407,10 @@ impl C3CompositionModel {
     }
 
     pub(crate) fn apply_deltas(&mut self, deltas: &[f32]) {
-        assert_eq!(deltas.len(), self.engine.edge_w.len());
+        assert_eq!(deltas.len(), self.engine.edge_weights().len());
         for (edge, &delta) in deltas.iter().enumerate() {
-            let updated = (self.engine.edge_w[edge] + delta).clamp(-2.0, 2.0);
-            self.engine.edge_w[edge] = updated;
-            self.engine.syn.set_weight_keeping_delay(edge, updated);
+            let updated = (self.engine.edge_weights()[edge] + delta).clamp(-2.0, 2.0);
+            self.engine.syn.set_weight(edge, updated);
         }
     }
 }
@@ -1043,7 +1043,7 @@ fn merge_audit(mut summary: BenchmarkSummary, audit: &AuditAccumulator) -> Bench
 }
 
 fn edge_posts(model: &SparseTerminalModel) -> Vec<usize> {
-    let mut posts = Vec::with_capacity(model.engine.edge_w.len());
+    let mut posts = Vec::with_capacity(model.engine.edge_weights().len());
     for pre in 0..model.n_cells() {
         for edge in edge_range(&model.engine.conn, pre) {
             posts.push(model.engine.conn.col[edge] as usize);
@@ -1162,8 +1162,9 @@ fn fingerprint_weights(model: &SparseTerminalModel) -> u64 {
 }
 
 fn fingerprint_engine_weights(engine: &Engine) -> u64 {
-    let mut bytes = Vec::with_capacity(engine.edge_w.len() * 4);
-    for weight in &engine.edge_w {
+    let weights = engine.edge_weights();
+    let mut bytes = Vec::with_capacity(weights.len() * 4);
+    for weight in weights {
         bytes.extend_from_slice(&weight.to_bits().to_le_bytes());
     }
     fnv1a64(&bytes)
@@ -1202,23 +1203,23 @@ mod tests {
         let trace = model.forward(&example);
         let analytic = model.teacher_targets(&trace, example.label, 1.0, None);
         let epsilon = 1e-3f32;
-        for edge in 0..model.engine.edge_w.len() {
+        for edge in 0..model.engine.edge_weights().len() {
             let mut plus = C3CompositionModel::new(17);
-            plus.engine.edge_w = model.engine.edge_w.clone();
-            plus.engine.edge_w[edge] += epsilon;
-            plus.engine.syn.rebuild_from_weights(&plus.engine.edge_w, 1);
+            plus.engine
+                .syn
+                .rebuild_from_weights(model.engine.edge_weights(), 1);
+            plus.engine.edge_weights_mut()[edge] += epsilon;
             let plus_trace = plus.forward(&example);
             let plus_loss = plus
                 .teacher_targets(&plus_trace, example.label, 1.0, None)
                 .loss;
 
             let mut minus = C3CompositionModel::new(17);
-            minus.engine.edge_w = model.engine.edge_w.clone();
-            minus.engine.edge_w[edge] -= epsilon;
             minus
                 .engine
                 .syn
-                .rebuild_from_weights(&minus.engine.edge_w, 1);
+                .rebuild_from_weights(model.engine.edge_weights(), 1);
+            minus.engine.edge_weights_mut()[edge] -= epsilon;
             let minus_trace = minus.forward(&example);
             let minus_loss = minus
                 .teacher_targets(&minus_trace, example.label, 1.0, None)

@@ -70,18 +70,37 @@ impl Eligibility {
         Self { tau_e }
     }
 
+    /// Lazy-decay one synapse's `(eligibility, last_elig_update)` pair to time `t`.
+    #[inline]
+    pub fn decay_parts_to(&self, eligibility: &mut f32, last_elig_update: &mut Tick, t: Tick) {
+        let dt = if t >= *last_elig_update {
+            (t - *last_elig_update) as f32
+        } else {
+            0.0
+        };
+        *eligibility = decay(*eligibility, dt, self.tau_e);
+        *last_elig_update = t;
+    }
+
+    /// Lazy-decay every synapse's `(eligibility, last_elig_update)` column to time `t`.
+    pub fn decay_all_parts_to(
+        &self,
+        eligibility: &mut [f32],
+        last_elig_update: &mut [Tick],
+        t: Tick,
+    ) {
+        assert_eq!(eligibility.len(), last_elig_update.len());
+        for (e, last) in eligibility.iter_mut().zip(last_elig_update.iter_mut()) {
+            self.decay_parts_to(e, last, t);
+        }
+    }
+
     /// Lazy-decay one synapse from `last_elig_update` to event/now time `t`.
     ///
     /// Updates `eligibility` and advances `last_elig_update` to `t`.
     #[inline]
     pub fn decay_to(&self, syn: &mut Synapse, t: Tick) {
-        let dt = if t >= syn.last_elig_update {
-            (t - syn.last_elig_update) as f32
-        } else {
-            0.0
-        };
-        syn.eligibility = decay(syn.eligibility, dt, self.tau_e);
-        syn.last_elig_update = t;
+        self.decay_parts_to(&mut syn.eligibility, &mut syn.last_elig_update, t);
     }
 
     /// Decay every synapse eligibility by `dt` ticks (optional hygiene).

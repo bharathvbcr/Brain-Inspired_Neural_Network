@@ -270,32 +270,66 @@ impl ThreeFactor {
     fn apply_weights<S: CreditSignal>(&self, engine: &mut Engine, signal: &S, now: Tick) -> u64 {
         let elig = Eligibility::new(self.tau_e);
         let posts = &engine.conn.col;
-        let edge_w = &mut engine.edge_w;
-        assert_eq!(engine.syn.len(), edge_w.len());
-        assert_eq!(posts.len(), edge_w.len());
-        let n = edge_w.len() as u64;
+        assert_eq!(posts.len(), engine.syn.len());
+        let n = engine.syn.len() as u64;
         let zero_elig_noop =
             self.eta.is_finite() && (!self.use_modulator || signal.is_guaranteed_finite());
 
         if zero_elig_noop && engine.syn.can_sparse_apply_weights() {
-            engine.syn.apply_dirty_elig_weights(now, |i, syn| {
-                elig.decay_to(syn, now);
-                let e = if self.use_eligibility {
-                    syn.eligibility
-                } else {
-                    0.0
-                };
-                if e.to_bits() == 0
-                    && syn.weight.is_finite()
-                    && syn.weight.to_bits() != (-0.0f32).to_bits()
+            engine
+                .syn
+                .apply_dirty_elig_weights(now, |i, weight, syn_elig, last_upd| {
+                    elig.decay_parts_to(syn_elig, last_upd, now);
+                    let e = if self.use_eligibility { *syn_elig } else { 0.0 };
+                    if e.to_bits() == 0
+                        && weight.is_finite()
+                        && weight.to_bits() != (-0.0f32).to_bits()
+                    {
+                        return;
+                    }
+                    let decay_term = if e.abs() > 1e-8 {
+                        self.lambda * *weight
+                    } else {
+                        0.0
+                    };
+                    let gate = if self.use_modulator {
+                        signal.for_post(posts[i])
+                    } else {
+                        0.0
+                    };
+                    let dw = self.eta * e * gate - decay_term;
+                    *weight += dw;
+                });
+            return n;
+        }
+
+        engine
+            .syn
+            .apply_all_weights(|i, weight, syn_elig, last_upd| {
+                if zero_elig_noop
+                    && syn_elig.to_bits() == 0
+                    && weight.is_finite()
+                    && weight.to_bits() != (-0.0f32).to_bits()
                 {
-                    if edge_w[i].to_bits() != syn.weight.to_bits() {
-                        edge_w[i] = syn.weight;
+                    if *last_upd != now {
+                        *last_upd = now;
                     }
                     return;
                 }
+                // Decay to weight-apply time from last STDP/touch.
+                elig.decay_parts_to(syn_elig, last_upd, now);
+                let e = if self.use_eligibility { *syn_elig } else { 0.0 };
+                if zero_elig_noop
+                    && e.to_bits() == 0
+                    && weight.is_finite()
+                    && weight.to_bits() != (-0.0f32).to_bits()
+                {
+                    return;
+                }
+                // Decay only synapses with nonzero eligibility so idle readout edges
+                // are not bled to zero between sparse credit events (BUILD_AUDIT_v10 A3).
                 let decay_term = if e.abs() > 1e-8 {
-                    self.lambda * syn.weight
+                    self.lambda * *weight
                 } else {
                     0.0
                 };
@@ -305,63 +339,8 @@ impl ThreeFactor {
                     0.0
                 };
                 let dw = self.eta * e * gate - decay_term;
-                syn.weight += dw;
-                if edge_w[i].to_bits() != syn.weight.to_bits() {
-                    edge_w[i] = syn.weight;
-                }
+                *weight += dw;
             });
-            return n;
-        }
-
-        engine.syn.apply_all_weights(|i, syn| {
-            if zero_elig_noop
-                && syn.eligibility.to_bits() == 0
-                && syn.weight.is_finite()
-                && syn.weight.to_bits() != (-0.0f32).to_bits()
-            {
-                if syn.last_elig_update != now {
-                    syn.last_elig_update = now;
-                }
-                if edge_w[i].to_bits() != syn.weight.to_bits() {
-                    edge_w[i] = syn.weight;
-                }
-                return;
-            }
-            // Decay to weight-apply time from last STDP/touch.
-            elig.decay_to(syn, now);
-            let e = if self.use_eligibility {
-                syn.eligibility
-            } else {
-                0.0
-            };
-            if zero_elig_noop
-                && e.to_bits() == 0
-                && syn.weight.is_finite()
-                && syn.weight.to_bits() != (-0.0f32).to_bits()
-            {
-                if edge_w[i].to_bits() != syn.weight.to_bits() {
-                    edge_w[i] = syn.weight;
-                }
-                return;
-            }
-            // Decay only synapses with nonzero eligibility so idle readout edges
-            // are not bled to zero between sparse credit events (BUILD_AUDIT_v10 A3).
-            let decay_term = if e.abs() > 1e-8 {
-                self.lambda * syn.weight
-            } else {
-                0.0
-            };
-            let gate = if self.use_modulator {
-                signal.for_post(posts[i])
-            } else {
-                0.0
-            };
-            let dw = self.eta * e * gate - decay_term;
-            syn.weight += dw;
-            if edge_w[i].to_bits() != syn.weight.to_bits() {
-                edge_w[i] = syn.weight;
-            }
-        });
         n
     }
 
@@ -414,25 +393,24 @@ fn apply_spike_stdp(
     assert!(c < last_spike.len());
 
     if syns.is_all_elig_dirty() {
-        let items = syns.as_mut_slice_for_all_dirty_elig();
+        let (elig_col, last_upd_col) = syns.elig_parts_mut_for_all_dirty();
         if c < conn.nrows() {
             let start = conn.row_ptr[c] as usize;
             let end = conn.row_ptr[c + 1] as usize;
             for e in start..end {
                 let post = conn.col[e] as usize;
-                let syn = &mut items[e];
-                elig.decay_to(syn, t);
+                elig.decay_parts_to(&mut elig_col[e], &mut last_upd_col[e], t);
                 if let Some(t_post) = last_spike[post] {
-                    syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
+                    elig_col[e] += eligibility::stdp(t_post as f32 - t as f32);
                 }
             }
         }
         if c < conn_rev.ncols() {
             for (pre, edge) in conn_rev.incoming(c) {
-                let syn = &mut items[edge as usize];
-                elig.decay_to(syn, t);
+                let idx = edge as usize;
+                elig.decay_parts_to(&mut elig_col[idx], &mut last_upd_col[idx], t);
                 if let Some(t_pre) = last_spike[pre as usize] {
-                    syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
+                    elig_col[idx] += eligibility::stdp(t as f32 - t_pre as f32);
                 }
             }
         }
@@ -447,12 +425,12 @@ fn apply_spike_stdp(
         for e in start..end {
             let post = conn.col[e] as usize;
             if let Some(t_post) = last_spike[post] {
-                let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
-                syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
+                let (syn_elig, last_upd) = syns.touch_elig_parts(e);
+                elig.decay_parts_to(syn_elig, last_upd, t);
+                *syn_elig += eligibility::stdp(t_post as f32 - t as f32);
             } else if syns.is_elig_dirty(e) {
-                let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
+                let (syn_elig, last_upd) = syns.touch_elig_parts(e);
+                elig.decay_parts_to(syn_elig, last_upd, t);
             } else {
                 syns.stamp_clean_elig_time(e, t);
             }
@@ -464,12 +442,12 @@ fn apply_spike_stdp(
         for (pre, edge) in conn_rev.incoming(c) {
             let e = edge as usize;
             if let Some(t_pre) = last_spike[pre as usize] {
-                let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
-                syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
+                let (syn_elig, last_upd) = syns.touch_elig_parts(e);
+                elig.decay_parts_to(syn_elig, last_upd, t);
+                *syn_elig += eligibility::stdp(t as f32 - t_pre as f32);
             } else if syns.is_elig_dirty(e) {
-                let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
+                let (syn_elig, last_upd) = syns.touch_elig_parts(e);
+                elig.decay_parts_to(syn_elig, last_upd, t);
             } else {
                 syns.stamp_clean_elig_time(e, t);
             }
@@ -511,12 +489,12 @@ fn apply_candidate_stdp(
         return;
     }
     if syns.is_all_elig_dirty() {
-        let items = syns.as_mut_slice_for_all_dirty_elig();
+        let (elig_col, last_upd_col) = syns.elig_parts_mut_for_all_dirty();
         for (pre, edge) in conn_rev.incoming(c) {
-            let syn = &mut items[edge as usize];
-            elig.decay_to(syn, t);
+            let idx = edge as usize;
+            elig.decay_parts_to(&mut elig_col[idx], &mut last_upd_col[idx], t);
             if let Some(t_pre) = last_spike[pre as usize] {
-                syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
+                elig_col[idx] += scale * eligibility::stdp(t as f32 - t_pre as f32);
             }
         }
         return;
@@ -524,12 +502,12 @@ fn apply_candidate_stdp(
     for (pre, edge) in conn_rev.incoming(c) {
         let e = edge as usize;
         if let Some(t_pre) = last_spike[pre as usize] {
-            let syn = syns.touch_elig(e);
-            elig.decay_to(syn, t);
-            syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
+            let (syn_elig, last_upd) = syns.touch_elig_parts(e);
+            elig.decay_parts_to(syn_elig, last_upd, t);
+            *syn_elig += scale * eligibility::stdp(t as f32 - t_pre as f32);
         } else if syns.is_elig_dirty(e) {
-            let syn = syns.touch_elig(e);
-            elig.decay_to(syn, t);
+            let (syn_elig, last_upd) = syns.touch_elig_parts(e);
+            elig.decay_parts_to(syn_elig, last_upd, t);
         } else {
             syns.stamp_clean_elig_time(e, t);
         }
@@ -615,15 +593,11 @@ mod counterfactual_tests {
     }
 
     fn elig_bits(eng: &Engine) -> Vec<u32> {
-        eng.syn
-            .as_slice()
-            .iter()
-            .map(|s| s.eligibility.to_bits())
-            .collect()
+        eng.syn.eligibility().iter().map(|e| e.to_bits()).collect()
     }
 
     fn weight_bits(eng: &Engine) -> Vec<u32> {
-        eng.edge_w.iter().map(|w| w.to_bits()).collect()
+        eng.edge_weights().iter().map(|w| w.to_bits()).collect()
     }
 
     #[test]
@@ -635,18 +609,18 @@ mod counterfactual_tests {
         // scaling included — is a no-op here and measures nothing.
         let mut eng = competition_engine();
         let mut learner = ThreeFactor::new(0.5, 0.0, 40.0);
-        let w0 = eng.edge_w.clone();
+        let w0 = eng.edge_weights().to_vec();
 
         run_selection(&mut eng);
         learner.update_with_credit_counted(&mut eng, &credit_for(LOSER));
 
         assert_eq!(
-            eng.edge_w[E_0_3].to_bits(),
+            eng.edge_weights()[E_0_3].to_bits(),
             w0[E_0_3].to_bits(),
             "afferent 0->loser moved without the counterfactual term"
         );
         assert_eq!(
-            eng.edge_w[E_1_3].to_bits(),
+            eng.edge_weights()[E_1_3].to_bits(),
             w0[E_1_3].to_bits(),
             "afferent 1->loser moved without the counterfactual term"
         );
@@ -657,7 +631,7 @@ mod counterfactual_tests {
         run_selection(&mut eng_w);
         learner_w.update_with_credit_counted(&mut eng_w, &credit_for(WINNER));
         assert!(
-            eng_w.edge_w[E_0_2] > w0[E_0_2],
+            eng_w.edge_weights()[E_0_2] > w0[E_0_2],
             "winner afferent did not potentiate: harness is not measuring anything"
         );
     }
@@ -666,7 +640,7 @@ mod counterfactual_tests {
     fn a_candidate_spike_credits_the_losers_afferents() {
         let mut eng = competition_engine();
         let mut learner = ThreeFactor::new(0.5, 0.0, 40.0);
-        let w0 = eng.edge_w.clone();
+        let w0 = eng.edge_weights().to_vec();
 
         run_selection(&mut eng);
         let queued = learner.queue_candidate_spikes([CandidateSpike {
@@ -678,11 +652,11 @@ mod counterfactual_tests {
         learner.update_with_credit_counted(&mut eng, &credit_for(LOSER));
 
         assert!(
-            eng.edge_w[E_0_3] > w0[E_0_3],
+            eng.edge_weights()[E_0_3] > w0[E_0_3],
             "afferent 0->loser did not potentiate under counterfactual credit"
         );
         assert!(
-            eng.edge_w[E_1_3] > w0[E_1_3],
+            eng.edge_weights()[E_1_3] > w0[E_1_3],
             "afferent 1->loser did not potentiate under counterfactual credit"
         );
     }
@@ -706,7 +680,7 @@ mod counterfactual_tests {
         learner.update_with_credit_counted(&mut eng, &credit_for(LOSER));
 
         assert_eq!(
-            eng.syn.as_slice()[E_3_4].eligibility.to_bits(),
+            eng.syn.eligibility()[E_3_4].to_bits(),
             0.0_f32.to_bits(),
             "candidate wrote its efferent edge loser->downstream"
         );
@@ -742,8 +716,8 @@ mod counterfactual_tests {
         learner_full.observe_spikes(&mut full);
 
         for edge in [E_0_3, E_1_3] {
-            let e_half = half.syn.as_slice()[edge].eligibility;
-            let e_full = full.syn.as_slice()[edge].eligibility;
+            let e_half = half.syn.eligibility()[edge];
+            let e_full = full.syn.eligibility()[edge];
             assert!(e_half > 0.0, "edge {edge} carried no counterfactual trace");
             assert!(
                 (e_full - 2.0 * e_half).abs() < 1e-6,
@@ -821,8 +795,8 @@ mod counterfactual_tests {
         // Untouched edges: everything not afferent to the loser.
         for edge in [E_0_2, E_1_2, E_2_4, E_3_4] {
             assert_eq!(
-                plain.syn.as_slice()[edge].eligibility.to_bits(),
-                with_cand.syn.as_slice()[edge].eligibility.to_bits(),
+                plain.syn.eligibility()[edge].to_bits(),
+                with_cand.syn.eligibility()[edge].to_bits(),
                 "edge {edge} changed although no candidate addressed it"
             );
         }
@@ -878,15 +852,15 @@ mod tests {
     fn coincidence_moves_eligible_modulated_weights() {
         let mut eng = coincidence_engine(0.1);
         let mut learner = ThreeFactor::new(0.5, 0.0, 40.0);
-        let w0: Vec<f32> = eng.edge_w.clone();
+        let w0: Vec<f32> = eng.edge_weights().to_vec();
 
         for i in 0..8u64 {
             run_coincidence_trial(&mut eng, &mut learner, Modulators::reward(1.0), 10 + i * 20);
         }
 
-        let dw_a = eng.edge_w[EDGE_A] - w0[EDGE_A];
-        let dw_b = eng.edge_w[EDGE_B] - w0[EDGE_B];
-        let dw_d = eng.edge_w[EDGE_DIST] - w0[EDGE_DIST];
+        let dw_a = eng.edge_weights()[EDGE_A] - w0[EDGE_A];
+        let dw_b = eng.edge_weights()[EDGE_B] - w0[EDGE_B];
+        let dw_d = eng.edge_weights()[EDGE_DIST] - w0[EDGE_DIST];
 
         assert!(
             dw_a > 0.0 && dw_b > 0.0,
@@ -902,21 +876,21 @@ mod tests {
     fn weights_move_only_where_eligibility_and_modulation_coincide() {
         let mut eng_m0 = coincidence_engine(0.2);
         let mut learn_m0 = ThreeFactor::new(0.5, 0.0, 40.0);
-        let w0 = eng_m0.edge_w[EDGE_A];
+        let w0 = eng_m0.edge_weights()[EDGE_A];
         run_coincidence_trial(&mut eng_m0, &mut learn_m0, Modulators::zero(), 10);
-        assert!((eng_m0.edge_w[EDGE_A] - w0).abs() < 1e-6);
+        assert!((eng_m0.edge_weights()[EDGE_A] - w0).abs() < 1e-6);
 
         let mut eng_e0 = coincidence_engine(0.2);
         let mut learn_e0 = ThreeFactor::new(0.5, 0.0, 40.0).without_eligibility();
-        let w0e = eng_e0.edge_w[EDGE_A];
+        let w0e = eng_e0.edge_weights()[EDGE_A];
         run_coincidence_trial(&mut eng_e0, &mut learn_e0, Modulators::reward(1.0), 10);
-        assert!((eng_e0.edge_w[EDGE_A] - w0e).abs() < 1e-6);
+        assert!((eng_e0.edge_weights()[EDGE_A] - w0e).abs() < 1e-6);
 
         let mut eng = coincidence_engine(0.2);
         let mut learn = ThreeFactor::new(0.5, 0.0, 40.0);
-        let w0f = eng.edge_w[EDGE_A];
+        let w0f = eng.edge_weights()[EDGE_A];
         run_coincidence_trial(&mut eng, &mut learn, Modulators::reward(1.0), 10);
-        assert!(eng.edge_w[EDGE_A] > w0f);
+        assert!(eng.edge_weights()[EDGE_A] > w0f);
     }
 
     #[test]
@@ -932,8 +906,8 @@ mod tests {
             run_coincidence_trial(&mut ablated, &mut learn_abl, Modulators::reward(1.0), t);
         }
 
-        let gain_full = full.edge_w[EDGE_A] - 0.1;
-        let gain_abl = ablated.edge_w[EDGE_A] - 0.1;
+        let gain_full = full.edge_weights()[EDGE_A] - 0.1;
+        let gain_abl = ablated.edge_weights()[EDGE_A] - 0.1;
         assert!(
             gain_full > gain_abl + 1e-4,
             "full={gain_full} abl={gain_abl}"
@@ -953,8 +927,8 @@ mod tests {
             run_coincidence_trial(&mut ablated, &mut learn_abl, Modulators::reward(1.0), t);
         }
 
-        let gain_full = full.edge_w[EDGE_A] - 0.1;
-        let gain_abl = ablated.edge_w[EDGE_A] - 0.1;
+        let gain_full = full.edge_weights()[EDGE_A] - 0.1;
+        let gain_abl = ablated.edge_weights()[EDGE_A] - 0.1;
         assert!(
             gain_full > gain_abl + 1e-4,
             "full={gain_full} abl={gain_abl}"
@@ -1019,7 +993,7 @@ mod tests {
         //   t=30 (pre):  e = decay(stdp(10), 10, tau) + stdp(20-30)
         // Weight apply at now=30: last_elig_update already 30 ⇒ no further decay.
         let expected = decay(eligibility::stdp(10.0), 10.0, tau_e) + eligibility::stdp(-10.0);
-        let got = eng.syn.as_slice()[EDGE_A].eligibility;
+        let got = eng.syn.eligibility()[EDGE_A];
         assert!(
             (got - expected).abs() < 1e-5,
             "event-time decay mismatch: got={got} expected={expected} (old trial-global would be {})",
@@ -1053,15 +1027,13 @@ mod tests {
         eng.step_until(20);
         learner.update(&mut eng, Modulators::zero());
         assert_eq!(learner.last_spike_at(2), Some(20));
-        for syn in eng.syn.as_mut_slice() {
-            syn.eligibility = 0.0;
-        }
+        eng.syn.zero_eligibilities();
 
         // Trial N+1: pre at t=80 without clearing pairing state.
         eng.force_spike(0, 80);
         eng.step_until(80);
         learner.update(&mut eng, Modulators::zero());
-        let e = eng.syn.as_slice()[EDGE_A].eligibility;
+        let e = eng.syn.eligibility()[EDGE_A];
         let expected_ltd = eligibility::stdp(20.0 - 80.0);
         assert!(
             e < -0.01 && (e - expected_ltd).abs() < 1e-5,
@@ -1078,9 +1050,7 @@ mod tests {
         eng.force_spike(2, 20);
         eng.step_until(20);
         learner.update(&mut eng, Modulators::zero());
-        for syn in eng.syn.as_mut_slice() {
-            syn.eligibility = 0.0;
-        }
+        eng.syn.zero_eligibilities();
 
         learner.reset_pairing_state();
         assert_eq!(learner.last_spike_at(2), None);
@@ -1088,7 +1058,7 @@ mod tests {
         eng.force_spike(0, 80);
         eng.step_until(80);
         learner.update(&mut eng, Modulators::zero());
-        let e = eng.syn.as_slice()[EDGE_A].eligibility;
+        let e = eng.syn.eligibility()[EDGE_A];
         assert!(
             e.abs() < 1e-6,
             "after reset_pairing_state, lone pre must not pair with prior post: e={e}"
@@ -1125,10 +1095,10 @@ mod tests {
         eng.force_spike(3, 20);
         eng.step_until(20);
 
-        let w0 = eng.edge_w.clone();
+        let w0 = eng.edge_weights().to_vec();
         let _ = learner.update_with_credit_counted(&mut eng, &signal);
-        let dw0 = eng.edge_w[0] - w0[0];
-        let dw1 = eng.edge_w[1] - w0[1];
+        let dw0 = eng.edge_weights()[0] - w0[0];
+        let dw1 = eng.edge_weights()[1] - w0[1];
         // Opposite-sign B ⇒ opposite-sign weight updates when eligibility matches.
         assert!(
             dw0 > 0.0 && dw1 < 0.0,
@@ -1154,17 +1124,17 @@ mod tests {
             let col = vec![3u32, 4, 3, 4, 4];
             let conn = Csr::from_parts(row_ptr, col).expect("valid CSR");
             eng.set_connectivity(conn, vec![0.25, 0.0, -0.0, -0.5, 1.25]);
-            let syns = eng.syn.as_mut_slice_keeping_delays();
-            syns[0].eligibility = 0.0;
-            syns[0].last_elig_update = 3;
-            syns[1].eligibility = 0.0;
-            syns[1].last_elig_update = 25;
-            syns[2].eligibility = 0.0;
-            syns[2].last_elig_update = 7;
-            syns[3].eligibility = -0.0;
-            syns[3].last_elig_update = 9;
-            syns[4].eligibility = 0.75;
-            syns[4].last_elig_update = 12;
+            let (elig, last_upd) = eng.syn.elig_parts_mut();
+            elig[0] = 0.0;
+            last_upd[0] = 3;
+            elig[1] = 0.0;
+            last_upd[1] = 25;
+            elig[2] = 0.0;
+            last_upd[2] = 7;
+            elig[3] = -0.0;
+            last_upd[3] = 9;
+            elig[4] = 0.75;
+            last_upd[4] = 12;
             eng.step_until(25);
             eng
         };
@@ -1173,16 +1143,16 @@ mod tests {
             |eng: &mut Engine, learner: &ThreeFactor, sig: &dyn CreditSignal, now: Tick| {
                 let elig = Eligibility::new(learner.tau_e);
                 let posts = &eng.conn.col;
-                let syns = eng.syn.as_mut_slice();
-                for (i, syn) in syns.iter_mut().enumerate() {
-                    elig.decay_to(syn, now);
+                let (weights, elig_col, last_upd) = eng.syn.weights_and_elig_mut();
+                for i in 0..weights.len() {
+                    elig.decay_parts_to(&mut elig_col[i], &mut last_upd[i], now);
                     let e = if learner.use_eligibility {
-                        syn.eligibility
+                        elig_col[i]
                     } else {
                         0.0
                     };
                     let decay_term = if e.abs() > 1e-8 {
-                        learner.lambda * syn.weight
+                        learner.lambda * weights[i]
                     } else {
                         0.0
                     };
@@ -1192,10 +1162,7 @@ mod tests {
                         0.0
                     };
                     let dw = learner.eta * e * gate - decay_term;
-                    syn.weight += dw;
-                    if eng.edge_w[i].to_bits() != syn.weight.to_bits() {
-                        eng.edge_w[i] = syn.weight;
-                    }
+                    weights[i] += dw;
                 }
             };
 
@@ -1203,13 +1170,9 @@ mod tests {
         psc.set(3, -0.4);
         psc.set(4, 0.6);
         let weight_bits =
-            |eng: &Engine| -> Vec<u32> { eng.edge_w.iter().map(|w| w.to_bits()).collect() };
+            |eng: &Engine| -> Vec<u32> { eng.edge_weights().iter().map(|w| w.to_bits()).collect() };
         let elig_bits = |eng: &Engine| -> Vec<u32> {
-            eng.syn
-                .as_slice()
-                .iter()
-                .map(|s| s.eligibility.to_bits())
-                .collect()
+            eng.syn.eligibility().iter().map(|e| e.to_bits()).collect()
         };
 
         for learner in [
@@ -1230,18 +1193,8 @@ mod tests {
             );
             assert_eq!(weight_bits(&fast), weight_bits(&slow));
             assert_eq!(elig_bits(&fast), elig_bits(&slow));
-            let fast_ticks: Vec<Tick> = fast
-                .syn
-                .as_slice()
-                .iter()
-                .map(|s| s.last_elig_update)
-                .collect();
-            let slow_ticks: Vec<Tick> = slow
-                .syn
-                .as_slice()
-                .iter()
-                .map(|s| s.last_elig_update)
-                .collect();
+            let fast_ticks: Vec<Tick> = fast.syn.last_elig_update().to_vec();
+            let slow_ticks: Vec<Tick> = slow.syn.last_elig_update().to_vec();
             assert_eq!(fast_ticks, slow_ticks);
         }
 
@@ -1252,6 +1205,6 @@ mod tests {
         let mut slow_nan = build_engine();
         learner.apply_weights(&mut fast_nan, &nan_mod, 25);
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
-        assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
+        assert!(fast_nan.edge_weights()[0].is_nan() && slow_nan.edge_weights()[0].is_nan());
     }
 }

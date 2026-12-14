@@ -20,4 +20,4 @@ pub use resting::{
     RestingRaster,
 };
 pub use spikelog::{Spike, SpikeLog};
-pub use synapse::{Synapse, Synapses};
+pub use synapse::{DelayStorage, Synapse, Synapses};

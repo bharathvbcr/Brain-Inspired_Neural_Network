@@ -501,7 +501,7 @@ impl DfaSpikeGraph {
             .iter()
             .map(|(_, score)| *score)
             .fold(0.0f32, f32::max);
-        let mut updates = vec![0.0f32; self.engine.edge_w.len()];
+        let mut updates = vec![0.0f32; self.engine.edge_weights().len()];
         let lr = self.eta;
 
         for hidden in self.area.cells.clone() {
@@ -537,15 +537,15 @@ impl DfaSpikeGraph {
             .iter()
             .map(|(_, score)| *score)
             .fold(0.0f32, f32::max);
-        let mut updates = vec![0.0f32; self.engine.edge_w.len()];
+        let mut updates = vec![0.0f32; self.engine.edge_weights().len()];
         let lr = self.surrogate_eta;
 
         for hidden in self.area.cells.clone() {
             let w0 = edge_index(&self.engine.conn, hidden, self.readout_0)
-                .map(|edge| self.engine.edge_w[edge])
+                .map(|edge| self.engine.edge_weights()[edge])
                 .unwrap_or(0.0);
             let w1 = edge_index(&self.engine.conn, hidden, self.readout_1)
-                .map(|edge| self.engine.edge_w[edge])
+                .map(|edge| self.engine.edge_weights()[edge])
                 .unwrap_or(0.0);
             let hidden_error = errors[0] * w0 + errors[1] * w1;
             let score = score_map.get(&hidden).copied().unwrap_or(0.0);
@@ -598,9 +598,8 @@ fn apply_weight_updates(engine: &mut Engine, updates: &[f32]) -> u64 {
         if delta.abs() <= f32::EPSILON {
             continue;
         }
-        let weight = (engine.edge_w[edge] + delta).clamp(-8.0, 8.0);
-        engine.edge_w[edge] = weight;
-        engine.syn.set_weight_keeping_delay(edge, weight);
+        let weight = (engine.edge_weights()[edge] + delta).clamp(-8.0, 8.0);
+        engine.syn.set_weight(edge, weight);
         changed = changed.saturating_add(1);
     }
     changed

@@ -539,7 +539,7 @@ impl C3ProductionGraph {
                         edge_index_local(&self.engine.conn, source, self.output(layer + 1, next))
                     {
                         layer_signal[layer][state] +=
-                            self.engine.edge_w[edge] * layer_signal[layer + 1][next];
+                            self.engine.edge_weights()[edge] * layer_signal[layer + 1][next];
                     }
                 }
             }
@@ -623,14 +623,14 @@ fn run_arm(
         let trace = graph.forward(example);
         let _ = graph.learn_and_finish(trace, arm, true);
     }
-    let before_test = fingerprint_weights(&graph.engine.edge_w);
+    let before_test = fingerprint_weights(graph.engine.edge_weights());
     let mut correct = 0usize;
     for example in &split.test {
         let trace = graph.forward(example);
         correct += usize::from(trace.prediction == example.target);
         let _ = graph.learn_and_finish(trace, arm, false);
     }
-    let after_test = fingerprint_weights(&graph.engine.edge_w);
+    let after_test = fingerprint_weights(graph.engine.edge_weights());
     ArmOutcome {
         accuracy: correct as f32 / split.test.len().max(1) as f32,
         test_weights_unchanged: before_test == after_test,
