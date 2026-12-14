@@ -7,10 +7,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use binn_data::{
-    frame_events, read_event_cache, read_event_cache_count, read_speaker_sidecar, FramedShdSample,
-    FrequencyGeometry, ShdEventContract,
+    frame_events, read_event_cache, read_event_cache_count, read_speaker_sidecar, EnergyModel,
+    FramedShdSample, FrequencyGeometry, Metrics, OpCounters, ShdEventContract,
 };
-use binn_lab::{authorize_campaign, CampaignKind};
+use binn_lab::{authorize_campaign, peak_rss_bytes, CampaignKind};
 use rayon::prelude::*;
 
 use binn_lab::gradient_clip::{clip_by_global_norm, ClipOutcome};
@@ -21,8 +21,9 @@ use binn_learn::Numerics;
 use binn_learn::{apply_temporal, TemporalAudit, TemporalCondition};
 use binn_learn::{
     load_epoch_orders, one_cycle_lr, shd_matched_forward_arm_tau,
-    shd_matched_loss_and_gradient_arm, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    MatchedArm, MatchedShdSample, PortableRng, ShdArmGradient, ShdArmWeightLayout, ShdArmWeights,
+    shd_matched_forward_arm_tau_counted, shd_matched_loss_and_gradient_arm,
+    shd_matched_loss_only_and_gradient_arm_tau_with_workspace, ForwardOpCounts, MatchedArm,
+    MatchedShdSample, PortableRng, ShdArmGradient, ShdArmWeightLayout, ShdArmWeights,
     ShdArmWorkspace, ShdMatchedWeights,
 };
 
@@ -323,7 +324,7 @@ fn init(args: &[String]) -> Result<(), String> {
 /// rejects the tuple, and because the shape does not read for itself: the
 /// boolean is a finiteness flag decided inside the evaluation closure, not a
 /// class label.
-type SampleEval = Result<(usize, Vec<f32>, bool), String>;
+type SampleEval = Result<(usize, Vec<f32>, bool, ForwardOpCounts), String>;
 
 /// How many samples are in flight at once for the evaluation and probe passes,
 /// and the floor for the training chunk.
@@ -1213,6 +1214,20 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         None => String::new(),
     };
     let emitted = unix_seconds();
+    let energy_model = EnergyModel::horowitz_45nm_fp32();
+    let inference_energy_pj = Metrics::energy_proxy(evaluation.inference_ops, &energy_model);
+    let peak_rss = peak_rss_bytes();
+    // Appended after `numerics_fields` so Gate F's explicit top-level field
+    // list and every archived `shd-cal-cell-v1` record remain unaffected.
+    let efficiency_fields = format!(
+        ",\"inference_ac_ops\":{},\"inference_mac_ops\":{},\"inference_energy_pj_45nm\":{:.6},\"energy_model_disclosure\":\"{}\",\"activity_sparsity\":{:.9},\"peak_rss_bytes\":{}",
+        evaluation.inference_ops.ac_ops,
+        evaluation.inference_ops.mac_ops,
+        inference_energy_pj,
+        energy_model.disclosure,
+        evaluation.mean_firing_rate,
+        peak_rss,
+    );
     let result = format!(
         "{{\"schema\":\"shd-cal-cell-v1\",\"backend\":\"rust\",\"arm\":\"{}\",\"contract\":\"{}\",\
          \"geometry\":\"{}\",\"hidden\":{},\"epochs\":{},\"n_train\":{},\"n_test\":{},\
@@ -1220,7 +1235,7 @@ fn train_cell(args: &[String]) -> Result<(), String> {
          \"mean_firing_rate\":{:.9},\"silent_fraction\":{:.9},\"saturated_fraction\":{:.9},\
          \"mean_loss\":{},\"mean_gradient_norm\":{},\"mean_update_rms\":{},\
          \"non_finite_events\":{},\"non_finite_forward\":{},\"surrogate_scale\":{:.9},\"clip_grad_norm\":{},\"clipped_steps\":{},\"unclippable_steps\":{},\"clip_sample_grad_norm\":{},\"clipped_samples\":{},\"temporal_condition\":\"{}\",\"temporal_audit\":{{\"samples\":{},\"counts_preserved\":{},\"relocated_fraction\":{:.9},\"mean_bin_displacement\":{:.9},\"occupied_bins_before\":{:.9},\"occupied_bins_after\":{:.9},\"max_bin_displacement\":{:.9},\"mean_steps\":{:.9},\"count_before\":{:.1},\"count_after\":{:.1},\"hidden_permutation_relocated\":{:.9}}},\"epoch_mean_loss\":{},\"epoch_mean_gradient_norm\":{},\"epoch_max_gradient_norm\":{},\"epoch_max_gradient_step\":{},\"tail_loss_improvement\":{},\"mechanical_status\":\"COMPLETE\",\
-         \"scientific_status\":\"{}\",\"wall_secs\":{:.6},\"emitted_unix_s\":{},\"emitted_utc\":\"{}\",\"tau_m\":{:.9}{}{}{}{}}}\n",
+         \"scientific_status\":\"{}\",\"wall_secs\":{:.6},\"emitted_unix_s\":{},\"emitted_utc\":\"{}\",\"tau_m\":{:.9}{}{}{}{}{}}}\n",
         weights.arm.label(),
         contract.id(),
         geometry.id(),
@@ -1289,6 +1304,7 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         // reader can tell an exact cell from one that predates the flag only by
         // the field being absent, and absent means exact.
         numerics_fields,
+        efficiency_fields,
     );
     atomic_write(&out, result.as_bytes())
 }
@@ -1872,6 +1888,7 @@ struct Evaluation {
     /// This is the register's dominant failure class — a guard that cannot fire
     /// — in the one field every published number is built from.
     non_finite_forward: usize,
+    inference_ops: OpCounters,
 }
 
 fn evaluate(
@@ -1889,6 +1906,7 @@ fn evaluate(
     // the order were not pinned. It feeds `mean_firing_rate`, `silent_fraction`
     // and `saturated_fraction` — three Gate F compared fields.
     let mut non_finite_forward = 0usize;
+    let mut forward_ops = ForwardOpCounts::default();
     for chunk in samples.chunks(PARALLEL_CHUNK) {
         // Finiteness is decided inside the closure, on the logits themselves,
         // and returned as a flag rather than by carrying `logits` out — the
@@ -1898,19 +1916,20 @@ fn evaluate(
         let computed: Vec<SampleEval> = chunk
             .par_iter()
             .map(|sample| {
-                shd_matched_forward_arm_tau(weights, &weight_layout, sample, tau_m).map(
-                    |(forward, _)| {
+                shd_matched_forward_arm_tau_counted(weights, &weight_layout, sample, tau_m).map(
+                    |(forward, _, ops)| {
                         let finite = forward.logits.iter().all(|value| value.is_finite());
-                        (forward.prediction, forward.rates, finite)
+                        (forward.prediction, forward.rates, finite, ops)
                     },
                 )
             })
             .collect();
         for (sample, outcome) in chunk.iter().zip(computed) {
-            let (prediction, rates, logits_finite) = outcome?;
+            let (prediction, rates, logits_finite, ops) = outcome?;
             if !logits_finite {
                 non_finite_forward += 1;
             }
+            forward_ops = forward_ops.saturating_add(ops);
             correct += usize::from(prediction == sample.label as usize);
             predictions[prediction] += 1;
             for (unit, rate) in unit_rate.iter_mut().zip(rates) {
@@ -1929,6 +1948,13 @@ fn evaluate(
         unit_rate.iter().filter(|&&rate| rate <= 1e-6).count() as f64 / weights.base.hidden as f64;
     let saturated_fraction =
         unit_rate.iter().filter(|&&rate| rate >= 0.95).count() as f64 / weights.base.hidden as f64;
+    let inference_ops = OpCounters {
+        ac_ops: forward_ops.ac_ops,
+        mac_ops: forward_ops.mac_ops,
+        routing_events: forward_ops.routing_events,
+        cell_updates: forward_ops.cell_updates,
+        plasticity_updates: 0,
+    };
     Ok(Evaluation {
         accuracy: correct as f64 / samples.len() as f64,
         classes_predicted,
@@ -1937,6 +1963,7 @@ fn evaluate(
         silent_fraction,
         saturated_fraction,
         non_finite_forward,
+        inference_ops,
     })
 }
 
@@ -2453,6 +2480,12 @@ mod tests {
         assert_eq!(clean.mean_firing_rate, 0.04817708465270698);
         assert_eq!(clean.silent_fraction, 0.375);
         assert_eq!(clean.saturated_fraction, 0.0);
+        assert!(clean.inference_ops.ac_ops > 0);
+        assert!(clean.inference_ops.mac_ops > 0);
+        assert_eq!(clean.inference_ops.plasticity_updates, 0);
+        let energy_pj =
+            Metrics::energy_proxy(clean.inference_ops, &EnergyModel::horowitz_45nm_fp32());
+        assert!(energy_pj.is_finite() && energy_pj > 0.0);
 
         // Finite weights near the top of f32's range, in the READ-OUT only.
         //
@@ -2940,16 +2973,25 @@ mod tests {
         values.iter().map(|value| (*value).to_string()).collect()
     }
 
-    /// Strip the two fields that differ on every run by construction.
+    /// Strip the run-dependent process fields that differ on every run by construction.
     fn without_timings(cell: &str) -> String {
-        cell.split(',')
+        let trimmed = cell.trim_end();
+        let body = trimmed.strip_suffix('}').unwrap_or(trimmed);
+        let filtered = body
+            .split(',')
             .filter(|field| {
                 !field.starts_with("\"wall_secs\"")
                     && !field.starts_with("\"emitted_unix_s\"")
                     && !field.starts_with("\"emitted_utc\"")
+                    && !field.starts_with("\"peak_rss_bytes\"")
             })
             .collect::<Vec<_>>()
-            .join(",")
+            .join(",");
+        if trimmed.ends_with('}') {
+            format!("{filtered}}}")
+        } else {
+            filtered
+        }
     }
 
     /// A probed cell and an unprobed one are the same cell.
@@ -3595,11 +3637,22 @@ mod tests {
         let (spelled, spelled_weights) =
             tiny_cell(&directory, "b", "ff+fixed+attn", &["--numerics", "exact"]);
         assert!(
-            omitted.trim_end().ends_with(",\"numerics\":\"exact\"}"),
+            omitted.contains(",\"numerics\":\"exact\",\"inference_ac_ops\":"),
             "{omitted}"
         );
         assert_eq!(omitted.matches("\"numerics\"").count(), 1);
         assert!(!omitted.contains("numerics_platform"), "{omitted}");
+        assert!(omitted.contains("\"inference_mac_ops\":"), "{omitted}");
+        assert!(
+            omitted.contains("\"inference_energy_pj_45nm\":"),
+            "{omitted}"
+        );
+        assert!(
+            omitted.contains("\"energy_model_disclosure\":"),
+            "{omitted}"
+        );
+        assert!(omitted.contains("\"activity_sparsity\":"), "{omitted}");
+        assert!(omitted.contains("\"peak_rss_bytes\":"), "{omitted}");
         assert_eq!(without_timings(&omitted), without_timings(&spelled));
         assert_eq!(omitted_weights, spelled_weights);
         assert!(!omitted_weights.is_empty());
@@ -3628,7 +3681,8 @@ mod tests {
             let blas_body = without_timings(&blas);
             let blas_body = blas_body.trim_end();
             let exact_stem = exact_body
-                .strip_suffix(",\"numerics\":\"exact\"}")
+                .split(",\"numerics\":\"exact\"")
+                .next()
                 .unwrap_or_else(|| panic!("{arm}: {exact_body}"));
             let blas_stem = blas_body.split(",\"numerics\":\"blas\"").next().unwrap();
             assert_eq!(exact_stem, blas_stem, "{arm}: measured fields differ");
@@ -3652,8 +3706,8 @@ mod tests {
             tiny_cell(&directory, "b", "ff+fixed+attn", &["--numerics", "blas"]);
         let platform = binn_learn::numerics::platform_label().unwrap();
         assert!(
-            blas.trim_end().ends_with(&format!(
-                ",\"numerics\":\"blas\",\"numerics_platform\":\"{platform}\"}}"
+            blas.contains(&format!(
+                ",\"numerics\":\"blas\",\"numerics_platform\":\"{platform}\",\"inference_ac_ops\":"
             )),
             "{blas}"
         );

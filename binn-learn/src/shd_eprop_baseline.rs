@@ -680,23 +680,33 @@ impl ShdSuperSpikeCeiling {
         }
     }
 
-    pub fn train_and_evaluate(
-        &mut self,
-        epochs: usize,
-        train: &[ShdExample],
-        test: &[ShdExample],
-    ) -> ShdArmReport {
+    /// Train on caller-supplied SHD split without running evaluation.
+    pub fn train(&mut self, epochs: usize, train: &[ShdExample]) {
         for _ in 0..epochs {
             for ex in train {
                 self.step(ex);
             }
         }
+    }
+
+    /// Evaluate on caller-supplied SHD test split without updating weights.
+    pub fn evaluate(&self, test: &[ShdExample]) -> ShdArmReport {
         let (accuracy, loss) = self.arch.evaluate(test);
         ShdArmReport {
             label: SHD_SUPERSPIKE_CEILING_LABEL,
             accuracy,
             loss,
         }
+    }
+
+    pub fn train_and_evaluate(
+        &mut self,
+        epochs: usize,
+        train: &[ShdExample],
+        test: &[ShdExample],
+    ) -> ShdArmReport {
+        self.train(epochs, train);
+        self.evaluate(test)
     }
 
     /// Per-example predictions retained by the paired 0c-1 protocol.

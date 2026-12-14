@@ -699,6 +699,40 @@ impl ArmWorkspace {
     }
 }
 
+/// Lightweight integer operation counts for a single forward pass of
+/// [`forward_arm_tau_counted`].
+///
+/// Lives in `binn-learn` so `binn-learn` keeps its strict crate hierarchy
+/// without depending on `binn-data`. Callers in `binn-lab` map these integer
+/// counts into `binn_data::OpCounters`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForwardOpCounts {
+    /// Sparse accumulate (AC) operations from input/recurrent `axpy_into` and
+    /// sparse spike-embedding gathers.
+    pub ac_ops: u64,
+    /// Dense multiply-accumulate (MAC) operations from membrane decay,
+    /// threshold adaptation, rate pooling, linear readout, and attention
+    /// projections.
+    pub mac_ops: u64,
+    /// Sparse spike routing events (active input/recurrent/embedding sources).
+    pub routing_events: u64,
+    /// Hidden LIF/ALIF cell state updates (`t_steps * hidden`).
+    pub cell_updates: u64,
+}
+
+impl ForwardOpCounts {
+    /// Saturating elementwise sum of two forward op-count records.
+    #[inline]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            ac_ops: self.ac_ops.saturating_add(other.ac_ops),
+            mac_ops: self.mac_ops.saturating_add(other.mac_ops),
+            routing_events: self.routing_events.saturating_add(other.routing_events),
+            cell_updates: self.cell_updates.saturating_add(other.cell_updates),
+        }
+    }
+}
+
 /// Forward-only evaluation and probing pass for all eight [`MatchedArm`] variants.
 ///
 /// Computes exact bit-identical [`MatchedForward`] outputs and the optional
@@ -710,6 +744,22 @@ pub fn forward_arm_tau(
     sample: &MatchedShdSample,
     tau_m: f32,
 ) -> Result<(MatchedForward, Option<AttentionCache>), String> {
+    let (forward, attention_cache, _) = forward_arm_tau_counted(weights, layout, sample, tau_m)?;
+    Ok((forward, attention_cache))
+}
+
+/// [`forward_arm_tau`] paired with exact integer [`ForwardOpCounts`].
+///
+/// Executes the exact same floating-point evaluation order as [`forward_arm_tau`]
+/// (GC3 bit-identical) while counting sparse input/recurrent `axpy_into`
+/// accumulations as AC operations and dense membrane decay, threshold
+/// adaptation, linear readout, and `shd_attention` projections as MAC operations.
+pub fn forward_arm_tau_counted(
+    weights: &ArmWeights,
+    layout: &ArmWeightLayout,
+    sample: &MatchedShdSample,
+    tau_m: f32,
+) -> Result<(MatchedForward, Option<AttentionCache>, ForwardOpCounts), String> {
     if !(tau_m.is_finite() && tau_m > 0.0) {
         return Err(format!(
             "membrane tau must be finite and positive, got {tau_m}"
@@ -739,22 +789,30 @@ pub fn forward_arm_tau(
     let w_rec_t = &layout.w_rec_t;
     let mut current = vec![0.0_f32; hidden];
     let mut active_previous: Vec<usize> = Vec::with_capacity(hidden);
+    let mut counts = ForwardOpCounts::default();
+    let hidden_u64 = hidden as u64;
 
     for (t, frame) in sample.frames.iter().enumerate() {
         if arm.adaptive {
             for h in 0..hidden {
                 adaptation[h] = rho * adaptation[h] + previous_s[h];
             }
+            counts.mac_ops = counts.mac_ops.saturating_add(hidden_u64);
         }
         for h in 0..hidden {
             current[h] = alpha * previous_u[h] * (1.0 - previous_s[h]);
         }
+        counts.mac_ops = counts.mac_ops.saturating_add(hidden_u64);
+        counts.cell_updates = counts.cell_updates.saturating_add(hidden_u64);
+
         for &(channel, count) in frame {
             axpy_into(
                 &mut current,
                 count,
                 &w_in_t[channel * hidden..(channel + 1) * hidden],
             );
+            counts.ac_ops = counts.ac_ops.saturating_add(hidden_u64);
+            counts.routing_events = counts.routing_events.saturating_add(1);
         }
         if arm.recurrent {
             active_previous.clear();
@@ -766,6 +824,8 @@ pub fn forward_arm_tau(
             for &j in &active_previous {
                 let spike = previous_s[j];
                 axpy_into(&mut current, spike, &w_rec_t[j * hidden..(j + 1) * hidden]);
+                counts.ac_ops = counts.ac_ops.saturating_add(hidden_u64);
+                counts.routing_events = counts.routing_events.saturating_add(1);
             }
         }
         let mem_t = &mut membrane[t * hidden..(t + 1) * hidden];
@@ -779,6 +839,7 @@ pub fn forward_arm_tau(
                 previous_u[h] = current[h];
                 previous_s[h] = spike;
             }
+            counts.mac_ops = counts.mac_ops.saturating_add(hidden_u64);
         } else {
             for h in 0..hidden {
                 let spike = f32::from(current[h] >= MATCHED_THRESHOLD);
@@ -795,13 +856,50 @@ pub fn forward_arm_tau(
     for t in 0..t_steps {
         axpy_into(&mut rates, inv_t, &spikes[t * hidden..(t + 1) * hidden]);
     }
+    counts.mac_ops = counts
+        .mac_ops
+        .saturating_add((t_steps as u64).saturating_mul(hidden_u64));
+
     let attention_cache = match &weights.attn {
-        Some(params) => Some(attention_forward_presented(
-            params,
-            &spikes,
-            t_steps,
-            sample.hidden_time_permutation.as_deref(),
-        )?),
+        Some(params) => {
+            let cache = attention_forward_presented(
+                params,
+                &spikes,
+                t_steps,
+                sample.hidden_time_permutation.as_deref(),
+            )?;
+            let d = params.config.d_model as u64;
+            let t_u64 = t_steps as u64;
+            let layers = params.blocks.len() as u64;
+            // Sparse spike-gather embedding `W_e` (active spikes × d_model).
+            let active_spikes = spikes.iter().filter(|&&sp| sp != 0.0).count() as u64;
+            counts.ac_ops = counts
+                .ac_ops
+                .saturating_add(active_spikes.saturating_mul(d));
+            counts.routing_events = counts.routing_events.saturating_add(active_spikes);
+            // Per-layer dense projections: Q, K, V (3*T*d*d), QK^T (T*T*d),
+            // A*V (T*T*d), W_o (T*d*d), plus optional QK-norm (2*T*d).
+            let qkv_o = 4u64
+                .saturating_mul(t_u64)
+                .saturating_mul(d)
+                .saturating_mul(d);
+            let attn_scores_ctx = 2u64
+                .saturating_mul(t_u64)
+                .saturating_mul(t_u64)
+                .saturating_mul(d);
+            let qk_norm_ops = if params.config.variant.qk_norm {
+                2u64.saturating_mul(t_u64).saturating_mul(d)
+            } else {
+                0
+            };
+            let per_layer_macs = qkv_o
+                .saturating_add(attn_scores_ctx)
+                .saturating_add(qk_norm_ops);
+            counts.mac_ops = counts
+                .mac_ops
+                .saturating_add(layers.saturating_mul(per_layer_macs));
+            Some(cache)
+        }
         None => None,
     };
 
@@ -812,6 +910,10 @@ pub fn forward_arm_tau(
             *logit += base.w_out[row + h] * rate;
         }
     }
+    counts.mac_ops = counts
+        .mac_ops
+        .saturating_add((base.n_classes as u64).saturating_mul(hidden_u64));
+
     if let (Some(params), Some(cache)) = (&weights.attn, &attention_cache) {
         for (logit, delta) in logits
             .iter_mut()
@@ -819,6 +921,9 @@ pub fn forward_arm_tau(
         {
             *logit += delta;
         }
+        counts.mac_ops = counts
+            .mac_ops
+            .saturating_add((base.n_classes as u64).saturating_mul(params.config.d_model as u64));
     }
     let prediction = argmax(&logits);
     let probabilities = softmax(&logits);
@@ -834,6 +939,7 @@ pub fn forward_arm_tau(
             prediction,
         },
         attention_cache,
+        counts,
     ))
 }
 
@@ -3185,5 +3291,144 @@ mod tests {
         let mut dst = vec![0.0_f32; 9];
         axpy_into(&mut dst, -0.0, &[1.0; 9]);
         assert!(dst.iter().all(|v| v.to_bits() == 0.0_f32.to_bits()));
+    }
+
+    #[test]
+    fn forward_arm_tau_counted_is_bit_identical_and_exact_across_all_arms() {
+        for arm in MatchedArm::ALL.into_iter().chain(MatchedArm::ALL_ATTENTION) {
+            let (sample, base_weights) = dense_fixture(MatchedArm {
+                attention: false,
+                ..arm
+            });
+            let weights = if arm.attention {
+                ArmWeights::new_attentive(
+                    base_weights.base.clone(),
+                    arm,
+                    base_weights.w_rec.clone(),
+                    attention_params(base_weights.base.hidden, base_weights.base.n_classes),
+                )
+                .expect("attention weights")
+            } else {
+                base_weights
+            };
+            let hidden = weights.base.hidden;
+            let n_classes = weights.base.n_classes;
+            let t_steps = sample.frames.len();
+            let input_events: u64 = sample.frames.iter().map(|f| f.len() as u64).sum();
+
+            let layout = ArmWeightLayout::prepare(&weights);
+            let (plain, _) = forward_arm_tau(&weights, &layout, &sample, MATCHED_PHYSICAL_TAU_MS)
+                .expect("plain forward");
+            let (counted, _, ops) =
+                forward_arm_tau_counted(&weights, &layout, &sample, MATCHED_PHYSICAL_TAU_MS)
+                    .expect("counted forward");
+
+            assert_eq!(plain.prediction, counted.prediction, "arm {}", arm.label());
+            assert_eq!(
+                plain.loss.to_bits(),
+                counted.loss.to_bits(),
+                "arm {}",
+                arm.label()
+            );
+            assert_eq!(
+                plain
+                    .membrane
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                counted
+                    .membrane
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "membrane bits arm {}",
+                arm.label()
+            );
+            assert_eq!(
+                plain.spikes.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                counted
+                    .spikes
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "spikes bits arm {}",
+                arm.label()
+            );
+            assert_eq!(
+                plain.rates.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                counted
+                    .rates
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "rates bits arm {}",
+                arm.label()
+            );
+            assert_eq!(
+                plain.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                counted
+                    .logits
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "logits bits arm {}",
+                arm.label()
+            );
+
+            // Verify exact AC/MAC accounting against analytical formulas.
+            let rec_spikes: u64 = if arm.recurrent {
+                (0..t_steps - 1)
+                    .map(|t| {
+                        counted.spikes[t * hidden..(t + 1) * hidden]
+                            .iter()
+                            .filter(|&&sp| sp != 0.0)
+                            .count() as u64
+                    })
+                    .sum()
+            } else {
+                0
+            };
+            let total_spikes: u64 = counted.spikes.iter().filter(|&&sp| sp != 0.0).count() as u64;
+            let attn_cfg = weights.attn.as_ref().map(|p| p.config);
+            let expected_ac = (input_events + rec_spikes) * hidden as u64
+                + attn_cfg.map_or(0, |c| total_spikes * c.d_model as u64);
+            let expected_routing =
+                input_events + rec_spikes + if attn_cfg.is_some() { total_spikes } else { 0 };
+            let adaptive_macs = if arm.adaptive {
+                2 * t_steps as u64 * hidden as u64
+            } else {
+                0
+            };
+            let base_macs = t_steps as u64 * hidden as u64 // decay
+                + adaptive_macs
+                + t_steps as u64 * hidden as u64 // rate pooling
+                + n_classes as u64 * hidden as u64; // linear readout
+            let attn_macs = attn_cfg.map_or(0, |c| {
+                let d = c.d_model as u64;
+                let t = t_steps as u64;
+                let qk = if c.variant.qk_norm { 2 * t * d } else { 0 };
+                c.layers as u64 * (4 * t * d * d + 2 * t * t * d + qk) + n_classes as u64 * d
+            });
+
+            assert_eq!(
+                ops.cell_updates,
+                (t_steps * hidden) as u64,
+                "arm {}",
+                arm.label()
+            );
+            assert_eq!(ops.ac_ops, expected_ac, "ac_ops arm {}", arm.label());
+            assert_eq!(
+                ops.routing_events,
+                expected_routing,
+                "routing arm {}",
+                arm.label()
+            );
+            assert_eq!(
+                ops.mac_ops,
+                base_macs + attn_macs,
+                "mac_ops arm {}",
+                arm.label()
+            );
+        }
     }
 }

@@ -147,7 +147,7 @@ pub use rl_match_config::{
     C1_RL_PROTOCOL_VERSION,
 };
 pub use runner::{
-    freeze_trials, mean, mean_or_nan, mean_var, samples_to_dense_temporal_examples,
+    freeze_trials, mean, mean_or_nan, mean_var, peak_rss_bytes, samples_to_dense_temporal_examples,
     samples_to_gradient_examples, std_error, temporal_order_to_dense_examples,
     temporal_order_to_shd_examples, BudgetDisclosure, C1Report, ConditionLabel, FrozenSplit,
     GateG2Verdict, MacProbeDiagnostics, PairedSummary, RunRecord, Runner, SeedResult,

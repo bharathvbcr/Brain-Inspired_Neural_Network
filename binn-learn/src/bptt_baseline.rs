@@ -89,20 +89,9 @@ impl BpttBaseline {
         self.train_and_evaluate(epochs, &train, &test)
     }
 
-    /// Train and evaluate on caller-supplied splits.
-    ///
-    /// C1 uses this entry point so the local, dense, and gradient conditions
-    /// receive exactly the same per-seed examples. This method remains a
-    /// GC1-exempt experimental reference and is never used by production
-    /// learning paths.
-    pub fn train_and_evaluate(
-        &mut self,
-        epochs: usize,
-        train: &[GradientExample],
-        test: &[GradientExample],
-    ) -> GradientReferenceReport {
+    /// Train on caller-supplied split without running evaluation.
+    pub fn train(&mut self, epochs: usize, train: &[GradientExample]) {
         assert!(!train.is_empty(), "gradient reference needs training data");
-        assert!(!test.is_empty(), "gradient reference needs test data");
         for _ in 0..epochs {
             for (x1, x2, y) in train {
                 let (logit, cache) = self.forward(x1, x2);
@@ -112,7 +101,11 @@ impl BpttBaseline {
                 self.apply_grads(&grads);
             }
         }
+    }
 
+    /// Evaluate on caller-supplied test split without updating weights.
+    pub fn evaluate(&self, test: &[GradientExample]) -> GradientReferenceReport {
+        assert!(!test.is_empty(), "gradient reference needs test data");
         let mut correct = 0usize;
         let mut loss_sum = 0.0f32;
         for (x1, x2, y) in test {
@@ -129,6 +122,22 @@ impl BpttBaseline {
             accuracy: correct as f32 / test.len() as f32,
             loss: loss_sum / test.len() as f32,
         }
+    }
+
+    /// Train and evaluate on caller-supplied splits.
+    ///
+    /// C1 uses this entry point so the local, dense, and gradient conditions
+    /// receive exactly the same per-seed examples. This method remains a
+    /// GC1-exempt experimental reference and is never used by production
+    /// learning paths.
+    pub fn train_and_evaluate(
+        &mut self,
+        epochs: usize,
+        train: &[GradientExample],
+        test: &[GradientExample],
+    ) -> GradientReferenceReport {
+        self.train(epochs, train);
+        self.evaluate(test)
     }
 
     fn forward(&self, x1: &[f32; T], x2: &[f32; T]) -> (f32, ForwardCache) {
