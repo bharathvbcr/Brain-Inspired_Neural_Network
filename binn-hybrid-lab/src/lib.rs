@@ -6,6 +6,7 @@ pub mod benchmark;
 pub mod diagnostics;
 pub mod distill;
 pub mod factorization;
+pub mod local_obj;
 pub mod production_diagnostics;
 pub mod protocol;
 pub mod teacher;
@@ -20,6 +21,10 @@ pub use diagnostics::{
 };
 pub use distill::{distill_linear_head, DistillationConfig, DistillationExample};
 pub use factorization::{factorization_audit, FactorizationAudit};
+pub use local_obj::{
+    run_local_obj, LocalObjArm, LocalObjArmDecision, LocalObjConfig, LocalObjReport,
+    LocalObjSchedule, LocalObjSweepSummary, LocalObjVerdict, LOCAL_OBJ_PROTOCOL_VERSION,
+};
 pub use production_diagnostics::{
     run_production_diagnostics, ProductionDiagnosticArm, ProductionDiagnosticConfig,
     ProductionDiagnosticReport, PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION,

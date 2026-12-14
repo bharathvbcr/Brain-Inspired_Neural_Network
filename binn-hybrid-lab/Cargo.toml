@@ -35,3 +35,7 @@ path = "src/bin/hybrid_temperature_ladder.rs"
 [[bin]]
 name = "hybrid-temperature-ablation"
 path = "src/bin/hybrid_temperature_ablation.rs"
+
+[[bin]]
+name = "hybrid-local-obj"
+path = "src/bin/hybrid_local_obj.rs"
