@@ -1,0 +1,15 @@
+# Engineering cross-simulator benchmark suite dependencies (opt-in; isolated from
+# frozen C1/G2/v143-v148 scientific claim protocols).
+# Python 3.12 is required for supported PyTorch, Norse, and snnTorch wheels
+# (matching requirements-shd-calibration.txt).
+# NEST and GeNN are intentionally omitted from the mandatory pip path due to
+# OS-specific C++ toolchains; optional plugin adapters may be loaded if installed.
+# The runner records the exact resolved `pip freeze` in the provenance manifest.
+--extra-index-url https://download.pytorch.org/whl/cpu
+numpy==2.2.6
+scipy==1.15.3
+brian2==2.10.1
+torch==2.6.0
+torchvision==0.21.0
+norse==1.1.0
+snntorch==0.9.4

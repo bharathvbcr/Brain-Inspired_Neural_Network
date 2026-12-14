@@ -11,9 +11,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use binn_core::Csr;
 use binn_data::{Metrics, WorkCosts};
 use binn_engine::{Engine, ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
+use binn_lab::bench_suite::{BenchFixture, FixtureSpec, SpreadStats, TopologyKind, TrackKind};
 use binn_lab::{ConditionLabel, Config, Runner};
 use binn_learn::forward_scan_training;
 
@@ -54,11 +54,20 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let n_cells = if quick { 128 } else { 512 };
-    let (parallel_parity, sequential_secs, partitioned_secs, cut_edges, profile, always_par_secs) =
-        partitioned_benchmark(n_cells);
+    let n_cells = if quick { 256 } else { 1_024 };
+    let fan_out = if quick { 32 } else { 64 };
+    let n_seeds = if quick { 5 } else { 7 };
+    let warmup = 2usize;
+    let part = partitioned_benchmark(n_cells, fan_out, n_seeds, warmup);
+    let parallel_parity = part.parity;
+    let sequential_secs = part.seq_stats.median;
+    let partitioned_secs = part.par_stats.median;
+    let always_par_secs = part.always_stats.median;
+    let cut_edges = part.cut_edges;
+    let profile = part.profile;
     let scan_steps = if quick { 10_000 } else { 250_000 };
-    let (scan_secs, scan_trace) = scan_benchmark(scan_steps);
+    let (scan_stats, scan_trace) = scan_benchmark(scan_steps, n_seeds, warmup);
+    let scan_secs = scan_stats.median;
 
     let config = if quick {
         Config::c1_quick()
@@ -131,14 +140,15 @@ fn main() -> ExitCode {
          - local accuracy: {:.4}\n\
          - parameter-matched dense accuracy: {}\n\n\
          ## U18 partitioned delta engine (F1 adaptive)\n\n\
-         | parity with sequential | graph cut edges | sequential seconds | adaptive partitioned seconds | always-rayon seconds |\n\
+         Connected modular CSR graph (`n_cells={}`, `fan_out={}`, `nnz={}`, `seeds={}`, `warmup={}`).\n\n\
+         | parity with sequential | graph cut edges | sequential median (IQR / MAD) s | adaptive partitioned median (IQR / MAD) s | always-rayon median (IQR / MAD) s |\n\
          |---|---:|---:|---:|---:|\n\
-         | {} | {} | {:.6} | {:.6} | {:.6} |\n\n\
+         | {} | {} | {:.6} ({:.6} / {:.6}) | {:.6} ({:.6} / {:.6}) | {:.6} ({:.6} / {:.6}) |\n\n\
          Parallel threshold: `PARALLEL_CELL_THRESHOLD={}` distinct cells/tick.\n\n\
          ## U19 reset-aware scan training (F1 barriers)\n\n\
-         | scanned steps | reset-free segments | sequential reset barriers | mean seg len | max seg len | barrier fraction | scan headroom | wall seconds |\n\
+         | scanned steps | reset-free segments | sequential reset barriers | mean seg len | max seg len | barrier fraction | scan headroom | wall median (IQR / MAD) s |\n\
          |---:|---:|---:|---:|---:|---:|---:|---:|\n\
-         | {} | {} | {} | {:.2} | {} | {:.6} | {:.6} | {:.6} |\n\n\
+         | {} | {} | {} | {:.2} | {} | {:.6} | {:.6} | {:.6} ({:.6} / {:.6}) |\n\n\
          ## U20 measured work disclosure\n\n\
          | condition | accuracy | modeled work/accuracy | wall seconds | peak RSS bytes |\n\
          |---|---:|---:|---:|---:|\n\
@@ -169,11 +179,22 @@ fn main() -> ExitCode {
         matched_accuracy
             .map(|accuracy| format!("{accuracy:.4}"))
             .unwrap_or_else(|| "not-run".into()),
+        n_cells,
+        fan_out,
+        part.nnz,
+        n_seeds,
+        warmup,
         parallel_parity,
         cut_edges,
         sequential_secs,
+        part.seq_stats.iqr,
+        part.seq_stats.mad,
         partitioned_secs,
+        part.par_stats.iqr,
+        part.par_stats.mad,
         always_par_secs,
+        part.always_stats.iqr,
+        part.always_stats.mad,
         PARALLEL_CELL_THRESHOLD,
         scan_steps,
         scan_trace.segments,
@@ -183,6 +204,8 @@ fn main() -> ExitCode {
         scan_trace.barrier_fraction,
         scan_trace.scan_headroom,
         scan_secs,
+        scan_stats.iqr,
+        scan_stats.mad,
         report.summary.mean_local,
         local.work_per_accuracy,
         local.wall_secs,
@@ -364,11 +387,25 @@ fn main() -> ExitCode {
         }
     }
 
-    println!("U18 sequential parity: {parallel_parity}");
-    println!("F1 adaptive speedup: {speedup:.3}x (always-rayon {always_par_speedup:.3}x)");
     println!(
-        "F1 scan headroom: {:.4} (barriers {})",
-        scan_trace.scan_headroom, scan_trace.reset_barriers
+        "U18 sequential parity: {parallel_parity} (connected nnz={}, cut_edges={cut_edges}, seeds={n_seeds}, warmup={warmup})",
+        part.nnz
+    );
+    println!(
+        "F1 sequential wall: median={:.6}s IQR={:.6}s MAD={:.6}s",
+        part.seq_stats.median, part.seq_stats.iqr, part.seq_stats.mad
+    );
+    println!(
+        "F1 adaptive partitioned wall: median={:.6}s IQR={:.6}s MAD={:.6}s (speedup {speedup:.3}x; always-rayon {always_par_speedup:.3}x)",
+        part.par_stats.median, part.par_stats.iqr, part.par_stats.mad
+    );
+    println!(
+        "F1 scan wall: median={:.6}s IQR={:.6}s MAD={:.6}s (headroom {:.4}, barriers {})",
+        scan_stats.median,
+        scan_stats.iqr,
+        scan_stats.mad,
+        scan_trace.scan_headroom,
+        scan_trace.reset_barriers
     );
     println!(
         "F5 local work_vs_activity: {:.2}",
@@ -400,75 +437,145 @@ fn budget(
         .expect("condition budget")
 }
 
-fn build_connected_engines(n_cells: usize) -> (Csr, Engine, Engine, Engine) {
-    // Disconnected graph for F1 timing: force-spikes do not cascade into
-    // wide delivery buckets. Connectivity is still installed (empty CSR) so the
-    // partitioned path exercises the real engine API; parity is checked against
-    // sequential on the same schedule.
-    let conn = Csr::from_adjacency(&(0..n_cells).map(|_| Vec::<u32>::new()).collect::<Vec<_>>());
-    let weights: Vec<f32> = Vec::new();
-    let mut sequential = Engine::with_cells(n_cells);
-    sequential.set_connectivity(conn.clone(), weights.clone());
-    let mut partitioned = Engine::with_cells(n_cells);
-    partitioned.set_connectivity(conn.clone(), weights.clone());
-    let mut always_par = Engine::with_cells(n_cells);
-    always_par.set_connectivity(conn.clone(), weights);
-    // Mostly thin ticks (1 cell), with occasional wide bursts (≥ threshold).
-    let n_events = n_cells * 4;
-    for i in 0..n_events {
-        let in_burst = i % 64 < PARALLEL_CELL_THRESHOLD;
-        let (cell, tick) = if in_burst {
-            let burst_id = i / 64;
-            let slot = i % PARALLEL_CELL_THRESHOLD;
-            ((slot % n_cells) as u32, 1 + burst_id as u64)
-        } else {
-            ((i * 17 % n_cells) as u32, 1_000 + i as u64)
-        };
-        sequential.force_spike(cell, tick);
-        partitioned.force_spike(cell, tick);
-        always_par.force_spike(cell, tick);
+struct PartitionedBenchSummary {
+    parity: bool,
+    nnz: usize,
+    cut_edges: usize,
+    seq_stats: SpreadStats,
+    par_stats: SpreadStats,
+    always_stats: SpreadStats,
+    profile: ParallelismProfile,
+}
+
+fn build_connected_fixture(n_cells: usize, fan_out: usize, seed: u64) -> BenchFixture {
+    let spec = FixtureSpec {
+        topology: TopologyKind::Modular,
+        track: TrackKind::DendriticLif,
+        n_cells,
+        fan_out,
+        ticks: 30,
+        max_delay: 4,
+        seed,
+        n_modules: 8,
+        intra_module_prob: 0.80,
+    };
+    BenchFixture::generate(&spec)
+}
+
+fn partitioned_benchmark(
+    n_cells: usize,
+    fan_out: usize,
+    n_seeds: usize,
+    warmup: usize,
+) -> PartitionedBenchSummary {
+    let mut seq_samples = Vec::with_capacity(n_seeds);
+    let mut par_samples = Vec::with_capacity(n_seeds);
+    let mut always_samples = Vec::with_capacity(n_seeds);
+    let mut all_parity = true;
+    let mut last_cut_edges = 0usize;
+    let mut last_nnz = 0usize;
+    let mut last_profile = ParallelismProfile::default();
+
+    for seed_idx in 0..n_seeds {
+        let seed = 0xEFF1_0000u64 + (seed_idx as u64);
+        let fixture = build_connected_fixture(n_cells, fan_out, seed);
+        let until = u64::from(fixture.ticks);
+        last_nnz = fixture.nnz();
+
+        let mut sequential: Engine = fixture.build_engine();
+        let plan = PartitionPlan::degree_balanced(&sequential.conn, 4);
+        last_cut_edges = plan.cut_edges();
+        assert!(
+            last_nnz > 0 && last_cut_edges > 0,
+            "efficiency benchmark must run on a connected graph with non-zero cut edges"
+        );
+
+        for _ in 0..warmup {
+            sequential.reset_state();
+            sequential.reset_work();
+            fixture.enqueue_stimulus(&mut sequential);
+            let _ = sequential.step_until(until);
+        }
+        sequential.reset_state();
+        sequential.reset_work();
+        fixture.enqueue_stimulus(&mut sequential);
+        let start = Instant::now();
+        let seq_spikes = sequential.step_until(until);
+        seq_samples.push(start.elapsed().as_secs_f64());
+
+        let mut partitioned = fixture.build_engine();
+        for _ in 0..warmup {
+            partitioned.reset_state();
+            partitioned.reset_work();
+            fixture.enqueue_stimulus(&mut partitioned);
+            let _ = partitioned.step_until_partitioned(until, &plan);
+        }
+        partitioned.reset_state();
+        partitioned.reset_work();
+        fixture.enqueue_stimulus(&mut partitioned);
+        let start = Instant::now();
+        let (par_spikes, profile) = partitioned.step_until_partitioned_profiled(until, &plan);
+        par_samples.push(start.elapsed().as_secs_f64());
+        last_profile = profile;
+
+        let mut always_par = fixture.build_engine();
+        for _ in 0..warmup {
+            always_par.reset_state();
+            always_par.reset_work();
+            fixture.enqueue_stimulus(&mut always_par);
+            let _ = always_par.step_until_partitioned_threshold(until, &plan, 1);
+        }
+        always_par.reset_state();
+        always_par.reset_work();
+        fixture.enqueue_stimulus(&mut always_par);
+        let start = Instant::now();
+        let (always_spikes, _) = always_par.step_until_partitioned_threshold(until, &plan, 1);
+        always_samples.push(start.elapsed().as_secs_f64());
+
+        assert_eq!(
+            always_spikes, seq_spikes,
+            "always-rayon path must preserve sequential observables"
+        );
+        if seq_spikes != par_spikes || sequential.work() != partitioned.work() {
+            all_parity = false;
+        }
     }
-    (conn, sequential, partitioned, always_par)
+
+    PartitionedBenchSummary {
+        parity: all_parity,
+        nnz: last_nnz,
+        cut_edges: last_cut_edges,
+        seq_stats: SpreadStats::from_samples(&seq_samples),
+        par_stats: SpreadStats::from_samples(&par_samples),
+        always_stats: SpreadStats::from_samples(&always_samples),
+        profile: last_profile,
+    }
 }
 
-fn partitioned_benchmark(n_cells: usize) -> (bool, f64, f64, usize, ParallelismProfile, f64) {
-    let (conn, mut sequential, mut partitioned, mut always_par) = build_connected_engines(n_cells);
-    let until = 1_000 + (n_cells * 4) as u64;
-    let start = Instant::now();
-    let seq_spikes = sequential.step_until(until);
-    let sequential_secs = start.elapsed().as_secs_f64();
-    let plan = PartitionPlan::degree_balanced(&conn, 4);
-    let start = Instant::now();
-    let (par_spikes, profile) = partitioned.step_until_partitioned_profiled(until, &plan);
-    let partitioned_secs = start.elapsed().as_secs_f64();
-    // Legacy always-rayon path on the same schedule (threshold=1 ⇒ every
-    // non-empty bucket uses rayon). Fair before/after for F1 adaptive.
-    let start = Instant::now();
-    let (always_spikes, _) = always_par.step_until_partitioned_threshold(until, &plan, 1);
-    let always_par_secs = start.elapsed().as_secs_f64();
-    assert_eq!(
-        always_spikes, seq_spikes,
-        "always-rayon path must preserve sequential observables"
-    );
-
-    (
-        seq_spikes == par_spikes && sequential.work() == partitioned.work(),
-        sequential_secs,
-        partitioned_secs,
-        plan.cut_edges(),
-        profile,
-        always_par_secs,
-    )
-}
-
-fn scan_benchmark(n_steps: usize) -> (f64, binn_learn::ScanTrainingTrace) {
+fn scan_benchmark(
+    n_steps: usize,
+    n_trials: usize,
+    warmup: usize,
+) -> (SpreadStats, binn_learn::ScanTrainingTrace) {
     let inputs: Vec<f32> = (0..n_steps)
         .map(|i| ((i * 37 % 101) as f32 / 101.0) - 0.5)
         .collect();
     let resets: Vec<bool> = (0..n_steps).map(|i| i % 997 == 996).collect();
-    let start = Instant::now();
-    let trace = forward_scan_training(&inputs, &resets, 0.0, 0.0, 20.0, 1.0);
-    (start.elapsed().as_secs_f64(), trace)
+    for _ in 0..warmup {
+        let _ = forward_scan_training(&inputs, &resets, 0.0, 0.0, 20.0, 1.0);
+    }
+    let mut samples = Vec::with_capacity(n_trials);
+    let mut last_trace = None;
+    for _ in 0..n_trials {
+        let start = Instant::now();
+        let trace = forward_scan_training(&inputs, &resets, 0.0, 0.0, 20.0, 1.0);
+        samples.push(start.elapsed().as_secs_f64());
+        last_trace = Some(trace);
+    }
+    (
+        SpreadStats::from_samples(&samples),
+        last_trace.expect("at least one scan trial"),
+    )
 }
 
 #[cfg(feature = "tables")]
