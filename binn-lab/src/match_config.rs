@@ -65,7 +65,7 @@ pub struct MatchConfig {
 impl MatchConfig {
     /// Full n=20 scientific schedule. Distinct seed lineage from protocol v2/v3.
     pub fn scientific() -> Self {
-        let mut base = Config::c1_default();
+        let mut base = Config::c1_legacy_v2_base();
         base.experiment = C1_MATCH_EXPERIMENT.into();
         base.master_seed = 0xC1A4_C400_0001;
         base.n_seeds = 20;
@@ -221,7 +221,7 @@ mod tests {
     fn gate_thresholds_match_canonical_g2() {
         let canonical = Config::c1_default();
         let matched = MatchConfig::scientific();
-        assert_eq!(C1_PROTOCOL_VERSION, 2);
+        assert_eq!(C1_PROTOCOL_VERSION, 30);
         assert_eq!(matched.protocol_version, C1_MATCH_PROTOCOL_VERSION);
         assert_eq!(matched.protocol_version, 4);
         assert_eq!(matched.chance_baseline, 0.5);
@@ -232,7 +232,7 @@ mod tests {
             matched.base.g2_min_reference_gap,
             canonical.g2_min_reference_gap
         );
-        assert_eq!(canonical.hash_string(), "c1-118207fbc3eaba53");
+        assert_eq!(canonical.hash_string(), "c1-880e206aacc5aec9");
     }
 
     #[test]

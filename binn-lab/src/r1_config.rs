@@ -166,7 +166,7 @@ mod tests {
         assert_ne!(r1.hash_string(), C2Config::c2_default().hash_string());
         assert_ne!(r1.hash_string(), C3Config::c3_default().hash_string());
         assert!(r1.hash_string().starts_with("r1-"));
-        assert_eq!(Config::c1_default().hash_string(), "c1-118207fbc3eaba53");
+        assert_eq!(Config::c1_default().hash_string(), "c1-880e206aacc5aec9");
     }
 
     #[test]

@@ -29,7 +29,7 @@ pub struct MechConfig {
 impl MechConfig {
     /// Scientific recording schedule (n=20 seeds).
     pub fn scientific() -> Self {
-        let mut base = Config::c1_default();
+        let mut base = Config::c1_legacy_v2_base();
         base.experiment = C1_MECH_EXPERIMENT.into();
         base.master_seed = 0xC1EC_4A00_0001;
         base.n_seeds = 20;

@@ -119,12 +119,14 @@ impl Metrics {
 
     /// Relative forgetting: `(acc_initial − acc_after) / acc_initial`.
     ///
-    /// Returns `0` when `acc_initial ≤ 0`. Clamped to `[0, 1]`.
-    pub fn forgetting(acc_initial: f64, acc_after: f64) -> f64 {
-        if acc_initial <= 0.0 {
-            return 0.0;
+    /// Returns `None` when `acc_initial <= 0.0` or either input is non-finite,
+    /// because a model that never learned a class cannot claim `0.0` forgetting.
+    /// Valid values are clamped to `[0, 1]`.
+    pub fn forgetting(acc_initial: f64, acc_after: f64) -> Option<f64> {
+        if !acc_initial.is_finite() || !acc_after.is_finite() || acc_initial <= 0.0 {
+            return None;
         }
-        ((acc_initial - acc_after) / acc_initial).clamp(0.0, 1.0)
+        Some(((acc_initial - acc_after) / acc_initial).clamp(0.0, 1.0))
     }
 
     /// Activity sparsity `active / population` (GC7 field name: activity_sparsity).
@@ -219,8 +221,12 @@ mod tests {
 
     #[test]
     fn forgetting_and_sparsity_and_overlap() {
-        assert!((Metrics::forgetting(0.9, 0.6) - (0.3 / 0.9)).abs() < 1e-12);
-        assert_eq!(Metrics::forgetting(0.0, 0.5), 0.0);
+        let f = Metrics::forgetting(0.9, 0.6).expect("valid initial accuracy");
+        assert!((f - (0.3 / 0.9)).abs() < 1e-12);
+        assert_eq!(Metrics::forgetting(0.0, 0.5), None);
+        assert_eq!(Metrics::forgetting(-0.1, 0.0), None);
+        assert_eq!(Metrics::forgetting(f64::NAN, 0.5), None);
+        assert_eq!(Metrics::forgetting(0.8, f64::NAN), None);
         assert!((Metrics::sparsity(2, 100) - 0.02).abs() < 1e-6);
 
         let a = [1u32, 2, 3, 3];

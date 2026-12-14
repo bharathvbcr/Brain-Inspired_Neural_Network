@@ -50,7 +50,7 @@ pub struct DfaMatchConfig {
 impl DfaMatchConfig {
     /// Full n=20 scientific schedule. Distinct seed lineage from v2/v3/v4.
     pub fn scientific() -> Self {
-        let mut base = Config::c1_default();
+        let mut base = Config::c1_legacy_v2_base();
         base.experiment = C1_DFA_EXPERIMENT.into();
         base.master_seed = 0xC1D5_A400_0001;
         base.n_seeds = 20;
@@ -171,7 +171,7 @@ mod tests {
     fn gate_thresholds_match_canonical_g2() {
         let canonical = Config::c1_default();
         let dfa = DfaMatchConfig::scientific();
-        assert_eq!(C1_PROTOCOL_VERSION, 2);
+        assert_eq!(C1_PROTOCOL_VERSION, 30);
         assert_eq!(dfa.protocol_version, C1_DFA_PROTOCOL_VERSION);
         assert_eq!(dfa.protocol_version, 5);
         assert_eq!(dfa.chance_baseline, 0.5);
@@ -182,7 +182,7 @@ mod tests {
             dfa.base.g2_min_reference_gap,
             canonical.g2_min_reference_gap
         );
-        assert_eq!(canonical.hash_string(), "c1-118207fbc3eaba53");
+        assert_eq!(canonical.hash_string(), "c1-880e206aacc5aec9");
     }
 
     #[test]

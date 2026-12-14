@@ -230,8 +230,11 @@ fn consolidation_note(quick: bool) -> String {
                     learner.accuracy(&probes)
                 };
                 final_acc.push(accuracy);
-                forgetting
-                    .push(Metrics::forgetting(initial_accuracy as f64, accuracy as f64) as f32);
+                forgetting.push(
+                    Metrics::forgetting(initial_accuracy as f64, accuracy as f64)
+                        .map(|f| f as f32)
+                        .unwrap_or(f32::NAN),
+                );
             }
             accuracies.push(mean(&final_acc));
             forgettings.push(mean(&forgetting));

@@ -127,7 +127,7 @@ pub struct CreditConfig {
 impl CreditConfig {
     /// Full held-out schedule. Seeds do not overlap canonical C1 or quick pilots.
     pub fn scientific() -> Self {
-        let mut base = Config::c1_default();
+        let mut base = Config::c1_legacy_v2_base();
         base.experiment = "c1-credit-reprereg".into();
         base.master_seed = 0xC1C4_5C1E_0001;
         base.n_seeds = 20;
@@ -337,8 +337,8 @@ mod tests {
     fn canonical_hash_and_thresholds_are_unchanged() {
         let canonical = Config::c1_default();
         let credit = CreditConfig::scientific();
-        assert_eq!(canonical.hash_string(), "c1-118207fbc3eaba53");
-        assert_eq!(C1_PROTOCOL_VERSION, 2);
+        assert_eq!(canonical.hash_string(), "c1-880e206aacc5aec9");
+        assert_eq!(C1_PROTOCOL_VERSION, 30);
         assert!(!credit.is_isolation_protocol());
         assert_eq!(credit.base.g2_min_gap_closed, canonical.g2_min_gap_closed);
         assert_eq!(credit.base.g2_min_accuracy, canonical.g2_min_accuracy);

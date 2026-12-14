@@ -7,7 +7,12 @@ pub const C1_DEFAULT_HASH_PREFIX: &str = "c1-";
 ///
 /// Increment this whenever training, evaluation, control construction, or gate
 /// semantics change without adding a new [`Config`] field.
-pub const C1_PROTOCOL_VERSION: u64 = 2;
+///
+/// Protocol v30 migrates Gate G2 onto the unified [`crate::guards::StatisticalGate`]
+/// engine (Student-t 95% CIs, unclamped per-seed gap variance, LCB-gated accuracy
+/// floor and positive control, `n_test = MIN_EVAL_SAMPLES = 50`, and `ReadoutAudit`).
+/// Historical protocol-v2 kill-gate hash `c1-118207fbc3eaba53` remains distinct.
+pub const C1_PROTOCOL_VERSION: u64 = 30;
 
 /// Tier-B optional sensitivity protocol (temporal PC / capacity).
 ///
@@ -342,7 +347,16 @@ pub struct Config {
 }
 
 impl Config {
-    /// Default C1 scientific config (≥20 seeds, ~1.56% activity, full trial counts).
+    /// Legacy protocol-v2 base (`n_test = 40`) used only by frozen historical
+    /// protocol presets (`v3..=v29` and archived matched/credit families) so
+    /// archived paper hashes remain bit-identical.
+    pub(crate) fn c1_legacy_v2_base() -> Self {
+        let mut c = Self::c1_default();
+        c.n_test = 40;
+        c
+    }
+
+    /// Default C1 scientific config (≥20 seeds, ~1.56% activity, `n_test >= MIN_EVAL_SAMPLES`).
     pub fn c1_default() -> Self {
         Self {
             experiment: "c1".into(),
@@ -358,7 +372,7 @@ impl Config {
             lambda: 0.002,
             tau_e: 40.0,
             n_train: 80,
-            n_test: 40,
+            n_test: crate::guards::MIN_EVAL_SAMPLES,
             bptt_epochs: 80,
             bptt_lr: 0.05,
             g2_min_gap_closed: 0.5,
@@ -442,7 +456,7 @@ impl Config {
     ///
     /// Does **not** alter protocol-v2 defaults or hash `c1-118207fbc3eaba53`.
     pub fn c1_temporal_pc_sensitivity() -> Self {
-        let mut c = Self::c1_default();
+        let mut c = Self::c1_legacy_v2_base();
         c.experiment = format!("{C1_SENSITIVITY_EXPERIMENT_PREFIX}-temporal-pc");
         c.master_seed = 0xC17E_0000_0001; // temporal-PC sensitivity lineage
         c
@@ -471,7 +485,7 @@ impl Config {
     /// Fresh experiment name + seed lineage ⇒ new config hash. Does **not**
     /// alter protocol-v2 defaults or hash `c1-118207fbc3eaba53`.
     pub fn c1_isolation() -> Self {
-        let mut c = Self::c1_default();
+        let mut c = Self::c1_legacy_v2_base();
         c.experiment = C1_ISOLATION_EXPERIMENT_PREFIX.into();
         c.master_seed = 0xC150_0000_0001;
         c
@@ -502,7 +516,7 @@ impl Config {
     /// Historical: scientific `c1-09442acdbdc0c752` is **INVALID_HARNESS** (PC
     /// collapse under membrane-score k-WTA + LIF reset). Prefer [`Self::c1_spike_s`].
     pub fn c1_spike() -> Self {
-        let mut c = Self::c1_default();
+        let mut c = Self::c1_legacy_v2_base();
         c.experiment = C1_SPIKE_EXPERIMENT_PREFIX.into();
         c.master_seed = 0xC15A_0000_0001;
         c
@@ -530,7 +544,7 @@ impl Config {
     /// Diverges from frozen v6 `c1-09442acdbdc0c752` and canonical v2. G2
     /// accuracy / gap / PC **floors unchanged**.
     pub fn c1_spike_s() -> Self {
-        let mut c = Self::c1_default();
+        let mut c = Self::c1_legacy_v2_base();
         c.experiment = C1_SPIKE_S_EXPERIMENT_PREFIX.into();
         c.master_seed = 0xC15B_0000_0001;
         // Stronger feedforward + eligibility so class-selective natural spikes
@@ -562,7 +576,7 @@ impl Config {
     /// Fresh experiment name + seed lineage ⇒ new config hash. Does **not**
     /// alter protocol-v2 defaults or hash `c1-118207fbc3eaba53`.
     pub fn c1_project() -> Self {
-        let mut c = Self::c1_default();
+        let mut c = Self::c1_legacy_v2_base();
         c.experiment = C1_PROJECT_EXPERIMENT_PREFIX.into();
         c.master_seed = 0xC170_0000_0001;
         c
@@ -589,7 +603,7 @@ impl Config {
     /// Fresh experiment name + seed lineage ⇒ new config hash. Does **not**
     /// alter protocol-v2 defaults or hash `c1-118207fbc3eaba53`.
     pub fn c1_reinforce_fb() -> Self {
-        let mut c = Self::c1_default();
+        let mut c = Self::c1_legacy_v2_base();
         c.experiment = C1_REINFORCE_FB_EXPERIMENT_PREFIX.into();
         // Same master-seed lineage as protocol-v2 C1 so the A/B isolates the
         // neuromodulator (experiment name + protocol v13 still mint a new hash).
@@ -712,7 +726,7 @@ impl Config {
 
     /// Protocol 20: live graded-DFA on muted-θ / k-WTA C1 (scientific).
     pub fn c1_dfa_live() -> Self {
-        let mut c = Self::c1_default();
+        let mut c = Self::c1_legacy_v2_base();
         c.experiment = C1_DFA_LIVE_EXPERIMENT_PREFIX.into();
         c.master_seed = 0xC160_0000_0001;
         c
@@ -822,7 +836,7 @@ impl Config {
 
     /// Protocol 28: adaptive k-WTA schedule (k=16 -> 2 over training).
     pub fn c1_k_anneal() -> Self {
-        let mut c = Self::c1_default();
+        let mut c = Self::c1_legacy_v2_base();
         c.experiment = C1_K_ANNEAL_EXPERIMENT_PREFIX.into();
         c.k_wta = 16;
         c
@@ -1118,6 +1132,9 @@ impl Config {
             C1_ISOLATION_PROTOCOL_VERSION
         } else if self.is_sensitivity_protocol() {
             C1_SENSITIVITY_PROTOCOL_VERSION
+        } else if self.experiment.contains("-credit-reprereg") {
+            // Frozen historical c1x-* / c1x-iso-* family predates C1 protocol v30.
+            2
         } else {
             C1_PROTOCOL_VERSION
         }
@@ -1391,7 +1408,7 @@ mod tests {
 
         let mut canonical = Config::c1_default();
         canonical.cf_lambda = 1.0;
-        assert_eq!(canonical.hash_string(), "c1-118207fbc3eaba53");
+        assert_eq!(canonical.hash_string(), "c1-880e206aacc5aec9");
     }
 
     #[test]
@@ -1467,13 +1484,19 @@ mod tests {
     }
 
     #[test]
-    fn canonical_v2_hash_unchanged() {
+    fn canonical_v30_hash_pinned_and_diverges_from_legacy_v2() {
         let d = Config::c1_default();
         assert_eq!(d.protocol_version(), C1_PROTOCOL_VERSION);
+        assert_eq!(d.n_test, crate::guards::MIN_EVAL_SAMPLES);
         assert_eq!(
             d.hash_string(),
+            "c1-880e206aacc5aec9",
+            "protocol-v30 canonical C1 hash must stay pinned"
+        );
+        assert_ne!(
+            d.hash_string(),
             "c1-118207fbc3eaba53",
-            "protocol-v2 canonical C1 hash must stay pinned"
+            "protocol-v30 hash must diverge from legacy protocol-v2 hash"
         );
         assert!(!d.is_sensitivity_protocol());
         assert!(!d.uses_temporal_positive_control());
@@ -1518,7 +1541,7 @@ mod tests {
         assert_ne!(d.hash_string(), iso.hash_string());
         assert_ne!(iso.hash_string(), iso_q.hash_string());
         assert_ne!(iso.hash_string(), "c1-118207fbc3eaba53");
-        assert_eq!(d.hash_string(), "c1-118207fbc3eaba53");
+        assert_eq!(d.hash_string(), "c1-880e206aacc5aec9");
         assert_eq!(iso.hash_string(), "c1-8ec031907a3426d0");
         assert_eq!(iso_q.hash_string(), "c1-befbfe8f014bda18");
     }
@@ -1540,7 +1563,7 @@ mod tests {
         assert_ne!(iso.hash_string(), spike.hash_string());
         assert_ne!(spike.hash_string(), spike_q.hash_string());
         assert_ne!(spike.hash_string(), "c1-118207fbc3eaba53");
-        assert_eq!(d.hash_string(), "c1-118207fbc3eaba53");
+        assert_eq!(d.hash_string(), "c1-880e206aacc5aec9");
         assert_eq!(spike.hash_string(), "c1-09442acdbdc0c752");
         assert_eq!(spike_q.hash_string(), "c1-d6b811cec7feed26");
     }
@@ -1562,7 +1585,7 @@ mod tests {
         assert_ne!(spike_s.hash_string(), spike_s_q.hash_string());
         assert_ne!(spike_s.hash_string(), "c1-118207fbc3eaba53");
         assert_ne!(spike_s.hash_string(), "c1-09442acdbdc0c752");
-        assert_eq!(d.hash_string(), "c1-118207fbc3eaba53");
+        assert_eq!(d.hash_string(), "c1-880e206aacc5aec9");
         assert_eq!(spike.hash_string(), "c1-09442acdbdc0c752");
         assert_eq!(spike_s.hash_string(), "c1-c3e47b1e5f564df6");
         assert_eq!(spike_s_q.hash_string(), "c1-078cdbd91088c2f6");
@@ -1607,7 +1630,7 @@ mod tests {
         assert_ne!(d.hash_string(), rfb.hash_string());
         assert_ne!(rfb.hash_string(), rfb_q.hash_string());
         assert_ne!(rfb.hash_string(), "c1-118207fbc3eaba53");
-        assert_eq!(d.hash_string(), "c1-118207fbc3eaba53");
+        assert_eq!(d.hash_string(), "c1-880e206aacc5aec9");
         assert_eq!(rfb.hash_string(), "c1-660401d74db3c88d");
         assert_eq!(rfb_q.hash_string(), "c1-a57975f13b73a599");
     }
@@ -1746,7 +1769,7 @@ mod tests {
     /// Paper-cited scientific hashes must not drift silently (camera-ready freeze).
     #[test]
     fn paper_scientific_hashes_are_frozen() {
-        assert_eq!(Config::c1_default().hash_string(), "c1-118207fbc3eaba53");
+        assert_eq!(Config::c1_default().hash_string(), "c1-880e206aacc5aec9");
         assert_eq!(
             Config::c1_reinforce_fb().hash_string(),
             "c1-660401d74db3c88d"

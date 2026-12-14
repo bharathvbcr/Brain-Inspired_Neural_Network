@@ -58,7 +58,7 @@ pub struct RlMatchConfig {
 impl RlMatchConfig {
     /// Full n=20 scientific schedule. Distinct seed lineage from v2–v11.
     pub fn scientific() -> Self {
-        let mut base = Config::c1_default();
+        let mut base = Config::c1_legacy_v2_base();
         base.experiment = C1_RL_EXPERIMENT.into();
         // Fresh lineage vs v11 (`0xC1A1_6000_0001`) — primary arm flip, not retune.
         base.master_seed = 0xC1A1_6000_0012;
@@ -183,7 +183,7 @@ mod tests {
     fn gate_thresholds_match_canonical_g2() {
         let canonical = Config::c1_default();
         let rl = RlMatchConfig::scientific();
-        assert_eq!(C1_PROTOCOL_VERSION, 2);
+        assert_eq!(C1_PROTOCOL_VERSION, 30);
         assert_eq!(rl.protocol_version, C1_RL_PROTOCOL_VERSION);
         assert_eq!(rl.protocol_version, 12);
         assert_eq!(rl.primary_arm, C1_RL_PRIMARY_ARM);
@@ -192,7 +192,7 @@ mod tests {
         assert_eq!(rl.base.g2_min_accuracy, canonical.g2_min_accuracy);
         assert_eq!(rl.base.g2_confidence_z, canonical.g2_confidence_z);
         assert_eq!(rl.base.g2_min_reference_gap, canonical.g2_min_reference_gap);
-        assert_eq!(canonical.hash_string(), "c1-118207fbc3eaba53");
+        assert_eq!(canonical.hash_string(), "c1-880e206aacc5aec9");
     }
 
     #[test]

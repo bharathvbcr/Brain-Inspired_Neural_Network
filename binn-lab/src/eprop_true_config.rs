@@ -139,8 +139,8 @@ mod tests {
     fn gate_thresholds_match_canonical_and_hashes_diverge_from_frozen_hybrid() {
         let canonical = Config::c1_default();
         let cfg = EpropTrueConfig::scientific();
-        assert_eq!(canonical.hash_string(), "c1-118207fbc3eaba53");
-        assert_eq!(C1_PROTOCOL_VERSION, 2);
+        assert_eq!(canonical.hash_string(), "c1-880e206aacc5aec9");
+        assert_eq!(C1_PROTOCOL_VERSION, 30);
         assert_eq!(cfg.base.g2_min_gap_closed, canonical.g2_min_gap_closed);
         assert_eq!(cfg.base.g2_min_accuracy, canonical.g2_min_accuracy);
         let frozen_hybrid =
