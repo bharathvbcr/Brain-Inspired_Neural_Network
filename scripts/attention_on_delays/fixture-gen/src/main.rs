@@ -23,8 +23,8 @@
 use std::fmt::Write as _;
 
 use binn_learn::shd_attention::{
-    attention_forward_presented, attention_logits, positional_code, AttentionConfig,
-    AttentionParams, ATTENTION_MAX_CYCLES, ATTENTION_MIN_CYCLES,
+    attention_forward_presented, attention_logits, centered_positional_table, positional_code,
+    AttentionConfig, AttentionParams, ReadoutVariant, ATTENTION_MAX_CYCLES, ATTENTION_MIN_CYCLES,
 };
 use binn_learn::PortableRng;
 
@@ -98,12 +98,22 @@ fn spikes(rng: &mut PortableRng, t_steps: usize, value: f32) -> Vec<f32> {
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 3 {
-        return Err("usage: attention-parity-fixture <out.json> <binn-commit>".into());
-    }
-    let (out_path, commit) = (&args[1], &args[2]);
+    let (centered, out_path, commit) = match args.as_slice() {
+        [_, out, commit] => (false, out, commit),
+        [_, flag, out, commit] if flag == "--centered" => (true, out, commit),
+        _ => {
+            return Err(
+                "usage: attention-parity-fixture [--centered] <out.json> <binn-commit>".into(),
+            )
+        }
+    };
 
-    let config = AttentionConfig::new(D_MODEL, LAYERS)?;
+    let variant = ReadoutVariant {
+        no_position: false,
+        qk_norm: false,
+        centered_position: centered,
+    };
+    let config = AttentionConfig::with_variant(D_MODEL, LAYERS, variant)?;
     let init = AttentionParams::deterministic(HIDDEN, CLASSES, config, SEED)?;
     let mut trained = init.clone();
     let limit = (6.0_f32 / (D_MODEL + D_MODEL) as f32).sqrt();
@@ -122,10 +132,15 @@ fn main() -> Result<(), String> {
     let mut sample_json = Vec::new();
     let mut case_json = Vec::new();
     for t_steps in [124_usize, 100] {
-        let mut pos = vec![0.0_f32; t_steps * D_MODEL];
-        for t in 0..t_steps {
-            positional_code(t, t_steps, &mut pos[t * D_MODEL..(t + 1) * D_MODEL]);
-        }
+        let pos = if centered {
+            centered_positional_table(t_steps, D_MODEL)
+        } else {
+            let mut pos = vec![0.0_f32; t_steps * D_MODEL];
+            for t in 0..t_steps {
+                positional_code(t, t_steps, &mut pos[t * D_MODEL..(t + 1) * D_MODEL]);
+            }
+            pos
+        };
         pos_json.push(format!("\"{t_steps}\":\"{}\"", hex(&pos)));
 
         let mut rng = PortableRng::new(SEED ^ SPIKE_KEY ^ ((t_steps as u64) << 32));

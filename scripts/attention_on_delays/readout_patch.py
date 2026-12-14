@@ -45,7 +45,7 @@ EDITS = [
     (
         "from utils import set_seed\n",
         "from utils import set_seed\n"
-        "from attention_readout import AttentionReadout\n"
+        "from attention_readout import AttentionReadout, take_batch_lengths\n"
         "from hidden_shuffle import HiddenShuffle\n",
     ),
     (
@@ -57,14 +57,20 @@ EDITS = [
         "        if getattr(config, 'attention_readout', False):\n"
         "            if config.stateful_synapse or config.loss != 'sum':\n"
         "                raise RuntimeError('the read-out is registered for stateful_synapse=False, loss=sum')\n"
-        "            self.attention_readout = AttentionReadout(config.n_hidden_neurons, config.n_outputs, config.seed)\n"
+        "            self.attention_readout = AttentionReadout(\n"
+        "                config.n_hidden_neurons, config.n_outputs, config.seed,\n"
+        "                centered_position=getattr(config, 'centered_position', False))\n"
         "            self.weights.extend(self.attention_readout.parameters())\n"
         "        # Hidden-shuffle hook (amendment 2026-11-11 §6): permutes only what the read-out reads.\n"
         "        self.hidden_shuffle = None\n"
         "        if getattr(config, 'hidden_shuffle', False):\n"
         "            if self.attention_readout is None:\n"
         "                raise RuntimeError('hidden_shuffle permutes what the read-out reads; it needs attention_readout')\n"
-        "            self.hidden_shuffle = HiddenShuffle(config.seed)\n",
+        "            self.hidden_shuffle = HiddenShuffle(config.seed)\n"
+        "        # Per-sample padding mask (opt-in): threads x_lengths into AttentionReadout.\n"
+        "        self.mask_padding = bool(getattr(config, 'mask_padding', False))\n"
+        "        if self.mask_padding and self.attention_readout is None:\n"
+        "            raise RuntimeError('mask_padding masks padded steps for the read-out; it needs attention_readout')\n",
     ),
     (
         "        # Finally, we apply same transforms for the output layer\n        x = x.permute(1,2,0)\n",
@@ -80,7 +86,14 @@ EDITS = [
         "            if self.hidden_shuffle is not None:\n"
         "                presentation = self.hidden_shuffle.presentation(\n"
         "                    readout_input.shape[1], readout_input.shape[0], readout_input.device)\n"
-        "            out = out + self.attention_readout(readout_input, presentation).unsqueeze(0)\n\n"
+        "            x_lengths = None\n"
+        "            if self.mask_padding:\n"
+        "                raw_lengths = take_batch_lengths(readout_input.shape[1])\n"
+        "                growth = 2 * ((int(self.config.max_delay) - 1) // 2)\n"
+        "                x_lengths = torch.tensor(\n"
+        "                    [min(length + growth, readout_input.shape[0]) for length in raw_lengths],\n"
+        "                    dtype=torch.long, device=readout_input.device)\n"
+        "            out = out + self.attention_readout(readout_input, presentation, x_lengths=x_lengths).unsqueeze(0)\n\n"
         "        return out",
     ),
 ]
@@ -89,6 +102,17 @@ SHD_START = "def SHD_dataloaders(config):\n"
 SHD_END = "def SSC_dataloaders(config):\n"
 TRAIN_LOADER = "  train_loader = DataLoader("
 RECORDER = (
+    "  if getattr(config, 'mask_padding', False):\n"
+    "    # Opt-in padding mask & unconfounded test batching: remove class-sorted batch-length cues\n"
+    "    # via deterministic test shuffling (or fixed T_in = 124 padding) and record true lengths.\n"
+    "    from attention_readout import DeterministicShuffleDataset, FixedLengthPadDataset, LengthRecorder\n"
+    "    if getattr(config, 'shuffle_test', True):\n"
+    "      test_dataset = DeterministicShuffleDataset(test_dataset, config.seed)\n"
+    "    train_dataset = LengthRecorder(train_dataset, 'train')\n"
+    "    test_dataset = LengthRecorder(test_dataset, 'test')\n"
+    "    fixed_test_length = getattr(config, 'fixed_test_length', None)\n"
+    "    if fixed_test_length is not None:\n"
+    "      test_dataset = FixedLengthPadDataset(test_dataset, int(fixed_test_length))\n"
     "  if getattr(config, 'hidden_shuffle', False):\n"
     "    # Hidden-shuffle hook (amendment 2026-11-11 §6): record each batch's sample indices.\n"
     "    # Outermost wrapper, so a memo hit still records; it needs num_workers=0.\n"

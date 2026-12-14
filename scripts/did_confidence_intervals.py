@@ -72,6 +72,7 @@ ROOT = Path(__file__).resolve().parents[1]
 V1 = ROOT / "results/shd_attention_campaign_v1/cells"
 V2 = ROOT / "results/shd_attention_campaign_v2"
 V3 = ROOT / "results/shd_attention_campaign_v3"
+W29_DIR = ROOT / "results/shd_attention_wave29_local"
 
 RESAMPLES = 10_000
 RNG_SEED = 20260929
@@ -100,6 +101,7 @@ W22 = _module("analyse_wave22", "scripts/aws/analyse_wave22.py")
 W24 = _module("analyse_wave24", "scripts/aws/analyse_wave24.py")
 W25 = _module("analyse_wave25", "scripts/aws/analyse_wave25.py")
 W27 = _module("analyse_wave27", "scripts/aws/analyse_wave27.py")
+W29 = _module("analyse_wave29", "scripts/aws/analyse_wave29.py")
 
 from cell_validity import validity_problems  # noqa: E402  (path set by W8)
 
@@ -124,6 +126,8 @@ class Row:
     condition: str = SHUF
     #: seed -> (gain intact, gain shuffled, DiD); empty when unpaired.
     quads: dict = dataclasses.field(default_factory=dict)
+    #: Optional seed -> temporal_seed mapping for multi-mask hierarchical resampling.
+    temporal_seeds: dict | None = None
     reason: str = ""
     stats: dict = dataclasses.field(default_factory=dict)
     note: str = ""
@@ -152,21 +156,65 @@ def percentile_interval(values, alpha=0.05):
     return ordered[k], ordered[b - 1 - k]
 
 
-def bootstrap(quads, rng, resamples=RESAMPLES, alpha=0.05):
-    """Point estimates, positive count and paired percentile CIs for one row."""
-    rows = [quads[s] for s in sorted(quads)]
+def bootstrap(quads, rng, resamples=RESAMPLES, alpha=0.05, temporal_seeds=None):
+    """Point estimates, positive count and paired percentile CIs for one row.
+
+    When `temporal_seeds` maps seeds to two or more distinct perturbation mask
+    seeds, performs two-stage hierarchical bootstrap resampling over
+    `(temporal_seed, seed)` clusters; otherwise resamples seed quadruples
+    conditionally on the single frozen mask.
+    """
+    ordered_seeds = sorted(quads)
+    rows = [quads[s] for s in ordered_seeds]
     n = len(rows)
     cols = list(zip(*rows))
     means = [statistics.fmean(c) for c in cols]
     draws = [[], [], []]
-    population = range(n)
-    for _ in range(resamples):
-        idx = rng.choices(population, k=n)
-        for k in range(3):
-            col = cols[k]
-            draws[k].append(sum(col[i] for i in idx) / n)
+
+    clusters = None
+    if temporal_seeds is not None:
+        by_mask = {}
+        for s in ordered_seeds:
+            mask_seed = temporal_seeds.get(s)
+            if mask_seed is None:
+                raise ValueError(f"seed {s} missing from temporal_seeds mapping")
+            by_mask.setdefault(mask_seed, []).append(quads[s])
+        if len(by_mask) >= 2:
+            clusters = [by_mask[m] for m in sorted(by_mask)]
+
+    if clusters is not None:
+        n_masks = len(clusters)
+        for _ in range(resamples):
+            sampled_clusters = rng.choices(clusters, k=n_masks)
+            totals = [0.0, 0.0, 0.0]
+            count = 0
+            for cluster in sampled_clusters:
+                picked = rng.choices(cluster, k=len(cluster))
+                for r in picked:
+                    totals[0] += r[0]
+                    totals[1] += r[1]
+                    totals[2] += r[2]
+                count += len(picked)
+            for k in range(3):
+                draws[k].append(totals[k] / count)
+        bootstrap_mode = "hierarchical"
+    else:
+        n_masks = 1
+        population = range(n)
+        for _ in range(resamples):
+            idx = rng.choices(population, k=n)
+            for k in range(3):
+                col = cols[k]
+                draws[k].append(sum(col[i] for i in idx) / n)
+        bootstrap_mode = "conditional"
+
     names = ("gain_intact", "gain_shuffled", "did")
-    out = {"n": n, "positive": sum(1 for r in rows if r[2] > 0)}
+    out = {
+        "n": n,
+        "positive": sum(1 for r in rows if r[2] > 0),
+        "n_masks": n_masks,
+        "bootstrap_mode": bootstrap_mode,
+    }
     for k, name in enumerate(names):
         out[name] = means[k]
         out[name + "_ci"] = percentile_interval(draws[k], alpha)
@@ -341,7 +389,27 @@ def build_rows():
 
         if full == (128, *ANCHOR, "d32l4"):
             rows.append(hidden_shuffled_row())
+            rows.append(wave29_row())
     return rows
+
+
+def wave29_row():
+    """Wave 29's spike-dropout-p90 DiD at the anchor, read through analyse_wave29."""
+    with _quiet():
+        cells, _voided = W29.index(W29_DIR)
+    condition = f"spike-dropout-p{W29.PRIMARY_PERCENT}"
+    ai = cells.get(W29.arm_key(True), {})
+    ax = cells.get(W29.arm_key(True, condition), {})
+    ri = cells.get(W29.arm_key(False), {})
+    rx = cells.get(W29.arm_key(False, condition), {})
+    row = Row(128, *ANCHOR, "d32l4", 400, "W29 w29asy (local Apple libm)",
+              condition=condition)
+    row.quads = quadruples(ai, ax, ri, rx)
+    if not row.quads:
+        row.reason = "w29asy shares no seed on all four arms"
+        return row
+    row.note = "local Apple libm; all 12 seeds share one frozen deletion mask (temporal_seed=5170001)"
+    return row
 
 
 def hidden_shuffled_row():
@@ -373,9 +441,19 @@ def hidden_shuffled_row():
 
 def compute(rows, rng_seed=RNG_SEED, resamples=RESAMPLES):
     rng = random.Random(rng_seed)
+    # Process pre-existing rows first so the RNG sequence for Appendix K
+    # (`--paper`) and archived intervals remains bit-identical, then process
+    # Wave 29 (`spike-dropout-p90`) rows.
+    deferred = []
     for row in rows:
-        if row.quads:
-            row.stats = bootstrap(row.quads, rng, resamples)
+        if not row.quads:
+            continue
+        if row.condition == f"spike-dropout-p{W29.PRIMARY_PERCENT}":
+            deferred.append(row)
+        else:
+            row.stats = bootstrap(row.quads, rng, resamples, temporal_seeds=row.temporal_seeds)
+    for row in deferred:
+        row.stats = bootstrap(row.quads, rng, resamples, temporal_seeds=row.temporal_seeds)
     return rows
 
 
@@ -405,8 +483,12 @@ def render(rows):
         s = row.stats
         # Named for its criterion, the LOWER BOUND. The paper's † is the point
         # estimate ("no gain to lose"); until 2026-09-29 both carried that name.
-        flag = ("**gain interval reaches below the bar**"
-                if s["gain_intact_ci"][0] < NO_GAIN_BAR else "")
+        flags = []
+        if s["gain_intact_ci"][0] < NO_GAIN_BAR:
+            flags.append("**gain interval reaches below the bar**")
+        if s.get("n_masks", 1) <= 1:
+            flags.append("conditional on temporal_seed")
+        flag = "; ".join(flags)
         if row.note:
             notes.append(len(notes) + 1)
             flag = (flag + f" [{notes[-1]}]").strip()

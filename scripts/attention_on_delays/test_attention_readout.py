@@ -179,6 +179,84 @@ class ParityWithRust(unittest.TestCase):
         with self.assertRaises(ValueError):
             module(torch.zeros(5, 2, 255))
 
+    def test_centered_position_matches_rust_within_the_bar(self) -> None:
+        centered_fx = json.loads((HERE / "fixtures" / "centered_position_parity_fixture.json").read_text())
+        module = ar.AttentionReadout(256, 20, centered_fx["seed"], centered_position=True)
+        worst = {"pooled": 0.0, "a": 0.0}
+        for t_steps in T_H:
+            rust_pos = f32(centered_fx["pos"][str(t_steps)]).reshape(t_steps, 32)
+            mine_pos = ar.positional_code(t_steps, centered_position=True)
+            # Cross-platform f32 powf can differ by 1 ULP at 64 cycles (~4.6e-5 on pos),
+            # while pooled and logits a must stay strictly within PARITY_BAR (1e-5).
+            self.assertLessEqual(float(np.abs(mine_pos - rust_pos).max()), 1e-4,
+                                 f"centered pos differs at T={t_steps}")
+            # Zero-mean property on centered positional encoding
+            self.assertLess(float(np.abs(mine_pos.mean(axis=0)).max()), 1e-6)
+
+            sample = centered_fx["samples"][str(t_steps)]
+            names = ["binary", "dropout", "silent"]
+            batch = np.stack([f32(sample[n]).reshape(t_steps, 256) for n in names], axis=1)
+            s = torch.from_numpy(batch)
+            order = torch.tensor(sample["order"], dtype=torch.long)
+            for case in centered_fx["cases"]:
+                if case["t_steps"] != t_steps:
+                    continue
+                module.load_numpy(fixture_params(centered_fx["params"][case["params"]], centered_fx))
+                presentation = None
+                if case["presented"]:
+                    identity = torch.arange(t_steps)
+                    presentation = torch.stack([order if n == case["sample"] else identity for n in names])
+                with torch.no_grad():
+                    pooled = module.pooled(s, presentation)
+                    logits = module(s, presentation)
+                column = names.index(case["sample"])
+                for key, mine in (("pooled", pooled[column]), ("a", logits[column])):
+                    err = float(np.abs(mine.numpy() - f32(case[key])).max())
+                    worst[key] = max(worst[key], err)
+                    label = f"centered T={t_steps} {case['params']}/{case['sample']} presented={case['presented']} {key}"
+                    self.assertLessEqual(err, PARITY_BAR, f"{label}: max-abs {err:.3e}")
+        self.assertLessEqual(worst["pooled"], PARITY_BAR)
+        self.assertLessEqual(worst["a"], PARITY_BAR)
+
+    def test_mask_padding_produces_identical_logits_for_t84_vs_t124(self) -> None:
+        """Padding a sample to T_in=84 vs T_in=124 (even with noisy padded spikes) gives identical logits."""
+        params = fixture_params(self.fx["params"]["wo"], self.fx)
+        rng = np.random.default_rng(5170001)
+        valid_len = 60
+        core = (rng.random((valid_len, 256)) < 0.08).astype(np.float32)
+        noise_84 = (rng.random((84 - valid_len, 256)) < 0.08).astype(np.float32)
+        noise_124 = (rng.random((124 - valid_len, 256)) < 0.08).astype(np.float32)
+
+        # Put the sample alongside a longer companion in two differently padded batches.
+        s84 = np.zeros((84, 2, 256), dtype=np.float32)
+        s84[:valid_len, 0] = core
+        s84[valid_len:, 0] = noise_84  # non-zero firing on padded steps
+        s84[:, 1] = (rng.random((84, 256)) < 0.08).astype(np.float32)
+
+        s124 = np.zeros((124, 2, 256), dtype=np.float32)
+        s124[:valid_len, 0] = core
+        s124[valid_len:, 0] = noise_124  # different non-zero firing on padded steps
+        s124[:, 1] = (rng.random((124, 256)) < 0.08).astype(np.float32)
+
+        for centered in (False, True):
+            module = ar.AttentionReadout(256, 20, self.fx["seed"], centered_position=centered)
+            module.load_numpy(params)
+            with torch.no_grad():
+                logits_84 = module(torch.from_numpy(s84), x_lengths=torch.tensor([valid_len, 84]))[0]
+                logits_124 = module(torch.from_numpy(s124), x_lengths=torch.tensor([valid_len, 124]))[0]
+                # Reference: single unpadded sample of exact length `valid_len`
+                logits_ref = module(torch.from_numpy(core[:, None, :]))[0]
+            diff_pad = float((logits_84 - logits_124).abs().max())
+            diff_ref = float((logits_84 - logits_ref).abs().max())
+            self.assertLessEqual(diff_pad, 1e-6, f"centered={centered}: T84 vs T124 diff {diff_pad:.3e}")
+            self.assertLessEqual(diff_ref, 1e-5, f"centered={centered}: T84 vs unpadded diff {diff_ref:.3e}")
+
+            # Contrast: unmasked attention differs across T_in=84 vs T_in=124.
+            with torch.no_grad():
+                unmasked_84 = module(torch.from_numpy(s84))[0]
+                unmasked_124 = module(torch.from_numpy(s124))[0]
+            self.assertGreater(float((unmasked_84 - unmasked_124).abs().max()), 1e-3)
+
 
 if __name__ == "__main__":
     unittest.main()

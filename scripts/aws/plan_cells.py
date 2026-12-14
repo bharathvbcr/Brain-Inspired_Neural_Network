@@ -22,13 +22,21 @@ import sys
 # unchanged - only the resolution moved. Three seeds is not enough to publish on.
 SEEDS = [5170001 + i for i in range(12)]
 ANCHOR = ("published-2ms", "adjacent-sum-5")
+DEFAULT_VAL_SPEAKERS = (6, 7)
+
+
+def derive_temporal_seed(seed: int) -> int:
+    """Deterministic, injective per-seed perturbation mask seed distinct from 5170001."""
+    if not isinstance(seed, int) or seed < 0:
+        raise ValueError(f"seed={seed!r} must be a non-negative int")
+    return seed + 10_000_000
 
 
 def cell(wave, arm, hidden, epochs, seed, *, contract=ANCHOR[0], geometry=ANCHOR[1],
          attn_dim=None, attn_layers=None, temporal="intact", surrogate_scale=None,
          clip_grad_norm=None, n_train=8156, attn_readout=None, tau_m=None,
-         probe_epochs=None, probe_max_samples=None, val_speakers=None, numerics=None,
-         threads=None, rerun=None):
+         probe_epochs=None, probe_max_samples=None, probe_split=None, val_speakers=None,
+         numerics=None, threads=None, rerun=None, temporal_seed_mode="fixed"):
     """One planned cell.
 
     The keys added on 2026-09-03 -- `attn_readout`, `tau_m`, `probe_epochs`,
@@ -66,11 +74,20 @@ def cell(wave, arm, hidden, epochs, seed, *, contract=ANCHOR[0], geometry=ANCHOR
     """
     if numerics not in (None, "exact", "blas"):
         raise ValueError(f"numerics={numerics!r} is not exact or blas")
+    if temporal_seed_mode not in ("fixed", "per-seed"):
+        raise ValueError(f"temporal_seed_mode={temporal_seed_mode!r} is not fixed or per-seed")
+    if probe_split not in (None, "test", "validation"):
+        raise ValueError(f"probe_split={probe_split!r} is not test or validation")
     if (threads is None) != (rerun is None):
         raise ValueError("threads and rerun go together: a determinism cell names both")
     if threads is not None and not (isinstance(threads, int) and threads >= 1
                                     and isinstance(rerun, int) and rerun >= 0):
         raise ValueError(f"threads={threads!r} must be an int >= 1 and rerun={rerun!r} an int >= 0")
+    temporal_seed = None
+    if temporal != "intact":
+        temporal_seed = (
+            derive_temporal_seed(seed) if temporal_seed_mode == "per-seed" else 5170001
+        )
     parts = [wave, arm.replace("+", "-"), f"h{hidden}", f"e{epochs}", contract, geometry]
     if attn_dim is not None:
         parts.append(f"d{attn_dim}l{attn_layers}")
@@ -78,6 +95,8 @@ def cell(wave, arm, hidden, epochs, seed, *, contract=ANCHOR[0], geometry=ANCHOR
         parts.append(attn_readout.replace("+", "-"))
     if temporal != "intact":
         parts.append(temporal)
+        if temporal_seed_mode == "per-seed":
+            parts.append(f"ts{temporal_seed}")
     if tau_m is not None:
         parts.append(f"tau{tau_m}")
     if val_speakers:
@@ -104,7 +123,7 @@ def cell(wave, arm, hidden, epochs, seed, *, contract=ANCHOR[0], geometry=ANCHOR
         "attn_dim": attn_dim,
         "attn_layers": attn_layers,
         "temporal": temporal,
-        "temporal_seed": 5170001 if temporal != "intact" else None,
+        "temporal_seed": temporal_seed,
         "surrogate_scale": surrogate_scale,
         "clip_grad_norm": clip_grad_norm,
         "n_train": n_train,
@@ -120,6 +139,8 @@ def cell(wave, arm, hidden, epochs, seed, *, contract=ANCHOR[0], geometry=ANCHOR
         entry["probe_epochs"] = list(probe_epochs)
         if probe_max_samples is not None:
             entry["probe_max_samples"] = probe_max_samples
+        if probe_split is not None:
+            entry["probe_split"] = probe_split
     if val_speakers:
         entry["val_speakers"] = list(val_speakers)
     if numerics == "blas":
@@ -128,6 +149,18 @@ def cell(wave, arm, hidden, epochs, seed, *, contract=ANCHOR[0], geometry=ANCHOR
         entry["threads"] = threads
         entry["rerun"] = rerun
     return entry
+
+
+def confirmatory_cell(wave, arm, hidden, epochs, seed, *,
+                      val_speakers=DEFAULT_VAL_SPEAKERS,
+                      temporal_seed_mode="per-seed", **kwargs):
+    """Cell builder for new confirmatory waves: per-seed masks and held-out speakers by default."""
+    return cell(
+        wave, arm, hidden, epochs, seed,
+        val_speakers=val_speakers,
+        temporal_seed_mode=temporal_seed_mode,
+        **kwargs,
+    )
 
 
 def wave1_converged():
