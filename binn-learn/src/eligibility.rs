@@ -233,10 +233,47 @@ impl PlateauGatedEligibility {
     }
 
     #[inline]
+    pub fn decay_to(&self, syn: &mut Synapse, t: Tick) {
+        let dt = if t >= syn.last_elig_update {
+            (t - syn.last_elig_update) as f32
+        } else {
+            0.0
+        };
+        syn.eligibility = decay(syn.eligibility, dt, self.tau_e);
+        syn.last_elig_update = t;
+    }
+
+    #[inline]
     pub fn add_stdp_gated(&self, syn: &mut Synapse, t_pre: Tick, t_post: Tick, branch_v: f32) {
         if branch_v >= self.plateau_threshold {
             let dt = t_post as f32 - t_pre as f32;
             syn.eligibility += stdp(dt);
+        }
+    }
+
+    /// Plateau-gated asymmetric STDP weighted by the target compartment's local
+    /// EPSP decay timescale `branch_tau_d`.
+    ///
+    /// Delegates gating to `branch_v >= self.plateau_threshold` and uses the
+    /// asymmetric STDP kernel [`stdp`], scaling by `exp(-|dt| / branch_tau_d)`
+    /// so slow vs fast compartments attribute credit to their respective lag
+    /// windows.
+    #[inline]
+    pub fn add_stdp_gated_with_tau(
+        &self,
+        syn: &mut Synapse,
+        t_pre: Tick,
+        t_post: Tick,
+        branch_v: f32,
+        branch_tau_d: f32,
+    ) {
+        if branch_v >= self.plateau_threshold {
+            let dt = t_post as f32 - t_pre as f32;
+            let base = stdp(dt);
+            if base != 0.0 {
+                let comp_scale = (-dt.abs() / branch_tau_d).exp();
+                syn.eligibility += base * comp_scale;
+            }
         }
     }
 }
@@ -447,5 +484,32 @@ mod tests {
         assert_eq!(dsyn.eligibility.to_bits(), 0.0f32.to_bits());
         assert_eq!(dsyn.elig_slow.to_bits(), 0.0f32.to_bits());
         assert_eq!(dsyn.last_elig_update, 99);
+    }
+
+    #[test]
+    fn plateau_gated_stdp_respects_threshold_and_order_sign() {
+        let pg = PlateauGatedEligibility::new(30.0, 0.8);
+
+        // Below plateau threshold -> zero update.
+        let mut sub = Synapse::new(0.5, 1);
+        pg.add_stdp_gated(&mut sub, 10, 15, 0.79);
+        assert_eq!(sub.eligibility, 0.0);
+
+        // Above plateau threshold, pre-before-post -> positive eligibility.
+        let mut ltp = Synapse::new(0.5, 1);
+        pg.add_stdp_gated(&mut ltp, 10, 15, 0.85);
+        assert!(ltp.eligibility > 0.0);
+
+        // Above plateau threshold, post-before-pre -> negative eligibility.
+        let mut ltd = Synapse::new(0.5, 1);
+        pg.add_stdp_gated(&mut ltd, 15, 10, 0.85);
+        assert!(ltd.eligibility < 0.0);
+
+        // Compartment-timescale weighting differentiates slow vs fast branches at long lag.
+        let mut slow_syn = Synapse::new(0.5, 1);
+        let mut fast_syn = Synapse::new(0.5, 1);
+        pg.add_stdp_gated_with_tau(&mut slow_syn, 7, 21, 0.9, 24.0);
+        pg.add_stdp_gated_with_tau(&mut fast_syn, 7, 21, 0.9, 6.0);
+        assert!(slow_syn.eligibility > fast_syn.eligibility);
     }
 }
