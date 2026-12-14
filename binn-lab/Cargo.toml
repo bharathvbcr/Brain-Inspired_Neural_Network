@@ -175,3 +175,7 @@ path = "experiments/shd_instrument.rs"
 [[bin]]
 name = "credit-depth-scaling"
 path = "experiments/credit_depth_scaling.rs"
+
+[[bin]]
+name = "online-suite"
+path = "experiments/online_suite.rs"

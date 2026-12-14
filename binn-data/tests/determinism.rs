@@ -52,6 +52,8 @@ fn work_per_accuracy_not_linear_activity_estimate() {
         synaptic_deliveries: 800,
         cell_updates: 800,
         plasticity_updates: 0,
+        peak_temporal_bytes: 0,
+        step_state_bytes: 0,
     };
     let w = Metrics::work_per_accuracy(counts, WorkCosts::unit(), 1.0);
     assert!((w - 1700.0).abs() < 1e-9);

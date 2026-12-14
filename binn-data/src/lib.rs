@@ -11,6 +11,7 @@ pub mod encoder;
 pub mod metrics;
 pub mod shd;
 pub mod shd_contract;
+pub mod streaming_protocol;
 pub mod synth;
 pub mod temporal_order;
 pub mod transfer_bundle;
@@ -32,6 +33,10 @@ pub use shd_contract::{
     frame_events, read_event_cache, read_event_cache_count, read_speaker_sidecar, FramedShdSample,
     FrequencyGeometry, ShdEvent, ShdEventContract, ShdEventSample, SparseFrame, SHD_EVENT_MAGIC,
     SHD_FIXED_WINDOW_MS, SHD_PHYSICAL_TAU_MS, SHD_SPEAKER_MAGIC,
+};
+pub use streaming_protocol::{
+    ClassIncrementalStreamAdapter, Episode, EpisodeStream, FewShotEpisodeStream,
+    NeuromorphicStream, ShdEventStream, ShdSplitStream, StreamSample, TemporalOrderStream,
 };
 pub use synth::{SynthConfig, SyntheticStream};
 pub use temporal_order::{

@@ -12,6 +12,28 @@ pub struct WorkCounters {
     pub synaptic_deliveries: u64,
     pub cell_updates: u64,
     pub plasticity_updates: u64,
+    /// Peak temporal buffer bytes retained across a sequence (O(1) vs O(T) audit).
+    pub peak_temporal_bytes: usize,
+    /// Resident per-step state bytes for a single timestep update.
+    pub step_state_bytes: usize,
+}
+
+impl WorkCounters {
+    /// Record observed per-step state bytes and update `peak_temporal_bytes`.
+    #[inline]
+    pub fn record_step_memory(&mut self, step_bytes: usize, temporal_bytes: usize) {
+        self.step_state_bytes = step_bytes;
+        if temporal_bytes > self.peak_temporal_bytes {
+            self.peak_temporal_bytes = temporal_bytes;
+        }
+    }
+
+    /// True when `peak_temporal_bytes` stays within `step_state_bytes + slack_bytes`
+    /// (the O(1)-in-T temporal memory invariant).
+    #[inline]
+    pub const fn is_constant_temporal_memory(&self, slack_bytes: usize) -> bool {
+        self.peak_temporal_bytes <= self.step_state_bytes.saturating_add(slack_bytes)
+    }
 }
 
 /// Measured or calibrated cost per operation in a disclosed common unit.
@@ -181,6 +203,8 @@ mod tests {
             synaptic_deliveries: 10_000,
             cell_updates: 10_000,
             plasticity_updates: 500,
+            peak_temporal_bytes: 0,
+            step_state_bytes: 0,
         };
         let costs = WorkCosts {
             routing: 4.0,
@@ -208,6 +232,8 @@ mod tests {
             synaptic_deliveries: 800,
             cell_updates: 800,
             plasticity_updates: 0,
+            peak_temporal_bytes: 0,
+            step_state_bytes: 0,
         };
         let acct = Metrics::activity_compute_account(counts, WorkCosts::unit(), 10_000, 0.02);
         // naive ≈ 10000 * 0.02 (f32→f64 may not be bit-exact 200)
@@ -228,5 +254,24 @@ mod tests {
         // ∩={2,3} ∪={1,2,3,4} → 0.5
         assert!((Metrics::overlap(&a, &b) - 0.5).abs() < 1e-6);
         assert_eq!(Metrics::overlap(&[], &[]), 0.0);
+    }
+
+    #[test]
+    fn work_counters_audit_constant_vs_linear_temporal_memory() {
+        let mut o1 = WorkCounters::default();
+        for _ in 0..100 {
+            o1.record_step_memory(1024, 1024);
+        }
+        assert_eq!(o1.step_state_bytes, 1024);
+        assert_eq!(o1.peak_temporal_bytes, 1024);
+        assert!(o1.is_constant_temporal_memory(0));
+
+        let mut ot = WorkCounters::default();
+        for t in 1..=100 {
+            ot.record_step_memory(1024, 1024 * t);
+        }
+        assert_eq!(ot.step_state_bytes, 1024);
+        assert_eq!(ot.peak_temporal_bytes, 1024 * 100);
+        assert!(!ot.is_constant_temporal_memory(4096));
     }
 }
