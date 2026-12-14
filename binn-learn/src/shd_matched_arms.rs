@@ -30,8 +30,10 @@ use std::path::Path;
 
 use crate::numerics::Numerics;
 use crate::shd_attention::{
-    attention_forward_presented, attention_gradient, attention_logits, AttentionCache,
-    AttentionConfig, AttentionGradient, AttentionParams, ReadoutVariant,
+    attention_forward_presented_with_layout, attention_forward_presented_with_workspace,
+    attention_gradient_with_workspace, attention_logits, attention_logits_add, AttentionCache,
+    AttentionConfig, AttentionGradient, AttentionParams, AttentionWeightLayout, AttentionWorkspace,
+    ReadoutVariant,
 };
 use crate::shd_matched::{
     surrogate_derivative_scaled, MatchedAdam, MatchedForward, MatchedGradient, MatchedShdSample,
@@ -477,6 +479,7 @@ pub struct ArmWeightLayout {
     recurrent: bool,
     w_in_t: Vec<f32>,
     w_rec_t: Vec<f32>,
+    attn: Option<AttentionWeightLayout>,
 }
 
 impl ArmWeightLayout {
@@ -492,6 +495,7 @@ impl ArmWeightLayout {
             } else {
                 Vec::new()
             },
+            attn: weights.attn.as_ref().map(AttentionWeightLayout::prepare),
         }
     }
 
@@ -503,6 +507,11 @@ impl ArmWeightLayout {
             || self.w_rec_t.len() != weights.w_rec.len()
         {
             return Err("prepared weight layout/model mismatch".into());
+        }
+        match (&self.attn, &weights.attn) {
+            (Some(layout), Some(params)) => layout.check_compatible(params)?,
+            (None, None) => {}
+            _ => return Err("prepared weight layout/model attention mismatch".into()),
         }
         Ok(())
     }
@@ -689,6 +698,7 @@ pub struct ArmWorkspace {
     grad_w_in_t: Vec<f32>,
     ds_all: Vec<f32>,
     ds_combined: Vec<f32>,
+    attn: AttentionWorkspace,
 }
 
 impl ArmWorkspace {
@@ -796,8 +806,9 @@ pub fn forward_arm_tau(
         axpy_into(&mut rates, inv_t, &spikes[t * hidden..(t + 1) * hidden]);
     }
     let attention_cache = match &weights.attn {
-        Some(params) => Some(attention_forward_presented(
+        Some(params) => Some(attention_forward_presented_with_layout(
             params,
+            layout.attn.as_ref(),
             &spikes,
             t_steps,
             sample.hidden_time_permutation.as_deref(),
@@ -1026,15 +1037,16 @@ fn run_loss_and_gradient_with_workspace(
     for t in 0..t_steps {
         axpy_into(rates, inv_t, &spikes[t * hidden..(t + 1) * hidden]);
     }
-    let attention_cache = match &weights.attn {
-        Some(params) => Some(attention_forward_presented(
+    if let Some(params) = &weights.attn {
+        attention_forward_presented_with_workspace(
             params,
+            layout.attn.as_ref(),
             spikes,
             t_steps,
             sample.hidden_time_permutation.as_deref(),
-        )?),
-        None => None,
-    };
+            &mut workspace.attn,
+        )?;
+    }
 
     workspace.logits.clear();
     workspace.logits.extend_from_slice(&base.b_out);
@@ -1045,13 +1057,8 @@ fn run_loss_and_gradient_with_workspace(
             *logit += base.w_out[row + h] * rate;
         }
     }
-    if let (Some(params), Some(cache)) = (&weights.attn, &attention_cache) {
-        for (logit, delta) in logits
-            .iter_mut()
-            .zip(attention_logits(params, cache.pooled()))
-        {
-            *logit += delta;
-        }
+    if let Some(params) = &weights.attn {
+        attention_logits_add(params, workspace.attn.cache().pooled(), logits);
     }
     let prediction = argmax(logits);
     let mut probabilities = softmax(logits);
@@ -1060,13 +1067,19 @@ fn run_loss_and_gradient_with_workspace(
 
     let mut gradient = ArmGradient::zeros_like(weights);
     gradient.base.b_out.copy_from_slice(&probabilities);
-    let ds_attn = match (&weights.attn, &attention_cache) {
-        (Some(params), Some(cache)) => {
-            let (attention, ds_attn) = attention_gradient(params, cache, spikes, &probabilities)?;
+    let ds_attn: &[f32] = match &weights.attn {
+        Some(params) => {
+            let (attention, ds_attn) = attention_gradient_with_workspace(
+                params,
+                layout.attn.as_ref(),
+                spikes,
+                &probabilities,
+                &mut workspace.attn,
+            )?;
             gradient.attn = Some(attention);
             ds_attn
         }
-        _ => Vec::new(),
+        None => &[],
     };
     ArmWorkspace::reset_zeroed(&mut workspace.direct_spike, hidden);
     let direct_spike = &mut workspace.direct_spike;
@@ -1271,10 +1284,66 @@ fn transpose_4x4(src: &[f32], src_stride: usize, dst: &mut [f32], dst_stride: us
             neon_transpose::block_4x4(src.as_ptr(), src_stride, dst.as_mut_ptr(), dst_stride)
         };
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE is a baseline feature of every x86_64 target; the asserts above guarantee every 16-byte read of `src` and write of `dst` made by the callee is in bounds.
+        unsafe { sse_transpose::block_4x4(src.as_ptr(), src_stride, dst.as_mut_ptr(), dst_stride) };
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     for row in 0..4 {
         for col in 0..4 {
             dst[col * dst_stride + row] = src[row * src_stride + col];
+        }
+    }
+}
+
+/// Baseline SSE 4x4 transpose on `x86_64` using pure lane shuffles
+/// (`_mm_unpacklo_ps`, `_mm_unpackhi_ps`, `_mm_movelh_ps`, `_mm_movehl_ps`).
+/// Performs zero arithmetic, so every IEEE 754 bit pattern is preserved.
+#[cfg(target_arch = "x86_64")]
+mod sse_transpose {
+    use std::arch::x86_64::{
+        _mm_loadu_ps, _mm_movehl_ps, _mm_movelh_ps, _mm_storeu_ps, _mm_unpackhi_ps, _mm_unpacklo_ps,
+    };
+
+    /// Reads rows `0..4` of four floats from `src` (`src_stride` floats apart)
+    /// and writes them as columns to `dst` (`dst_stride` floats apart).
+    ///
+    /// # Safety
+    ///
+    /// `src` must be valid for reads of `3 * src_stride + 4` floats and `dst`
+    /// valid for writes of `3 * dst_stride + 4` floats.
+    #[target_feature(enable = "sse")]
+    // SAFETY: invariant - the caller upholds the `# Safety` contract above and SSE is baseline on x86_64.
+    pub(super) unsafe fn block_4x4(
+        src: *const f32,
+        src_stride: usize,
+        dst: *mut f32,
+        dst_stride: usize,
+    ) {
+        // SAFETY: each of the four loads reads 4 floats starting `k * src_stride` floats in for k in 0..4, within the `3 * src_stride + 4` readable elements guaranteed by the caller.
+        let (r0, r1, r2, r3) = unsafe {
+            (
+                _mm_loadu_ps(src),
+                _mm_loadu_ps(src.add(src_stride)),
+                _mm_loadu_ps(src.add(2 * src_stride)),
+                _mm_loadu_ps(src.add(3 * src_stride)),
+            )
+        };
+        let t0 = _mm_unpacklo_ps(r0, r1);
+        let t1 = _mm_unpackhi_ps(r0, r1);
+        let t2 = _mm_unpacklo_ps(r2, r3);
+        let t3 = _mm_unpackhi_ps(r2, r3);
+        let out0 = _mm_movelh_ps(t0, t2);
+        let out1 = _mm_movehl_ps(t2, t0);
+        let out2 = _mm_movelh_ps(t1, t3);
+        let out3 = _mm_movehl_ps(t3, t1);
+        // SAFETY: each of the four stores writes 4 floats starting `k * dst_stride` floats in for k in 0..4, within the `3 * dst_stride + 4` writable elements guaranteed by the caller.
+        unsafe {
+            _mm_storeu_ps(dst, out0);
+            _mm_storeu_ps(dst.add(dst_stride), out1);
+            _mm_storeu_ps(dst.add(2 * dst_stride), out2);
+            _mm_storeu_ps(dst.add(3 * dst_stride), out3);
         }
     }
 }
@@ -1944,11 +2013,23 @@ mod tests {
         0x360a16ae918846c2,
         0xcbf29ce484222325,
     ];
+    #[cfg(not(target_os = "linux"))]
     const PIN_FF_ALIF: [u64; 6] = [
         0xc52ad841b5a668b8,
         0x5a6e0d090d97e165,
         0xe9bbdf274c440735,
         0x20f6ebf507e3fa84,
+        0x3e6678e3a6285023,
+        0xcbf29ce484222325,
+    ];
+    // Measured on x86_64 Linux (glibc) before adding x86_64 SIMD/workspace paths;
+    // identical across debug and release builds (see Linux libm note below).
+    #[cfg(target_os = "linux")]
+    const PIN_FF_ALIF: [u64; 6] = [
+        0xc52ad841b5a668b8,
+        0x5a6e0d090d97e165,
+        0xe9bbdf274c440735,
+        0x6f2d7505333450e9,
         0x3e6678e3a6285023,
         0xcbf29ce484222325,
     ];
@@ -2155,6 +2236,7 @@ mod tests {
     /// which is every `--release` build. **These are the values the scientific
     /// record rests on** — `shd-instrument` and therefore every recorded cell
     /// and every Gate F re-run are release builds.
+    #[cfg(not(target_os = "linux"))]
     const PIN_FF_FIXED_ATTN_OPTIMISED: [u64; 7] = [
         0x59bad35bf85e82b6,
         0xb09c4cee717f9978,
@@ -2164,6 +2246,7 @@ mod tests {
         0xcbf29ce484222325,
         0x47a1aae01a70b513,
     ];
+    #[cfg(not(target_os = "linux"))]
     const PIN_FF_ALIF_ATTN_OPTIMISED: [u64; 7] = [
         0xc52ad841b5a668b8,
         0x5a6e0d090d97e165,
@@ -2173,6 +2256,7 @@ mod tests {
         0xcbf29ce484222325,
         0xc8ff17f64b6f02f5,
     ];
+    #[cfg(not(target_os = "linux"))]
     const PIN_REC_FIXED_ATTN_OPTIMISED: [u64; 7] = [
         0x3655a2f23174aa02,
         0x796b1eeee0df6ab5,
@@ -2182,6 +2266,7 @@ mod tests {
         0x143c705a596d402c,
         0x6c80e1e83ee3c552,
     ];
+    #[cfg(not(target_os = "linux"))]
     const PIN_REC_ALIF_ATTN_OPTIMISED: [u64; 7] = [
         0x17e9947421f4b648,
         0x69f2330042a9be55,
@@ -2196,6 +2281,7 @@ mod tests {
     /// and 1, which is a plain `cargo test`. Pinned so the default developer
     /// command is a real check rather than a permanent red, and so that the
     /// difference between the two sides stays a recorded quantity.
+    #[cfg(not(target_os = "linux"))]
     const PIN_FF_FIXED_ATTN_UNOPTIMISED: [u64; 7] = [
         0x59bad35bf85e82b6,
         0xb09c4cee717f9978,
@@ -2205,6 +2291,7 @@ mod tests {
         0xcbf29ce484222325,
         0xa6d935b559f92964,
     ];
+    #[cfg(not(target_os = "linux"))]
     const PIN_FF_ALIF_ATTN_UNOPTIMISED: [u64; 7] = [
         0xc52ad841b5a668b8,
         0x5a6e0d090d97e165,
@@ -2214,6 +2301,7 @@ mod tests {
         0xcbf29ce484222325,
         0x8e5307da30382e06,
     ];
+    #[cfg(not(target_os = "linux"))]
     const PIN_REC_FIXED_ATTN_UNOPTIMISED: [u64; 7] = [
         0x3655a2f23174aa02,
         0x796b1eeee0df6ab5,
@@ -2223,6 +2311,7 @@ mod tests {
         0xe0bdef08e6b7d2f4,
         0x91be1d618fe8525b,
     ];
+    #[cfg(not(target_os = "linux"))]
     const PIN_REC_ALIF_ATTN_UNOPTIMISED: [u64; 7] = [
         0x17e9947421f4b648,
         0x69f2330042a9be55,
@@ -2233,6 +2322,58 @@ mod tests {
         0x4df1538156afb8ec,
     ];
 
+    // Measured on x86_64 Linux (glibc) before adding x86_64 SIMD/workspace paths;
+    // glibc has no opt-level split, so optimised and unoptimised are identical.
+    #[cfg(target_os = "linux")]
+    const PIN_FF_FIXED_ATTN_OPTIMISED: [u64; 7] = [
+        0x59bad35bf85e82b6,
+        0xb09c4cee717f9978,
+        0x487757e346dce48c,
+        0xeada3df958dcfb8c,
+        0xb05540e69e9d8df8,
+        0xcbf29ce484222325,
+        0x5d847042bcb3ad90,
+    ];
+    #[cfg(target_os = "linux")]
+    const PIN_FF_ALIF_ATTN_OPTIMISED: [u64; 7] = [
+        0xc52ad841b5a668b8,
+        0x5a6e0d090d97e165,
+        0x7a636a5eaf66b249,
+        0xdd1b9d7b0766acd1,
+        0x0e63b260391d974d,
+        0xcbf29ce484222325,
+        0x92dcec8e267ff14f,
+    ];
+    #[cfg(target_os = "linux")]
+    const PIN_REC_FIXED_ATTN_OPTIMISED: [u64; 7] = [
+        0x3655a2f23174aa02,
+        0x796b1eeee0df6ab5,
+        0xabd3e1ffcab8f355,
+        0x4165c05904eea06e,
+        0x9e0d03cf91deb59b,
+        0x3ec66266401446fb,
+        0x5a9bf8790dc22155,
+    ];
+    #[cfg(target_os = "linux")]
+    const PIN_REC_ALIF_ATTN_OPTIMISED: [u64; 7] = [
+        0x17e9947421f4b648,
+        0x69f2330042a9be55,
+        0x0071d6a9ab3cbf1f,
+        0xf7e09b72639e8a0e,
+        0xf527765b4a8d01cf,
+        0x1be4a5d00829f198,
+        0x6de0447e76938b86,
+    ];
+    #[cfg(target_os = "linux")]
+    const PIN_FF_FIXED_ATTN_UNOPTIMISED: [u64; 7] = PIN_FF_FIXED_ATTN_OPTIMISED;
+    #[cfg(target_os = "linux")]
+    const PIN_FF_ALIF_ATTN_UNOPTIMISED: [u64; 7] = PIN_FF_ALIF_ATTN_OPTIMISED;
+    #[cfg(target_os = "linux")]
+    const PIN_REC_FIXED_ATTN_UNOPTIMISED: [u64; 7] = PIN_REC_FIXED_ATTN_OPTIMISED;
+    #[cfg(target_os = "linux")]
+    const PIN_REC_ALIF_ATTN_UNOPTIMISED: [u64; 7] = PIN_REC_ALIF_ATTN_OPTIMISED;
+
+    #[cfg(not(target_os = "linux"))]
     const PIN_REC_ALIF: [u64; 6] = [
         0x17e9947421f4b648,
         0x69f2330042a9be55,
@@ -2240,6 +2381,15 @@ mod tests {
         0x0978488ade260646,
         0x8cfca1e0d90b5f30,
         0x700c85153e47b8db,
+    ];
+    #[cfg(target_os = "linux")]
+    const PIN_REC_ALIF: [u64; 6] = [
+        0x17e9947421f4b648,
+        0x69f2330042a9be55,
+        0x60ac78982c23de22,
+        0x75b1d18eb6c2e14d,
+        0x8cfca1e0d90b5f30,
+        0xbfbac93e12f8645f,
     ];
 
     /// The recurrent drive skips silent units, which is exact only because a
