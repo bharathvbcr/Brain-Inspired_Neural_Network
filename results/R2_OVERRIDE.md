@@ -1,5 +1,16 @@
 # R2 / U17 — kill-gate override (exploratory; Gate G4 DECISION)
 
+> **SUPERSEDED BY PROTOCOL v2 (`r2-v2-625b2ec4a3f2119e`) — 2026-12-14.**
+> The protocol-v1 scientific run recorded below (`r2-afafa0fa6f43e3fc`,
+> `r2_scaling.md`) did **not** execute `binn_engine::Engine`; it trained a
+> non-spiking logistic regression proxy (`ComposedMajority`) and classified
+> shape from raw endpoint means without confidence intervals or `ReadoutAudit`.
+> The kill-gate override contract (`--enable-r2` / `--override-g2-for r2` /
+> `BINN_OVERRIDE_G2_FOR=r2`) remains enforced for protocol v2. The historical
+> protocol-v1 record is preserved intact below for audit and replay; see
+> [`r2_v2_scaling.md`](r2_v2_scaling.md) for the protocol-v2 spiking Gate G4
+> report on `binn_engine::Engine`.
+
 **Status:** harness + unit tests + `--quick` PILOT path + **full scientific
 run** (see below). Depends on R1 hub / composition helpers.
 

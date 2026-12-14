@@ -1,5 +1,15 @@
 # R2-credit — directed-credit mitigation probe
 
+> **SUPERSEDED BY PROTOCOL v2 (`r2-v2-625b2ec4a3f2119e`) — 2026-12-14.**
+> This historical protocol-v1 report (`r2-credit-2f5647981724c62b`) did **not**
+> execute `binn_engine::Engine`. Its runner (`binn-lab/src/runner_r2_credit.rs`)
+> trained a non-spiking linear SGD logistic regression proxy
+> (`DirectedComposedMajority`) on synthetic noisy bits and classified curve
+> shape from raw endpoint means without confidence intervals, a chance floor,
+> or `ReadoutAudit`. The frozen file and hash are preserved intact below for
+> historical audit and replay. See [`r2_v2_scaling.md`](r2_v2_scaling.md) for
+> the protocol-v2 spiking Gate G4 evaluation on `binn_engine::Engine`.
+
 **Does not reopen Gate G4 NO-GO** under frozen `r2-afafa0fa6f43e3fc`, nor Gate G2 FAIL under `c1-118207fbc3eaba53`. This is a **separate** directed-credit hypothesis (`r2-credit-*`): same disclosed #areas grid as R2, credit arms = graded DFA / REINFORCE×frozen B (optional 1-seed ±1 smoke). Frozen R2 is **not** remassaged.
 
 **Kill-gate override:** exploratory post-G2 branch; requires `--enable-r2 --credit` (or `--override-g2-for r2`).

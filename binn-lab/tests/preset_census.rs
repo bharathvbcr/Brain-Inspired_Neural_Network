@@ -32,6 +32,7 @@ use binn_lab::eprop_true_config::EpropTrueConfig;
 use binn_lab::eventprop_match_config::EventPropMatchConfig;
 use binn_lab::match_config::MatchConfig;
 use binn_lab::r2_credit_config::R2CreditConfig;
+use binn_lab::r2_v2_config::R2V2Config;
 use binn_lab::rl_match_config::RlMatchConfig;
 use binn_lab::{C2Config, C3BpttConfig, C3Config, C3V2Config, Config, R1Config, R2Config};
 
@@ -46,6 +47,7 @@ fn census() -> Vec<(&'static str, usize, usize)> {
         ("R1Config", R1Config::known_presets().len(), 2),
         ("R2Config", R2Config::known_presets().len(), 2),
         ("R2CreditConfig", R2CreditConfig::known_presets().len(), 2),
+        ("R2V2Config", R2V2Config::known_presets().len(), 4),
         ("CreditConfig", CreditConfig::known_presets().len(), 2),
         ("MatchConfig", MatchConfig::known_presets().len(), 1),
         ("DfaMatchConfig", DfaMatchConfig::known_presets().len(), 1),

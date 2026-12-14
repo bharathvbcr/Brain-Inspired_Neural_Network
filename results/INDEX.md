@@ -461,10 +461,11 @@ Read these only through the document that retired them.
 | — | [temporal_calibration_v144.md](temporal_calibration_v144.md) | Shortcut-resistant temporal task calibration |
 | — | [shortcut_accessibility_contrast_v148.md](shortcut_accessibility_contrast_v148.md) | Shortcut-accessibility contrast |
 | — | [shd_scientific_results.md](shd_scientific_results.md) **[retired]** | SHD Multi-Seed Scientific Sweep Report |
-| — | [r2_scaling_quick.md](r2_scaling_quick.md) | R2 / U17 — scaling curve (Gate G4 DECISION) |
-| — | [r2_scaling.md](r2_scaling.md) | R2 / U17 — scaling curve (Gate G4 DECISION) |
-| — | [r2_credit_scaling_quick.md](r2_credit_scaling_quick.md) | R2-credit — directed-credit mitigation probe |
-| — | [r2_credit_scaling.md](r2_credit_scaling.md) | R2-credit — directed-credit mitigation probe |
+| — | [r2_v2_scaling.md](r2_v2_scaling.md) | R2 / U17 (Protocol v2) — Spiking Multi-Area Scaling Curve (Gate G4 DECISION) |
+| — | [r2_scaling_quick.md](r2_scaling_quick.md) **[retired]** | R2 / U17 — scaling curve (Gate G4 DECISION; protocol-v1 logistic proxy) |
+| — | [r2_scaling.md](r2_scaling.md) **[retired]** | R2 / U17 — scaling curve (Gate G4 DECISION; protocol-v1 logistic proxy) |
+| — | [r2_credit_scaling_quick.md](r2_credit_scaling_quick.md) **[retired]** | R2-credit — directed-credit mitigation probe (protocol-v1 logistic proxy) |
+| — | [r2_credit_scaling.md](r2_credit_scaling.md) **[retired]** | R2-credit — directed-credit mitigation probe (protocol-v1 logistic proxy) |
 | — | [r1_composition_quick.md](r1_composition_quick.md) | R1 / U16 — multi-area composition |
 | — | [r1_composition.md](r1_composition.md) | R1 / U16 — multi-area composition |
 | — | [multi_channel_results.md](multi_channel_results.md) | Multi-Channel Neuromodulation Report |
