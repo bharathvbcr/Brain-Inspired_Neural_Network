@@ -80,6 +80,49 @@ fn time_gpu_resident(op: &sparsl::SparseOp, x: &[f32], n: usize, iters: usize) -
     ms_per_iter(start.elapsed(), iters)
 }
 
+fn time_prepared_static(
+    op: &binn_core::PreparedSpmvOp<'_>,
+    x: &[f32],
+    n: usize,
+    iters: usize,
+) -> f64 {
+    let mut y = vec![0.0f32; n];
+    let start = Instant::now();
+    for _ in 0..iters {
+        y.fill(0.0);
+        op.spmv(x, &mut y);
+    }
+    ms_per_iter(start.elapsed(), iters)
+}
+
+fn time_prepared_plastic(
+    op: &mut binn_core::PreparedSpmvOp<'_>,
+    base_weights: &[f32],
+    x: &[f32],
+    n: usize,
+    iters: usize,
+) -> (f64, usize) {
+    let mut weights = base_weights.to_vec();
+    let nnz = weights.len();
+    let edits_per_tick = ((nnz as f64) * 0.001).round().max(1.0) as usize;
+    let mut y = vec![0.0f32; n];
+    let mut rng = Rng::new(0x5713_9999);
+    let mut total_bytes = 0usize;
+    let start = Instant::now();
+    for _ in 0..iters {
+        for _ in 0..edits_per_tick {
+            let idx = (rng.next_u64() as usize) % nnz;
+            weights[idx] += 1e-4;
+            op.mark_weight_dirty(idx);
+        }
+        let dirty_elems = op.flush_dirty_weights(&weights).expect("flush");
+        total_bytes += dirty_elems * std::mem::size_of::<f32>();
+        y.fill(0.0);
+        op.spmv(x, &mut y);
+    }
+    (ms_per_iter(start.elapsed(), iters), total_bytes / iters)
+}
+
 fn main() {
     if !Backend::MetalGpu.is_available() {
         eprintln!(
@@ -102,10 +145,10 @@ fn main() {
     println!("backend label: {}\n", gpu.label());
 
     println!(
-        "| N | nnz | cpu (ms) | gpu resident (ms) | gpu per-tick (ms) | upload (ms) | \
-         resident speedup | per-tick speedup | max |Δ| | pass spread |"
+        "| N | nnz | cpu (ms) | gpu resident (ms) | gpu per-tick (ms) | prep static (ms) | \
+         prep 0.1% plastic (ms) | dirty B/tick | upload (ms) | resident speedup | per-tick speedup | max |Δ| | pass spread |"
     );
-    println!("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    println!("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
 
     let cpu = SpmvBackend::cpu();
 
@@ -119,6 +162,9 @@ fn main() {
             .prepare_sparse(&csr, &weights)
             .expect("prepare SparseOp");
         let upload = upload_start.elapsed();
+        let mut prep_gpu = gpu
+            .prepare_op(&csr, &weights)
+            .expect("prepare PreparedSpmvOp");
 
         // ---- Parity first -------------------------------------------------
         let mut y_cpu = vec![0.0f32; n];
@@ -151,10 +197,14 @@ fn main() {
         let _ = time_cpu(&cpu, &csr, &weights, &x, n, RAMP);
         let _ = time_gpu_resident(&op, &x, n, RAMP);
         let _ = time_gpu_per_tick(&op, &x, n, RAMP);
+        let _ = time_prepared_static(&prep_gpu, &x, n, RAMP);
 
         let cpu_a = time_cpu(&cpu, &csr, &weights, &x, n, iters);
         let res_a = time_gpu_resident(&op, &x, n, iters);
         let tick_a = time_gpu_per_tick(&op, &x, n, iters);
+        let prep_static_ms = time_prepared_static(&prep_gpu, &x, n, iters);
+        let (prep_plastic_ms, dirty_bytes) =
+            time_prepared_plastic(&mut prep_gpu, &weights, &x, n, iters);
         let tick_b = time_gpu_per_tick(&op, &x, n, iters);
         let res_b = time_gpu_resident(&op, &x, n, iters);
         let cpu_b = time_cpu(&cpu, &csr, &weights, &x, n, iters);
@@ -168,7 +218,8 @@ fn main() {
             .fold(1.0f64, f64::max);
 
         println!(
-            "| {n} | {nnz} | {cpu_ms:.3} | {gpu_resident_ms:.3} | {gpu_tick_ms:.3} | {:.3} | \
+            "| {n} | {nnz} | {cpu_ms:.3} | {gpu_resident_ms:.3} | {gpu_tick_ms:.3} | \
+             {prep_static_ms:.3} | {prep_plastic_ms:.3} | {dirty_bytes} | {:.3} | \
              {:.2}x | {:.2}x | {max_diff:.2e} | {spread:.2} |",
             upload.as_secs_f64() * 1000.0,
             cpu_ms / gpu_resident_ms,

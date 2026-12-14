@@ -12,8 +12,8 @@ pub use buffer::Buffer;
 #[cfg(feature = "gpu")]
 pub use metal_backend::MetalGpuContext;
 pub use metal_backend::{
-    benchmarkable_backends, Backend, BackendUnavailable, SpmvBackend, SpmvBackendConfig,
-    METAL_GPU_DISPATCH_IMPLEMENTED,
+    benchmarkable_backends, Backend, BackendUnavailable, PreparedSpmvOp, SpmvBackend,
+    SpmvBackendConfig, METAL_GPU_DISPATCH_IMPLEMENTED,
 };
 pub use rng::Rng;
 pub use scan::{assoc_scan, assoc_scan_chunked, assoc_scan_sequential, State, DEFAULT_CHUNK_SIZE};
