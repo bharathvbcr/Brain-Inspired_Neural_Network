@@ -21,6 +21,7 @@ pub mod modulators;
 pub mod multi_area_learn;
 pub mod numerics;
 pub mod pruning;
+pub mod rate_eligibility_baseline;
 pub mod scan_training;
 pub mod shared_bptt;
 pub mod shd_alif;
@@ -82,6 +83,7 @@ pub use matched_rl_baseline::{
 pub use modulators::Modulators;
 pub use numerics::{Numerics, BLAS_UNAVAILABLE};
 pub use pruning::{prune, PruneReport, PruningStrategy};
+pub use rate_eligibility_baseline::{RateEligibilityWorkspace, ResetMode};
 pub use scan_training::{forward_scan_training, ScanTrainingTrace};
 pub use shared_bptt::{
     mean_step_rms, random_feedback, train_bptt, train_bptt_sgd, train_feedback,

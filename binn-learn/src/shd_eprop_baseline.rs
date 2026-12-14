@@ -21,6 +21,7 @@ use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 
 use crate::credit::{CreditSignal, LearnedReinforceFeedback, ReinforceFeedback};
 use crate::matched_deep_gradient::{rescale_rms_to, ModulatorScale};
+use crate::rate_eligibility_baseline::{RateEligibilityWorkspace, ResetMode};
 
 /// Init scale for the readout matrix, shared by every arm.
 ///
@@ -228,6 +229,7 @@ pub struct ShdBroadcastPm1 {
     arch: ShdArch,
     lr: f32,
     rng: Rng,
+    ws: ShdEligWorkspace,
 }
 
 impl ShdBroadcastPm1 {
@@ -236,6 +238,7 @@ impl ShdBroadcastPm1 {
             arch: ShdArch::new(ex.n_in, ex.t, cfg.n_classes, cfg.hidden, cfg.beta, seed),
             lr: cfg.lr,
             rng: Rng::new(seed ^ 0xB10A_DC45_0000_00F1),
+            ws: ShdEligWorkspace::new(cfg.hidden, ex.n_in, cfg.n_classes),
         }
     }
 
@@ -259,8 +262,8 @@ impl ShdBroadcastPm1 {
     }
 
     fn step(&mut self, ex: &ShdExample) {
-        let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
-        let probs = softmax(&logits);
+        forward_with_elig_into(&self.arch, &ex.frames, &mut self.ws);
+        let probs = softmax(&self.ws.logits);
         let a = sample_cat(&probs, &mut self.rng);
         let y = ex.label as usize;
         let reward = if a == y { 1.0f32 } else { -1.0 };
@@ -268,6 +271,8 @@ impl ShdBroadcastPm1 {
         let h = self.arch.hidden;
         let n_in = self.arch.n_in;
         let c = self.arch.n_classes;
+        let rates = &self.ws.rates;
+        let e_in = self.ws.elig.e_in();
         for k in 0..c {
             let adv = if k == a { 1.0 } else { 0.0 } - probs[k];
             for i in 0..h {
@@ -305,6 +310,7 @@ pub struct ShdDfa {
     lr: f32,
     feedback: Vec<f32>, // hidden × n_classes
     modulator: ModulatorScale,
+    ws: ShdEligWorkspace,
 }
 
 impl ShdDfa {
@@ -322,6 +328,7 @@ impl ShdDfa {
             lr: cfg.lr,
             feedback,
             modulator: ModulatorScale::new(),
+            ws: ShdEligWorkspace::new(cfg.hidden, ex.n_in, cfg.n_classes),
         }
     }
 
@@ -352,12 +359,14 @@ impl ShdDfa {
     }
 
     fn step(&mut self, ex: &ShdExample) {
-        let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
+        forward_with_elig_into(&self.arch, &ex.frames, &mut self.ws);
         let y = ex.label as usize;
-        let probs = softmax(&logits);
+        let probs = softmax(&self.ws.logits);
         let h = self.arch.hidden;
         let n_in = self.arch.n_in;
         let c = self.arch.n_classes;
+        let rates = &self.ws.rates;
+        let e_in = self.ws.elig.e_in();
         // dL/dz = p − onehot
         let mut delta = probs;
         delta[y] -= 1.0;
@@ -367,18 +376,17 @@ impl ShdDfa {
             }
             self.arch.bout[k] -= self.lr * delta[k];
         }
-        let mut mods = vec![0.0f32; h];
         for i in 0..h {
             let mut m = 0.0f32;
             for k in 0..c {
                 m += self.feedback[i * c + k] * (-delta[k]);
             }
-            mods[i] = m;
+            self.ws.mods[i] = m;
             for j in 0..n_in {
                 self.arch.win[i * n_in + j] += self.lr * m * e_in[i * n_in + j];
             }
         }
-        self.modulator.observe(&mods);
+        self.modulator.observe(&self.ws.mods);
     }
 }
 
@@ -395,6 +403,7 @@ pub struct ShdRlReinforceFb {
     /// Frozen per-hidden `B_i ∈ [-1, 1]`.
     feedback: Vec<f32>,
     rng: Rng,
+    ws: ShdEligWorkspace,
 }
 
 impl ShdRlReinforceFb {
@@ -405,6 +414,7 @@ impl ShdRlReinforceFb {
             lr: cfg.lr,
             feedback,
             rng: Rng::new(seed ^ 0xFB54_D0A1_0000_00F1),
+            ws: ShdEligWorkspace::new(cfg.hidden, ex.n_in, cfg.n_classes),
         }
     }
 
@@ -432,8 +442,8 @@ impl ShdRlReinforceFb {
     }
 
     fn step(&mut self, ex: &ShdExample) {
-        let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
-        let probs = softmax(&logits);
+        forward_with_elig_into(&self.arch, &ex.frames, &mut self.ws);
+        let probs = softmax(&self.ws.logits);
         let a = sample_cat(&probs, &mut self.rng);
         let y = ex.label as usize;
         let reward = if a == y { 1.0f32 } else { -1.0 };
@@ -442,6 +452,8 @@ impl ShdRlReinforceFb {
         let h = self.arch.hidden;
         let n_in = self.arch.n_in;
         let c = self.arch.n_classes;
+        let rates = &self.ws.rates;
+        let e_in = self.ws.elig.e_in();
         for k in 0..c {
             let adv = if k == a { 1.0 } else { 0.0 } - probs[k];
             for i in 0..h {
@@ -465,6 +477,7 @@ pub struct ShdRlLearnedFb {
     lr: f32,
     feedback: LearnedReinforceFeedback,
     rng: Rng,
+    ws: ShdEligWorkspace,
 }
 
 impl ShdRlLearnedFb {
@@ -474,6 +487,7 @@ impl ShdRlLearnedFb {
             lr: cfg.lr,
             feedback: LearnedReinforceFeedback::new(cfg.hidden, seed, 0.01),
             rng: Rng::new(seed ^ 0xFB54_D0A1_0000_00F2),
+            ws: ShdEligWorkspace::new(cfg.hidden, ex.n_in, cfg.n_classes),
         }
     }
 
@@ -510,8 +524,8 @@ impl ShdRlLearnedFb {
     }
 
     fn step(&mut self, ex: &ShdExample) {
-        let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
-        let probs = softmax(&logits);
+        forward_with_elig_into(&self.arch, &ex.frames, &mut self.ws);
+        let probs = softmax(&self.ws.logits);
         let a = sample_cat(&probs, &mut self.rng);
         let y = ex.label as usize;
         let reward = if a == y { 1.0f32 } else { -1.0 };
@@ -519,9 +533,11 @@ impl ShdRlLearnedFb {
         let h = self.arch.hidden;
         let n_in = self.arch.n_in;
         let c = self.arch.n_classes;
+        let rates = &self.ws.rates;
+        let e_in = self.ws.elig.e_in();
 
         let fb_sig = self.feedback.credit(directional);
-        self.feedback.update(directional, &rates);
+        self.feedback.update(directional, rates);
 
         for k in 0..c {
             let adv = if k == a { 1.0 } else { 0.0 } - probs[k];
@@ -557,6 +573,7 @@ pub struct ShdEpropCeiling {
     /// Whether the transport matrix is rescaled to [`shd_out_scale`] before use.
     normalise_transport: bool,
     modulator: ModulatorScale,
+    ws: ShdEligWorkspace,
 }
 
 impl ShdEpropCeiling {
@@ -566,6 +583,7 @@ impl ShdEpropCeiling {
             lr: cfg.lr,
             normalise_transport: true,
             modulator: ModulatorScale::new(),
+            ws: ShdEligWorkspace::new(cfg.hidden, ex.n_in, cfg.n_classes),
         }
     }
 
@@ -608,12 +626,14 @@ impl ShdEpropCeiling {
     }
 
     fn step(&mut self, ex: &ShdExample) {
-        let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
+        forward_with_elig_into(&self.arch, &ex.frames, &mut self.ws);
         let y = ex.label as usize;
-        let probs = softmax(&logits);
+        let probs = softmax(&self.ws.logits);
         let h = self.arch.hidden;
         let n_in = self.arch.n_in;
         let c = self.arch.n_classes;
+        let rates = &self.ws.rates;
+        let e_in = self.ws.elig.e_in();
         let mut delta = probs;
         delta[y] -= 1.0;
 
@@ -646,18 +666,17 @@ impl ShdEpropCeiling {
             self.arch.bout[k] -= self.lr * delta[k];
         }
         // True e-prop: δ_i = Σ_k wout[k,i] · (p_k − y_k)
-        let mut mods = vec![0.0f32; h];
         for i in 0..h {
             let mut di = 0.0f32;
             for k in 0..c {
                 di += wout_snapshot[k * h + i] * delta[k];
             }
-            mods[i] = -di;
+            self.ws.mods[i] = -di;
             for j in 0..n_in {
                 self.arch.win[i * n_in + j] -= self.lr * di * e_in[i * n_in + j];
             }
         }
-        self.modulator.observe(&mods);
+        self.modulator.observe(&self.ws.mods);
     }
 }
 
@@ -856,133 +875,126 @@ fn forward_bptt_cache(arch: &ShdArch, frames: &[f32]) -> BpttCache {
     }
 }
 
-/// Forward with SuperSpike-style input eligibility traces.
-fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+/// Reusable per-arm scratch workspace avoiding per-example `H * N_in` heap
+/// allocations inside SHD training loops.
+#[derive(Clone, Debug, Default)]
+struct ShdEligWorkspace {
+    elig: RateEligibilityWorkspace,
+    u: Vec<f32>,
+    s_prev: Vec<f32>,
+    s_cur: Vec<f32>,
+    surr: Vec<f32>,
+    rates: Vec<f32>,
+    logits: Vec<f32>,
+    active: Vec<(usize, f32)>,
+    mods: Vec<f32>,
+}
+
+impl ShdEligWorkspace {
+    fn new(hidden: usize, n_in: usize, n_classes: usize) -> Self {
+        Self {
+            elig: RateEligibilityWorkspace::new(ResetMode::Hard, hidden, n_in),
+            u: vec![0.0f32; hidden],
+            s_prev: vec![0.0f32; hidden],
+            s_cur: vec![0.0f32; hidden],
+            surr: vec![0.0f32; hidden],
+            rates: vec![0.0f32; hidden],
+            logits: vec![0.0f32; n_classes],
+            active: Vec::with_capacity(64),
+            mods: vec![0.0f32; hidden],
+        }
+    }
+
+    fn prepare(&mut self, hidden: usize, n_in: usize, n_classes: usize) {
+        self.elig.reset(ResetMode::Hard, hidden, n_in);
+        for buf in [
+            &mut self.u,
+            &mut self.s_prev,
+            &mut self.s_cur,
+            &mut self.surr,
+            &mut self.rates,
+            &mut self.mods,
+        ] {
+            if buf.len() != hidden {
+                buf.resize(hidden, 0.0);
+            }
+            buf.fill(0.0);
+        }
+        if self.logits.len() != n_classes {
+            self.logits.resize(n_classes, 0.0);
+        }
+    }
+}
+
+/// Forward pass with exact reset-gated forward-mode eligibility (`ResetMode::Hard`),
+/// writing into a pre-allocated reusable workspace.
+fn forward_with_elig_into(arch: &ShdArch, frames: &[f32], ws: &mut ShdEligWorkspace) {
     let h = arch.hidden;
     let n_in = arch.n_in;
     let t_len = arch.t;
     assert!(frames.len() >= t_len * n_in);
     let theta = THETA_REST;
-    let mut u = vec![0.0f32; h];
-    let mut rates = vec![0.0f32; h];
-    let mut e_in = vec![0.0f32; h * n_in];
+    ws.prepare(h, n_in, arch.n_classes);
     let frame_slice = &frames[..t_len * n_in];
-    let clean_sparse = arch.win.iter().all(|w| w.is_finite())
-        && arch.alpha.is_finite()
-        && !arch.alpha.is_sign_negative()
-        && arch.beta.is_finite()
-        && arch.beta > 0.0
-        && frame_slice
-            .iter()
-            .all(|f| f.is_finite() && !f.is_sign_negative());
+    let win_finite = arch.win.iter().all(|w| w.is_finite());
 
-    if clean_sparse {
-        let mut active: Vec<(usize, f32)> = Vec::with_capacity(64);
-        let mut surr_log = vec![0.0f32; t_len * h];
-        let mut surr_clean = true;
-        for t in 0..t_len {
-            let base = t * n_in;
-            let frame = &frame_slice[base..base + n_in];
-            active.clear();
+    for t in 0..t_len {
+        let base = t * n_in;
+        let frame = &frame_slice[base..base + n_in];
+        if win_finite {
+            ws.active.clear();
             for (j, &f) in frame.iter().enumerate() {
                 if f != 0.0 {
-                    active.push((j, f));
+                    ws.active.push((j, f));
                 }
             }
-            let surr_t = &mut surr_log[t * h..(t + 1) * h];
             for i in 0..h {
                 let mut cur = 0.0f32;
                 let row = &arch.win[i * n_in..(i + 1) * n_in];
-                for &(j, f) in &active {
+                for &(j, f) in &ws.active {
                     cur += row[j] * f;
                 }
-                let ui = arch.alpha * u[i] + cur;
-                let sg = surrogate(ui - theta, arch.beta);
-                if !sg.is_finite() || sg.is_sign_negative() {
-                    surr_clean = false;
-                }
-                surr_t[i] = sg;
+                let ui = arch.alpha * ws.u[i] + cur;
+                ws.surr[i] = surrogate(ui - theta, arch.beta);
                 let spike = if ui >= theta { 1.0f32 } else { 0.0 };
-                u[i] = if spike > 0.5 { V_RESET } else { ui };
-                rates[i] += spike;
-            }
-        }
-        if surr_clean {
-            let mut acc = vec![0.0f32; h];
-            for j in 0..n_in {
-                let mut first_active = None;
-                for t in 0..t_len {
-                    if frame_slice[t * n_in + j] != 0.0 {
-                        first_active = Some(t);
-                        break;
-                    }
-                }
-                let Some(t0) = first_active else {
-                    continue;
-                };
-                let f0 = frame_slice[t0 * n_in + j];
-                let s0 = &surr_log[t0 * h..(t0 + 1) * h];
-                for (a, &sg) in acc.iter_mut().zip(s0) {
-                    *a = sg * f0;
-                }
-                for t in (t0 + 1)..t_len {
-                    let f = frame_slice[t * n_in + j];
-                    if f == 0.0 {
-                        for a in &mut acc {
-                            *a *= arch.alpha;
-                        }
-                    } else {
-                        let st = &surr_log[t * h..(t + 1) * h];
-                        for (a, &sg) in acc.iter_mut().zip(st) {
-                            *a = arch.alpha * *a + sg * f;
-                        }
-                    }
-                }
-                for (i, &a) in acc.iter().enumerate() {
-                    e_in[i * n_in + j] = a;
-                }
+                ws.u[i] = if spike > 0.5 { V_RESET } else { ui };
+                ws.s_cur[i] = spike;
+                ws.rates[i] += spike;
             }
         } else {
-            for t in 0..t_len {
-                let base = t * n_in;
-                let st = &surr_log[t * h..(t + 1) * h];
-                for (i, &sg) in st.iter().enumerate() {
-                    for j in 0..n_in {
-                        let idx = i * n_in + j;
-                        e_in[idx] = arch.alpha * e_in[idx] + sg * frame_slice[base + j];
-                    }
-                }
-            }
-        }
-    } else {
-        for t in 0..t_len {
             for i in 0..h {
                 let mut cur = 0.0f32;
-                let base = t * n_in;
                 for j in 0..n_in {
-                    cur += arch.win[i * n_in + j] * frames[base + j];
+                    cur += arch.win[i * n_in + j] * frame[j];
                 }
-                let ui = arch.alpha * u[i] + cur;
-                let surr = surrogate(ui - theta, arch.beta);
+                let ui = arch.alpha * ws.u[i] + cur;
+                ws.surr[i] = surrogate(ui - theta, arch.beta);
                 let spike = if ui >= theta { 1.0f32 } else { 0.0 };
-                u[i] = if spike > 0.5 { V_RESET } else { ui };
-                rates[i] += spike;
-                for j in 0..n_in {
-                    let idx = i * n_in + j;
-                    e_in[idx] = arch.alpha * e_in[idx] + surr * frames[base + j];
-                }
+                ws.u[i] = if spike > 0.5 { V_RESET } else { ui };
+                ws.s_cur[i] = spike;
+                ws.rates[i] += spike;
             }
         }
+        ws.elig.step(arch.alpha, frame, &ws.surr, Some(&ws.s_prev));
+        std::mem::swap(&mut ws.s_prev, &mut ws.s_cur);
     }
-    let mut logits = arch.bout.clone();
+
+    ws.logits.copy_from_slice(&arch.bout);
     for c in 0..arch.n_classes {
-        let mut z = logits[c];
+        let mut z = ws.logits[c];
         for i in 0..h {
-            z += arch.wout[c * h + i] * rates[i];
+            z += arch.wout[c * h + i] * ws.rates[i];
         }
-        logits[c] = z;
+        ws.logits[c] = z;
     }
-    (rates, e_in, logits)
+}
+
+/// One-shot convenience wrapper around [`forward_with_elig_into`] (used in tests).
+#[cfg(test)]
+fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let mut ws = ShdEligWorkspace::new(arch.hidden, arch.n_in, arch.n_classes);
+    forward_with_elig_into(arch, frames, &mut ws);
+    (ws.rates, ws.elig.e_in().to_vec(), ws.logits)
 }
 
 fn softmax(logits: &[f32]) -> Vec<f32> {
@@ -1549,14 +1561,14 @@ mod tests {
                 epochs: 60,
             };
             for label in ["dfa", "eprop"] {
-                let preds = if label == "dfa" {
+                let (preds, acc) = if label == "dfa" {
                     let mut arm = ShdDfa::new(&train[0], cfg, 7);
-                    arm.train_and_evaluate(60, &train, &test);
-                    arm.arch.predictions(&test)
+                    let rep = arm.train_and_evaluate(60, &train, &test);
+                    (arm.arch.predictions(&test), rep.accuracy)
                 } else {
                     let mut arm = ShdEpropCeiling::new(&train[0], cfg, 7);
-                    arm.train_and_evaluate(60, &train, &test);
-                    arm.arch.predictions(&test)
+                    let rep = arm.train_and_evaluate(60, &train, &test);
+                    (arm.arch.predictions(&test), rep.accuracy)
                 };
                 let mut distinct = preds.clone();
                 distinct.sort_unstable();
@@ -1564,8 +1576,13 @@ mod tests {
                 assert!(
                     distinct.len() > 1,
                     "{label} at hidden {hidden} collapsed to {} predicted class - \
-                     the silent-initialisation repair has regressed",
+                     the silent-initialisation + reset-gated eligibility repair has regressed",
                     distinct.len()
+                );
+                assert!(
+                    acc > 0.80,
+                    "{label} at hidden {hidden} scored {acc}, expected > 0.80 with \
+                     ResetMode::Hard forward eligibility"
                 );
             }
         }
@@ -1643,12 +1660,14 @@ mod tests {
         let t_len = arch.t;
         let theta = THETA_REST;
         let mut u = vec![0.0f32; h];
+        let mut s_prev = vec![0.0f32; h];
         let mut rates = vec![0.0f32; h];
+        let mut eps = vec![0.0f32; h * n_in];
         let mut e_in = vec![0.0f32; h * n_in];
         for t in 0..t_len {
+            let base = t * n_in;
             for i in 0..h {
                 let mut cur = 0.0f32;
-                let base = t * n_in;
                 for j in 0..n_in {
                     cur += arch.win[i * n_in + j] * frames[base + j];
                 }
@@ -1657,10 +1676,14 @@ mod tests {
                 let spike = if ui >= theta { 1.0f32 } else { 0.0 };
                 u[i] = if spike > 0.5 { V_RESET } else { ui };
                 rates[i] += spike;
+                let gate = arch.alpha * (1.0 - s_prev[i]);
                 for j in 0..n_in {
                     let idx = i * n_in + j;
-                    e_in[idx] = arch.alpha * e_in[idx] + surr * frames[base + j];
+                    let eps_val = gate * eps[idx] + frames[base + j];
+                    eps[idx] = eps_val;
+                    e_in[idx] += surr * eps_val;
                 }
+                s_prev[i] = spike;
             }
         }
         let mut logits = arch.bout.clone();
@@ -1672,6 +1695,548 @@ mod tests {
             logits[c] = z;
         }
         (rates, e_in, logits)
+    }
+
+    fn legacy_decaying_trace_elig(arch: &ShdArch, frames: &[f32]) -> Vec<f32> {
+        let h = arch.hidden;
+        let n_in = arch.n_in;
+        let t_len = arch.t;
+        let theta = THETA_REST;
+        let mut u = vec![0.0f32; h];
+        let mut e_in = vec![0.0f32; h * n_in];
+        for t in 0..t_len {
+            let base = t * n_in;
+            for i in 0..h {
+                let mut cur = 0.0f32;
+                for j in 0..n_in {
+                    cur += arch.win[i * n_in + j] * frames[base + j];
+                }
+                let ui = arch.alpha * u[i] + cur;
+                let surr = surrogate(ui - theta, arch.beta);
+                let spike = if ui >= theta { 1.0f32 } else { 0.0 };
+                u[i] = if spike > 0.5 { V_RESET } else { ui };
+                for j in 0..n_in {
+                    let idx = i * n_in + j;
+                    e_in[idx] = arch.alpha * e_in[idx] + surr * frames[base + j];
+                }
+            }
+        }
+        e_in
+    }
+
+    fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let d = (x as f64) - (y as f64);
+            num += d * d;
+            den += (y as f64) * (y as f64);
+        }
+        (num.sqrt() / den.sqrt().max(1e-30)) as f32
+    }
+
+    #[test]
+    fn shd_eprop_raw_transport_matches_superspike_bptt_gradients_within_1e5() {
+        for &(n_in, t_len, hidden, n_classes, seed) in &[
+            (24usize, 16usize, 24usize, 5usize, 101u64),
+            (32, 100, 64, 10, 202),
+            (48, 100, 32, 8, 303),
+        ] {
+            let examples = toy_data(6, n_in, t_len, n_classes, seed);
+            let cfg = ShdTrainConfig {
+                hidden,
+                n_classes,
+                lr: 0.05,
+                beta: 5.0,
+                epochs: 1,
+            };
+            let mut bptt = ShdSuperSpikeCeiling::new(&examples[0], cfg, seed ^ 0x55AA);
+            let mut eprop =
+                ShdEpropCeiling::new(&examples[0], cfg, seed ^ 0x55AA).with_raw_transport();
+
+            let mut total_spikes_all = 0.0f32;
+            for ex in &examples {
+                // Evaluate both gradient estimators from identical parameters.
+                eprop.arch = bptt.arch.clone();
+                let cache = forward_bptt_cache(&bptt.arch, &ex.frames);
+                total_spikes_all += cache.rates.iter().sum::<f32>();
+
+                let win_init = bptt.arch.win.clone();
+                let wout_init = bptt.arch.wout.clone();
+
+                bptt.step(ex);
+                eprop.step(ex);
+
+                let dwin_bptt: Vec<f32> = win_init
+                    .iter()
+                    .zip(bptt.arch.win.iter())
+                    .map(|(w0, w1)| (w0 - w1) / cfg.lr)
+                    .collect();
+                let dwin_eprop: Vec<f32> = win_init
+                    .iter()
+                    .zip(eprop.arch.win.iter())
+                    .map(|(w0, w1)| (w0 - w1) / cfg.lr)
+                    .collect();
+                let bptt_norm: f64 = dwin_bptt
+                    .iter()
+                    .map(|&v| (v as f64) * (v as f64))
+                    .sum::<f64>()
+                    .sqrt();
+                assert!(bptt_norm > 1e-4, "expected non-trivial BPTT gradient norm");
+
+                let err = rel_l2(&dwin_eprop, &dwin_bptt);
+                assert!(
+                    err < 1e-5,
+                    "ShdEpropCeiling::with_raw_transport vs ShdSuperSpikeCeiling rel L2 error = {err:.3e} >= 1e-5 \
+                     for (n_in={n_in}, T={t_len}, H={hidden})"
+                );
+
+                let dwout_bptt: Vec<f32> = wout_init
+                    .iter()
+                    .zip(bptt.arch.wout.iter())
+                    .map(|(w0, w1)| (w0 - w1) / cfg.lr)
+                    .collect();
+                let dwout_eprop: Vec<f32> = wout_init
+                    .iter()
+                    .zip(eprop.arch.wout.iter())
+                    .map(|(w0, w1)| (w0 - w1) / cfg.lr)
+                    .collect();
+                assert!(rel_l2(&dwout_eprop, &dwout_bptt) < 1e-6);
+            }
+            assert!(
+                total_spikes_all >= 10.0,
+                "regime (n_in={n_in}, T={t_len}, H={hidden}) must actively spike, got {total_spikes_all}"
+            );
+        }
+    }
+
+    #[test]
+    fn regression_parity_compares_reset_modes_against_legacy_decaying_trace() {
+        let (n_in, t_len, hidden, n_classes) = (24usize, 100usize, 32usize, 5usize);
+        let examples = toy_data(4, n_in, t_len, n_classes, 0xBEEF);
+        let cfg = ShdTrainConfig {
+            hidden,
+            n_classes,
+            lr: 0.05,
+            beta: 5.0,
+            epochs: 1,
+        };
+        let bptt_ref = ShdSuperSpikeCeiling::new(&examples[0], cfg, 0xCAFE);
+        let arch = bptt_ref.arch.clone();
+        let ex = &examples[0];
+
+        // 1. Exact BPTT gradient on hard-reset LIF.
+        let mut bptt = bptt_ref;
+        let win_init = bptt.arch.win.clone();
+        bptt.step(ex);
+        let dwin_bptt: Vec<f32> = win_init
+            .iter()
+            .zip(bptt.arch.win.iter())
+            .map(|(w0, w1)| (w0 - w1) / cfg.lr)
+            .collect();
+
+        // Compute g_r from forward logits.
+        let (_, e_hard, logits) = forward_with_elig(&arch, &ex.frames);
+        let mut delta = softmax(&logits);
+        delta[ex.label as usize] -= 1.0;
+        let mut g_r = vec![0.0f32; hidden];
+        for c in 0..n_classes {
+            for i in 0..hidden {
+                g_r[i] += arch.wout[c * hidden + i] * delta[c];
+            }
+        }
+
+        // 2. SubtractiveOrSoft trace on the same hard-reset forward trajectory.
+        let mut ws_soft = RateEligibilityWorkspace::new(ResetMode::SubtractiveOrSoft, hidden, n_in);
+        let mut u = vec![0.0f32; hidden];
+        let mut surr = vec![0.0f32; hidden];
+        for t in 0..t_len {
+            let frame = &ex.frames[t * n_in..(t + 1) * n_in];
+            for i in 0..hidden {
+                let mut cur = 0.0f32;
+                for j in 0..n_in {
+                    cur += arch.win[i * n_in + j] * frame[j];
+                }
+                let ui = arch.alpha * u[i] + cur;
+                surr[i] = surrogate(ui - THETA_REST, arch.beta);
+                u[i] = if ui >= THETA_REST { V_RESET } else { ui };
+            }
+            ws_soft.step(arch.alpha, frame, &surr, None);
+        }
+        let e_soft = ws_soft.e_in();
+
+        // 3. Legacy decaying trace.
+        let e_legacy = legacy_decaying_trace_elig(&arch, &ex.frames);
+
+        let scale_by_gr = |e: &[f32]| -> Vec<f32> {
+            let mut out = vec![0.0f32; hidden * n_in];
+            for i in 0..hidden {
+                for j in 0..n_in {
+                    out[i * n_in + j] = g_r[i] * e[i * n_in + j];
+                }
+            }
+            out
+        };
+
+        let err_hard = rel_l2(&scale_by_gr(&e_hard), &dwin_bptt);
+        let err_soft = rel_l2(&scale_by_gr(e_soft), &dwin_bptt);
+        let err_legacy = rel_l2(&scale_by_gr(&e_legacy), &dwin_bptt);
+
+        assert!(err_hard < 1e-5, "ResetMode::Hard error = {err_hard:.3e}");
+        assert!(
+            err_hard < err_soft,
+            "ResetMode::Hard ({err_hard:.3e}) must beat SubtractiveOrSoft ({err_soft:.3e}) on hard-reset LIF"
+        );
+        assert!(
+            err_soft < err_legacy,
+            "SubtractiveOrSoft ({err_soft:.3e}) must beat legacy decaying trace ({err_legacy:.3e}) at T=100"
+        );
+    }
+
+    #[test]
+    fn shd_arms_are_gc3_deterministic_with_workspace_reuse() {
+        let train = toy_data(20, 24, 16, 5, 41);
+        let test = toy_data(10, 24, 16, 5, 42);
+        let cfg = ShdTrainConfig {
+            hidden: 24,
+            n_classes: 5,
+            lr: 0.05,
+            beta: 5.0,
+            epochs: 4,
+        };
+        let seed = 0x6C30_0001u64;
+
+        let mut e1 = ShdEpropCeiling::new(&train[0], cfg, seed);
+        let mut e2 = ShdEpropCeiling::new(&train[0], cfg, seed);
+        assert_eq!(
+            e1.train_and_evaluate(cfg.epochs, &train, &test),
+            e2.train_and_evaluate(cfg.epochs, &train, &test)
+        );
+        assert_eq!(
+            e1.arch.win.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            e2.arch.win.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        let mut d1 = ShdDfa::new(&train[0], cfg, seed);
+        let mut d2 = ShdDfa::new(&train[0], cfg, seed);
+        assert_eq!(
+            d1.train_and_evaluate(cfg.epochs, &train, &test),
+            d2.train_and_evaluate(cfg.epochs, &train, &test)
+        );
+
+        let mut b1 = ShdBroadcastPm1::new(&train[0], cfg, seed);
+        let mut b2 = ShdBroadcastPm1::new(&train[0], cfg, seed);
+        assert_eq!(
+            b1.train_and_evaluate(cfg.epochs, &train, &test),
+            b2.train_and_evaluate(cfg.epochs, &train, &test)
+        );
+
+        let mut r1 = ShdRlReinforceFb::new(&train[0], cfg, seed);
+        let mut r2 = ShdRlReinforceFb::new(&train[0], cfg, seed);
+        assert_eq!(
+            r1.train_and_evaluate(cfg.epochs, &train, &test),
+            r2.train_and_evaluate(cfg.epochs, &train, &test)
+        );
+
+        let mut l1 = ShdRlLearnedFb::new(&train[0], cfg, seed);
+        let mut l2 = ShdRlLearnedFb::new(&train[0], cfg, seed);
+        assert_eq!(
+            l1.train_and_evaluate(cfg.epochs, &train, &test),
+            l2.train_and_evaluate(cfg.epochs, &train, &test)
+        );
+    }
+
+    #[test]
+    #[ignore = "8-seed preregistered measurement harness; run with --release -- --ignored --nocapture"]
+    fn report_8_seed_reset_gated_eligibility_measurements() {
+        use crate::eprop_baseline::EpropReference;
+        use crate::matched_dfa_baseline::{MatchedBroadcastErr, MatchedDfa};
+        use crate::matched_local_baseline::{
+            MatchedForward, MatchedGradient, MatchedLocal, DEFAULT_MATCHED_BETA,
+        };
+        use crate::matched_rl_baseline::{MatchedRlGraded, MatchedRlReinforceFb};
+        use crate::REFERENCE_SEQUENCE_LEN;
+
+        fn mean_std(vals: &[f32]) -> (f32, f32, f32, f32) {
+            let n = vals.len() as f32;
+            let mean = vals.iter().sum::<f32>() / n;
+            let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+            let min = vals.iter().cloned().fold(f32::INFINITY, f32::min);
+            let max = vals.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            (mean, var.sqrt(), min, max)
+        }
+
+        let seeds: [u64; 8] = [101, 102, 103, 104, 105, 106, 107, 108];
+
+        println!(
+            "=== 1. BPTT GRADIENT PARITY (8 seeds x H in {{24, 64, 128}}, T in {{16, 100}}) ==="
+        );
+        for &t_len in &[16usize, 100usize] {
+            for &hidden in &[24usize, 64usize, 128usize] {
+                let mut errs_hard = Vec::new();
+                let mut errs_soft = Vec::new();
+                let mut errs_legacy = Vec::new();
+                for &seed in &seeds {
+                    let exs = toy_data(4, 24, t_len, 5, seed);
+                    let cfg = ShdTrainConfig {
+                        hidden,
+                        n_classes: 5,
+                        lr: 0.05,
+                        beta: 5.0,
+                        epochs: 1,
+                    };
+                    let mut bptt = ShdSuperSpikeCeiling::new(&exs[0], cfg, seed ^ 0x55AA);
+                    let mut eprop =
+                        ShdEpropCeiling::new(&exs[0], cfg, seed ^ 0x55AA).with_raw_transport();
+                    let arch = bptt.arch.clone();
+                    let win0 = bptt.arch.win.clone();
+                    bptt.step(&exs[0]);
+                    eprop.step(&exs[0]);
+                    let dwin_bptt: Vec<f32> = win0
+                        .iter()
+                        .zip(bptt.arch.win.iter())
+                        .map(|(a, b)| (a - b) / cfg.lr)
+                        .collect();
+                    let dwin_eprop: Vec<f32> = win0
+                        .iter()
+                        .zip(eprop.arch.win.iter())
+                        .map(|(a, b)| (a - b) / cfg.lr)
+                        .collect();
+                    errs_hard.push(rel_l2(&dwin_eprop, &dwin_bptt));
+
+                    // Compute SubtractiveOrSoft and Legacy on same arch/example
+                    let (_, _, logits) = forward_with_elig(&arch, &exs[0].frames);
+                    let mut delta = softmax(&logits);
+                    delta[exs[0].label as usize] -= 1.0;
+                    let mut g_r = vec![0.0f32; hidden];
+                    for c in 0..5 {
+                        for i in 0..hidden {
+                            g_r[i] += arch.wout[c * hidden + i] * delta[c];
+                        }
+                    }
+                    let mut ws_soft =
+                        RateEligibilityWorkspace::new(ResetMode::SubtractiveOrSoft, hidden, 24);
+                    let mut u = vec![0.0f32; hidden];
+                    let mut surr = vec![0.0f32; hidden];
+                    for t in 0..t_len {
+                        let frame = &exs[0].frames[t * 24..(t + 1) * 24];
+                        for i in 0..hidden {
+                            let mut cur = 0.0f32;
+                            for j in 0..24 {
+                                cur += arch.win[i * 24 + j] * frame[j];
+                            }
+                            let ui = arch.alpha * u[i] + cur;
+                            surr[i] = surrogate(ui - THETA_REST, arch.beta);
+                            u[i] = if ui >= THETA_REST { V_RESET } else { ui };
+                        }
+                        ws_soft.step(arch.alpha, frame, &surr, None);
+                    }
+                    let e_leg = legacy_decaying_trace_elig(&arch, &exs[0].frames);
+                    let scale = |e: &[f32]| -> Vec<f32> {
+                        (0..hidden * 24).map(|idx| g_r[idx / 24] * e[idx]).collect()
+                    };
+                    errs_soft.push(rel_l2(&scale(ws_soft.e_in()), &dwin_bptt));
+                    errs_legacy.push(rel_l2(&scale(&e_leg), &dwin_bptt));
+                }
+                let (mh, _, _, maxh) = mean_std(&errs_hard);
+                let (ms, _, _, _) = mean_std(&errs_soft);
+                let (ml, _, _, _) = mean_std(&errs_legacy);
+                println!(
+                    "T={t_len:3} H={hidden:3} | Hard mean={mh:.2e} max={maxh:.2e} | Soft mean={ms:.3e} | Legacy mean={ml:.3e}"
+                );
+            }
+        }
+
+        println!("\n=== 2. SHD 8-SEED ACCURACY (H in {{24, 64, 128}}, T in {{16, 100}}) ===");
+        for &t_len in &[16usize, 100usize] {
+            for &hidden in &[24usize, 64usize, 128usize] {
+                let mut acc_bptt = Vec::new();
+                let mut acc_eprop = Vec::new();
+                let mut acc_eprop_raw = Vec::new();
+                let mut acc_dfa = Vec::new();
+                let cfg = ShdTrainConfig {
+                    hidden,
+                    n_classes: 5,
+                    lr: 0.05,
+                    beta: 5.0,
+                    epochs: 40,
+                };
+                for &seed in &seeds {
+                    let train = disjoint_fixture(120, 24, t_len, 5, seed);
+                    let test = disjoint_fixture(60, 24, t_len, 5, seed + 1000);
+                    acc_bptt.push(
+                        ShdSuperSpikeCeiling::new(&train[0], cfg, seed)
+                            .train_and_evaluate(cfg.epochs, &train, &test)
+                            .accuracy,
+                    );
+                    acc_eprop.push(
+                        ShdEpropCeiling::new(&train[0], cfg, seed)
+                            .train_and_evaluate(cfg.epochs, &train, &test)
+                            .accuracy,
+                    );
+                    acc_eprop_raw.push(
+                        ShdEpropCeiling::new(&train[0], cfg, seed)
+                            .with_raw_transport()
+                            .train_and_evaluate(cfg.epochs, &train, &test)
+                            .accuracy,
+                    );
+                    acc_dfa.push(
+                        ShdDfa::new(&train[0], cfg, seed)
+                            .train_and_evaluate(cfg.epochs, &train, &test)
+                            .accuracy,
+                    );
+                }
+                for (name, vals) in [
+                    ("ShdSuperSpikeCeiling", &acc_bptt),
+                    ("ShdEpropCeiling(norm)", &acc_eprop),
+                    ("ShdEpropCeiling(raw)", &acc_eprop_raw),
+                    ("ShdDfa", &acc_dfa),
+                ] {
+                    let (m, s, lo, hi) = mean_std(vals);
+                    println!(
+                        "T={t_len:3} H={hidden:3} {name:22} | mean={m:.4} std={s:.4} min={lo:.4} max={hi:.4}"
+                    );
+                }
+            }
+        }
+
+        println!("\n=== 3. MATCHED-ARCH 8-SEED ACCURACY (coincidence, T=16, H=32) ===");
+        let gen_coinc = |n: usize, seed: u64| -> Vec<crate::GradientExample> {
+            let mut rng = Rng::new(seed);
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut x1 = [0.0f32; REFERENCE_SEQUENCE_LEN];
+                let mut x2 = [0.0f32; REFERENCE_SEQUENCE_LEN];
+                let t1 = rng.gen_index(REFERENCE_SEQUENCE_LEN);
+                x1[t1] = 1.0;
+                let coinc = rng.next_f32() < 0.5;
+                let t2 = if coinc {
+                    if t1 + 1 < REFERENCE_SEQUENCE_LEN && rng.next_f32() < 0.5 {
+                        t1 + 1
+                    } else if t1 > 0 {
+                        t1 - 1
+                    } else {
+                        t1
+                    }
+                } else {
+                    let mut t = rng.gen_index(REFERENCE_SEQUENCE_LEN);
+                    while (t as isize - t1 as isize).abs() <= 1 {
+                        t = rng.gen_index(REFERENCE_SEQUENCE_LEN);
+                    }
+                    t
+                };
+                x2[t2] = 1.0;
+                let y = if (t1 as isize - t2 as isize).abs() <= 1 {
+                    1.0
+                } else {
+                    0.0
+                };
+                out.push((x1, x2, y));
+            }
+            out
+        };
+
+        let mut m_grad = Vec::new();
+        let mut m_dfa = Vec::new();
+        let mut m_berr = Vec::new();
+        let mut m_rl_fb = Vec::new();
+        let mut m_rl_gr = Vec::new();
+        let mut m_local = Vec::new();
+        let mut m_eprop = Vec::new();
+
+        for &seed in &seeds {
+            let train = gen_coinc(200, seed + 10);
+            let test = gen_coinc(100, seed + 20);
+            m_grad.push(
+                MatchedGradient::on(
+                    MatchedForward::FeedForward,
+                    32,
+                    0.05,
+                    DEFAULT_MATCHED_BETA,
+                    seed,
+                )
+                .train_and_evaluate(60, &train, &test)
+                .accuracy,
+            );
+            m_dfa.push(
+                MatchedDfa::on(
+                    MatchedForward::FeedForward,
+                    32,
+                    0.05,
+                    0.0,
+                    DEFAULT_MATCHED_BETA,
+                    seed,
+                )
+                .train_and_evaluate(60, &train, &test)
+                .accuracy,
+            );
+            m_berr.push(
+                MatchedBroadcastErr::on(
+                    MatchedForward::FeedForward,
+                    32,
+                    0.05,
+                    0.0,
+                    DEFAULT_MATCHED_BETA,
+                    seed,
+                )
+                .train_and_evaluate(60, &train, &test)
+                .accuracy,
+            );
+            m_rl_fb.push(
+                MatchedRlReinforceFb::on(
+                    MatchedForward::FeedForward,
+                    32,
+                    0.05,
+                    0.0,
+                    DEFAULT_MATCHED_BETA,
+                    seed,
+                )
+                .train_and_evaluate(60, &train, &test)
+                .accuracy,
+            );
+            m_rl_gr.push(
+                MatchedRlGraded::on(
+                    MatchedForward::FeedForward,
+                    32,
+                    0.05,
+                    0.0,
+                    DEFAULT_MATCHED_BETA,
+                    seed,
+                )
+                .train_and_evaluate(60, &train, &test)
+                .accuracy,
+            );
+            m_local.push(
+                MatchedLocal::on(
+                    MatchedForward::FeedForward,
+                    32,
+                    0.02,
+                    0.0,
+                    DEFAULT_MATCHED_BETA,
+                    seed,
+                )
+                .train_and_evaluate(60, &train, &test)
+                .accuracy,
+            );
+            m_eprop.push(
+                EpropReference::with_defaults(32, 0.05, seed)
+                    .train_and_evaluate(80, &train, &test)
+                    .accuracy,
+            );
+        }
+        for (name, vals) in [
+            ("MatchedGradient", &m_grad),
+            ("MatchedDfa", &m_dfa),
+            ("MatchedBroadcastErr", &m_berr),
+            ("MatchedRlReinforceFb", &m_rl_fb),
+            ("MatchedRlGraded", &m_rl_gr),
+            ("MatchedLocal", &m_local),
+            ("EpropReference", &m_eprop),
+        ] {
+            let (m, s, lo, hi) = mean_std(vals);
+            println!("{name:22} | mean={m:.4} std={s:.4} min={lo:.4} max={hi:.4}");
+        }
     }
 
     #[test]

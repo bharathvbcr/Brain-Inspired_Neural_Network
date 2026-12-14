@@ -34,6 +34,7 @@ use crate::credit::{
 use crate::matched_local_baseline::{
     ForwardCache, GradientExample, GradientReferenceReport, MatchedArch, MatchedForward,
 };
+use crate::rate_eligibility_baseline::{RateEligibilityWorkspace, ResetMode};
 use crate::REFERENCE_SEQUENCE_LEN;
 use binn_core::Rng;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
@@ -1306,19 +1307,15 @@ fn eligibility_in(arch: &MatchedArch, cache: &ForwardCache) -> Vec<f32> {
     let alpha = arch.alpha;
     let beta = arch.beta;
     let theta = THETA_REST;
-    let mut e_in = vec![0.0f32; h * N_IN];
-    for i in 0..h {
-        let mut ei0 = 0.0f32;
-        let mut ei1 = 0.0f32;
-        for t in 0..T {
-            let surr = surrogate(cache.u[i][t] - theta, beta);
-            ei0 = alpha * ei0 + surr * cache.x[t][0];
-            ei1 = alpha * ei1 + surr * cache.x[t][1];
+    let mut elig_ws = RateEligibilityWorkspace::new(ResetMode::SubtractiveOrSoft, h, N_IN);
+    let mut surr = vec![0.0f32; h];
+    for t in 0..T {
+        for i in 0..h {
+            surr[i] = surrogate(cache.u[i][t] - theta, beta);
         }
-        e_in[i * N_IN] = ei0;
-        e_in[i * N_IN + 1] = ei1;
+        elig_ws.step(alpha, &cache.x[t], &surr, None);
     }
-    e_in
+    elig_ws.e_in().to_vec()
 }
 
 fn train_minibatches_rpe(
