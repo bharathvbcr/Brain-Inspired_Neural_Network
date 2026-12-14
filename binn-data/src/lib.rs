@@ -23,7 +23,10 @@ pub use credit_depth::{
 pub use datasets::{CoincidenceTask, TemporalClassification};
 pub use decoder::{Decoder, LatencyDecoder, PopulationDecoder, Prediction, SpikeLog};
 pub use encoder::{CellId, Encoder, LatencyEncoder, PopulationEncoder, Sample, SpikeEvent};
-pub use metrics::{ActivityComputeAccount, Metrics, WorkCosts, WorkCounters};
+pub use metrics::{
+    ActivityComputeAccount, Metrics, RecoveryTimeMetric, RollingAccuracyTracker, WorkCosts,
+    WorkCounters,
+};
 pub use shd::{
     default_shd_dir, load_fixture, load_shd_split, load_shd_split_capped, synthesize_fixture,
     write_split, ShdSample, ShdSplit, SHD_CHANCE, SHD_DEFAULT_T, SHD_N_CLASSES, SHD_N_IN,
@@ -33,7 +36,7 @@ pub use shd_contract::{
     FrequencyGeometry, ShdEvent, ShdEventContract, ShdEventSample, SparseFrame, SHD_EVENT_MAGIC,
     SHD_FIXED_WINDOW_MS, SHD_PHYSICAL_TAU_MS, SHD_SPEAKER_MAGIC,
 };
-pub use synth::{SynthConfig, SyntheticStream};
+pub use synth::{DriftSchedule, SynthConfig, SyntheticStream};
 pub use temporal_order::{
     time_shuffle, RateAccessibility, TemporalDifficulty, TemporalOrderExample, TemporalOrderSplit,
     RATE_ACCESSIBLE_MARKER_EVENTS, TEMPORAL_DIFFICULTIES, TEMPORAL_ORDER_CHANCE,

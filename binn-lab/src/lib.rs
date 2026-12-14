@@ -21,6 +21,7 @@ pub mod logging;
 pub mod mac_probe_config;
 pub mod match_config;
 pub mod mech_config;
+pub mod online_drift;
 #[cfg(feature = "plots")]
 pub mod paper_figures;
 pub mod plots;
@@ -134,6 +135,7 @@ pub use match_config::{
 pub use mech_config::{
     MechConfig, C1_MECH_EXPERIMENT, C1_MECH_HASH_PREFIX, C1_MECH_PROTOCOL_VERSION,
 };
+pub use online_drift::{baseline_to_work_counters, OnlineLocalDriftLearner};
 pub use plots::{PlotKind, PlotRequest, PlotResult, Plots};
 pub use r1_config::{R1Config, R1_EXPERIMENT, R1_HASH_PREFIX, R1_PROTOCOL_VERSION};
 pub use r2_config::{R2Config, R2_EXPERIMENT, R2_HASH_PREFIX, R2_PROTOCOL_VERSION};

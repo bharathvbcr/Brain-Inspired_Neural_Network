@@ -2949,7 +2949,9 @@ class OperatorInvariantsMirrorTheBinary(unittest.TestCase):
         labels = ["intact", "bin-shuffled", "channel-shuffled", "reversed",
                   "hidden-shuffled",
                   "window-shuffled-w2", "window-shuffled-w8", "window-shuffled-w64",
-                  "spike-dropout-p1", "spike-dropout-p10", "spike-dropout-p99"]
+                  "spike-dropout-p1", "spike-dropout-p10", "spike-dropout-p99",
+                  "test-only-spike-dropout-p50", "test-only-burst-noise-r20-l4",
+                  "channel-gain-drift-r30"]
         for label in labels:
             self.assertIsNotNone(
                 cell_validity.temporal_invariants(label),
@@ -3065,13 +3067,20 @@ class OperatorInvariantsMirrorTheBinary(unittest.TestCase):
             {"intact", "bin-shuffled", "channel-shuffled", "reversed", "hidden-shuffled"},
             "the Rust parser's fixed labels changed")
         prefixes = set(re.findall(r'strip_prefix\("([a-z-]+)"\)', block))
-        self.assertEqual(prefixes, {"window-shuffled-w", "spike-dropout-p"},
+        expected_prefixes = {
+            "window-shuffled-w": "window-shuffled-w8",
+            "spike-dropout-p": "spike-dropout-p8",
+            "test-only-spike-dropout-p": "test-only-spike-dropout-p8",
+            "test-only-burst-noise-r": "test-only-burst-noise-r8-l2",
+            "channel-gain-drift-r": "channel-gain-drift-r8",
+        }
+        self.assertEqual(prefixes, set(expected_prefixes.keys()),
                          "the Rust parser's parameterised labels changed")
         for label in exact:
             self.assertIsNotNone(cell_validity.temporal_invariants(label), label)
-        for prefix in prefixes:
+        for prefix, sample_label in expected_prefixes.items():
             self.assertIsNotNone(
-                cell_validity.temporal_invariants(f"{prefix}8"), prefix)
+                cell_validity.temporal_invariants(sample_label), prefix)
 
     def test_a_hidden_shuffled_cell_without_its_one_field_is_not_waved_through(self):
         """It is invisible in every other field, so absence is a problem."""
