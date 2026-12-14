@@ -20,6 +20,7 @@ pub mod matched_rl_baseline;
 pub mod modulators;
 pub mod multi_area_learn;
 pub mod numerics;
+pub mod predictive_eprop;
 pub mod pruning;
 pub mod scan_training;
 pub mod shared_bptt;
@@ -29,6 +30,7 @@ pub mod shd_eprop_baseline;
 pub mod shd_matched;
 pub mod shd_matched_arms;
 pub mod shd_temporal;
+pub mod stochep;
 pub mod surrogate_lif_baseline;
 pub mod three_factor;
 
@@ -81,6 +83,10 @@ pub use matched_rl_baseline::{
 };
 pub use modulators::Modulators;
 pub use numerics::{Numerics, BLAS_UNAVAILABLE};
+pub use predictive_eprop::{
+    PredictiveEpropArm, PredictiveEpropConfig, PredictiveEpropProbeEval, PredictiveEpropWork,
+    PREDICTIVE_EPROP_LABEL,
+};
 pub use pruning::{prune, PruneReport, PruningStrategy};
 pub use scan_training::{forward_scan_training, ScanTrainingTrace};
 pub use shared_bptt::{
@@ -127,6 +133,9 @@ pub use shd_matched_arms::{
 };
 pub use shd_temporal::{
     apply_temporal, OperatorInvariants, RetentionRule, TemporalAudit, TemporalCondition,
+};
+pub use stochep::{
+    StochEpArm, StochEpConfig, StochEpPhaseStats, StochEpProbeEval, StochEpWork, STOCHEP_LABEL,
 };
 pub use surrogate_lif_baseline::{
     SurrogateLifReference, DEFAULT_SURROGATE_BETA, SURROGATE_LIF_REFERENCE_LABEL,
