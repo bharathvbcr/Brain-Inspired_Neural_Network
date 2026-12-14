@@ -466,35 +466,29 @@ impl MatchedLocal {
         let reward = if (a - y).abs() < 0.5 { 1.0f32 } else { -1.0 };
         let m = reward; // broadcast modulator M (attention·(reward+novelty), att=1)
 
-        // Per-synapse hidden eligibility: e_ij = Σ_t α·e + σ'(u_i[t]) · pre_j[t].
-        // Input eligibility (pre = x_j) and recurrent eligibility (pre = s_k[t-1]).
-        let mut e_in = vec![0.0f32; h * N_IN];
-        let mut e_rec = vec![0.0f32; h * h];
+        // Per-synapse hidden eligibility via shared ResetMode::SubtractiveOrSoft
+        // kernel (factored presynaptic filter x_bar and recurrent spike filter s_bar).
+        let mut elig_ws =
+            crate::rate_eligibility_baseline::RateEligibilityWorkspace::new_recurrent(h, N_IN);
+        let mut surr = vec![0.0f32; h];
+        let mut s_prev = vec![0.0f32; h];
         let theta = THETA_REST;
-        for i in 0..h {
-            let mut ei0 = 0.0f32;
-            let mut ei1 = 0.0f32;
-            let mut erow = vec![0.0f32; h];
-            for t in 0..T {
-                let surr = surrogate(cache.u[i][t] - theta, beta);
-                ei0 = alpha * ei0 + surr * cache.x[t][0];
-                ei1 = alpha * ei1 + surr * cache.x[t][1];
-                if t > 0 {
-                    for k in 0..h {
-                        erow[k] = alpha * erow[k] + surr * cache.s[k][t - 1];
-                    }
-                } else {
-                    for k in 0..h {
-                        erow[k] *= alpha;
-                    }
+        for t in 0..T {
+            for i in 0..h {
+                surr[i] = surrogate(cache.u[i][t] - theta, beta);
+            }
+            let s_prev_opt = if t > 0 {
+                for k in 0..h {
+                    s_prev[k] = cache.s[k][t - 1];
                 }
-            }
-            e_in[i * N_IN] = ei0;
-            e_in[i * N_IN + 1] = ei1;
-            for k in 0..h {
-                e_rec[i * h + k] = erow[k];
-            }
+                Some(s_prev.as_slice())
+            } else {
+                None
+            };
+            elig_ws.step_recurrent(alpha, &cache.x[t], s_prev_opt, &surr);
         }
+        let e_in = elig_ws.e_in();
+        let e_rec = elig_ws.e_rec();
 
         // Readout uses the locally available post-minus-expected term (a − p).
         let e_out_scale = a - p;

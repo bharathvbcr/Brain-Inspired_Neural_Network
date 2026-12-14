@@ -6,8 +6,9 @@ use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
     shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
     AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
-    ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    RateEligibilityWorkspace, ResetMode, ShdAlifArm, ShdAlifConfig, ShdAlifRule,
+    ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace, ShdDfa, ShdEpropCeiling, ShdExample,
+    ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -108,6 +109,36 @@ fn plasticity_update(c: &mut Criterion) {
     alif_group.bench_function("eprop_dfa_step_700x128_t100", |b| {
         b.iter(|| {
             black_box(dfa_arm.train_and_evaluate(1, std::slice::from_ref(&shd_ex), &shd_test));
+        });
+    });
+
+    let mut eprop_ceiling = ShdEpropCeiling::new(&shd_ex, eprop_cfg, 42);
+    alif_group.bench_function("eprop_ceiling_step_700x128_t100", |b| {
+        b.iter(|| {
+            black_box(eprop_ceiling.train_and_evaluate(
+                1,
+                std::slice::from_ref(&shd_ex),
+                &shd_test,
+            ));
+        });
+    });
+
+    // Pure reset-gated ResetMode::Hard eligibility kernel over 700x128 at T=100.
+    // Workspace cost: eps = 128 * 700 * 4 = 358,400 bytes (reused across examples).
+    let mut hard_ws = RateEligibilityWorkspace::new(ResetMode::Hard, hidden, n_in_700);
+    let surr_bench: Vec<f32> = (0..hidden).map(|i| 0.1 + 0.005 * (i % 17) as f32).collect();
+    let s_prev_bench: Vec<f32> = (0..hidden)
+        .map(|i| if i % 11 == 0 { 1.0 } else { 0.0 })
+        .collect();
+    let alpha_bench = (-1.0f32 / 10.0).exp();
+    alif_group.bench_function("eprop_reset_gated_hard_700x128_t100", |b| {
+        b.iter(|| {
+            hard_ws.reset(ResetMode::Hard, hidden, n_in_700);
+            for t in 0..t_steps {
+                let frame = &shd_ex.frames[t * n_in_700..(t + 1) * n_in_700];
+                hard_ws.step(alpha_bench, frame, &surr_bench, Some(&s_prev_bench));
+            }
+            black_box(hard_ws.e_in()[0]);
         });
     });
 

@@ -1,5 +1,8 @@
 # `ShdEpropCeiling` diagnosed — a constant predictor, by a *different* mechanism
 
+> **Status: SUPERSEDED (2026-08-22 silent-initialisation repair & 2026-12-14 reset-gated forward eligibility repair).**
+> Both the below-threshold initialisation (`RESULT_2026-08-22_SILENT_INITIALISATION_REPAIR.md`) and the decaying eligibility trace `e = alpha * e + surr * x` (`RESULT_2026-12-14_RESET_GATED_FORWARD_ELIGIBILITY.md`) have been repaired. `ShdEpropCeiling::with_raw_transport` using `ResetMode::Hard` now matches `ShdSuperSpikeCeiling` BPTT gradients within `5.60e-6` relative L2 error across active spiking regimes (`H in {24, 64, 128}`, `T in {16, 100}`, 8 seeds) and reaches `1.0000` test accuracy alongside `ShdDfa` (`0.9896`–`1.0000`). Retain this document as historical provenance only.
+
 **Found:** 2026-08-22, closing the last of the three references found at chance.
 **Companion to** [`FINDING_2026-08-22_MATCHED_DEEP_GRADIENT_COLLAPSES_TO_SILENCE.md`](FINDING_2026-08-22_MATCHED_DEEP_GRADIENT_COLLAPSES_TO_SILENCE.md).
 

@@ -242,6 +242,17 @@ That two-class task has a 50% chance baseline; SHD has twenty classes and a 5% u
 
 Some earlier local-learning results were withdrawn after discovering an input scale that left the matched forward pass without spikes. That is analogous to interpreting a perturbation in a preparation that was not responding in the first place. The repaired results, and the limits of the now-easy task, are explained in the [rerun report](../results/RESULT_2026-08-25_MATCHED_ARCH_RERUN.md). Failure of one tested rule does not establish impossibility of biological local learning.
 
+### Reset-gated forward eligibility across rate-readout baselines (2026-12-14)
+
+**Verified:** All five rate-readout baseline modules in `binn-learn` (`shd_eprop_baseline`, `matched_local_baseline`, `matched_dfa_baseline`, `matched_rl_baseline`, and `eprop_baseline`) previously used a decaying trace `e = alpha * e + surr * x` that lost up to `>18,000x` early-spike credit at `T = 100`. They now share the GC1-exempt kernel in `binn-learn/src/rate_eligibility_baseline.rs`, which explicitly dispatches between:
+
+- **`ResetMode::Hard` (`ShdArch`):** per-synapse reset-gated filtered input `eps[i, j] = alpha * (1 - s_prev[i]) * eps[i, j] + x[j]` with `E[i, j] += surr[i] * eps[i, j]`, using pre-allocated reusable workspaces (`eps = 358,400 B` at `700x128`, `3.14 ms` kernel / `4.18–4.35 ms` full step at `T = 100`).
+- **`ResetMode::SubtractiveOrSoft` (`MatchedArch`, `EpropReference`):** factored presynaptic trace `x_bar[j] = alpha * x_bar[j] + x[j]` (plus `s_bar[k]` for recurrent `MatchedLocal`), with pre-update `wout` snapshotting in `EpropReference`.
+
+Across 8 seeds (`H in {24, 64, 128}`, `T in {16, 100}`), `ShdEpropCeiling::with_raw_transport` matches `ShdSuperSpikeCeiling` reverse-mode BPTT `dwin` gradients within **`5.60e-6`** max relative L2 error (vs `2.58e-1`–`3.37e-1` without the hard-reset cut and `9.80e-1` with the legacy decaying trace), and both `ShdEpropCeiling` (`1.0000 ± 0.0000`) and `ShdDfa` (`0.9896`–`1.0000`) clear the preregistered accuracy bar. On matched-architecture coincidence (`T = 16, H = 32`, 8 seeds), `MatchedDfa`, `MatchedBroadcastErr`, and `EpropReference` all reach `1.0000 ± 0.0000`, `MatchedRlReinforceFb` reaches `0.9275 ± 0.1516`, and `MatchedLocal` (±1 broadcast) remains near chance (`0.5875 ± 0.0741`), confirming the G2/C1 lead negative.
+
+**Superseded finding:** [`FINDING_2026-08-22_SHD_EPROP_CEILING_IS_A_CONSTANT_PREDICTOR.md`](../results/FINDING_2026-08-22_SHD_EPROP_CEILING_IS_A_CONSTANT_PREDICTOR.md) is now marked superseded by [`PREREG_2026-12-14_RESET_GATED_FORWARD_ELIGIBILITY.md`](../results/PREREG_2026-12-14_RESET_GATED_FORWARD_ELIGIBILITY.md) and [`RESULT_2026-12-14_RESET_GATED_FORWARD_ELIGIBILITY.md`](../results/RESULT_2026-12-14_RESET_GATED_FORWARD_ELIGIBILITY.md) (synced for `binn.vbcr.dev` publication alongside these study notes).
+
 ## 10. Reading the filenames and status labels
 
 | Label | Translation |
