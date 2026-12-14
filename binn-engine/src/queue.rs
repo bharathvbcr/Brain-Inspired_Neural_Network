@@ -287,16 +287,10 @@ impl TimingWheel {
         let slot = ((at >> shift) as usize) & (SLOTS - 1);
         let idx = Self::bucket_idx(level, slot);
         let iter = events.into_iter();
-        let (lower, _) = iter.size_hint();
-        let was_empty = self.levels[idx].is_empty();
-        if lower > 0 {
-            self.levels[idx].reserve(lower);
-        }
-        let mut added = 0usize;
-        for event in iter {
-            self.levels[idx].push_back(Entry { at, event });
-            added += 1;
-        }
+        let before_len = self.levels[idx].len();
+        let was_empty = before_len == 0;
+        self.levels[idx].extend(iter.map(|event| Entry { at, event }));
+        let added = self.levels[idx].len() - before_len;
         // Mutation site 1b of 4 for the occupancy and slot_min invariants.
         if added > 0 {
             if was_empty {
@@ -365,12 +359,20 @@ impl TimingWheel {
             if let Some(tick) = front_at {
                 if tick == self.now {
                     let bucket = &mut self.levels[slot];
-                    while let Some(front) = bucket.front() {
-                        if front.at != tick {
-                            break;
+                    if bucket.back().is_some_and(|back| back.at == tick) {
+                        out.reserve(bucket.len());
+                        let (s1, s2) = bucket.as_slices();
+                        out.extend(s1.iter().map(|e| e.event));
+                        out.extend(s2.iter().map(|e| e.event));
+                        bucket.clear();
+                    } else {
+                        while let Some(front) = bucket.front() {
+                            if front.at != tick {
+                                break;
+                            }
+                            let popped = bucket.pop_front().expect("checked non-empty front");
+                            out.push(popped.event);
                         }
-                        let popped = bucket.pop_front().expect("checked non-empty front");
-                        out.push(popped.event);
                     }
                     let drained = out.len();
                     debug_assert!(drained > 0);

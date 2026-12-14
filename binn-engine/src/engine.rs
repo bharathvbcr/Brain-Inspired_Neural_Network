@@ -6,10 +6,12 @@
 
 use binn_core::sparse::{Csc, Csr};
 use binn_core::time::Tick;
-use rayon::prelude::*;
 
 use crate::cell::{Cell, CellId, INJECT_WEIGHT, K};
-use crate::parallel::{ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
+use crate::disjoint;
+use crate::parallel::{
+    ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD, PARALLEL_FANOUT_EDGE_THRESHOLD,
+};
 use crate::queue::{Event, TimingWheel};
 use crate::spikelog::SpikeLog;
 use crate::synapse::Synapses;
@@ -25,34 +27,139 @@ pub struct EngineWorkCounters {
     pub cell_updates: u64,
 }
 
-/// Decoded event entry for reusable partitioned-stepping scratch buffers.
+/// Compact decoded event entry (12 bytes) for reusable partitioned-stepping scratch buffers.
 #[derive(Clone, Copy, Default)]
 struct DecodedEvent {
-    ordinal: usize,
+    ordinal: u32,
     amount: f32,
-    branch: u8,
-    forced: bool,
-    fired: bool,
+    /// Bits 0..=5: branch, bit 6: forced, bit 7: fired.
+    flags: u8,
+}
+
+impl DecodedEvent {
+    const FORCED_BIT: u8 = 1 << 6;
+    const FIRED_BIT: u8 = 1 << 7;
+    const BRANCH_MASK: u8 = 0x3f;
+
+    #[inline]
+    fn new(ordinal: usize, branch: u8, amount: f32, forced: bool) -> Self {
+        debug_assert!(ordinal <= u32::MAX as usize);
+        debug_assert!(branch <= Self::BRANCH_MASK);
+        Self {
+            ordinal: ordinal as u32,
+            amount,
+            flags: branch | if forced { Self::FORCED_BIT } else { 0 },
+        }
+    }
+
+    #[inline]
+    fn branch(self) -> u8 {
+        self.flags & Self::BRANCH_MASK
+    }
+
+    #[inline]
+    fn forced(self) -> bool {
+        self.flags & Self::FORCED_BIT != 0
+    }
+
+    #[inline]
+    fn fired(self) -> bool {
+        self.flags & Self::FIRED_BIT != 0
+    }
+
+    #[inline]
+    fn mark_fired(&mut self) {
+        self.flags |= Self::FIRED_BIT;
+    }
+}
+
+/// Reusable per-cell job output (8 bytes) for zero-copy parallel integration.
+#[derive(Clone, Copy, Default)]
+struct ParallelCellJobDesc {
+    charge: f32,
+    any_fired: bool,
 }
 
 /// Reusable scratch buffers for [`Engine::step_until_partitioned_threshold`] so
-/// neither thin nor wide ticks allocate per-tick maps or per-cell event vectors.
+/// neither thin nor wide ticks allocate per-tick maps, job vectors, or fan-out
+/// staging buffers after warmup.
 #[derive(Default)]
 struct PartitionScratch {
     batch_events: Vec<Event>,
     cell_to_active: Vec<u32>,
     active_cells: Vec<CellId>,
-    bucket_counts: Vec<usize>,
+    bucket_counts: Vec<u32>,
     bucket_offsets: Vec<usize>,
-    bucket_cursors: Vec<usize>,
-    raw_decoded: Vec<(u32, DecodedEvent)>,
+    bucket_cursors: Vec<u32>,
     grouped_events: Vec<DecodedEvent>,
-    part_counts: Vec<usize>,
-    part_offsets: Vec<usize>,
-    ordered_active: Vec<u32>,
-    active_rank: Vec<u32>,
+    job_descs: Vec<ParallelCellJobDesc>,
     fired: Vec<(usize, CellId)>,
+    fanout_offsets: Vec<usize>,
+    fanout_counts: Vec<usize>,
+    staged_events: Vec<Event>,
+    staged_timed_events: Vec<(Tick, Event)>,
 }
+
+/// Exact-size iterator over variable-length staged event slices in ordinal order
+/// so [`TimingWheel::insert_batch_at`] reserves once for the entire tick.
+struct StagedEventIter<'a> {
+    staged: &'a [Event],
+    offsets: &'a [usize],
+    counts: &'a [usize],
+    spike_idx: usize,
+    cur: std::slice::Iter<'a, Event>,
+    remaining: usize,
+}
+
+impl<'a> StagedEventIter<'a> {
+    #[inline]
+    fn new(
+        staged: &'a [Event],
+        offsets: &'a [usize],
+        counts: &'a [usize],
+        remaining: usize,
+    ) -> Self {
+        Self {
+            staged,
+            offsets,
+            counts,
+            spike_idx: 0,
+            cur: [].iter(),
+            remaining,
+        }
+    }
+}
+
+impl Iterator for StagedEventIter<'_> {
+    type Item = Event;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(&ev) = self.cur.next() {
+                self.remaining -= 1;
+                return Some(ev);
+            }
+            if self.spike_idx >= self.counts.len() {
+                return None;
+            }
+            let i = self.spike_idx;
+            self.spike_idx += 1;
+            let len = self.counts[i];
+            if len != 0 {
+                let base = self.offsets[i];
+                self.cur = self.staged[base..base + len].iter();
+            }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for StagedEventIter<'_> {}
 
 /// Event-driven substrate engine.
 pub struct Engine {
@@ -393,21 +500,11 @@ impl Engine {
             "partition plan must cover every cell"
         );
 
-        struct ParallelCellJob<'a> {
-            cell_id: CellId,
-            cell: Cell,
-            events: &'a mut [DecodedEvent],
-            charge: f32,
-        }
-
         let mut produced = SpikeLog::new();
         let mut profile = ParallelismProfile::default();
         self.clear_last_step_charge();
 
         let mut scratch = std::mem::take(&mut self.scratch);
-        if scratch.cell_to_active.len() < self.cells.len() {
-            scratch.cell_to_active.resize(self.cells.len(), u32::MAX);
-        }
 
         while self
             .queue
@@ -433,40 +530,36 @@ impl Engine {
                 continue;
             }
 
+            if scratch.cell_to_active.len() < self.cells.len() {
+                scratch.cell_to_active.resize(self.cells.len(), u32::MAX);
+            }
+
             scratch.active_cells.clear();
             scratch.bucket_counts.clear();
-            scratch.raw_decoded.clear();
             scratch.fired.clear();
 
-            for (ordinal, &event) in scratch.batch_events.iter().enumerate() {
-                let (cell, branch, amount, forced) = decode_event(event);
+            let mut non_forced_count = 0u64;
+            for &event in &scratch.batch_events {
+                let (cell, _branch, _amount, forced) = decode_event(event);
                 let slot = &mut scratch.cell_to_active[cell as usize];
-                let bucket = if *slot == u32::MAX {
+                if *slot == u32::MAX {
                     let b = scratch.active_cells.len() as u32;
                     *slot = b;
                     scratch.active_cells.push(cell);
                     scratch.bucket_counts.push(1);
-                    b
                 } else {
-                    let b = *slot;
-                    scratch.bucket_counts[b as usize] += 1;
-                    b
-                };
-                scratch.raw_decoded.push((
-                    bucket,
-                    DecodedEvent {
-                        ordinal,
-                        amount,
-                        branch,
-                        forced,
-                        fired: false,
-                    },
-                ));
-                self.work.cell_updates = self.work.cell_updates.saturating_add(1);
+                    scratch.bucket_counts[*slot as usize] += 1;
+                }
                 if !forced {
-                    self.work.synaptic_deliveries = self.work.synaptic_deliveries.saturating_add(1);
+                    non_forced_count += 1;
                 }
             }
+            self.work.cell_updates = self.work.cell_updates.saturating_add(n_events as u64);
+            self.work.synaptic_deliveries = self
+                .work
+                .synaptic_deliveries
+                .saturating_add(non_forced_count);
+
             if self.dirty_cells_armed
                 && self.dirty_cells.capacity() < self.dirty_cells.len() + scratch.active_cells.len()
             {
@@ -474,12 +567,7 @@ impl Engine {
             }
             if self.dirty_cells_armed {
                 for &cell in &scratch.active_cells {
-                    scratch.cell_to_active[cell as usize] = u32::MAX;
                     self.mark_cell_dirty(cell);
-                }
-            } else {
-                for &cell in &scratch.active_cells {
-                    scratch.cell_to_active[cell as usize] = u32::MAX;
                 }
             }
 
@@ -488,130 +576,128 @@ impl Engine {
             profile.record_bucket(distinct, n_events);
 
             if distinct < parallel_threshold {
+                for &cell in &scratch.active_cells {
+                    scratch.cell_to_active[cell as usize] = u32::MAX;
+                }
                 // Thin multi-event tick: integrate directly in ordinal order.
                 // Each cell's state and `last_step_charge` slot are disjoint from
                 // every other cell's, `advance_to(tick)` is idempotent on equal
                 // ticks (`dt == 0` early-returns), and `fired` lands in strictly
                 // increasing `ordinal` order with zero sorting.
-                for &(bucket, event) in &scratch.raw_decoded {
-                    let cell_id = scratch.active_cells[bucket as usize];
+                for (ordinal, &event) in scratch.batch_events.iter().enumerate() {
+                    let (cell_id, branch, amount, forced) = decode_event(event);
                     let did_fire = {
                         let cell = &mut self.cells[cell_id as usize];
                         cell.advance_to(tick);
-                        if event.forced {
+                        if forced {
                             cell.v = cell.theta;
                             cell.try_fire()
                         } else {
-                            let res = cell.deposit(event.branch, event.amount);
-                            self.add_step_charge(cell_id, event.amount);
+                            let res = cell.deposit(branch, amount);
+                            self.add_step_charge(cell_id, amount);
                             res
                         }
                     };
                     if did_fire {
-                        scratch.fired.push((event.ordinal, cell_id));
+                        scratch.fired.push((ordinal, cell_id));
                     }
                 }
             } else {
-                // O(D + P) counting sort by partition for Rayon locality.
-                let n_parts = plan.n_partitions().max(1);
-                scratch.part_counts.clear();
-                scratch.part_counts.resize(n_parts, 0);
-                for &cell_id in &scratch.active_cells {
-                    let p = plan.owner(cell_id).min(n_parts - 1);
-                    scratch.part_counts[p] += 1;
-                }
-                scratch.part_offsets.clear();
-                scratch.part_offsets.reserve(n_parts + 1);
-                let mut sum_p = 0usize;
-                for &cnt in &scratch.part_counts {
-                    scratch.part_offsets.push(sum_p);
-                    sum_p += cnt;
-                }
-                scratch.part_offsets.push(sum_p);
-
-                scratch.ordered_active.resize(distinct, 0);
-                scratch.active_rank.resize(distinct, 0);
-                for (orig_b, &cell_id) in scratch.active_cells.iter().enumerate() {
-                    let p = plan.owner(cell_id).min(n_parts - 1);
-                    let rank = scratch.part_offsets[p];
-                    scratch.part_offsets[p] = rank + 1;
-                    scratch.ordered_active[rank] = orig_b as u32;
-                    scratch.active_rank[orig_b] = rank as u32;
-                }
-
-                // Prefix offsets in partition-sorted active order and scatter
-                // `raw_decoded` into contiguous per-cell spans of `grouped_events`.
+                // Prefix offsets in `active_cells` discovery order and scatter
+                // `batch_events` directly into contiguous per-cell spans of `grouped_events`.
                 scratch.bucket_offsets.clear();
                 scratch.bucket_offsets.reserve(distinct + 1);
+                scratch.bucket_cursors.clear();
+                scratch.bucket_cursors.reserve(distinct);
                 let mut ev_off = 0usize;
-                for &orig_b in &scratch.ordered_active[..distinct] {
+                for &cnt in &scratch.bucket_counts[..distinct] {
                     scratch.bucket_offsets.push(ev_off);
-                    ev_off += scratch.bucket_counts[orig_b as usize];
+                    scratch.bucket_cursors.push(ev_off as u32);
+                    ev_off += cnt as usize;
                 }
                 scratch.bucket_offsets.push(ev_off);
-                scratch.bucket_cursors.clear();
-                scratch
-                    .bucket_cursors
-                    .extend_from_slice(&scratch.bucket_offsets[..distinct]);
 
-                scratch
-                    .grouped_events
-                    .resize(n_events, DecodedEvent::default());
-                for &(orig_b, ev) in &scratch.raw_decoded {
-                    let rank = scratch.active_rank[orig_b as usize] as usize;
-                    let dst = scratch.bucket_cursors[rank];
-                    scratch.bucket_cursors[rank] = dst + 1;
-                    scratch.grouped_events[dst] = ev;
+                if scratch.grouped_events.len() < n_events {
+                    scratch
+                        .grouped_events
+                        .resize(n_events, DecodedEvent::default());
+                }
+                for (ordinal, &event) in scratch.batch_events.iter().enumerate() {
+                    let (cell, branch, amount, forced) = decode_event(event);
+                    let idx = scratch.cell_to_active[cell as usize] as usize;
+                    let dst = scratch.bucket_cursors[idx] as usize;
+                    scratch.bucket_cursors[idx] = (dst + 1) as u32;
+                    scratch.grouped_events[dst] =
+                        DecodedEvent::new(ordinal, branch, amount, forced);
+                }
+                for &cell in &scratch.active_cells {
+                    scratch.cell_to_active[cell as usize] = u32::MAX;
                 }
 
-                let mut jobs = Vec::with_capacity(distinct);
-                let mut rem = &mut scratch.grouped_events[..n_events];
-                for &orig_b in &scratch.ordered_active[..distinct] {
-                    let len = scratch.bucket_counts[orig_b as usize];
-                    let (events_slice, rest) = rem.split_at_mut(len);
-                    rem = rest;
-                    let cell_id = scratch.active_cells[orig_b as usize];
-                    jobs.push(ParallelCellJob {
-                        cell_id,
-                        cell: self.cells[cell_id as usize].clone(),
-                        events: events_slice,
-                        charge: self.last_step_charge[cell_id as usize],
-                    });
+                if scratch.job_descs.len() < distinct {
+                    scratch
+                        .job_descs
+                        .resize(distinct, ParallelCellJobDesc::default());
                 }
 
-                jobs.par_iter_mut().for_each(|job| {
-                    job.cell.advance_to(tick);
-                    for event in job.events.iter_mut() {
-                        let did_fire = if event.forced {
-                            job.cell.v = job.cell.theta;
-                            job.cell.try_fire()
-                        } else {
-                            job.charge += event.amount;
-                            job.cell.deposit(event.branch, event.amount)
-                        };
-                        if did_fire {
-                            event.fired = true;
+                let last_step_charge = &self.last_step_charge;
+                let active_cells = &scratch.active_cells;
+                disjoint::par_for_each_disjoint_cells(
+                    &mut self.cells,
+                    active_cells,
+                    &mut scratch.cell_to_active,
+                    &scratch.bucket_offsets,
+                    &mut scratch.grouped_events[..n_events],
+                    &mut scratch.job_descs[..distinct],
+                    |b, job, cell, events| {
+                        let cell_id = active_cells[b];
+                        let mut charge = last_step_charge[cell_id as usize];
+                        let mut any_fired = false;
+                        cell.advance_to(tick);
+                        for event in events.iter_mut() {
+                            let did_fire = if event.forced() {
+                                cell.v = cell.theta;
+                                cell.try_fire()
+                            } else {
+                                charge += event.amount;
+                                cell.deposit(event.branch(), event.amount)
+                            };
+                            if did_fire {
+                                event.mark_fired();
+                                any_fired = true;
+                            }
                         }
-                    }
-                });
+                        job.charge = charge;
+                        job.any_fired = any_fired;
+                    },
+                );
 
-                for job in jobs {
-                    self.cells[job.cell_id as usize] = job.cell;
-                    self.set_step_charge(job.cell_id, job.charge);
-                    for ev in job.events {
-                        if ev.fired {
-                            scratch.fired.push((ev.ordinal, job.cell_id));
+                for (b, job) in scratch.job_descs[..distinct].iter().enumerate() {
+                    let cell_id = scratch.active_cells[b];
+                    self.set_step_charge(cell_id, job.charge);
+                    if job.any_fired {
+                        let start = scratch.bucket_offsets[b];
+                        let end = scratch.bucket_offsets[b + 1];
+                        for ev in &scratch.grouped_events[start..end] {
+                            if ev.fired() {
+                                scratch.fired.push((ev.ordinal as usize, cell_id));
+                            }
                         }
                     }
                 }
                 scratch.fired.sort_unstable_by_key(|&(ordinal, _)| ordinal);
             }
 
-            for &(_, cell) in &scratch.fired {
-                self.work.source_spikes = self.work.source_spikes.saturating_add(1);
-                self.spikes.push(tick, cell);
-                produced.push(tick, cell);
-                self.schedule_fan_out(cell, tick);
+            if !scratch.fired.is_empty() {
+                self.work.source_spikes = self
+                    .work
+                    .source_spikes
+                    .saturating_add(scratch.fired.len() as u64);
+                for &(_, cell) in &scratch.fired {
+                    self.spikes.push(tick, cell);
+                    produced.push(tick, cell);
+                }
+                self.schedule_fan_out_tick(tick, &mut scratch);
             }
         }
         self.scratch = scratch;
@@ -710,6 +796,166 @@ impl Engine {
             self.spikes.push(at, cell);
             produced.push(at, cell);
             self.schedule_fan_out(cell, at);
+        }
+    }
+
+    fn schedule_fan_out_tick(&mut self, tick: Tick, scratch: &mut PartitionScratch) {
+        if self.conn.nrows() == 0 {
+            return;
+        }
+        let n_fired = scratch.fired.len();
+        if n_fired < 2 {
+            for &(_, cell) in &scratch.fired {
+                self.schedule_fan_out(cell, tick);
+            }
+            return;
+        }
+
+        scratch.fanout_offsets.clear();
+        scratch.fanout_offsets.reserve(n_fired + 1);
+        let mut total_edges = 0usize;
+        for &(_, pre) in &scratch.fired {
+            let row = pre as usize;
+            let start = self.conn.row_ptr[row] as usize;
+            let end = self.conn.row_ptr[row + 1] as usize;
+            scratch.fanout_offsets.push(total_edges);
+            total_edges += end - start;
+        }
+        scratch.fanout_offsets.push(total_edges);
+
+        if total_edges < PARALLEL_FANOUT_EDGE_THRESHOLD {
+            for &(_, cell) in &scratch.fired {
+                self.schedule_fan_out(cell, tick);
+            }
+            return;
+        }
+
+        assert_eq!(
+            self.syn.len(),
+            self.conn.nnz(),
+            "synapses must align with CSR"
+        );
+        scratch.fanout_counts.resize(n_fired, 0);
+
+        let fired = &scratch.fired;
+        let row_ptr = &self.conn.row_ptr;
+        let cols = &self.conn.col;
+
+        if let Some(d) = self.syn.uniform_delay() {
+            let delivery_at = tick.checked_add(d).expect("synaptic delay overflow");
+            if scratch.staged_events.len() < total_edges {
+                scratch.staged_events.resize(total_edges, Event::new(0));
+            }
+            if self.syn.is_edge_w_synced() && self.edge_w.len() == self.syn.len() {
+                let edge_w = &self.edge_w;
+                let syn_slice = self.syn.as_slice();
+                disjoint::par_for_each_disjoint_slices(
+                    &mut scratch.fanout_counts,
+                    &scratch.fanout_offsets,
+                    &mut scratch.staged_events[..total_edges],
+                    |i, written_out, dst| {
+                        let row = fired[i].1 as usize;
+                        let start = row_ptr[row] as usize;
+                        let end = row_ptr[row + 1] as usize;
+                        let row_cols = &cols[start..end];
+                        let weights = &edge_w[start..end];
+                        debug_assert!(
+                            weights
+                                .iter()
+                                .zip(&syn_slice[start..end])
+                                .all(|(w, s)| w.to_bits() == s.weight.to_bits()),
+                            "Engine::edge_w diverged from Synapses while marked synced"
+                        );
+                        let mut written = 0usize;
+                        for (offset, (&post, &weight)) in
+                            row_cols.iter().zip(weights.iter()).enumerate()
+                        {
+                            if weight != 0.0 {
+                                let branch = ((start + offset) % K) as u8;
+                                dst[written] = encode_event(post, branch, weight, false);
+                                written += 1;
+                            }
+                        }
+                        *written_out = written;
+                    },
+                );
+            } else {
+                let syn_slice = self.syn.as_slice();
+                disjoint::par_for_each_disjoint_slices(
+                    &mut scratch.fanout_counts,
+                    &scratch.fanout_offsets,
+                    &mut scratch.staged_events[..total_edges],
+                    |i, written_out, dst| {
+                        let row = fired[i].1 as usize;
+                        let start = row_ptr[row] as usize;
+                        let end = row_ptr[row + 1] as usize;
+                        let row_cols = &cols[start..end];
+                        let syns = &syn_slice[start..end];
+                        let mut written = 0usize;
+                        for (offset, (&post, syn)) in row_cols.iter().zip(syns.iter()).enumerate() {
+                            if syn.weight != 0.0 {
+                                let branch = ((start + offset) % K) as u8;
+                                dst[written] = encode_event(post, branch, syn.weight, false);
+                                written += 1;
+                            }
+                        }
+                        *written_out = written;
+                    },
+                );
+            }
+
+            let total_written: usize = scratch.fanout_counts.iter().sum();
+            if total_written > 0 {
+                self.queue.insert_batch_at(
+                    delivery_at,
+                    StagedEventIter::new(
+                        &scratch.staged_events,
+                        &scratch.fanout_offsets,
+                        &scratch.fanout_counts,
+                        total_written,
+                    ),
+                );
+            }
+        } else {
+            if scratch.staged_timed_events.len() < total_edges {
+                scratch
+                    .staged_timed_events
+                    .resize(total_edges, (0, Event::new(0)));
+            }
+            let syn_slice = self.syn.as_slice();
+            disjoint::par_for_each_disjoint_slices(
+                &mut scratch.fanout_counts,
+                &scratch.fanout_offsets,
+                &mut scratch.staged_timed_events[..total_edges],
+                |i, written_out, dst| {
+                    let row = fired[i].1 as usize;
+                    let start = row_ptr[row] as usize;
+                    let end = row_ptr[row + 1] as usize;
+                    let row_cols = &cols[start..end];
+                    let syns = &syn_slice[start..end];
+                    let mut written = 0usize;
+                    for (offset, (&post, syn)) in row_cols.iter().zip(syns.iter()).enumerate() {
+                        if syn.weight != 0.0 {
+                            let delivery_at = tick
+                                .checked_add(syn.delay)
+                                .expect("synaptic delay overflow");
+                            let branch = ((start + offset) % K) as u8;
+                            dst[written] =
+                                (delivery_at, encode_event(post, branch, syn.weight, false));
+                            written += 1;
+                        }
+                    }
+                    *written_out = written;
+                },
+            );
+
+            for i in 0..n_fired {
+                let base = scratch.fanout_offsets[i];
+                let len = scratch.fanout_counts[i];
+                for &(delivery_at, ev) in &scratch.staged_timed_events[base..base + len] {
+                    self.queue.insert(delivery_at, ev);
+                }
+            }
         }
     }
 
@@ -1143,5 +1389,210 @@ mod tests {
             assert_eq!(eng.cell(id).v.to_bits(), fresh.cell(id).v.to_bits());
             assert_eq!(eng.cell(id).theta.to_bits(), fresh.cell(id).theta.to_bits());
         }
+    }
+
+    fn assert_engines_bit_exact(got: &Engine, expected: &Engine, label: &str) {
+        assert_eq!(got.spikes(), expected.spikes(), "{label}: spikes mismatch");
+        assert_eq!(got.work(), expected.work(), "{label}: work mismatch");
+        assert_eq!(got.time(), expected.time(), "{label}: time mismatch");
+        assert_eq!(got.num_cells(), expected.num_cells());
+        for c in 0..expected.num_cells() as CellId {
+            assert_eq!(
+                got.last_step_charge(c).to_bits(),
+                expected.last_step_charge(c).to_bits(),
+                "{label}: last_step_charge mismatch at cell {c}"
+            );
+            let gc = got.cell(c);
+            let ec = expected.cell(c);
+            assert_eq!(gc.v.to_bits(), ec.v.to_bits(), "{label}: v mismatch at {c}");
+            for b in 0..K {
+                assert_eq!(
+                    gc.v_dend[b].to_bits(),
+                    ec.v_dend[b].to_bits(),
+                    "{label}: v_dend[{b}] mismatch at {c}"
+                );
+            }
+            assert_eq!(
+                gc.theta.to_bits(),
+                ec.theta.to_bits(),
+                "{label}: theta mismatch at {c}"
+            );
+            assert_eq!(gc.last, ec.last, "{label}: last mismatch at {c}");
+        }
+    }
+
+    #[test]
+    fn multithread_connected_graph_parity_across_1_2_4_8_threads() {
+        #[derive(Clone, Copy)]
+        enum Mode {
+            UniformSynced,
+            UniformUnsynced,
+            HeterogeneousDelays,
+        }
+
+        let n = 512usize;
+        let d_out = 24usize;
+        let mut rng = Rng::new(0x5EED_F100_2026);
+        let mut rows = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut row: Vec<u32> = (0..d_out).map(|_| rng.gen_index(n) as u32).collect();
+            row.sort_unstable();
+            row.dedup();
+            rows.push(row);
+        }
+        let conn = Csr::from_adjacency(&rows);
+        let base_weights: Vec<f32> = (0..conn.nnz())
+            .map(|i| {
+                if i % 7 == 0 {
+                    0.0
+                } else {
+                    0.18 + 0.04 * ((i % 5) as f32)
+                }
+            })
+            .collect();
+        let plan = PartitionPlan::degree_balanced(&conn, 4);
+
+        let build_engine = |mode: Mode| -> Engine {
+            let mut eng = Engine::with_cells(n);
+            eng.set_connectivity(conn.clone(), base_weights.clone());
+            match mode {
+                Mode::UniformSynced => {}
+                Mode::UniformUnsynced => {
+                    let syns = eng.syn.as_mut_slice_keeping_delays();
+                    for (idx, syn) in syns.iter_mut().enumerate() {
+                        if idx % 11 == 0 {
+                            syn.weight = 0.0;
+                        } else {
+                            syn.weight *= 1.15;
+                        }
+                    }
+                    assert!(!eng.syn.is_edge_w_synced());
+                }
+                Mode::HeterogeneousDelays => {
+                    let syns = eng.syn.as_mut_slice();
+                    for (idx, syn) in syns.iter_mut().enumerate() {
+                        syn.delay = 1 + (idx % 4) as Tick;
+                    }
+                    assert!(eng.syn.uniform_delay().is_none());
+                }
+            }
+            // Wide initial burst (>= PARALLEL_CELL_THRESHOLD distinct cells)
+            // mixing forced spikes, cancelling charges, and regular weighted injects.
+            for c in 0..320u32 {
+                if c % 3 == 0 {
+                    eng.force_spike(c, 1);
+                } else {
+                    eng.inject_weighted(c, (c as usize % K) as u8, 1, 1.15);
+                }
+            }
+            // Cancelling charges on multiple cells on the same wide tick and later tick.
+            for c in 0..32u32 {
+                eng.inject_weighted(c, 0, 1, 0.5);
+                eng.inject_weighted(c, 0, 1, -0.5);
+                eng.inject_weighted(c + 100, 1, 3, 0.25);
+                eng.inject_weighted(c + 100, 1, 3, -0.25);
+            }
+            // Additional forced spikes on tick 4 to guarantee wide fan-out.
+            for c in 0..160u32 {
+                eng.force_spike(c * 2, 4);
+            }
+            eng
+        };
+
+        for mode in [
+            Mode::UniformSynced,
+            Mode::UniformUnsynced,
+            Mode::HeterogeneousDelays,
+        ] {
+            let mut seq = build_engine(mode);
+            let seq_out = seq.step_until(12);
+            assert!(
+                seq_out.len() >= 200,
+                "expected substantial recurrent activity to exercise parallel paths"
+            );
+
+            for &threads in &[1usize, 2, 4, 8] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .expect("build rayon pool");
+                pool.install(|| {
+                    let mut par_adapt = build_engine(mode);
+                    let (adapt_out, profile) = par_adapt.step_until_partitioned_profiled(12, &plan);
+                    assert!(
+                        profile.parallel_ticks >= 1,
+                        "expected at least one wide parallel tick"
+                    );
+                    assert_eq!(adapt_out, seq_out);
+                    assert_engines_bit_exact(&par_adapt, &seq, &format!("adapt threads={threads}"));
+
+                    let mut par_always = build_engine(mode);
+                    let (always_out, _) = par_always.step_until_partitioned_threshold(12, &plan, 1);
+                    assert_eq!(always_out, seq_out);
+                    assert_engines_bit_exact(
+                        &par_always,
+                        &seq,
+                        &format!("always threads={threads}"),
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn wide_parallel_ticks_reuse_scratch_without_reallocating_after_warmup() {
+        let n = 512usize;
+        let adj: Vec<Vec<u32>> = (0..n)
+            .map(|r| (1..=16).map(|k| ((r + k * 3) % n) as u32).collect())
+            .collect();
+        let conn = Csr::from_adjacency(&adj);
+        let plan = PartitionPlan::degree_balanced(&conn, 4);
+
+        let mut eng = Engine::with_cells(n);
+        eng.set_connectivity(conn, vec![0.02; n * 16]);
+
+        // Warmup tick: wide integration + parallel staged fan-out (>= 2048 edges).
+        for c in 0..320u32 {
+            eng.force_spike(c, 1);
+        }
+        let (_, p1) = eng.step_until_partitioned_profiled(2, &plan);
+        assert!(p1.parallel_ticks >= 1);
+
+        let cap_batch = eng.scratch.batch_events.capacity();
+        let ptr_batch = eng.scratch.batch_events.as_ptr();
+        let cap_active = eng.scratch.active_cells.capacity();
+        let ptr_active = eng.scratch.active_cells.as_ptr();
+        let cap_grouped = eng.scratch.grouped_events.capacity();
+        let ptr_grouped = eng.scratch.grouped_events.as_ptr();
+        let cap_jobs = eng.scratch.job_descs.capacity();
+        let ptr_jobs = eng.scratch.job_descs.as_ptr();
+        let cap_staged = eng.scratch.staged_events.capacity();
+        let ptr_staged = eng.scratch.staged_events.as_ptr();
+        let cap_fo_off = eng.scratch.fanout_offsets.capacity();
+        let ptr_fo_off = eng.scratch.fanout_offsets.as_ptr();
+        let cap_fo_cnt = eng.scratch.fanout_counts.capacity();
+        let ptr_fo_cnt = eng.scratch.fanout_counts.as_ptr();
+
+        // Second identical wide tick must perform zero scratch reallocations.
+        for c in 0..320u32 {
+            eng.force_spike(c, 10);
+        }
+        let (_, p2) = eng.step_until_partitioned_profiled(11, &plan);
+        assert!(p2.parallel_ticks >= 1);
+
+        assert_eq!(eng.scratch.batch_events.capacity(), cap_batch);
+        assert_eq!(eng.scratch.batch_events.as_ptr(), ptr_batch);
+        assert_eq!(eng.scratch.active_cells.capacity(), cap_active);
+        assert_eq!(eng.scratch.active_cells.as_ptr(), ptr_active);
+        assert_eq!(eng.scratch.grouped_events.capacity(), cap_grouped);
+        assert_eq!(eng.scratch.grouped_events.as_ptr(), ptr_grouped);
+        assert_eq!(eng.scratch.job_descs.capacity(), cap_jobs);
+        assert_eq!(eng.scratch.job_descs.as_ptr(), ptr_jobs);
+        assert_eq!(eng.scratch.staged_events.capacity(), cap_staged);
+        assert_eq!(eng.scratch.staged_events.as_ptr(), ptr_staged);
+        assert_eq!(eng.scratch.fanout_offsets.capacity(), cap_fo_off);
+        assert_eq!(eng.scratch.fanout_offsets.as_ptr(), ptr_fo_off);
+        assert_eq!(eng.scratch.fanout_counts.capacity(), cap_fo_cnt);
+        assert_eq!(eng.scratch.fanout_counts.as_ptr(), ptr_fo_cnt);
     }
 }

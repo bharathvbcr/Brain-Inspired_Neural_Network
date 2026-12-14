@@ -1,6 +1,7 @@
 //! BINN L3 event-driven substrate.
 
 pub mod cell;
+mod disjoint;
 pub mod engine;
 pub mod parallel;
 pub mod queue;
@@ -13,7 +14,9 @@ pub use cell::{
     DELTA_THETA, INJECT_WEIGHT, K, TAU_THETA, THETA_REST, V_RESET,
 };
 pub use engine::{Engine, EngineWorkCounters};
-pub use parallel::{ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
+pub use parallel::{
+    ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD, PARALLEL_FANOUT_EDGE_THRESHOLD,
+};
 pub use queue::{Event, TimingWheel};
 pub use resting::{
     characterize, matched_null, simulate_resting, RestingConfig, RestingMetrics, RestingNull,
