@@ -90,6 +90,8 @@ pub struct C2SeedResult {
     pub final_accuracy_local: f32,
     /// Final mean accuracy on all classes (baseline).
     pub final_accuracy_baseline: f32,
+    /// Mean spiking activity sparsity `active / population` (GC7, via `Metrics::sparsity`).
+    pub activity_sparsity: f32,
 }
 
 /// Aggregated C2 report.
@@ -99,9 +101,15 @@ pub struct C2Report {
     pub protocol_version: u64,
     pub kill_gate_override: bool,
     pub baseline_label: &'static str,
+    pub replay_policy: &'static str,
     pub seeds: Vec<C2SeedResult>,
     pub mean_forgetting_local: f32,
     pub mean_forgetting_baseline: f32,
+    pub mean_accuracy_local: f32,
+    pub mean_accuracy_baseline: f32,
+    pub mean_activity_sparsity: f32,
+    pub mean_n_params_local: usize,
+    pub mean_n_params_baseline: usize,
     pub mean_forgetting_high: f32,
     pub mean_forgetting_low: f32,
     pub mean_forgetting_shuffle: f32,
@@ -136,6 +144,14 @@ impl C2Runner {
 
         let mean_forgetting_local = mean_f32(seeds.iter().map(|s| s.mean_forgetting_local));
         let mean_forgetting_baseline = mean_f32(seeds.iter().map(|s| s.mean_forgetting_baseline));
+        let mean_accuracy_local = mean_f32(seeds.iter().map(|s| s.final_accuracy_local));
+        let mean_accuracy_baseline = mean_f32(seeds.iter().map(|s| s.final_accuracy_baseline));
+        let mean_activity_sparsity = mean_f32(seeds.iter().map(|s| s.activity_sparsity));
+        let n_seed_div = seeds.len().max(1);
+        let mean_n_params_local =
+            seeds.iter().map(|s| s.n_params_local).sum::<usize>() / n_seed_div;
+        let mean_n_params_baseline =
+            seeds.iter().map(|s| s.n_params_baseline).sum::<usize>() / n_seed_div;
         let mean_forgetting_high = mean_f32(seeds.iter().map(|s| s.forgetting_force_high));
         let mean_forgetting_low = mean_f32(seeds.iter().map(|s| s.forgetting_force_low));
         let mean_forgetting_shuffle = mean_f32(seeds.iter().map(|s| s.forgetting_shuffle));
@@ -157,9 +173,15 @@ impl C2Runner {
             protocol_version: crate::c2_config::C2_PROTOCOL_VERSION,
             kill_gate_override: config.kill_gate_override,
             baseline_label: C2_REPLAY_BASELINE_LABEL,
+            replay_policy: "reservoir-algorithm-r",
             seeds,
             mean_forgetting_local,
             mean_forgetting_baseline,
+            mean_accuracy_local,
+            mean_accuracy_baseline,
+            mean_activity_sparsity,
+            mean_n_params_local,
+            mean_n_params_baseline,
             mean_forgetting_high,
             mean_forgetting_low,
             mean_forgetting_shuffle,
@@ -190,8 +212,11 @@ impl C2Runner {
             config.stream.n_classes, config.stream.train_per_class, config.stream.test_per_class
         ));
         md.push_str(&format!(
-            "- baseline: `{}` (replay_capacity={}, lr={})\n",
-            report.baseline_label, config.baseline_replay_capacity, config.baseline_lr
+            "- baseline: `{}` (replay_policy=`{}`, replay_capacity={}, lr={})\n",
+            report.baseline_label,
+            report.replay_policy,
+            config.baseline_replay_capacity,
+            config.baseline_lr
         ));
         md.push_str(&format!(
             "- G3 verdict: **{}**\n\n",
@@ -201,13 +226,25 @@ impl C2Runner {
         md.push_str("## Summary\n\n");
         md.push_str(&format!(
             "| metric | value |\n|---|---:|\n\
-             | mean forgetting (local) | {:.4} |\n\
-             | mean forgetting (replay baseline) | {:.4} |\n\
+             | n_params_local (mean) | {} |\n\
+             | n_params_baseline (mean) | {} |\n\
+             | replay_policy | {} |\n\
+             | activity_sparsity (local) | {:.4} |\n\
+             | final accuracy A_T (local) | {:.4} |\n\
+             | final accuracy A_T (replay baseline) | {:.4} |\n\
+             | mean forgetting F_T (local) | {:.4} |\n\
+             | mean forgetting F_T (replay baseline) | {:.4} |\n\
              | local below baseline | {} |\n\
              | forgetting force-high | {:.4} |\n\
              | forgetting force-low | {:.4} |\n\
              | forgetting shuffle | {:.4} |\n\
              | intervention direction (high > low) | {} |\n\n",
+            report.mean_n_params_local,
+            report.mean_n_params_baseline,
+            report.replay_policy,
+            report.mean_activity_sparsity,
+            report.mean_accuracy_local,
+            report.mean_accuracy_baseline,
             report.mean_forgetting_local,
             report.mean_forgetting_baseline,
             report.below_baseline,
@@ -219,21 +256,24 @@ impl C2Runner {
 
         md.push_str("## Per-seed\n\n");
         md.push_str(
-            "| seed | forget_local | forget_baseline | high | low | shuffle | overlap | acc_local | acc_base |\n",
+            "| seed | n_params_local | n_params_baseline | activity_sparsity | A_T_local | A_T_base | F_T_local | F_T_base | high | low | shuffle | overlap |\n",
         );
-        md.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        md.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         for s in &report.seeds {
             md.push_str(&format!(
-                "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
+                "| {} | {} | {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
                 s.seed,
+                s.n_params_local,
+                s.n_params_baseline,
+                s.activity_sparsity,
+                s.final_accuracy_local,
+                s.final_accuracy_baseline,
                 s.mean_forgetting_local,
                 s.mean_forgetting_baseline,
                 s.forgetting_force_high,
                 s.forgetting_force_low,
                 s.forgetting_shuffle,
                 s.mean_assembly_overlap,
-                s.final_accuracy_local,
-                s.final_accuracy_baseline
             ));
         }
         md.push('\n');
@@ -283,6 +323,7 @@ fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
         n_params_baseline: baseline.n_params,
         final_accuracy_local: natural.final_accuracy,
         final_accuracy_baseline: baseline.final_accuracy,
+        activity_sparsity: natural.activity_sparsity,
     }
 }
 
@@ -291,6 +332,7 @@ struct ContinualOutcome {
     mean_overlap: f32,
     final_accuracy: f32,
     n_params: usize,
+    activity_sparsity: f32,
 }
 
 fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
@@ -347,6 +389,7 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
         mean_overlap: 0.0,
         final_accuracy: final_acc,
         n_params: baseline.n_params(),
+        activity_sparsity: 0.0,
     }
 }
 
@@ -491,11 +534,23 @@ fn run_local_continual(
         }
     }
 
+    let activity_sparsity = if area.activity.is_empty() {
+        0.0
+    } else {
+        mean_f32(
+            area.activity
+                .samples()
+                .iter()
+                .map(|s| Metrics::sparsity(s.winners, s.n)),
+        )
+    };
+
     ContinualOutcome {
         mean_forgetting: mean_f32(forgettings.into_iter()),
         mean_overlap: mean_f32(overlaps.into_iter()),
         final_accuracy: final_acc,
         n_params: nnz,
+        activity_sparsity,
     }
 }
 

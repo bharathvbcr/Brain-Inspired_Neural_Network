@@ -22,7 +22,7 @@ pub struct ReplayExample {
     pub label: u32,
 }
 
-/// Multiclass logistic regressor with optional fixed-capacity replay.
+/// Multiclass logistic regressor with optional fixed-capacity Algorithm R reservoir replay.
 #[derive(Clone, Debug)]
 pub struct C2ReplayBaseline {
     n_in: usize,
@@ -34,7 +34,10 @@ pub struct C2ReplayBaseline {
     /// Fixed-capacity raw replay buffer (disclosed; baseline-only).
     replay: Vec<ReplayExample>,
     replay_capacity: usize,
-    replay_cursor: usize,
+    /// Total examples observed (for Algorithm R reservoir sampling).
+    replay_seen: usize,
+    /// Deterministic ChaCha12 RNG for reservoir draws and rehearsal sampling.
+    replay_rng: Rng,
 }
 
 impl C2ReplayBaseline {
@@ -60,7 +63,8 @@ impl C2ReplayBaseline {
             b: vec![0.0; n_classes],
             replay: Vec::with_capacity(replay_capacity),
             replay_capacity,
-            replay_cursor: 0,
+            replay_seen: 0,
+            replay_rng: Rng::new(seed ^ 0xC2_5E5E_0001),
         }
     }
 
@@ -82,13 +86,26 @@ impl C2ReplayBaseline {
         self.replay_capacity
     }
 
-    /// Observe one example: update online, then maybe store in replay.
+    /// Disclosed replay buffer policy.
+    #[inline]
+    pub fn replay_policy(&self) -> &'static str {
+        "reservoir-algorithm-r"
+    }
+
+    /// Borrow stored replay items (for auditing phase balance in tests).
+    #[inline]
+    pub fn replay_items(&self) -> &[ReplayExample] {
+        &self.replay
+    }
+
+    /// Observe one example: update online, then insert via deterministic Algorithm R reservoir sampling.
     pub fn observe(&mut self, features: &[f32], label: u32) {
         assert_eq!(features.len(), self.n_in);
         self.sgd_step(features, label);
         if self.replay_capacity == 0 {
             return;
         }
+        self.replay_seen = self.replay_seen.saturating_add(1);
         let ex = ReplayExample {
             features: features.to_vec(),
             label,
@@ -96,14 +113,15 @@ impl C2ReplayBaseline {
         if self.replay.len() < self.replay_capacity {
             self.replay.push(ex);
         } else {
-            self.replay[self.replay_cursor % self.replay_capacity] = ex;
-            self.replay_cursor = self.replay_cursor.wrapping_add(1);
+            let j = self.replay_rng.gen_index(self.replay_seen);
+            if j < self.replay_capacity {
+                self.replay[j] = ex;
+            }
         }
         // Replay rehearsal under the same capacity budget.
         let n_replay = (self.replay.len() / 4).max(1).min(self.replay.len());
-        let start = self.replay_cursor % self.replay.len().max(1);
-        for i in 0..n_replay {
-            let j = (start + i) % self.replay.len();
+        for _ in 0..n_replay {
+            let j = self.replay_rng.gen_index(self.replay.len());
             let feat = self.replay[j].features.clone();
             let lab = self.replay[j].label;
             self.sgd_step(&feat, lab);
@@ -198,5 +216,30 @@ mod tests {
             })
             .collect();
         assert!(b.accuracy(&probe) >= 0.99);
+    }
+
+    #[test]
+    fn algorithm_r_reservoir_retains_all_five_phases() {
+        let mut b = C2ReplayBaseline::new(5, 5, 0.1, 64, 77);
+        assert_eq!(b.replay_policy(), "reservoir-algorithm-r");
+        // 5 sequential class phases, 80 examples each (> 64 buffer capacity).
+        for phase in 0..5u32 {
+            for _ in 0..80 {
+                let mut x = vec![0.1; 5];
+                x[phase as usize] = 0.9;
+                b.observe(&x, phase);
+            }
+        }
+        assert_eq!(b.replay_len(), 64);
+        let mut counts = [0usize; 5];
+        for ex in b.replay_items() {
+            counts[ex.label as usize] += 1;
+        }
+        for (phase, &c) in counts.iter().enumerate() {
+            assert!(
+                c > 0,
+                "phase {phase} was evicted completely (counts={counts:?})"
+            );
+        }
     }
 }

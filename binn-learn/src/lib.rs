@@ -6,6 +6,10 @@
 pub mod bptt_baseline;
 pub mod c2_replay_baseline;
 pub mod consolidation;
+pub mod continual_capacity;
+pub mod continual_er_baseline;
+pub mod continual_ewc_baseline;
+pub mod continual_si_baseline;
 pub mod contrastive;
 pub mod credit;
 pub mod eligibility;
@@ -45,6 +49,15 @@ pub use consolidation::{
     SpikingSleepConsolidator, SpikingSynapseEvent, SynapseAudit, LAYER_FAST_TO_SLOW,
     LAYER_IN_TO_SLOW,
 };
+pub use continual_capacity::{
+    match_mlp_hidden_width, mlp_param_count, CapacityMatch, DEFAULT_PARAM_MATCH_TOLERANCE,
+};
+pub use continual_er_baseline::{
+    ContinualErBaseline, DarkReplayEntry, CONTINUAL_DERPP_BASELINE_LABEL,
+    CONTINUAL_ER_BASELINE_LABEL,
+};
+pub use continual_ewc_baseline::{ContinualEwcBaseline, CONTINUAL_EWC_BASELINE_LABEL};
+pub use continual_si_baseline::{ContinualSiBaseline, CONTINUAL_SI_BASELINE_LABEL};
 pub use contrastive::ContrastiveWakeSleepLearner;
 pub use credit::{
     margin_weight, reinforce_term, CreditSignal, FixedRandomFeedback, LearnedReinforceFeedback,

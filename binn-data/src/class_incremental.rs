@@ -10,6 +10,7 @@
 use binn_core::Rng;
 
 use crate::encoder::Sample;
+use crate::split_shd::ContinualStream;
 
 /// Public config for a class-incremental stream (hashable / reproducible).
 #[derive(Clone, Debug, PartialEq)]
@@ -270,6 +271,78 @@ impl ClassIncrementalStream {
             sequence.push(crate::encoder::Sample::with_label(values, label));
         }
         ClassIncExample { sequence, label }
+    }
+}
+
+impl ContinualStream for ClassIncrementalStream {
+    type Example = ClassIncExample;
+
+    #[inline]
+    fn n_classes(&self) -> usize {
+        self.config.n_classes
+    }
+
+    #[inline]
+    fn n_features(&self) -> usize {
+        self.config.n_features
+    }
+
+    #[inline]
+    fn n_phases(&self) -> usize {
+        self.config.n_classes
+    }
+
+    #[inline]
+    fn phase(&self) -> usize {
+        ClassIncrementalStream::phase(self)
+    }
+
+    fn phase_classes(&self, phase: usize) -> Vec<u32> {
+        if phase < self.config.n_classes {
+            vec![phase as u32]
+        } else {
+            Vec::new()
+        }
+    }
+
+    #[inline]
+    fn seen_classes(&self) -> usize {
+        ClassIncrementalStream::seen_classes(self)
+    }
+
+    #[inline]
+    fn exhausted(&self) -> bool {
+        ClassIncrementalStream::exhausted(self)
+    }
+
+    #[inline]
+    fn advance_phase(&mut self) -> bool {
+        ClassIncrementalStream::advance_phase(self)
+    }
+
+    #[inline]
+    fn remaining_in_phase(&self) -> usize {
+        ClassIncrementalStream::remaining_in_phase(self)
+    }
+
+    #[inline]
+    fn next_train(&mut self) -> Option<Self::Example> {
+        ClassIncrementalStream::next_train(self)
+    }
+
+    #[inline]
+    fn drain_phase_train(&mut self) -> Vec<Self::Example> {
+        ClassIncrementalStream::drain_phase_train(self)
+    }
+
+    #[inline]
+    fn probe_class(&self, class: u32) -> Vec<Self::Example> {
+        ClassIncrementalStream::probe_class(self, class)
+    }
+
+    #[inline]
+    fn config_fingerprint(&self) -> u64 {
+        ClassIncrementalStream::config_fingerprint(self)
     }
 }
 
