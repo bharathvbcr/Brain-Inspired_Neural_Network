@@ -18,7 +18,7 @@ pub use metal_backend::{
 pub use rng::Rng;
 pub use scan::{assoc_scan, assoc_scan_chunked, assoc_scan_sequential, State, DEFAULT_CHUNK_SIZE};
 pub use simd::{scalar_leak_integrate, simd_leak_integrate, LANES};
-pub use sparse::{Csc, Csr, CsrError};
+pub use sparse::{Csc, Csr, CsrError, TrackedSparseError, TrackedSparseMatrix};
 pub use time::Tick;
 
 #[cfg(test)]

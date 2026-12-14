@@ -5,9 +5,235 @@
 //! historical `from_parts(row_ptr, col)` signature and public `row_ptr` /
 //! `col` fields.
 
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 /// Re-exported sparsl CSR validation errors (includes `RowUnsorted`,
 /// `ColumnOutOfRange`, and CSC offset overflow).
 pub use sparsl::CsrError;
+
+static NEXT_TRACKED_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_tracked_handle_id() -> u64 {
+    let id = NEXT_TRACKED_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+    assert!(
+        id != u64::MAX,
+        "TrackedSparseMatrix handle_id overflowed u64"
+    );
+    id
+}
+
+/// Errors returned when constructing or mutating a [`TrackedSparseMatrix`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrackedSparseError {
+    /// Underlying CSR failed structural, sorting, or column-range validation.
+    InvalidCsr(CsrError),
+    /// Weight vector length did not match `csr.nnz()`.
+    WeightCountMismatch { expected: usize, actual: usize },
+    /// Edge index passed to [`TrackedSparseMatrix::set_weight`] was out of range.
+    EdgeOutOfBounds { edge_idx: usize, nnz: usize },
+}
+
+impl fmt::Display for TrackedSparseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidCsr(err) => write!(f, "invalid CSR layout: {err}"),
+            Self::WeightCountMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "weight length mismatch: expected {expected} weights for CSR nnz, got {actual}"
+                )
+            }
+            Self::EdgeOutOfBounds { edge_idx, nnz } => {
+                write!(f, "edge index {edge_idx} out of bounds for nnz {nnz}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TrackedSparseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidCsr(err) => Some(err),
+            Self::WeightCountMismatch { .. } | Self::EdgeOutOfBounds { .. } => None,
+        }
+    }
+}
+
+impl From<CsrError> for TrackedSparseError {
+    fn from(err: CsrError) -> Self {
+        Self::InvalidCsr(err)
+    }
+}
+
+/// Versioned handle owning a validated [`Csr`] topology and its edge weights.
+///
+/// Every instance has a unique [`handle_id`](Self::handle_id) and monotonically
+/// increasing [`topology_version`](Self::topology_version) and
+/// [`weight_version`](Self::weight_version) counters. Backends such as Metal
+/// GPU validate `(handle_id, topology_version, weight_version)` in `O(1)` time
+/// without rescanning or duplicating `row_ptr`, `col`, or `weights` on the CPU.
+#[derive(Debug, PartialEq)]
+pub struct TrackedSparseMatrix {
+    handle_id: u64,
+    topology_version: u64,
+    weight_version: u64,
+    csr: Csr,
+    weights: Vec<f32>,
+}
+
+impl Clone for TrackedSparseMatrix {
+    /// Cloning allocates a fresh unique `handle_id` so two independent handles
+    /// never alias each other's cached GPU operator entries.
+    fn clone(&self) -> Self {
+        Self {
+            handle_id: next_tracked_handle_id(),
+            topology_version: 1,
+            weight_version: 1,
+            csr: self.csr.clone(),
+            weights: self.weights.clone(),
+        }
+    }
+}
+
+impl TrackedSparseMatrix {
+    /// Construct a tracked sparse matrix from a [`Csr`] and edge weights.
+    ///
+    /// Re-validates the CSR structure and column bounds (in case `csr` was
+    /// built unchecked or mutated via public fields) and checks
+    /// `weights.len() == csr.nnz()`.
+    pub fn new(csr: Csr, weights: Vec<f32>) -> Result<Self, TrackedSparseError> {
+        validate_csr(&csr.row_ptr, &csr.col, csr.ncols())?;
+        if weights.len() != csr.nnz() {
+            return Err(TrackedSparseError::WeightCountMismatch {
+                expected: csr.nnz(),
+                actual: weights.len(),
+            });
+        }
+        Ok(Self {
+            handle_id: next_tracked_handle_id(),
+            topology_version: 1,
+            weight_version: 1,
+            csr,
+            weights,
+        })
+    }
+
+    /// Build a tracked sparse matrix directly from raw CSR parts and weights.
+    pub fn from_parts(
+        row_ptr: Vec<u32>,
+        col: Vec<u32>,
+        weights: Vec<f32>,
+    ) -> Result<Self, TrackedSparseError> {
+        let csr = Csr::from_parts(row_ptr, col)?;
+        Self::new(csr, weights)
+    }
+
+    /// Unique identifier for this handle instance.
+    #[inline]
+    pub const fn handle_id(&self) -> u64 {
+        self.handle_id
+    }
+
+    /// Monotonic topology generation counter (increments on [`Self::replace_topology`]).
+    #[inline]
+    pub const fn topology_version(&self) -> u64 {
+        self.topology_version
+    }
+
+    /// Monotonic weight generation counter (increments on every weight or topology edit).
+    #[inline]
+    pub const fn weight_version(&self) -> u64 {
+        self.weight_version
+    }
+
+    /// Read-only reference to the validated CSR topology.
+    #[inline]
+    pub fn csr(&self) -> &Csr {
+        &self.csr
+    }
+
+    /// Read-only slice of edge weights aligned with `self.csr().col`.
+    #[inline]
+    pub fn weights(&self) -> &[f32] {
+        &self.weights
+    }
+
+    /// Number of rows.
+    #[inline]
+    pub fn nrows(&self) -> usize {
+        self.csr.nrows()
+    }
+
+    /// Declared number of columns.
+    #[inline]
+    pub fn ncols(&self) -> usize {
+        self.csr.ncols()
+    }
+
+    /// Number of stored non-zeros (edges).
+    #[inline]
+    pub fn nnz(&self) -> usize {
+        self.csr.nnz()
+    }
+
+    /// Update a single edge weight and increment [`weight_version`](Self::weight_version).
+    pub fn set_weight(&mut self, edge_idx: usize, value: f32) -> Result<(), TrackedSparseError> {
+        let nnz = self.weights.len();
+        let slot = self
+            .weights
+            .get_mut(edge_idx)
+            .ok_or(TrackedSparseError::EdgeOutOfBounds { edge_idx, nnz })?;
+        *slot = value;
+        self.weight_version = self
+            .weight_version
+            .checked_add(1)
+            .expect("TrackedSparseMatrix weight_version overflowed u64");
+        Ok(())
+    }
+
+    /// Mutate weights in place via a fixed-length slice and increment
+    /// [`weight_version`](Self::weight_version).
+    ///
+    /// Increments `weight_version` before invoking `f` so even a panic unwind
+    /// after partial mutation cannot leave a cached GPU operator with stale
+    /// weights.
+    pub fn update_weights_mut<R>(&mut self, f: impl FnOnce(&mut [f32]) -> R) -> R {
+        self.weight_version = self
+            .weight_version
+            .checked_add(1)
+            .expect("TrackedSparseMatrix weight_version overflowed u64");
+        f(&mut self.weights)
+    }
+
+    /// Replace both CSR topology and edge weights after validating the new
+    /// layout. If validation fails, existing state and version counters remain
+    /// untouched.
+    pub fn replace_topology(
+        &mut self,
+        csr: Csr,
+        weights: Vec<f32>,
+    ) -> Result<(), TrackedSparseError> {
+        validate_csr(&csr.row_ptr, &csr.col, csr.ncols())?;
+        if weights.len() != csr.nnz() {
+            return Err(TrackedSparseError::WeightCountMismatch {
+                expected: csr.nnz(),
+                actual: weights.len(),
+            });
+        }
+        self.csr = csr;
+        self.weights = weights;
+        self.topology_version = self
+            .topology_version
+            .checked_add(1)
+            .expect("TrackedSparseMatrix topology_version overflowed u64");
+        self.weight_version = self
+            .weight_version
+            .checked_add(1)
+            .expect("TrackedSparseMatrix weight_version overflowed u64");
+        Ok(())
+    }
+}
 
 /// Compressed-sparse-row connectivity graph.
 ///
@@ -261,8 +487,9 @@ impl Csc {
             let end = csr.row_ptr[r + 1] as usize;
             let row_u32 =
                 u32::try_from(r).map_err(|_| CsrError::OffsetOverflow { what: "row index" })?;
-            for e in start..end {
-                let c = csr.col[e] as usize;
+            for (offset, &col_val) in csr.col[start..end].iter().enumerate() {
+                let e = start + offset;
+                let c = col_val as usize;
                 let slot = next[c] as usize;
                 row[slot] = row_u32;
                 edge_idx[slot] = u32::try_from(e)
@@ -524,6 +751,105 @@ mod tests {
             csr.col.as_ptr(),
             expected_col_ptr,
             "Csr::from_parts must move col without cloning"
+        );
+    }
+
+    #[test]
+    fn tracked_sparse_matrix_versions_and_validation() {
+        use super::{TrackedSparseError, TrackedSparseMatrix};
+
+        let csr = Csr::from_adjacency(&[vec![1, 2], vec![0], vec![0, 1]]);
+        let mut mat =
+            TrackedSparseMatrix::new(csr.clone(), vec![1.0, 2.0, 3.0, 4.0, 5.0]).expect("valid");
+        let mat2 = TrackedSparseMatrix::new(csr.clone(), vec![1.0, 2.0, 3.0, 4.0, 5.0])
+            .expect("valid second handle");
+        assert_ne!(
+            mat.handle_id(),
+            mat2.handle_id(),
+            "distinct handles must have unique handle_id"
+        );
+        let cloned = mat.clone();
+        assert_ne!(
+            mat.handle_id(),
+            cloned.handle_id(),
+            "cloned handle must have a distinct handle_id"
+        );
+        assert_eq!(mat.topology_version(), 1);
+        assert_eq!(mat.weight_version(), 1);
+
+        // set_weight increments weight_version only
+        mat.set_weight(0, -2.5).expect("valid edge_idx");
+        assert_eq!(mat.weights()[0], -2.5);
+        assert_eq!(mat.topology_version(), 1);
+        assert_eq!(mat.weight_version(), 2);
+
+        // Out-of-bounds set_weight fails without bumping version
+        assert_eq!(
+            mat.set_weight(99, 1.0),
+            Err(TrackedSparseError::EdgeOutOfBounds {
+                edge_idx: 99,
+                nnz: 5
+            })
+        );
+        assert_eq!(mat.weight_version(), 2);
+
+        // update_weights_mut increments weight_version
+        let sum: f32 = mat.update_weights_mut(|ws| {
+            ws[4] = -0.0;
+            ws.iter().sum()
+        });
+        assert_eq!(mat.weight_version(), 3);
+        assert_eq!(mat.topology_version(), 1);
+        assert_eq!(mat.weights()[4].to_bits(), (-0.0f32).to_bits());
+        assert!((sum - 6.5).abs() < 1e-6);
+
+        // replace_topology rejects invalid CSR without mutating state
+        let mut bad_csr = csr.clone();
+        bad_csr.col[0] = 999; // out of range
+        let err = mat
+            .replace_topology(bad_csr, vec![1.0; 5])
+            .expect_err("invalid CSR must be rejected");
+        assert!(matches!(
+            err,
+            TrackedSparseError::InvalidCsr(CsrError::ColumnOutOfRange { col: 999, ncols: 3 })
+        ));
+        assert_eq!(mat.topology_version(), 1);
+        assert_eq!(mat.weight_version(), 3);
+        assert_eq!(mat.weights()[0], -2.5);
+
+        // replace_topology rejects weight length mismatch without mutating state
+        let new_csr = Csr::from_adjacency(&[vec![0], vec![1]]);
+        assert_eq!(
+            mat.replace_topology(new_csr.clone(), vec![1.0]),
+            Err(TrackedSparseError::WeightCountMismatch {
+                expected: 2,
+                actual: 1
+            })
+        );
+        assert_eq!(mat.topology_version(), 1);
+        assert_eq!(mat.weight_version(), 3);
+        assert_eq!(mat.nrows(), 3);
+
+        // Valid replace_topology increments both topology_version and weight_version
+        mat.replace_topology(new_csr, vec![0.5, 1.5])
+            .expect("valid topology replacement");
+        assert_eq!(mat.topology_version(), 2);
+        assert_eq!(mat.weight_version(), 4);
+        assert_eq!(mat.nrows(), 2);
+        assert_eq!(mat.nnz(), 2);
+        assert_eq!(mat.weights(), &[0.5, 1.5]);
+    }
+
+    #[test]
+    fn tracked_sparse_matrix_rejects_unchecked_corrupt_csr() {
+        use super::{TrackedSparseError, TrackedSparseMatrix};
+
+        let bad_csr = Csr::from_parts_unchecked(vec![0, 2], vec![2, 0]);
+        let err = TrackedSparseMatrix::new(bad_csr, vec![1.0, 2.0])
+            .expect_err("unsorted unchecked CSR must be rejected");
+        assert_eq!(
+            err,
+            TrackedSparseError::InvalidCsr(CsrError::RowUnsorted { row: 0, edge: 1 })
         );
     }
 }

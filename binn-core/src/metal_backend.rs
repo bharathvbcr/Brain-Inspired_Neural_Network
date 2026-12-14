@@ -20,11 +20,13 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::fmt;
+use std::ops::Range;
 
 #[cfg(feature = "gpu")]
 use std::cell::{Cell, RefCell};
 
-use crate::sparse::Csr;
+use crate::simd::LANES;
+use crate::sparse::{Csr, TrackedSparseMatrix};
 
 /// Whether native Metal GPU kernel dispatch is implemented end-to-end via sparsl.
 ///
@@ -151,9 +153,207 @@ fn overwrite_f32_bits(dst: &mut Vec<u32>, weights: &[f32]) {
     }
 }
 
-/// Cached sparsl operator: weights stay resident across ticks with the same
-/// topology and bit-identical weights; rebuilt when shape or CSR indices
-/// change, and re-uploaded via `set_weights` only when weight bits change.
+/// Cache transition decision for a versioned [`TrackedSparseMatrix`] dispatch.
+#[cfg(any(feature = "gpu", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrackedCacheAction {
+    /// `(handle_id, topology_version, weight_version)` all match: O(1) dispatch.
+    Hit,
+    /// Same handle and topology, but `weight_version` changed: call `set_weights`.
+    UpdateWeights,
+    /// Different handle or `topology_version` changed: rebuild `SparseOp`.
+    Rebuild,
+}
+
+#[cfg(any(feature = "gpu", test))]
+#[inline]
+fn tracked_cache_action(cached: (u64, u64, u64), incoming: (u64, u64, u64)) -> TrackedCacheAction {
+    if cached.0 != incoming.0 || cached.1 != incoming.1 {
+        TrackedCacheAction::Rebuild
+    } else if cached.2 != incoming.2 {
+        TrackedCacheAction::UpdateWeights
+    } else {
+        TrackedCacheAction::Hit
+    }
+}
+
+/// Validate `row_ptr` structural invariants up front before entering parallel
+/// partitioning or row-slice indexing.
+#[inline]
+fn validate_row_ptr(row_ptr: &[u32], nnz: usize) {
+    assert!(!row_ptr.is_empty(), "CSR row_ptr must not be empty");
+    assert_eq!(row_ptr[0], 0, "CSR row_ptr must start at 0");
+    for w in row_ptr.windows(2) {
+        assert!(
+            w[1] >= w[0],
+            "CSR row_ptr must be monotonic ({} < {})",
+            w[1],
+            w[0]
+        );
+    }
+    assert_eq!(
+        *row_ptr.last().expect("row_ptr non-empty") as usize,
+        nnz,
+        "CSR row_ptr end must equal nnz"
+    );
+}
+
+/// Compute deterministic NNZ-balanced contiguous row partitions covering
+/// `0..nrows`, where every partition has at least `min_rows` rows (when
+/// `nrows >= min_rows`).
+fn compute_nnz_partitions(
+    row_ptr: &[u32],
+    min_rows: usize,
+    target_chunks: usize,
+) -> Vec<Range<usize>> {
+    let nrows = row_ptr.len().saturating_sub(1);
+    if nrows == 0 {
+        return Vec::new();
+    }
+    let min_rows = min_rows.max(1);
+    let max_chunks = (nrows / min_rows).max(1);
+    let num_chunks = target_chunks.clamp(1, max_chunks);
+    if num_chunks == 1 {
+        return vec![Range {
+            start: 0,
+            end: nrows,
+        }];
+    }
+
+    let total_nnz = row_ptr[nrows] as u64;
+    let mut partitions = Vec::with_capacity(num_chunks);
+    let mut start = 0usize;
+
+    for chunk_idx in 0..num_chunks {
+        let remaining_chunks = num_chunks - chunk_idx;
+        if remaining_chunks == 1 {
+            partitions.push(start..nrows);
+            break;
+        }
+        let min_end = start + min_rows;
+        let max_end = nrows - (remaining_chunks - 1) * min_rows;
+        if min_end >= max_end {
+            partitions.push(start..min_end);
+            start = min_end;
+            continue;
+        }
+
+        let start_nnz = row_ptr[start] as u64;
+        let remaining_nnz = total_nnz - start_nnz;
+        let end = if remaining_nnz == 0 {
+            let rem_rows = nrows - start;
+            (start + rem_rows / remaining_chunks).clamp(min_end, max_end)
+        } else {
+            let target_nnz = start_nnz + remaining_nnz / remaining_chunks as u64;
+            let rel = row_ptr[min_end..=max_end].partition_point(|&p| (p as u64) < target_nnz);
+            (min_end + rel).min(max_end)
+        };
+        partitions.push(start..end);
+        start = end;
+    }
+
+    partitions
+}
+
+/// Split a mutable slice into contiguous disjoint chunks matching `ranges`.
+fn split_mut_by_ranges<'a, T>(
+    mut slice: &'a mut [T],
+    ranges: &[Range<usize>],
+) -> Vec<(usize, &'a mut [T])> {
+    let mut out = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        let len = r.end - r.start;
+        let (head, tail) = slice.split_at_mut(len);
+        out.push((r.start, head));
+        slice = tail;
+    }
+    debug_assert!(slice.is_empty());
+    out
+}
+
+/// Safe-Rust 4-accumulator SpMV dot product over pre-sliced row columns and
+/// weights, breaking the scalar FMA dependency chain and eliminating per-element
+/// bounds checks on `cols` and `weights`.
+#[inline]
+fn spmv_row_4acc(cols: &[u32], weights: &[f32], x: &[f32]) -> f32 {
+    debug_assert_eq!(cols.len(), weights.len());
+    let (col_chunks, col_rem) = cols.as_chunks::<4>();
+    let (w_chunks, w_rem) = weights.as_chunks::<4>();
+
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
+
+    for (c, w) in col_chunks.iter().zip(w_chunks.iter()) {
+        acc0 += w[0] * x[c[0] as usize];
+        acc1 += w[1] * x[c[1] as usize];
+        acc2 += w[2] * x[c[2] as usize];
+        acc3 += w[3] * x[c[3] as usize];
+    }
+
+    let mut tail = 0.0f32;
+    for (&c, &w) in col_rem.iter().zip(w_rem.iter()) {
+        tail += w * x[c as usize];
+    }
+
+    ((acc0 + acc1) + (acc2 + acc3)) + tail
+}
+
+/// Branchless `LANES`-wide LIF membrane integration preserving exact
+/// `voltage >= theta` threshold semantics.
+#[inline]
+fn lif_integrate_slice_simd(
+    v: &mut [f32],
+    theta: &mut [f32],
+    currents: &[f32],
+    spikes: &mut [bool],
+    decay: f32,
+    v_reset: f32,
+    delta_theta: f32,
+) {
+    let (v_chunks, v_rem) = v.as_chunks_mut::<LANES>();
+    let (th_chunks, th_rem) = theta.as_chunks_mut::<LANES>();
+    let (curr_chunks, curr_rem) = currents.as_chunks::<LANES>();
+    let (spk_chunks, spk_rem) = spikes.as_chunks_mut::<LANES>();
+
+    for (((vc, thc), cc), sc) in v_chunks
+        .iter_mut()
+        .zip(th_chunks.iter_mut())
+        .zip(curr_chunks.iter())
+        .zip(spk_chunks.iter_mut())
+    {
+        for lane in 0..LANES {
+            let voltage = vc[lane] * decay + cc[lane];
+            let spiked = voltage >= thc[lane];
+            sc[lane] = spiked;
+            vc[lane] = if spiked { v_reset } else { voltage };
+            thc[lane] = if spiked {
+                thc[lane] + delta_theta
+            } else {
+                thc[lane]
+            };
+        }
+    }
+
+    for (((vi, thi), &ci), si) in v_rem
+        .iter_mut()
+        .zip(th_rem.iter_mut())
+        .zip(curr_rem.iter())
+        .zip(spk_rem.iter_mut())
+    {
+        let voltage = *vi * decay + ci;
+        let spiked = voltage >= *thi;
+        *si = spiked;
+        *vi = if spiked { v_reset } else { voltage };
+        *thi = if spiked { *thi + delta_theta } else { *thi };
+    }
+}
+
+/// Cached sparsl operator for legacy raw-slice callers: weights stay resident
+/// across ticks with the same topology and bit-identical weights; rebuilt when
+/// shape or CSR indices change, and re-uploaded via `set_weights` only when
+/// weight bits change.
 #[cfg(feature = "gpu")]
 struct MetalOpCache {
     ncols: usize,
@@ -163,11 +363,28 @@ struct MetalOpCache {
     op: sparsl::SparseOp,
 }
 
+/// Cached sparsl operator for [`TrackedSparseMatrix`] callers: stores zero
+/// host clones of `row_ptr`, `col`, or `weights_bits` and validates cache hits
+/// in `O(1)` via `(handle_id, topology_version, weight_version)`.
+#[cfg(feature = "gpu")]
+struct TrackedMetalOpCache {
+    handle_id: u64,
+    topology_version: u64,
+    weight_version: u64,
+    op: sparsl::SparseOp,
+}
+
+#[cfg(feature = "gpu")]
+enum MetalCacheEntry {
+    Legacy(MetalOpCache),
+    Tracked(TrackedMetalOpCache),
+}
+
 /// Metal device plus a prepared [`sparsl::SparseOp`] cache.
 #[cfg(feature = "gpu")]
 struct MetalGpuState {
     device: sparsl::Device,
-    cache: RefCell<Option<MetalOpCache>>,
+    cache: RefCell<Option<MetalCacheEntry>>,
     prepares: Cell<u64>,
     weight_uploads: Cell<u64>,
     lif_uploads: Cell<u64>,
@@ -197,8 +414,10 @@ impl MetalGpuState {
 
         let mut slot = self.cache.borrow_mut();
         let rebuild = match slot.as_ref() {
-            None => true,
-            Some(c) => c.ncols != ncols || c.row_ptr != csr.row_ptr || c.col != csr.col,
+            Some(MetalCacheEntry::Legacy(c)) => {
+                c.ncols != ncols || c.row_ptr != csr.row_ptr || c.col != csr.col
+            }
+            _ => true,
         };
         if rebuild {
             let inner = csr.to_sparsl();
@@ -210,14 +429,14 @@ impl MetalGpuState {
             overwrite_f32_bits(&mut weights_bits, weights);
             self.prepares.set(self.prepares.get() + 1);
             self.weight_uploads.set(self.weight_uploads.get() + 1);
-            *slot = Some(MetalOpCache {
+            *slot = Some(MetalCacheEntry::Legacy(MetalOpCache {
                 ncols,
                 row_ptr: csr.row_ptr.clone(),
                 col: csr.col.clone(),
                 weights_bits,
                 op,
-            });
-        } else if let Some(c) = slot.as_mut() {
+            }));
+        } else if let Some(MetalCacheEntry::Legacy(c)) = slot.as_mut() {
             if !f32_bits_eq(&c.weights_bits, weights) {
                 c.op.set_weights(weights).map_err(|e| e.to_string())?;
                 overwrite_f32_bits(&mut c.weights_bits, weights);
@@ -235,9 +454,68 @@ impl MetalGpuState {
     ) -> Result<R, String> {
         self.ensure_op(csr, weights)?;
         let mut slot = self.cache.borrow_mut();
-        let cache = slot
-            .as_mut()
-            .expect("ensure_op must leave a prepared SparseOp");
+        let Some(MetalCacheEntry::Legacy(cache)) = slot.as_mut() else {
+            unreachable!("ensure_op must leave a Legacy SparseOp cache entry");
+        };
+        f(&mut cache.op)
+    }
+
+    fn ensure_tracked_op(&self, matrix: &TrackedSparseMatrix) -> Result<(), String> {
+        let incoming = (
+            matrix.handle_id(),
+            matrix.topology_version(),
+            matrix.weight_version(),
+        );
+        let mut slot = self.cache.borrow_mut();
+        let action = match slot.as_ref() {
+            Some(MetalCacheEntry::Tracked(c)) => tracked_cache_action(
+                (c.handle_id, c.topology_version, c.weight_version),
+                incoming,
+            ),
+            _ => TrackedCacheAction::Rebuild,
+        };
+
+        match action {
+            TrackedCacheAction::Hit => Ok(()),
+            TrackedCacheAction::UpdateWeights => {
+                let Some(MetalCacheEntry::Tracked(c)) = slot.as_mut() else {
+                    unreachable!("UpdateWeights requires a Tracked cache entry");
+                };
+                c.op.set_weights(matrix.weights())
+                    .map_err(|e| e.to_string())?;
+                c.weight_version = incoming.2;
+                self.weight_uploads.set(self.weight_uploads.get() + 1);
+                Ok(())
+            }
+            TrackedCacheAction::Rebuild => {
+                let inner = matrix.csr().to_sparsl();
+                let op = self
+                    .device
+                    .prepare(&inner, matrix.ncols(), matrix.weights())
+                    .map_err(|e| e.to_string())?;
+                self.prepares.set(self.prepares.get() + 1);
+                self.weight_uploads.set(self.weight_uploads.get() + 1);
+                *slot = Some(MetalCacheEntry::Tracked(TrackedMetalOpCache {
+                    handle_id: incoming.0,
+                    topology_version: incoming.1,
+                    weight_version: incoming.2,
+                    op,
+                }));
+                Ok(())
+            }
+        }
+    }
+
+    fn with_tracked_op_mut<R>(
+        &self,
+        matrix: &TrackedSparseMatrix,
+        f: impl FnOnce(&mut sparsl::SparseOp) -> Result<R, String>,
+    ) -> Result<R, String> {
+        self.ensure_tracked_op(matrix)?;
+        let mut slot = self.cache.borrow_mut();
+        let Some(MetalCacheEntry::Tracked(cache)) = slot.as_mut() else {
+            unreachable!("ensure_tracked_op must leave a Tracked SparseOp cache entry");
+        };
         f(&mut cache.op)
     }
 }
@@ -338,6 +616,17 @@ impl SpmvBackend {
         &self.config
     }
 
+    /// Minimum CPU chunk grain derived from [`SpmvBackendConfig::batch_size`],
+    /// clamped so `0` becomes `1`.
+    #[inline]
+    pub const fn effective_batch_size(&self) -> usize {
+        if self.config.batch_size == 0 {
+            1
+        } else {
+            self.config.batch_size
+        }
+    }
+
     /// Underlying sparsl device when this handle is Metal GPU.
     ///
     /// Used by labelled crossover drivers that need resident `SparseOp` ticks
@@ -414,7 +703,10 @@ impl SpmvBackend {
         assert_eq!(weights.len(), csr.nnz(), "weights dimension mismatch");
 
         match self.config.backend {
-            Backend::CpuParallel => Self::spmv_cpu(csr, weights, x, y),
+            Backend::CpuParallel => {
+                validate_row_ptr(&csr.row_ptr, weights.len());
+                Self::spmv_cpu(csr, weights, x, y, self.effective_batch_size());
+            }
             Backend::MetalGpu => {
                 #[cfg(feature = "gpu")]
                 {
@@ -437,22 +729,83 @@ impl SpmvBackend {
         }
     }
 
-    fn spmv_cpu(csr: &Csr, weights: &[f32], x: &[f32], y: &mut [f32]) {
+    /// Execute Sparse Matrix-Vector Multiply (`y = y + A · x`) using a
+    /// versioned [`TrackedSparseMatrix`].
+    ///
+    /// On Metal GPU, cache hits validate `(handle_id, topology_version,
+    /// weight_version)` in `O(1)` time without reading `row_ptr`, `col`, or
+    /// `weights` on CPU and without duplicating host buffers.
+    pub fn spmv_tracked(&self, matrix: &TrackedSparseMatrix, x: &[f32], y: &mut [f32]) {
+        assert!(x.len() >= matrix.ncols(), "x dimension mismatch");
+        assert_eq!(y.len(), matrix.nrows(), "y dimension mismatch");
+
+        match self.config.backend {
+            Backend::CpuParallel => {
+                Self::spmv_cpu(
+                    matrix.csr(),
+                    matrix.weights(),
+                    x,
+                    y,
+                    self.effective_batch_size(),
+                );
+            }
+            Backend::MetalGpu => {
+                #[cfg(feature = "gpu")]
+                {
+                    let state = self
+                        .metal
+                        .as_ref()
+                        .expect("MetalGpu SpmvBackend must hold a device");
+                    state
+                        .with_tracked_op_mut(matrix, |op| op.spmv(x, y).map_err(|e| e.to_string()))
+                        .unwrap_or_else(|e| panic!("Metal tracked SpMV failed: {e}"));
+                }
+                #[cfg(not(feature = "gpu"))]
+                {
+                    unreachable!(
+                        "SpmvBackend holds Backend::MetalGpu without the gpu feature; \
+                         SpmvBackend::try_new must reject it"
+                    );
+                }
+            }
+        }
+    }
+
+    fn spmv_cpu(csr: &Csr, weights: &[f32], x: &[f32], y: &mut [f32], min_rows: usize) {
         use rayon::prelude::*;
 
-        y.par_iter_mut()
-            .enumerate()
-            .with_min_len(64)
-            .for_each(|(r, y_val)| {
+        let target_chunks = rayon::current_num_threads().saturating_mul(4).max(1);
+        let partitions = compute_nnz_partitions(&csr.row_ptr, min_rows, target_chunks);
+        if partitions.is_empty() {
+            return;
+        }
+        if partitions.len() == 1 {
+            let range = &partitions[0];
+            for (r, y_val) in (range.start..range.end).zip(y.iter_mut()) {
                 let row_start = csr.row_ptr[r] as usize;
                 let row_end = csr.row_ptr[r + 1] as usize;
-                let mut sum = 0.0f32;
-                for i in row_start..row_end {
-                    let col = csr.col[i] as usize;
-                    sum += weights[i] * x[col];
-                }
-                *y_val += sum;
-            });
+                *y_val += spmv_row_4acc(
+                    &csr.col[row_start..row_end],
+                    &weights[row_start..row_end],
+                    x,
+                );
+            }
+            return;
+        }
+
+        let y_chunks = split_mut_by_ranges(y, &partitions);
+        y_chunks.into_par_iter().for_each(|(row_offset, y_chunk)| {
+            for (local_r, y_val) in y_chunk.iter_mut().enumerate() {
+                let r = row_offset + local_r;
+                let row_start = csr.row_ptr[r] as usize;
+                let row_end = csr.row_ptr[r + 1] as usize;
+                *y_val += spmv_row_4acc(
+                    &csr.col[row_start..row_end],
+                    &weights[row_start..row_end],
+                    x,
+                );
+            }
+        });
     }
 
     /// Parallel batch LIF membrane integrate and threshold spike check.
@@ -475,21 +828,26 @@ impl SpmvBackend {
             Backend::CpuParallel => {
                 use rayon::prelude::*;
 
-                v.par_iter_mut()
-                    .zip(theta.par_iter_mut())
-                    .zip(currents.par_iter())
-                    .zip(spikes.par_iter_mut())
-                    .with_min_len(64)
-                    .for_each(|(((v_i, th_i), &curr_i), spk_i)| {
-                        let voltage = *v_i * decay + curr_i;
-                        if voltage >= *th_i {
-                            *spk_i = true;
-                            *v_i = v_reset;
-                            *th_i += delta_theta;
-                        } else {
-                            *spk_i = false;
-                            *v_i = voltage;
-                        }
+                let chunk_len = self.effective_batch_size();
+                if n <= chunk_len {
+                    lif_integrate_slice_simd(
+                        v,
+                        theta,
+                        currents,
+                        spikes,
+                        decay,
+                        v_reset,
+                        delta_theta,
+                    );
+                    return;
+                }
+
+                v.par_chunks_mut(chunk_len)
+                    .zip(theta.par_chunks_mut(chunk_len))
+                    .zip(currents.par_chunks(chunk_len))
+                    .zip(spikes.par_chunks_mut(chunk_len))
+                    .for_each(|(((vc, thc), cc), sc)| {
+                        lif_integrate_slice_simd(vc, thc, cc, sc, decay, v_reset, delta_theta);
                     });
             }
             Backend::MetalGpu => {
@@ -519,6 +877,149 @@ impl SpmvBackend {
         }
     }
 
+    fn fused_spmv_lif_cpu(
+        csr: &Csr,
+        weights: &[f32],
+        x: &[f32],
+        v: &mut [f32],
+        theta: &mut [f32],
+        spikes: &mut [bool],
+        decay: f32,
+        v_reset: f32,
+        delta_theta: f32,
+        min_rows: usize,
+    ) {
+        use rayon::prelude::*;
+
+        let target_chunks = rayon::current_num_threads().saturating_mul(4).max(1);
+        let partitions = compute_nnz_partitions(&csr.row_ptr, min_rows, target_chunks);
+        if partitions.is_empty() {
+            return;
+        }
+        if partitions.len() == 1 {
+            let range = &partitions[0];
+            for (r, ((v_i, th_i), spk_i)) in (range.start..range.end)
+                .zip(v.iter_mut().zip(theta.iter_mut()).zip(spikes.iter_mut()))
+            {
+                let row_start = csr.row_ptr[r] as usize;
+                let row_end = csr.row_ptr[r + 1] as usize;
+                let synaptic_sum = spmv_row_4acc(
+                    &csr.col[row_start..row_end],
+                    &weights[row_start..row_end],
+                    x,
+                );
+                let voltage = *v_i * decay + synaptic_sum;
+                let spiked = voltage >= *th_i;
+                *spk_i = spiked;
+                *v_i = if spiked { v_reset } else { voltage };
+                *th_i = if spiked { *th_i + delta_theta } else { *th_i };
+            }
+            return;
+        }
+
+        let v_chunks = split_mut_by_ranges(v, &partitions);
+        let th_chunks = split_mut_by_ranges(theta, &partitions);
+        let spk_chunks = split_mut_by_ranges(spikes, &partitions);
+
+        v_chunks
+            .into_par_iter()
+            .zip(th_chunks.into_par_iter())
+            .zip(spk_chunks.into_par_iter())
+            .for_each(|(((row_offset, v_chunk), (_, th_chunk)), (_, spk_chunk))| {
+                for (local_r, ((v_i, th_i), spk_i)) in v_chunk
+                    .iter_mut()
+                    .zip(th_chunk.iter_mut())
+                    .zip(spk_chunk.iter_mut())
+                    .enumerate()
+                {
+                    let r = row_offset + local_r;
+                    let row_start = csr.row_ptr[r] as usize;
+                    let row_end = csr.row_ptr[r + 1] as usize;
+                    let synaptic_sum = spmv_row_4acc(
+                        &csr.col[row_start..row_end],
+                        &weights[row_start..row_end],
+                        x,
+                    );
+                    let voltage = *v_i * decay + synaptic_sum;
+                    let spiked = voltage >= *th_i;
+                    *spk_i = spiked;
+                    *v_i = if spiked { v_reset } else { voltage };
+                    *th_i = if spiked { *th_i + delta_theta } else { *th_i };
+                }
+            });
+    }
+
+    fn fused_spmv_lif_steps_cpu(
+        csr: &Csr,
+        weights: &[f32],
+        xs: &[&[f32]],
+        v: &mut [f32],
+        theta: &mut [f32],
+        spikes: &mut [bool],
+        decay: f32,
+        v_reset: f32,
+        delta_theta: f32,
+        min_rows: usize,
+    ) {
+        use rayon::prelude::*;
+
+        let target_chunks = rayon::current_num_threads().saturating_mul(4).max(1);
+        let partitions = compute_nnz_partitions(&csr.row_ptr, min_rows, target_chunks);
+        if partitions.is_empty() {
+            return;
+        }
+
+        let run_partition = |row_offset: usize,
+                             v_chunk: &mut [f32],
+                             th_chunk: &mut [f32],
+                             spk_chunk: &mut [bool]| {
+            for (local_r, ((v_i, th_i), spk_i)) in v_chunk
+                .iter_mut()
+                .zip(th_chunk.iter_mut())
+                .zip(spk_chunk.iter_mut())
+                .enumerate()
+            {
+                let r = row_offset + local_r;
+                let row_start = csr.row_ptr[r] as usize;
+                let row_end = csr.row_ptr[r + 1] as usize;
+                let cols = &csr.col[row_start..row_end];
+                let row_weights = &weights[row_start..row_end];
+
+                let mut v_reg = *v_i;
+                let mut th_reg = *th_i;
+                let mut spk_reg = false;
+                for x in xs {
+                    let synaptic_sum = spmv_row_4acc(cols, row_weights, x);
+                    let voltage = v_reg * decay + synaptic_sum;
+                    let spiked = voltage >= th_reg;
+                    spk_reg = spiked;
+                    v_reg = if spiked { v_reset } else { voltage };
+                    th_reg = if spiked { th_reg + delta_theta } else { th_reg };
+                }
+                *v_i = v_reg;
+                *th_i = th_reg;
+                *spk_i = spk_reg;
+            }
+        };
+
+        if partitions.len() == 1 {
+            run_partition(partitions[0].start, v, theta, spikes);
+            return;
+        }
+
+        let v_chunks = split_mut_by_ranges(v, &partitions);
+        let th_chunks = split_mut_by_ranges(theta, &partitions);
+        let spk_chunks = split_mut_by_ranges(spikes, &partitions);
+
+        v_chunks
+            .into_par_iter()
+            .zip(th_chunks.into_par_iter())
+            .zip(spk_chunks.into_par_iter())
+            .for_each(|(((row_offset, v_chunk), (_, th_chunk)), (_, spk_chunk))| {
+                run_partition(row_offset, v_chunk, th_chunk, spk_chunk);
+            });
+    }
+
     /// Fused CSR SpMV + LIF integration (single pass).
     pub fn fused_spmv_lif_integrate(
         &self,
@@ -541,31 +1042,19 @@ impl SpmvBackend {
 
         match self.config.backend {
             Backend::CpuParallel => {
-                use rayon::prelude::*;
-
-                v.par_iter_mut()
-                    .zip(theta.par_iter_mut())
-                    .zip(spikes.par_iter_mut())
-                    .enumerate()
-                    .with_min_len(64)
-                    .for_each(|(r, ((v_i, th_i), spk_i))| {
-                        let row_start = csr.row_ptr[r] as usize;
-                        let row_end = csr.row_ptr[r + 1] as usize;
-                        let mut synaptic_sum = 0.0f32;
-                        for i in row_start..row_end {
-                            let col = csr.col[i] as usize;
-                            synaptic_sum += weights[i] * x[col];
-                        }
-                        let voltage = *v_i * decay + synaptic_sum;
-                        if voltage >= *th_i {
-                            *spk_i = true;
-                            *v_i = v_reset;
-                            *th_i += delta_theta;
-                        } else {
-                            *spk_i = false;
-                            *v_i = voltage;
-                        }
-                    });
+                validate_row_ptr(&csr.row_ptr, weights.len());
+                Self::fused_spmv_lif_cpu(
+                    csr,
+                    weights,
+                    x,
+                    v,
+                    theta,
+                    spikes,
+                    decay,
+                    v_reset,
+                    delta_theta,
+                    self.effective_batch_size(),
+                );
             }
             Backend::MetalGpu => {
                 #[cfg(feature = "gpu")]
@@ -596,9 +1085,72 @@ impl SpmvBackend {
         }
     }
 
+    /// Fused CSR SpMV + LIF integration using a versioned [`TrackedSparseMatrix`].
+    pub fn fused_spmv_lif_tracked(
+        &self,
+        matrix: &TrackedSparseMatrix,
+        x: &[f32],
+        v: &mut [f32],
+        theta: &mut [f32],
+        spikes: &mut [bool],
+        decay: f32,
+        v_reset: f32,
+        delta_theta: f32,
+    ) {
+        let n = v.len();
+        assert_eq!(n, matrix.nrows());
+        assert_eq!(theta.len(), n);
+        assert_eq!(spikes.len(), n);
+        assert!(x.len() >= matrix.ncols());
+
+        match self.config.backend {
+            Backend::CpuParallel => {
+                Self::fused_spmv_lif_cpu(
+                    matrix.csr(),
+                    matrix.weights(),
+                    x,
+                    v,
+                    theta,
+                    spikes,
+                    decay,
+                    v_reset,
+                    delta_theta,
+                    self.effective_batch_size(),
+                );
+            }
+            Backend::MetalGpu => {
+                #[cfg(feature = "gpu")]
+                {
+                    let state = self
+                        .metal
+                        .as_ref()
+                        .expect("MetalGpu SpmvBackend must hold a device");
+                    let params = sparsl::LifParams::new(decay, v_reset, delta_theta)
+                        .unwrap_or_else(|e| panic!("invalid LIF params: {e}"));
+                    state
+                        .with_tracked_op_mut(matrix, |op| {
+                            op.fused_spmv_lif(x, v, theta, spikes, params)
+                                .map_err(|e| e.to_string())
+                        })
+                        .unwrap_or_else(|e| panic!("Metal tracked fused SpMV+LIF failed: {e}"));
+                    state.lif_uploads.set(state.lif_uploads.get() + 1);
+                    state.lif_syncs.set(state.lif_syncs.get() + 1);
+                }
+                #[cfg(not(feature = "gpu"))]
+                {
+                    unreachable!(
+                        "SpmvBackend holds Backend::MetalGpu without the gpu feature; \
+                         SpmvBackend::try_new must reject it"
+                    );
+                }
+            }
+        }
+    }
+
     /// Multi-tick fused CSR SpMV + LIF integration keeping `(v, theta, spikes)`
     /// resident on Metal across all `xs` steps (1 upload + 1 sync instead of
-    /// `xs.len()` uploads and `xs.len()` syncs).
+    /// `xs.len()` uploads and `xs.len()` syncs), and executing all `T` ticks
+    /// inside a single Rayon parallel region on CPU.
     pub fn fused_spmv_lif_steps(
         &self,
         csr: &Csr,
@@ -633,19 +1185,19 @@ impl SpmvBackend {
         match self.config.backend {
             Backend::CpuParallel => {
                 let _ = params;
-                for x in xs {
-                    self.fused_spmv_lif_integrate(
-                        csr,
-                        weights,
-                        x,
-                        v,
-                        theta,
-                        spikes,
-                        decay,
-                        v_reset,
-                        delta_theta,
-                    );
-                }
+                validate_row_ptr(&csr.row_ptr, weights.len());
+                Self::fused_spmv_lif_steps_cpu(
+                    csr,
+                    weights,
+                    xs,
+                    v,
+                    theta,
+                    spikes,
+                    decay,
+                    v_reset,
+                    delta_theta,
+                    self.effective_batch_size(),
+                );
             }
             Backend::MetalGpu => {
                 #[cfg(feature = "gpu")]
@@ -667,6 +1219,88 @@ impl SpmvBackend {
                                 .map_err(|e| e.to_string())
                         })
                         .unwrap_or_else(|e| panic!("Metal multi-tick fused SpMV+LIF failed: {e}"));
+                    state.lif_uploads.set(state.lif_uploads.get() + 1);
+                    state.lif_syncs.set(state.lif_syncs.get() + 1);
+                }
+                #[cfg(not(feature = "gpu"))]
+                {
+                    unreachable!(
+                        "SpmvBackend holds Backend::MetalGpu without the gpu feature; \
+                         SpmvBackend::try_new must reject it"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Multi-tick fused CSR SpMV + LIF integration using a versioned
+    /// [`TrackedSparseMatrix`].
+    pub fn fused_spmv_lif_steps_tracked(
+        &self,
+        matrix: &TrackedSparseMatrix,
+        xs: &[&[f32]],
+        v: &mut [f32],
+        theta: &mut [f32],
+        spikes: &mut [bool],
+        decay: f32,
+        v_reset: f32,
+        delta_theta: f32,
+    ) {
+        let n = v.len();
+        assert_eq!(n, matrix.nrows());
+        assert_eq!(theta.len(), n);
+        assert_eq!(spikes.len(), n);
+        let params = sparsl::LifParams::new(decay, v_reset, delta_theta)
+            .unwrap_or_else(|e| panic!("invalid LIF params: {e}"));
+        let ncols = matrix.ncols();
+        for (step_idx, x) in xs.iter().enumerate() {
+            assert!(
+                x.len() >= ncols,
+                "x[{step_idx}] dimension mismatch: got {}, need >= {ncols}",
+                x.len()
+            );
+        }
+        if xs.is_empty() {
+            return;
+        }
+
+        match self.config.backend {
+            Backend::CpuParallel => {
+                let _ = params;
+                Self::fused_spmv_lif_steps_cpu(
+                    matrix.csr(),
+                    matrix.weights(),
+                    xs,
+                    v,
+                    theta,
+                    spikes,
+                    decay,
+                    v_reset,
+                    delta_theta,
+                    self.effective_batch_size(),
+                );
+            }
+            Backend::MetalGpu => {
+                #[cfg(feature = "gpu")]
+                {
+                    let state = self
+                        .metal
+                        .as_ref()
+                        .expect("MetalGpu SpmvBackend must hold a device");
+                    state
+                        .with_tracked_op_mut(matrix, |op| {
+                            op.write_lif_state(v, theta).map_err(|e| e.to_string())?;
+                            for x in xs {
+                                op.write_x(&x[..ncols]).map_err(|e| e.to_string())?;
+                                op.fused_spmv_lif_resident(params)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            op.sync_lif_state(v, theta, spikes)
+                                .map_err(|e| e.to_string())
+                        })
+                        .unwrap_or_else(|e| {
+                            panic!("Metal tracked multi-tick fused SpMV+LIF failed: {e}")
+                        });
                     state.lif_uploads.set(state.lif_uploads.get() + 1);
                     state.lif_syncs.set(state.lif_syncs.get() + 1);
                 }
@@ -841,6 +1475,92 @@ impl MetalGpuContext {
                     .map_err(|e| e.to_string())
             })
             .unwrap_or_else(|e| panic!("Metal multi-tick fused SpMV+LIF failed: {e}"));
+        self.state.lif_uploads.set(self.state.lif_uploads.get() + 1);
+        self.state.lif_syncs.set(self.state.lif_syncs.get() + 1);
+    }
+
+    /// `y += A · x` using a versioned [`TrackedSparseMatrix`] with `O(1)`
+    /// `(handle_id, topology_version, weight_version)` cache checks and zero
+    /// host-side CSR/weight clones.
+    pub fn spmv_tracked(&self, matrix: &TrackedSparseMatrix, x: &[f32], y: &mut [f32]) {
+        assert!(x.len() >= matrix.ncols(), "x dimension mismatch");
+        assert_eq!(y.len(), matrix.nrows(), "y dimension mismatch");
+        self.state
+            .with_tracked_op_mut(matrix, |op| op.spmv(x, y).map_err(|e| e.to_string()))
+            .unwrap_or_else(|e| panic!("Metal tracked SpMV failed: {e}"));
+    }
+
+    /// Fused SpMV + LIF using a versioned [`TrackedSparseMatrix`].
+    pub fn fused_spmv_lif_tracked(
+        &self,
+        matrix: &TrackedSparseMatrix,
+        x: &[f32],
+        v: &mut [f32],
+        theta: &mut [f32],
+        spikes: &mut [bool],
+        decay: f32,
+        v_reset: f32,
+        delta_theta: f32,
+    ) {
+        let n = v.len();
+        assert_eq!(n, matrix.nrows());
+        assert_eq!(theta.len(), n);
+        assert_eq!(spikes.len(), n);
+        assert!(x.len() >= matrix.ncols());
+        let params = sparsl::LifParams::new(decay, v_reset, delta_theta)
+            .unwrap_or_else(|e| panic!("invalid LIF params: {e}"));
+        self.state
+            .with_tracked_op_mut(matrix, |op| {
+                op.fused_spmv_lif(x, v, theta, spikes, params)
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap_or_else(|e| panic!("Metal tracked fused SpMV+LIF failed: {e}"));
+        self.state.lif_uploads.set(self.state.lif_uploads.get() + 1);
+        self.state.lif_syncs.set(self.state.lif_syncs.get() + 1);
+    }
+
+    /// Multi-tick fused SpMV + LIF using a versioned [`TrackedSparseMatrix`],
+    /// keeping `(v, theta, spikes)` resident on Metal across all `xs` steps.
+    pub fn fused_spmv_lif_steps_tracked(
+        &self,
+        matrix: &TrackedSparseMatrix,
+        xs: &[&[f32]],
+        v: &mut [f32],
+        theta: &mut [f32],
+        spikes: &mut [bool],
+        decay: f32,
+        v_reset: f32,
+        delta_theta: f32,
+    ) {
+        let n = v.len();
+        assert_eq!(n, matrix.nrows());
+        assert_eq!(theta.len(), n);
+        assert_eq!(spikes.len(), n);
+        let params = sparsl::LifParams::new(decay, v_reset, delta_theta)
+            .unwrap_or_else(|e| panic!("invalid LIF params: {e}"));
+        let ncols = matrix.ncols();
+        for (step_idx, x) in xs.iter().enumerate() {
+            assert!(
+                x.len() >= ncols,
+                "x[{step_idx}] dimension mismatch: got {}, need >= {ncols}",
+                x.len()
+            );
+        }
+        if xs.is_empty() {
+            return;
+        }
+        self.state
+            .with_tracked_op_mut(matrix, |op| {
+                op.write_lif_state(v, theta).map_err(|e| e.to_string())?;
+                for x in xs {
+                    op.write_x(&x[..ncols]).map_err(|e| e.to_string())?;
+                    op.fused_spmv_lif_resident(params)
+                        .map_err(|e| e.to_string())?;
+                }
+                op.sync_lif_state(v, theta, spikes)
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap_or_else(|e| panic!("Metal tracked multi-tick fused SpMV+LIF failed: {e}"));
         self.state.lif_uploads.set(self.state.lif_uploads.get() + 1);
         self.state.lif_syncs.set(self.state.lif_syncs.get() + 1);
     }
@@ -1526,5 +2246,501 @@ mod tests {
         assert!(caught.is_err(), "undersized step input must panic up front");
         assert_eq!(v_gpu, v_before);
         assert_eq!(gpu.metal_lif_transfer_stats(), Some((1, 1)));
+    }
+
+    // ---- Scalar reference helpers for parity & determinism tests ----------
+
+    fn scalar_spmv_ref(csr: &Csr, weights: &[f32], x: &[f32], y: &mut [f32]) {
+        for r in 0..csr.nrows() {
+            let start = csr.row_ptr[r] as usize;
+            let end = csr.row_ptr[r + 1] as usize;
+            let mut sum = 0.0f32;
+            for i in start..end {
+                sum += weights[i] * x[csr.col[i] as usize];
+            }
+            y[r] += sum;
+        }
+    }
+
+    fn scalar_lif_ref(
+        v: &mut [f32],
+        theta: &mut [f32],
+        currents: &[f32],
+        spikes: &mut [bool],
+        decay: f32,
+        v_reset: f32,
+        delta_theta: f32,
+    ) {
+        for i in 0..v.len() {
+            let voltage = v[i] * decay + currents[i];
+            if voltage >= theta[i] {
+                spikes[i] = true;
+                v[i] = v_reset;
+                theta[i] += delta_theta;
+            } else {
+                spikes[i] = false;
+                v[i] = voltage;
+            }
+        }
+    }
+
+    fn build_skewed_graph(
+        nrows: usize,
+        hub_count: usize,
+        hub_deg: usize,
+        normal_deg: usize,
+    ) -> Csr {
+        let mut adj = Vec::with_capacity(nrows);
+        for r in 0..nrows {
+            let deg = if r < hub_count { hub_deg } else { normal_deg };
+            let row: Vec<u32> = (0..deg)
+                .map(|k| ((r * 13 + k * 7) % nrows.max(1)) as u32)
+                .collect();
+            adj.push(row);
+        }
+        Csr::from_adjacency(&adj)
+    }
+
+    fn spmv_tolerance(csr: &Csr, weights: &[f32], x: &[f32], y_ref: &[f32]) -> f32 {
+        let max_abs_term = weights
+            .iter()
+            .zip(csr.col.iter())
+            .map(|(&w, &c)| (w * x[c as usize]).abs())
+            .fold(0.0f32, f32::max);
+        let max_row_nnz = (0..csr.nrows())
+            .map(|r| csr.row_cols(r).len())
+            .max()
+            .unwrap_or(0);
+        let max_abs_result = y_ref.iter().copied().fold(0.0f32, |a, b| a.max(b.abs()));
+        sparsl::tolerance_for_spmv(max_row_nnz, max_abs_term, max_abs_result)
+    }
+
+    #[test]
+    fn tracked_cache_action_transitions() {
+        assert_eq!(
+            tracked_cache_action((1, 1, 1), (1, 1, 1)),
+            TrackedCacheAction::Hit
+        );
+        assert_eq!(
+            tracked_cache_action((1, 1, 1), (1, 1, 2)),
+            TrackedCacheAction::UpdateWeights
+        );
+        assert_eq!(
+            tracked_cache_action((1, 1, 2), (1, 2, 3)),
+            TrackedCacheAction::Rebuild
+        );
+        assert_eq!(
+            tracked_cache_action((1, 1, 1), (2, 1, 1)),
+            TrackedCacheAction::Rebuild
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn tracked_metal_cache_entry_stores_no_host_vectors() {
+        // TrackedMetalOpCache must hold only (handle_id, topology_version,
+        // weight_version, SparseOp) with zero Vec<u32> host clones.
+        assert!(
+            std::mem::size_of::<TrackedMetalOpCache>() < std::mem::size_of::<MetalOpCache>(),
+            "TrackedMetalOpCache must not carry legacy Vec<u32> host clones"
+        );
+    }
+
+    #[test]
+    fn batch_size_clamps_zero_and_controls_nnz_partitions() {
+        let zero_cfg = SpmvBackend::new(SpmvBackendConfig {
+            backend: Backend::CpuParallel,
+            batch_size: 0,
+        });
+        assert_eq!(zero_cfg.effective_batch_size(), 1);
+
+        let csr = build_skewed_graph(512, 8, 200, 4);
+        // Min rows = 64 => at most 512 / 64 = 8 partitions, every partition >= 64 rows.
+        let parts = compute_nnz_partitions(&csr.row_ptr, 64, 16);
+        assert_eq!(parts.len(), 8);
+        assert_eq!(parts.first().unwrap().start, 0);
+        assert_eq!(parts.last().unwrap().end, 512);
+        for w in parts.windows(2) {
+            assert_eq!(w[0].end, w[1].start, "partitions must be contiguous");
+        }
+        for p in &parts {
+            assert!(p.len() >= 64, "partition {p:?} violated min_rows=64");
+        }
+
+        // With min_rows = 1 on skewed graph, first partition should isolate heavy hub rows
+        // rather than taking a fixed uniform 64-row block.
+        let fine_parts = compute_nnz_partitions(&csr.row_ptr, 1, 8);
+        assert_eq!(fine_parts.len(), 8);
+        assert!(
+            fine_parts[0].len() < 64,
+            "NNZ-balanced partition should assign fewer rows to heavy hub block, got {:?}",
+            fine_parts[0]
+        );
+        let max_part_nnz = fine_parts
+            .iter()
+            .map(|r| csr.row_ptr[r.end] - csr.row_ptr[r.start])
+            .max()
+            .unwrap();
+        let naive_first_64_nnz = csr.row_ptr[64] - csr.row_ptr[0];
+        assert!(
+            max_part_nnz < naive_first_64_nnz,
+            "NNZ-balanced max chunk ({max_part_nnz}) must beat naive 64-row hub chunk ({naive_first_64_nnz})"
+        );
+
+        // batch_size >= nrows yields a single partition.
+        let single = compute_nnz_partitions(&csr.row_ptr, 1024, 16);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0], 0..512);
+    }
+
+    #[test]
+    fn cpu_spmv_parity_determinism_and_edge_cases() {
+        use crate::rng::Rng;
+
+        let mut rng = Rng::new(0xC0DE_2026);
+        // Skewed + large + non-multiple-of-4 row lengths
+        let csr = build_skewed_graph(300, 10, 137, 9);
+        let mut weights: Vec<f32> = (0..csr.nnz()).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        // Inject +0.0, -0.0, and 1-ULP tweak
+        if weights.len() >= 3 {
+            weights[0] = -0.0_f32;
+            weights[1] = 0.0_f32;
+            weights[2] = f32::from_bits(1.0_f32.to_bits() + 1);
+        }
+        let x: Vec<f32> = (0..csr.ncols())
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+
+        let mut y_ref = vec![0.25_f32; csr.nrows()];
+        scalar_spmv_ref(&csr, &weights, &x, &mut y_ref);
+        let tol = spmv_tolerance(&csr, &weights, &x, &y_ref);
+
+        let tracked = TrackedSparseMatrix::new(csr.clone(), weights.clone()).expect("valid");
+
+        // Test across multiple batch_size values including 0 (clamped to 1).
+        let mut prev_bits: Option<Vec<u32>> = None;
+        for &batch_size in &[0usize, 1, 7, 64, 1024] {
+            let backend = SpmvBackend::new(SpmvBackendConfig {
+                backend: Backend::CpuParallel,
+                batch_size,
+            });
+            let mut y_raw = vec![0.25_f32; csr.nrows()];
+            backend.spmv(&csr, &weights, &x, &mut y_raw);
+            let mut y_tracked = vec![0.25_f32; csr.nrows()];
+            backend.spmv_tracked(&tracked, &x, &mut y_tracked);
+
+            let bits_raw: Vec<u32> = y_raw.iter().map(|v| v.to_bits()).collect();
+            let bits_tracked: Vec<u32> = y_tracked.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                bits_raw, bits_tracked,
+                "raw vs tracked must be bit-identical"
+            );
+
+            if let Some(ref expected_bits) = prev_bits {
+                assert_eq!(
+                    &bits_raw, expected_bits,
+                    "different batch_size ({batch_size}) must stay bit-identical"
+                );
+            } else {
+                prev_bits = Some(bits_raw);
+            }
+
+            for (i, (&a, &b)) in y_ref.iter().zip(y_raw.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() <= tol,
+                    "row {i} mismatch (batch_size={batch_size}): ref={a} got={b} tol={tol}"
+                );
+            }
+        }
+
+        // Empty-edge and zero-row CSR boundary cases
+        let empty_rows = Csr::empty(0);
+        let tracked_empty_rows = TrackedSparseMatrix::new(empty_rows.clone(), vec![]).expect("ok");
+        let mut y_zero: Vec<f32> = Vec::new();
+        SpmvBackend::cpu().spmv(&empty_rows, &[], &[], &mut y_zero);
+        SpmvBackend::cpu().spmv_tracked(&tracked_empty_rows, &[], &mut y_zero);
+
+        let empty_edges = Csr::empty(37);
+        let tracked_empty_edges =
+            TrackedSparseMatrix::new(empty_edges.clone(), vec![]).expect("ok");
+        let mut y_e = vec![1.5_f32; 37];
+        SpmvBackend::cpu().spmv_tracked(&tracked_empty_edges, &[1.0; 37], &mut y_e);
+        assert_eq!(y_e, vec![1.5_f32; 37]);
+    }
+
+    #[test]
+    fn cpu_batch_lif_vectorized_matches_scalar_exact_including_threshold_edges() {
+        let n = 131usize; // non-multiple of LANES (8)
+        let mut v0: Vec<f32> = (0..n).map(|i| (i as f32 * 0.07) - 2.0).collect();
+        let mut th0: Vec<f32> = (0..n).map(|i| (i as f32 * 0.05) - 1.0).collect();
+        let mut currents: Vec<f32> = (0..n).map(|i| ((i * 11) % 23) as f32 * 0.1 - 0.5).collect();
+
+        // Force exact boundary cases: voltage == theta, -0.0 >= +0.0, just below threshold.
+        let decay = 0.9_f32;
+        let v_reset = -0.25_f32;
+        let delta_theta = 0.15_f32;
+        v0[0] = 0.0;
+        currents[0] = -0.0;
+        th0[0] = 0.0; // -0.0 >= 0.0 => true
+        v0[1] = 1.0;
+        currents[1] = 0.1;
+        th0[1] = 1.0 * decay + 0.1; // exact equality => true
+        v0[2] = 1.0;
+        currents[2] = 0.1;
+        th0[2] = f32::from_bits((1.0 * decay + 0.1).to_bits() + 1); // 1 ULP above => false
+
+        let mut v_ref = v0.clone();
+        let mut th_ref = th0.clone();
+        let mut spk_ref = vec![false; n];
+        scalar_lif_ref(
+            &mut v_ref,
+            &mut th_ref,
+            &currents,
+            &mut spk_ref,
+            decay,
+            v_reset,
+            delta_theta,
+        );
+
+        for &batch_size in &[0usize, 1, 7, 16, 64, 256] {
+            let backend = SpmvBackend::new(SpmvBackendConfig {
+                backend: Backend::CpuParallel,
+                batch_size,
+            });
+            let mut v = v0.clone();
+            let mut th = th0.clone();
+            let mut spk = vec![false; n];
+            backend.batch_lif_integrate(
+                &mut v,
+                &mut th,
+                &currents,
+                &mut spk,
+                decay,
+                v_reset,
+                delta_theta,
+            );
+            assert_eq!(spk, spk_ref, "spike mismatch for batch_size={batch_size}");
+            for i in 0..n {
+                assert_eq!(
+                    v[i].to_bits(),
+                    v_ref[i].to_bits(),
+                    "v[{i}] bit mismatch for batch_size={batch_size}"
+                );
+                assert_eq!(
+                    th[i].to_bits(),
+                    th_ref[i].to_bits(),
+                    "theta[{i}] bit mismatch for batch_size={batch_size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_fused_spmv_lif_steps_single_barrier_matches_step_by_step() {
+        use crate::rng::Rng;
+
+        let mut rng = Rng::new(0x57E9_2026);
+        let csr = build_skewed_graph(256, 8, 95, 7);
+        let weights: Vec<f32> = (0..csr.nnz())
+            .map(|_| (rng.next_f32() - 0.45) * 0.2)
+            .collect();
+        let tracked = TrackedSparseMatrix::new(csr.clone(), weights.clone()).expect("valid");
+        let n = csr.nrows();
+
+        let frames: Vec<Vec<f32>> = (0..12usize)
+            .map(|_| (0..csr.ncols()).map(|_| rng.next_f32() * 0.8).collect())
+            .collect();
+        let xs: Vec<&[f32]> = frames.iter().map(Vec::as_slice).collect();
+
+        let decay = 0.92_f32;
+        let v_reset = 0.0_f32;
+        let delta_theta = 0.15_f32;
+        let v0: Vec<f32> = (0..n).map(|i| (i % 5) as f32 * 0.05).collect();
+        let th0: Vec<f32> = vec![0.75_f32; n];
+
+        let cpu = SpmvBackend::new(SpmvBackendConfig {
+            backend: Backend::CpuParallel,
+            batch_size: 17,
+        });
+
+        // Step-by-step reference using fused_spmv_lif_integrate
+        let mut v_step = v0.clone();
+        let mut th_step = th0.clone();
+        let mut spk_step = vec![false; n];
+        for x in &xs {
+            cpu.fused_spmv_lif_integrate(
+                &csr,
+                &weights,
+                x,
+                &mut v_step,
+                &mut th_step,
+                &mut spk_step,
+                decay,
+                v_reset,
+                delta_theta,
+            );
+        }
+
+        // Single-barrier multi-tick raw and tracked
+        let mut v_multi = v0.clone();
+        let mut th_multi = th0.clone();
+        let mut spk_multi = vec![false; n];
+        cpu.fused_spmv_lif_steps(
+            &csr,
+            &weights,
+            &xs,
+            &mut v_multi,
+            &mut th_multi,
+            &mut spk_multi,
+            decay,
+            v_reset,
+            delta_theta,
+        );
+
+        let mut v_tracked = v0.clone();
+        let mut th_tracked = th0.clone();
+        let mut spk_tracked = vec![false; n];
+        cpu.fused_spmv_lif_steps_tracked(
+            &tracked,
+            &xs,
+            &mut v_tracked,
+            &mut th_tracked,
+            &mut spk_tracked,
+            decay,
+            v_reset,
+            delta_theta,
+        );
+
+        for i in 0..n {
+            assert_eq!(v_multi[i].to_bits(), v_step[i].to_bits(), "v[{i}]");
+            assert_eq!(th_multi[i].to_bits(), th_step[i].to_bits(), "theta[{i}]");
+            assert_eq!(spk_multi[i], spk_step[i], "spike[{i}]");
+            assert_eq!(
+                v_tracked[i].to_bits(),
+                v_step[i].to_bits(),
+                "tracked v[{i}]"
+            );
+            assert_eq!(
+                th_tracked[i].to_bits(),
+                th_step[i].to_bits(),
+                "tracked theta[{i}]"
+            );
+            assert_eq!(spk_tracked[i], spk_step[i], "tracked spike[{i}]");
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn metal_tracked_handle_hits_cache_and_updates_on_version_bumps() {
+        if !metal_gate::require_metal(
+            "metal_tracked_handle_hits_cache_and_updates_on_version_bumps",
+            Backend::MetalGpu.is_available(),
+        ) {
+            return;
+        }
+        let (csr, weights, x) = tiny_problem();
+        let mut tracked = TrackedSparseMatrix::new(csr, weights).expect("valid");
+        let cpu = SpmvBackend::cpu();
+        let gpu = SpmvBackend::try_new(SpmvBackendConfig {
+            backend: Backend::MetalGpu,
+            batch_size: 1024,
+        })
+        .expect("MetalGpu available");
+
+        for _ in 0..5 {
+            let mut y_gpu = vec![0.0; tracked.nrows()];
+            let mut y_cpu = vec![0.0; tracked.nrows()];
+            gpu.spmv_tracked(&tracked, &x, &mut y_gpu);
+            cpu.spmv_tracked(&tracked, &x, &mut y_cpu);
+            for (a, b) in y_cpu.iter().zip(y_gpu.iter()) {
+                assert!(
+                    (a - b).abs() <= 1e-5,
+                    "tracked GPU/CPU mismatch: {a} vs {b}"
+                );
+            }
+        }
+        assert_eq!(
+            gpu.metal_cache_stats(),
+            Some((1, 1)),
+            "repeated unchanged tracked dispatches must prepare once and upload once"
+        );
+
+        // Weight edit via tracked mutator => set_weights once, no rebuild.
+        tracked.set_weight(0, -4.5).expect("valid edge");
+        let mut y_gpu = vec![0.0; tracked.nrows()];
+        let mut y_cpu = vec![0.0; tracked.nrows()];
+        gpu.spmv_tracked(&tracked, &x, &mut y_gpu);
+        cpu.spmv_tracked(&tracked, &x, &mut y_cpu);
+        assert_eq!(gpu.metal_cache_stats(), Some((1, 2)));
+        for (a, b) in y_cpu.iter().zip(y_gpu.iter()) {
+            assert!(
+                (a - b).abs() <= 1e-5,
+                "post-set_weight mismatch: {a} vs {b}"
+            );
+        }
+
+        // Subsequent unchanged call hits cache again.
+        y_gpu.fill(0.0);
+        gpu.spmv_tracked(&tracked, &x, &mut y_gpu);
+        assert_eq!(gpu.metal_cache_stats(), Some((1, 2)));
+
+        // Topology replacement => rebuilds SparseOp.
+        let new_csr = Csr::from_adjacency(&[vec![0, 2], vec![1], vec![0]]);
+        tracked
+            .replace_topology(new_csr, vec![2.0, -1.0, 3.0, 0.5])
+            .expect("valid topology");
+        y_gpu.fill(0.0);
+        y_cpu.fill(0.0);
+        gpu.spmv_tracked(&tracked, &x, &mut y_gpu);
+        cpu.spmv_tracked(&tracked, &x, &mut y_cpu);
+        assert_eq!(gpu.metal_cache_stats(), Some((2, 3)));
+        for (a, b) in y_cpu.iter().zip(y_gpu.iter()) {
+            assert!(
+                (a - b).abs() <= 1e-5,
+                "post-replace_topology mismatch: {a} vs {b}"
+            );
+        }
+
+        // Tracked fused_spmv_lif_steps_tracked reuses the cached operator.
+        let frames: Vec<Vec<f32>> = (0..8usize)
+            .map(|t| {
+                (0..tracked.ncols())
+                    .map(|c| ((t + c) % 5) as f32 * 0.2)
+                    .collect()
+            })
+            .collect();
+        let xs: Vec<&[f32]> = frames.iter().map(Vec::as_slice).collect();
+        let mut v_gpu = vec![0.1; tracked.nrows()];
+        let mut th_gpu = vec![0.6; tracked.nrows()];
+        let mut spk_gpu = vec![false; tracked.nrows()];
+        let mut v_cpu = v_gpu.clone();
+        let mut th_cpu = th_gpu.clone();
+        let mut spk_cpu = spk_gpu.clone();
+        gpu.fused_spmv_lif_steps_tracked(
+            &tracked,
+            &xs,
+            &mut v_gpu,
+            &mut th_gpu,
+            &mut spk_gpu,
+            0.9,
+            0.0,
+            0.1,
+        );
+        cpu.fused_spmv_lif_steps_tracked(
+            &tracked,
+            &xs,
+            &mut v_cpu,
+            &mut th_cpu,
+            &mut spk_cpu,
+            0.9,
+            0.0,
+            0.1,
+        );
+        assert_eq!(gpu.metal_cache_stats(), Some((2, 3)));
+        for i in 0..tracked.nrows() {
+            assert!((v_cpu[i] - v_gpu[i]).abs() <= 1e-4);
+            assert!((th_cpu[i] - th_gpu[i]).abs() <= 1e-4);
+            assert_eq!(spk_cpu[i], spk_gpu[i]);
+        }
     }
 }
