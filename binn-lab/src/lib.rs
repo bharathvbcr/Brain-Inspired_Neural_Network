@@ -86,8 +86,8 @@ pub use credit_depth_dense::{
     credit_depth_chance, credit_depth_examples, credit_depth_input_width,
 };
 pub use dfa_match_config::{
-    DfaMatchConfig, C1_DFA_CHANCE_BASELINE, C1_DFA_EXPERIMENT, C1_DFA_HASH_PREFIX,
-    C1_DFA_PROTOCOL_VERSION,
+    DfaMatchConfig, C1_DFA_CHANCE_BASELINE, C1_DFA_DEFAULT_BATCH_SIZE, C1_DFA_EXPERIMENT,
+    C1_DFA_HASH_PREFIX, C1_DFA_PROTOCOL_VERSION,
 };
 pub use dfa_spike_config::{
     DfaSpikeArm, DfaSpikeConfig, DFA_SPIKE_CHANCE_BASELINE, DFA_SPIKE_EXPERIMENT,
@@ -143,8 +143,8 @@ pub use r2_credit_config::{
 };
 pub use replay::{ReplayExport, ReplayGroup, ReplayTrial, REPLAY_FORMAT, REPLAY_OUT_ENV};
 pub use rl_match_config::{
-    RlMatchConfig, C1_RL_CHANCE_BASELINE, C1_RL_EXPERIMENT, C1_RL_HASH_PREFIX, C1_RL_PRIMARY_ARM,
-    C1_RL_PROTOCOL_VERSION,
+    RlMatchConfig, C1_RL_CHANCE_BASELINE, C1_RL_DEFAULT_BATCH_SIZE, C1_RL_EXPERIMENT,
+    C1_RL_HASH_PREFIX, C1_RL_PRIMARY_ARM, C1_RL_PROTOCOL_VERSION,
 };
 pub use runner::{
     freeze_trials, mean, mean_or_nan, mean_var, samples_to_dense_temporal_examples,
@@ -193,9 +193,11 @@ pub use runner_shd_cal::{ShdCalReport, ShdCalRunner, ShdCalSeedResult};
 pub use shd_cal_config::{
     ShdCalConfig, C1_SHD_CAL_CHANCE, C1_SHD_CAL_EXPERIMENT, C1_SHD_CAL_HASH_PREFIX,
     C1_SHD_CAL_HIDDEN256_SCIENTIFIC_HASH, C1_SHD_CAL_PROTOCOL_VERSION,
-    C1_SHD_CAL_PROTOCOL_VERSION_V26, C1_SHD_CAL_SCIENTIFIC_HASH, C1_SHD_CAL_V26_SCIENTIFIC_HASH,
-    C1_SHD_FULL_EXPERIMENT, C1_SHD_FULL_HASH_PREFIX, C1_SHD_FULL_PROTOCOL_VERSION,
-    C1_SHD_FULL_SCIENTIFIC_HASH, C1_SHD_FULL_SMOKE_HASH,
+    C1_SHD_CAL_PROTOCOL_VERSION_V26, C1_SHD_CAL_REPAIRED_HASH_PREFIX,
+    C1_SHD_CAL_REPAIRED_PROTOCOL_VERSION, C1_SHD_CAL_SCIENTIFIC_HASH,
+    C1_SHD_CAL_V26_SCIENTIFIC_HASH, C1_SHD_FULL_EXPERIMENT, C1_SHD_FULL_HASH_PREFIX,
+    C1_SHD_FULL_PROTOCOL_VERSION, C1_SHD_FULL_REPAIRED_HASH_PREFIX,
+    C1_SHD_FULL_REPAIRED_PROTOCOL_VERSION, C1_SHD_FULL_SCIENTIFIC_HASH, C1_SHD_FULL_SMOKE_HASH,
 };
 pub use shd_dense::{
     class_histogram, contract_alpha, contract_timesteps, framed_to_dense_temporal_example,

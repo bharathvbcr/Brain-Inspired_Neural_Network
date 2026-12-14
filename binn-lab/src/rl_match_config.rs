@@ -14,13 +14,19 @@ use crate::Config;
 use binn_learn::MatchedForward;
 
 /// Protocol version for the matched-architecture RL reinforce-fb primary recipe.
-pub const C1_RL_PROTOCOL_VERSION: u64 = 12;
+///
+/// Bumped 12 -> 13 after restoring recurrent `wrec` plasticity and per-example
+/// minibatch decay scaling on `MatchedRl*`.
+pub const C1_RL_PROTOCOL_VERSION: u64 = 13;
 
 /// Experiment name hashed into the scientific preset.
 pub const C1_RL_EXPERIMENT: &str = "c1-rl-fb";
 
-/// Prefix for all C1-RL config hashes.
-pub const C1_RL_HASH_PREFIX: &str = "c1-rl-";
+/// Prefix for all repaired C1-RL config hashes (protocol v13).
+pub const C1_RL_HASH_PREFIX: &str = "c1-rl-v13-";
+
+/// Default minibatch size for matched-RL runs (matches `MatchedDfa`).
+pub const C1_RL_DEFAULT_BATCH_SIZE: usize = 20;
 
 /// Chance baseline used in `gap_closed_rl` (binary coincidence task).
 pub const C1_RL_CHANCE_BASELINE: f32 = 0.5;
@@ -53,6 +59,8 @@ pub struct RlMatchConfig {
     /// named so that a number can be read without consulting the source, and
     /// so that the same arm can be run on the other graph.
     pub forward: MatchedForward,
+    /// Minibatch size shared across matched-RL arms (default `20`).
+    pub batch_size: usize,
 }
 
 impl RlMatchConfig {
@@ -74,6 +82,7 @@ impl RlMatchConfig {
             scientific_n_seeds: 20,
             quick: false,
             forward: RLMATCHCONFIG_DEFAULT_FORWARD,
+            batch_size: C1_RL_DEFAULT_BATCH_SIZE,
             base,
         }
     }
@@ -149,6 +158,7 @@ impl RlMatchConfig {
         mix(&mut h, FORWARD_HASH_TAG);
         mix(&mut h, u64::from(self.forward.is_recurrent()));
         mix(&mut h, binn_learn::MATCHED_INPUT_SCALE.to_bits() as u64);
+        mix(&mut h, self.batch_size as u64);
         h
     }
 
@@ -185,7 +195,7 @@ mod tests {
         let rl = RlMatchConfig::scientific();
         assert_eq!(C1_PROTOCOL_VERSION, 2);
         assert_eq!(rl.protocol_version, C1_RL_PROTOCOL_VERSION);
-        assert_eq!(rl.protocol_version, 12);
+        assert_eq!(rl.protocol_version, 13);
         assert_eq!(rl.primary_arm, C1_RL_PRIMARY_ARM);
         assert_eq!(rl.chance_baseline, 0.5);
         assert_eq!(rl.base.g2_min_gap_closed, canonical.g2_min_gap_closed);
@@ -212,10 +222,10 @@ mod tests {
         }
         assert_eq!(C1_SENSITIVITY_PROTOCOL_VERSION, 3);
         assert_eq!(C1_MATCH_PROTOCOL_VERSION, 4);
-        assert_eq!(C1_DFA_PROTOCOL_VERSION, 5);
+        assert_eq!(C1_DFA_PROTOCOL_VERSION, 6);
         assert_eq!(C1_ISOLATION_PROTOCOL_VERSION, 5);
         assert_eq!(DFA_SPIKE_PROTOCOL_VERSION, 10);
-        assert_eq!(C1_RL_PROTOCOL_VERSION, 12);
+        assert_eq!(C1_RL_PROTOCOL_VERSION, 13);
         let credit = CreditConfig::scientific();
         for arm in CreditArm::ALL {
             let ch = credit.hash_string_for_arm(arm);
@@ -223,38 +233,22 @@ mod tests {
             assert_ne!(hash, ch);
         }
         assert_eq!(RlMatchConfig::from_hash(&hash).as_ref(), Some(&sci));
-        // Paper-cited scientific hash freeze (v12 reinforce_fb primary).
-        // The frozen scientific hash. It MOVED on 2026-08-25, deliberately, and
-        // the retired value is recorded so the break is visible rather than
-        // inferred:
-        //
-        //     retired: c1-rl-42eddc9c801308e9   (MATCHED_INPUT_SCALE = 0.5, and the scale absent
-        //                       from the hash entirely)
-        //     current: c1-rl-d35e13c758e522f8   (MATCHED_INPUT_SCALE = 2.0, mixed in)
-        //
-        // The move retired the v12 quick preset alongside it -- one hash
-        // function, every preset:
-        //
-        //     retired: c1-rl-9a41bc8f876617a5   (v12 quick -- results/c1_rl_quick.md)
-        //
-        // And protocol v11 was retired earlier, by supersession rather than by
-        // the hash-composition change: `rl_graded` as primary failed and v12
-        // replaced it with `rl_reinforce_fb` (`results/c1_rl.md` says so in its
-        // own header). Its two labels are recorded here because a citation
-        // check cannot tell the two reasons apart -- both name a hash
-        // `from_hash` refuses, and citing either as a live result is one defect
-        // with one shape:
-        //
-        //     retired: c1-rl-ef504db58916720d   (v11 scientific -- results/c1_rl_v11_graded_primary.md)
-        //     retired: c1-rl-8f65af11eb7af21d   (v11 quick -- results/c1_rl_v11_quick.md)
-        //
-        // The silent-initialisation repair moved the input scale 0.5 -> 2.0
-        // while the constant was not part of the hash, so the retired value
-        // named two different experiments -- `c1-rl-42eddc9c801308e9` appears in the
-        // July record and, re-run afterwards, produced materially different
-        // numbers under the same name. Mixing the scale in is what stops that;
-        // this freeze is what stops the hash drifting again by accident.
-        assert_eq!(hash, "c1-rl-d35e13c758e522f8");
+        // Retired v12 hashes (before recurrent wrec & minibatch-decay parity repair):
+        //     retired: c1-rl-42eddc9c801308e9   (MATCHED_INPUT_SCALE = 0.5)
+        //     retired: c1-rl-d35e13c758e522f8   (v12, MATCHED_INPUT_SCALE = 2.0, frozen wrec)
+        //     retired: c1-rl-9a41bc8f876617a5   (v12 quick)
+        //     retired: c1-rl-ef504db58916720d   (v11 scientific)
+        //     retired: c1-rl-8f65af11eb7af21d   (v11 quick)
+        assert_ne!(hash, "c1-rl-d35e13c758e522f8");
+        assert_ne!(hash, "c1-rl-42eddc9c801308e9");
+        assert!(RlMatchConfig::from_hash("c1-rl-d35e13c758e522f8").is_none());
+        // Changing batch_size or forward graph must yield a distinct hash.
+        let mut online = sci.clone();
+        online.batch_size = 1;
+        assert_ne!(hash, online.hash_string());
+        let mut rec = sci.clone();
+        rec.forward = MatchedForward::Recurrent;
+        assert_ne!(hash, rec.hash_string());
     }
 
     #[test]

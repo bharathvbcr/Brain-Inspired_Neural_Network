@@ -15,7 +15,8 @@ use binn_learn::{
 };
 
 use crate::shd_cal_config::{
-    ShdCalConfig, C1_SHD_FULL_PROTOCOL_VERSION, C1_SHD_FULL_SCIENTIFIC_HASH,
+    ShdCalConfig, C1_SHD_FULL_PROTOCOL_VERSION, C1_SHD_FULL_REPAIRED_PROTOCOL_VERSION,
+    C1_SHD_FULL_SCIENTIFIC_HASH,
 };
 
 /// Per-seed arm accuracies.
@@ -180,7 +181,8 @@ impl ShdCalRunner {
             "FIXTURE / smoke data — not a full-SHD scientific calibration. \
              Fetch official SHD and convert offline (see data/shd/README.md)."
                 .into()
-        } else if config.protocol_version == C1_SHD_FULL_PROTOCOL_VERSION
+        } else if (config.protocol_version == C1_SHD_FULL_PROTOCOL_VERSION
+            || config.protocol_version == C1_SHD_FULL_REPAIRED_PROTOCOL_VERSION)
             && config.max_train == 0
             && config.max_test == 0
         {
@@ -251,7 +253,9 @@ impl ShdCalRunner {
 
     pub fn render_markdown(report: &ShdCalReport, config: &ShdCalConfig) -> String {
         let mut md = String::new();
-        let title = if config.protocol_version == C1_SHD_FULL_PROTOCOL_VERSION {
+        let title = if config.protocol_version == C1_SHD_FULL_PROTOCOL_VERSION
+            || config.protocol_version == C1_SHD_FULL_REPAIRED_PROTOCOL_VERSION
+        {
             "# BINN SHD full-corpus + SuperSpike ceiling (C1-SHD-FULL)\n\n"
         } else {
             "# BINN SHD calibration (C1-SHD-CAL)\n\n"
