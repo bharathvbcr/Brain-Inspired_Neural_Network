@@ -7,17 +7,20 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use binn_data::{
-    frame_events, read_event_cache, read_event_cache_count, read_speaker_sidecar, FramedShdSample,
-    FrequencyGeometry, ShdEventContract,
+    frame_events, load_fixture, read_event_cache, read_event_cache_count, read_speaker_sidecar,
+    FramedShdSample, FrequencyGeometry, Metrics, RecoveryTimeMetric, RollingAccuracyTracker,
+    ShdEventContract, WorkCosts,
 };
-use binn_lab::{authorize_campaign, CampaignKind};
+use binn_lab::{
+    authorize_campaign, baseline_to_work_counters, CampaignKind, OnlineLocalDriftLearner,
+    ReadoutAudit, RunLog, StimulusProbe, StructuredLogger,
+};
 use rayon::prelude::*;
 
 use binn_lab::gradient_clip::{clip_by_global_norm, ClipOutcome};
 use binn_lab::timestamp::{iso8601_utc, unix_seconds};
 use binn_learn::shd_attention::{AttentionConfig, AttentionParams, AttentionProbe, ReadoutVariant};
 use binn_learn::shd_matched_arms::ArmAdam;
-use binn_learn::Numerics;
 use binn_learn::{apply_temporal, TemporalAudit, TemporalCondition};
 use binn_learn::{
     load_epoch_orders, one_cycle_lr, shd_matched_forward_arm_tau,
@@ -25,6 +28,7 @@ use binn_learn::{
     MatchedArm, MatchedShdSample, PortableRng, ShdArmGradient, ShdArmWeightLayout, ShdArmWeights,
     ShdArmWorkspace, ShdMatchedWeights,
 };
+use binn_learn::{ContinualBpttBaseline, Numerics, CONTINUAL_BPTT_LABEL};
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -68,6 +72,12 @@ fn run(args: Vec<String>) -> Result<(), String> {
             authorize_campaign(CampaignKind::HarnessValidation)?;
             temporal_sensitivity(&args[1..])
         }
+        // Online test-time corruption / sensor drift evaluation on intact SHDWGT
+        // checkpoints or the built-in SHD fixture.
+        "stream-drift" => {
+            authorize_campaign(CampaignKind::HarnessValidation)?;
+            stream_drift(&args[1..])
+        }
         "help" | "-h" | "--help" => {
             print_help();
             Ok(())
@@ -84,6 +94,7 @@ fn print_help() {
            parity --events FILE --index N --contract ID --geometry ID --weights FILE --out FILE\n\
            init --n-inputs N --hidden N --classes N --seed N --epochs N --n-train N \\\n+                --weights FILE --orders FILE\n\
            train-cell --train-events FILE --test-events FILE --contract ID --geometry ID \\\n+                --weights FILE --orders FILE --epochs N --out FILE\n\
+           stream-drift [--weights FILE] [--test-events FILE | --fixture] [--contract ID] \\\n+                [--geometry ID] --temporal COND [--temporal-seed N] [--window N] [--out FILE]\n\
            speaker-split --events FILE --speakers FILE [--val-speakers a,b]\n\n\
          Optional on parity/init/train-cell:\n\
            --arm ff+fixed|ff+alif|rec+fixed|rec+alif   (default ff+fixed)\n\
@@ -857,13 +868,16 @@ fn train_cell(args: &[String]) -> Result<(), String> {
     if !condition.is_identity() {
         // Train and test are manipulated with disjoint seed streams so a
         // coincidental shared permutation cannot leak structure between them.
-        for (index, sample) in train.iter_mut().enumerate() {
-            let per_sample = apply_temporal(
-                sample,
-                condition,
-                temporal_seed ^ 0x1111_0000_0000_0000 ^ index as u64,
-            )?;
-            audit.merge(&per_sample);
+        // Test-only operators leave training and validation splits intact.
+        if !condition.is_test_only() {
+            for (index, sample) in train.iter_mut().enumerate() {
+                let per_sample = apply_temporal(
+                    sample,
+                    condition,
+                    temporal_seed ^ 0x1111_0000_0000_0000 ^ index as u64,
+                )?;
+                audit.merge(&per_sample);
+            }
         }
         for (index, sample) in test.iter_mut().enumerate() {
             let per_sample = apply_temporal(
@@ -880,13 +894,15 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         //
         // Absent a split this loop runs zero times, so a cell without
         // `--val-speakers` draws exactly what it drew before the flag existed.
-        for (index, sample) in validation.iter_mut().enumerate() {
-            let per_sample = apply_temporal(
-                sample,
-                condition,
-                temporal_seed ^ 0x3333_0000_0000_0000 ^ index as u64,
-            )?;
-            audit.merge(&per_sample);
+        if !condition.is_test_only() {
+            for (index, sample) in validation.iter_mut().enumerate() {
+                let per_sample = apply_temporal(
+                    sample,
+                    condition,
+                    temporal_seed ^ 0x3333_0000_0000_0000 ^ index as u64,
+                )?;
+                audit.merge(&per_sample);
+            }
         }
         // Prereg gate 5.1 is enforced inside apply_temporal, which errors rather
         // than returning. Everything it cannot see — a manipulation that
@@ -2014,6 +2030,281 @@ fn optional_temporal(args: &[String]) -> Result<Option<TemporalCondition>, Strin
         }
         None => Ok(None),
     }
+}
+
+/// Every flag `stream-drift` accepts.
+const STREAM_DRIFT_FLAGS: &[&str] = &[
+    "--weights",
+    "--test-events",
+    "--fixture",
+    "--contract",
+    "--geometry",
+    "--temporal",
+    "--temporal-seed",
+    "--window",
+    "--max-test",
+    "--out",
+];
+
+/// Stream test samples with per-step disjoint ChaCha12 corruption/drift and
+/// evaluate production `ThreeFactor` alongside `ContinualBpttBaseline`.
+fn stream_drift(args: &[String]) -> Result<(), String> {
+    // Allow boolean `--fixture` alongside key-value flags.
+    let mut kv_args: Vec<String> = Vec::with_capacity(args.len());
+    let mut use_fixture = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        if args[idx] == "--fixture" {
+            use_fixture = true;
+            idx += 1;
+        } else {
+            let flag = &args[idx];
+            if !STREAM_DRIFT_FLAGS.contains(&flag.as_str()) {
+                return Err(format!("unknown flag for stream-drift: {flag}"));
+            }
+            kv_args.push(flag.clone());
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| format!("{flag} requires a value"))?;
+            kv_args.push(val.clone());
+            idx += 2;
+        }
+    }
+
+    let condition = optional_temporal(&kv_args)?.unwrap_or(TemporalCondition::Intact);
+    let temporal_seed = optional_u64(&kv_args, "--temporal-seed")?;
+    if !condition.is_identity() && temporal_seed.is_none() {
+        return Err(
+            "--temporal other than 'intact' requires --temporal-seed for reproducibility".into(),
+        );
+    }
+    let temporal_seed = temporal_seed.unwrap_or(42);
+    let window = optional_usize(&kv_args, "--window")?.unwrap_or(16).max(1);
+    let max_test = optional_usize(&kv_args, "--max-test")?;
+    let weights_path = optional_path(&kv_args, "--weights")?;
+    let test_events_path = optional_path(&kv_args, "--test-events")?;
+    let out_path = optional_path(&kv_args, "--out")?;
+
+    let mut samples: Vec<MatchedShdSample> =
+        if let (false, Some(events)) = (use_fixture, test_events_path) {
+            let contract_str = if kv_args.iter().any(|a| a == "--contract") {
+                required(&kv_args, "--contract")?
+            } else {
+                "fixed-t100".to_string()
+            };
+            let geometry_str = if kv_args.iter().any(|a| a == "--geometry") {
+                required(&kv_args, "--geometry")?
+            } else {
+                "adjacent-sum-5".to_string()
+            };
+            let contract = parse_contract(&contract_str)?;
+            let geometry = parse_geometry(&geometry_str)?;
+            let raw = read_event_cache(&events, max_test)?;
+            raw.iter()
+                .map(|s| to_matched(&frame_events(s, contract, geometry)))
+                .collect()
+        } else {
+            let split = load_fixture()?;
+            let n_in = split.n_in;
+            let mut out = Vec::with_capacity(split.test.len());
+            for s in &split.test {
+                let mut frames: Vec<Vec<(usize, f32)>> = Vec::with_capacity(s.t);
+                for t in 0..s.t {
+                    let row = s.frame(t);
+                    let mut frame = Vec::new();
+                    for (ch, &val) in row.iter().enumerate() {
+                        if val > 0.0 {
+                            frame.push((ch, val.round().max(1.0)));
+                        }
+                    }
+                    frames.push(frame);
+                }
+                out.push(MatchedShdSample::new(s.label, frames, n_in, 10.0));
+            }
+            out
+        };
+
+    if let Some(cap) = max_test {
+        samples.truncate(cap);
+    }
+    if samples.is_empty() {
+        return Err("stream-drift received zero test samples".into());
+    }
+
+    let n_in = samples[0].n_inputs;
+    let n_classes = samples
+        .iter()
+        .map(|s| s.label as usize + 1)
+        .max()
+        .unwrap_or(2)
+        .max(2);
+
+    let mut cbptt = if let Some(ref wpath) = weights_path {
+        let loaded = ShdArmWeights::load(wpath)?;
+        ContinualBpttBaseline::from_shd_weights(&loaded, 0.02, temporal_seed)
+    } else {
+        ContinualBpttBaseline::new(n_in, 24, n_classes, 0.05, temporal_seed)
+    };
+
+    let local_hidden = 24usize;
+    let local_k = 4usize;
+    let mut local = OnlineLocalDriftLearner::new(
+        n_in,
+        local_hidden,
+        n_classes,
+        local_k,
+        0.04,
+        1e-4,
+        8.0,
+        temporal_seed,
+    );
+
+    let change_point = samples.len() / 2;
+    let mut audit = TemporalAudit::default();
+    let mut local_roll = RollingAccuracyTracker::new(window);
+    let mut bptt_roll = RollingAccuracyTracker::new(window);
+    let mut local_rec = RecoveryTimeMetric::new(change_point, 0.25);
+    let mut bptt_rec = RecoveryTimeMetric::new(change_point, 0.25);
+
+    let mut local_probe = StimulusProbe::new();
+    let mut bptt_probe = StimulusProbe::new();
+    let mut local_preds_bin = Vec::with_capacity(samples.len());
+    let mut bptt_preds_bin = Vec::with_capacity(samples.len());
+    let mut truths_bin = Vec::with_capacity(samples.len());
+
+    let mut local_sp_sum = 0.0_f64;
+    let mut bptt_sp_sum = 0.0_f64;
+
+    // Disjoint per-step ChaCha12 seed stream for test-time corruption.
+    const STREAM_DRIFT_STEP_SALT: u64 = 0x572E_A4D2_1F70_0000;
+    for (step, sample) in samples.iter_mut().enumerate() {
+        if !condition.is_identity() {
+            let step_seed = temporal_seed ^ STREAM_DRIFT_STEP_SALT ^ (step as u64);
+            let step_audit = apply_temporal(sample, condition, step_seed)?;
+            audit.merge(&step_audit);
+        }
+        let label = sample.label;
+        truths_bin.push(label % 2 == 0);
+
+        let (l_pred, l_scores, l_sp) = local.observe_shd(sample);
+        local_probe.observe_f32(&l_scores);
+        local_preds_bin.push(l_pred % 2 == 0);
+        local_sp_sum += f64::from(l_sp);
+        let l_r = local_roll.record(l_pred == label);
+        local_rec.observe(step, l_r);
+
+        let (b_pred, b_logits, b_sp) = cbptt.observe_shd(sample);
+        bptt_probe.observe_f32(&b_logits);
+        bptt_preds_bin.push(b_pred % 2 == 0);
+        bptt_sp_sum += f64::from(b_sp);
+        let b_r = bptt_roll.record(b_pred == label);
+        bptt_rec.observe(step, b_r);
+    }
+
+    if !condition.is_identity() {
+        condition.invariants().check(&condition.label(), &audit)?;
+    }
+
+    let local_audit = ReadoutAudit::new(&local_preds_bin, &truths_bin, Some(&local_probe));
+    let bptt_audit = ReadoutAudit::new(&bptt_preds_bin, &truths_bin, Some(&bptt_probe));
+
+    let local_sparsity = (local_sp_sum / samples.len() as f64) as f32;
+    let bptt_sparsity = (bptt_sp_sum / samples.len() as f64) as f32;
+    let local_work = local.work_counters();
+    let bptt_work = baseline_to_work_counters(cbptt.work_counters());
+    let local_acct = Metrics::activity_compute_account(
+        local_work,
+        WorkCosts::unit(),
+        local_hidden,
+        local_sparsity,
+    );
+    let bptt_acct =
+        Metrics::activity_compute_account(bptt_work, WorkCosts::unit(), 24, bptt_sparsity);
+
+    let cfg_hash = format!("shd-stream-drift-{}", condition.label());
+    let mut logger = StructuredLogger::new();
+
+    let mut local_log = RunLog::new(&cfg_hash, temporal_seed, "local-three-factor-kwta")
+        .with_activity_sparsity(local_sparsity)
+        .with_f5_account(
+            local_acct.event_work,
+            local_acct.naive_activity_work,
+            local_acct.work_vs_activity_ratio,
+            local_work.source_spikes,
+            local_work.synaptic_deliveries,
+        );
+    local_log.accuracy = local_roll.cumulative_accuracy() as f32;
+    local_log.note = format!(
+        "params={} rolling={:.4} recovery_steps={:?} probe_states={}",
+        local.n_params(),
+        local_roll.rolling_accuracy(),
+        local_rec.recovery_steps(),
+        local_probe.n_distinct_states()
+    );
+    let line_local = logger.emit_results(&local_log).map_err(|e| e.to_string())?;
+
+    let mut bptt_log = RunLog::new(&cfg_hash, temporal_seed, CONTINUAL_BPTT_LABEL)
+        .with_activity_sparsity(bptt_sparsity)
+        .with_f5_account(
+            bptt_acct.event_work,
+            bptt_acct.naive_activity_work,
+            bptt_acct.work_vs_activity_ratio,
+            bptt_work.source_spikes,
+            bptt_work.synaptic_deliveries,
+        );
+    bptt_log.accuracy = bptt_roll.cumulative_accuracy() as f32;
+    bptt_log.note = format!(
+        "params={} rolling={:.4} recovery_steps={:?} probe_states={}",
+        cbptt.n_params(),
+        bptt_roll.rolling_accuracy(),
+        bptt_rec.recovery_steps(),
+        bptt_probe.n_distinct_states()
+    );
+    let line_bptt = logger.emit_results(&bptt_log).map_err(|e| e.to_string())?;
+
+    let json = format!(
+        "{{\"command\":\"stream-drift\",\"temporal_condition\":\"{}\",\"temporal_seed\":{},\
+         \"samples\":{},\"window\":{},\"change_point\":{},\
+         \"local\":{{\"params\":{},\"cumulative_accuracy\":{:.6},\"rolling_accuracy\":{:.6},\
+         \"recovery_steps\":{},\"activity_sparsity\":{:.6},\"event_work\":{:.2},\
+         \"distinct_states\":{},\"readout_degenerate\":{}}},\
+         \"continual_bptt\":{{\"params\":{},\"cumulative_accuracy\":{:.6},\"rolling_accuracy\":{:.6},\
+         \"recovery_steps\":{},\"activity_sparsity\":{:.6},\"event_work\":{:.2},\
+         \"distinct_states\":{},\"readout_degenerate\":{}}}}}\n",
+        condition.label(),
+        temporal_seed,
+        samples.len(),
+        window,
+        change_point,
+        local.n_params(),
+        local_roll.cumulative_accuracy(),
+        local_roll.rolling_accuracy(),
+        local_rec
+            .recovery_steps()
+            .map_or_else(|| "null".to_string(), |v| v.to_string()),
+        local_sparsity,
+        local_acct.event_work,
+        local_probe.n_distinct_states(),
+        local_audit.is_degenerate(),
+        cbptt.n_params(),
+        bptt_roll.cumulative_accuracy(),
+        bptt_roll.rolling_accuracy(),
+        bptt_rec
+            .recovery_steps()
+            .map_or_else(|| "null".to_string(), |v| v.to_string()),
+        bptt_sparsity,
+        bptt_acct.event_work,
+        bptt_probe.n_distinct_states(),
+        bptt_audit.is_degenerate(),
+    );
+
+    println!("{line_local}");
+    println!("{line_bptt}");
+    print!("{json}");
+    if let Some(path) = out_path {
+        atomic_write(&path, json.as_bytes())?;
+    }
+    Ok(())
 }
 
 fn optional_u64(args: &[String], flag: &str) -> Result<Option<u64>, String> {

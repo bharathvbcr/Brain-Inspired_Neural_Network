@@ -221,6 +221,7 @@ fn main() {
             sequence_len: 1,
             difficulty: 0.15,
             depth: 1,
+            drift: None,
         });
         let dataset: Vec<Sample> = (0..n_total).map(|_| stream.next_sample()).collect();
         let (train_samples, test_samples) = dataset.split_at(n_train);

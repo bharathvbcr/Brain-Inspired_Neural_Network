@@ -20,6 +20,7 @@ pub mod matched_rl_baseline;
 pub mod modulators;
 pub mod multi_area_learn;
 pub mod numerics;
+pub mod online_drift_baseline;
 pub mod pruning;
 pub mod scan_training;
 pub mod shared_bptt;
@@ -81,6 +82,10 @@ pub use matched_rl_baseline::{
 };
 pub use modulators::Modulators;
 pub use numerics::{Numerics, BLAS_UNAVAILABLE};
+pub use online_drift_baseline::{
+    BaselineWorkCounters, ContinualBpttBaseline, SlidingWindowSgdBaseline, CONTINUAL_BPTT_LABEL,
+    SLIDING_WINDOW_SGD_LABEL,
+};
 pub use pruning::{prune, PruneReport, PruningStrategy};
 pub use scan_training::{forward_scan_training, ScanTrainingTrace};
 pub use shared_bptt::{

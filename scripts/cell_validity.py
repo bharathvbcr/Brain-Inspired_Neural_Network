@@ -360,6 +360,53 @@ def temporal_invariants(condition: str) -> dict | None:
             "hidden_permutation_relocated": (0.0, 0.0),
             "retention": ("binomial", 1.0 - percent / 100.0, DROPOUT_BAND_SIGMAS),
         }
+    if condition.startswith("test-only-spike-dropout-p"):
+        try:
+            percent = int(condition[len("test-only-spike-dropout-p"):])
+        except ValueError:
+            return None
+        if not 1 <= percent <= 99:
+            return None
+        return {
+            "relocated": (0.0, 0.0),
+            "max_displacement": 0.0,
+            "min_mean_displacement_fraction": None,
+            "hidden_permutation_relocated": (0.0, 0.0),
+            "retention": ("binomial", 1.0 - percent / 100.0, DROPOUT_BAND_SIGMAS),
+        }
+    if condition.startswith("test-only-burst-noise-r"):
+        rest = condition[len("test-only-burst-noise-r"):]
+        if "-l" not in rest:
+            return None
+        rate_s, len_s = rest.split("-l", 1)
+        try:
+            rate = int(rate_s)
+            burst_len = int(len_s)
+        except ValueError:
+            return None
+        if not 1 <= rate <= 99 or burst_len < 1:
+            return None
+        return {
+            "relocated": (0.0, 0.0),
+            "max_displacement": 0.0,
+            "min_mean_displacement_fraction": None,
+            "hidden_permutation_relocated": (0.0, 0.0),
+            "retention": ("additive_burst",),
+        }
+    if condition.startswith("channel-gain-drift-r"):
+        try:
+            rate = int(condition[len("channel-gain-drift-r"):])
+        except ValueError:
+            return None
+        if not 1 <= rate <= 99:
+            return None
+        return {
+            "relocated": (0.0, 0.0),
+            "max_displacement": 0.0,
+            "min_mean_displacement_fraction": None,
+            "hidden_permutation_relocated": (0.0, 0.0),
+            "retention": ("gain_drift", rate / 100.0),
+        }
     return None
 
 
@@ -543,6 +590,27 @@ def _temporal_problems(cell: dict, spec: dict | None) -> list[str]:
     if rule[0] == "exact":
         if audit.get("counts_preserved") is not True:
             problems.append("counts not preserved")
+    elif rule[0] == "additive_burst":
+        if "count_before" in audit and "count_after" in audit:
+            before = _audit_number(audit, "count_before", problems)
+            after = _audit_number(audit, "count_after", problems)
+            if before is not None and after is not None and after <= before:
+                problems.append(
+                    f"{condition} must inject burst spikes; count went from {before} to {after}"
+                )
+    elif rule[0] == "gain_drift":
+        _, max_rel_change = rule
+        if audit.get("counts_preserved") is True:
+            problems.append(f"{condition} preserved counts - gain drift did nothing")
+        if "count_before" in audit and "count_after" in audit:
+            before = _audit_number(audit, "count_before", problems)
+            after = _audit_number(audit, "count_after", problems)
+            if before is not None and after is not None and before > 0:
+                rel_change = abs(after - before) / before
+                if rel_change > max_rel_change + 1e-6:
+                    problems.append(
+                        f"{condition} changed total count by {rel_change:.6f}, past {max_rel_change:.6f}"
+                    )
     else:
         _, survival, sigmas = rule
         if audit.get("counts_preserved") is True:

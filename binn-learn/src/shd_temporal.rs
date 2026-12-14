@@ -107,6 +107,29 @@ pub enum TemporalCondition {
     /// a rate arm whose accuracy moves by a single ULP under `hidden-shuffled`
     /// is evidence of a defect, not of an effect.
     HiddenShuffled,
+    /// Test-time-only per-spike dropout (`test-only-spike-dropout-pN`).
+    ///
+    /// Unlike [`Self::SpikeDropout`], which freezes a mask across train/test/val
+    /// before epoch 1, this variant is applied only to the test stream (per step
+    /// with disjoint ChaCha12 seeds) while training data stays intact.
+    TestOnlySpikeDropout {
+        percent: u32,
+    },
+    /// Test-time-only sensor burst noise (`test-only-burst-noise-rR-lL`).
+    ///
+    /// Injects contiguous `burst_len`-bin spike bursts on random channels at
+    /// rate `rate / 100` on the test stream without altering training splits.
+    TestOnlyBurstNoise {
+        rate: u32,
+        burst_len: usize,
+    },
+    /// Test-time channel gain drift (`channel-gain-drift-rR`).
+    ///
+    /// Scales per-channel spike counts by deterministic drifting gains bounded
+    /// by `±rate / 100` to simulate gradual sensor calibration drift.
+    ChannelGainDrift {
+        rate: u32,
+    },
 }
 
 impl TemporalCondition {
@@ -133,6 +156,11 @@ impl TemporalCondition {
             Self::WindowShuffled { window } => format!("window-shuffled-w{window}"),
             Self::SpikeDropout { percent } => format!("spike-dropout-p{percent}"),
             Self::HiddenShuffled => "hidden-shuffled".to_string(),
+            Self::TestOnlySpikeDropout { percent } => format!("test-only-spike-dropout-p{percent}"),
+            Self::TestOnlyBurstNoise { rate, burst_len } => {
+                format!("test-only-burst-noise-r{rate}-l{burst_len}")
+            }
+            Self::ChannelGainDrift { rate } => format!("channel-gain-drift-r{rate}"),
         }
     }
 
@@ -157,10 +185,37 @@ impl TemporalCondition {
                 .map_err(|_| format!("spike-dropout needs an integer percent, got {rest:?}"))?;
             return Self::spike_dropout(percent);
         }
+        if let Some(rest) = value.strip_prefix("test-only-spike-dropout-p") {
+            let percent: u32 = rest.parse().map_err(|_| {
+                format!("test-only-spike-dropout needs an integer percent, got {rest:?}")
+            })?;
+            return Self::test_only_spike_dropout(percent);
+        }
+        if let Some(rest) = value.strip_prefix("test-only-burst-noise-r") {
+            let (rate_str, len_str) = rest.split_once("-l").ok_or_else(|| {
+                format!(
+                    "test-only-burst-noise needs format test-only-burst-noise-r<R>-l<L>, got {value:?}"
+                )
+            })?;
+            let rate: u32 = rate_str.parse().map_err(|_| {
+                format!("test-only-burst-noise needs an integer rate, got {rate_str:?}")
+            })?;
+            let burst_len: usize = len_str.parse().map_err(|_| {
+                format!("test-only-burst-noise needs an integer burst_len, got {len_str:?}")
+            })?;
+            return Self::test_only_burst_noise(rate, burst_len);
+        }
+        if let Some(rest) = value.strip_prefix("channel-gain-drift-r") {
+            let rate: u32 = rest
+                .parse()
+                .map_err(|_| format!("channel-gain-drift needs an integer rate, got {rest:?}"))?;
+            return Self::channel_gain_drift(rate);
+        }
         Err(format!(
             "unknown temporal condition {value:?}; expected intact, bin-shuffled, \
-             channel-shuffled, reversed, hidden-shuffled, window-shuffled-w<N> or \
-             spike-dropout-p<N>"
+             channel-shuffled, reversed, hidden-shuffled, window-shuffled-w<N>, \
+             spike-dropout-p<N>, test-only-spike-dropout-p<N>, \
+             test-only-burst-noise-r<R>-l<L>, or channel-gain-drift-r<R>"
         ))
     }
 
@@ -188,8 +243,52 @@ impl TemporalCondition {
         Ok(Self::SpikeDropout { percent })
     }
 
+    /// Validated test-only spike dropout (`percent in 1..=99`).
+    pub fn test_only_spike_dropout(percent: u32) -> Result<Self, String> {
+        if percent == 0 || percent >= 100 {
+            return Err(format!(
+                "test-only-spike-dropout percent must be in 1..=99, got {percent}"
+            ));
+        }
+        Ok(Self::TestOnlySpikeDropout { percent })
+    }
+
+    /// Validated test-only burst noise (`rate in 1..=99`, `burst_len >= 1`).
+    pub fn test_only_burst_noise(rate: u32, burst_len: usize) -> Result<Self, String> {
+        if rate == 0 || rate >= 100 {
+            return Err(format!(
+                "test-only-burst-noise rate must be in 1..=99, got {rate}"
+            ));
+        }
+        if burst_len == 0 {
+            return Err("test-only-burst-noise burst_len must be >= 1".to_string());
+        }
+        Ok(Self::TestOnlyBurstNoise { rate, burst_len })
+    }
+
+    /// Validated channel gain drift (`rate in 1..=99`).
+    pub fn channel_gain_drift(rate: u32) -> Result<Self, String> {
+        if rate == 0 || rate >= 100 {
+            return Err(format!(
+                "channel-gain-drift rate must be in 1..=99, got {rate}"
+            ));
+        }
+        Ok(Self::ChannelGainDrift { rate })
+    }
+
     pub const fn is_identity(self) -> bool {
         matches!(self, Self::Intact)
+    }
+
+    /// True for test-time-only corruption/drift operators that must leave
+    /// offline training splits intact.
+    pub const fn is_test_only(self) -> bool {
+        matches!(
+            self,
+            Self::TestOnlySpikeDropout { .. }
+                | Self::TestOnlyBurstNoise { .. }
+                | Self::ChannelGainDrift { .. }
+        )
     }
 
     /// The invariants this operator promises, registered in code.
@@ -261,14 +360,32 @@ impl TemporalCondition {
                 retention: RetentionRule::Exact,
                 hidden_permutation_relocated: (0.5, 1.0),
             },
-            Self::SpikeDropout { percent } => OperatorInvariants {
+            Self::SpikeDropout { percent } | Self::TestOnlySpikeDropout { percent } => {
+                OperatorInvariants {
+                    relocated: (0.0, 0.0),
+                    max_displacement: Some(0.0),
+                    min_mean_displacement_fraction: None,
+                    hidden_permutation_relocated: (0.0, 0.0),
+                    retention: RetentionRule::Binomial {
+                        survival: 1.0 - f64::from(percent) / 100.0,
+                        sigmas: DROPOUT_BAND_SIGMAS,
+                    },
+                }
+            }
+            Self::TestOnlyBurstNoise { .. } => OperatorInvariants {
                 relocated: (0.0, 0.0),
                 max_displacement: Some(0.0),
                 min_mean_displacement_fraction: None,
                 hidden_permutation_relocated: (0.0, 0.0),
-                retention: RetentionRule::Binomial {
-                    survival: 1.0 - f64::from(percent) / 100.0,
-                    sigmas: DROPOUT_BAND_SIGMAS,
+                retention: RetentionRule::AdditiveBurst,
+            },
+            Self::ChannelGainDrift { rate } => OperatorInvariants {
+                relocated: (0.0, 0.0),
+                max_displacement: Some(0.0),
+                min_mean_displacement_fraction: None,
+                hidden_permutation_relocated: (0.0, 0.0),
+                retention: RetentionRule::GainDrift {
+                    max_rel_change: f64::from(rate) / 100.0,
                 },
             },
         }
@@ -309,6 +426,11 @@ pub enum RetentionRule {
     /// spikes the operator actually saw, so the same rule is meaningful on a
     /// six-spike fixture and on the 8,156-sample training set.
     Binomial { survival: f64, sigmas: f64 },
+    /// Additive burst noise: total spikes must strictly increase (`count_after > count_before`).
+    AdditiveBurst,
+    /// Per-channel multiplicative gain drift: counts must change, with total
+    /// relative count change bounded by `max_rel_change`.
+    GainDrift { max_rel_change: f64 },
 }
 
 /// What one operator promises, and the only thing that decides whether a
@@ -431,6 +553,34 @@ impl OperatorInvariants {
                          ({sigmas} sigma). A mask that was never applied, applied twice, \
                          or redrawn per epoch lands outside this.",
                         audit.count_before
+                    ));
+                }
+            }
+            RetentionRule::AdditiveBurst => {
+                if audit.count_after <= audit.count_before {
+                    return Err(format!(
+                        "temporal condition {label} must inject burst spikes; count went \
+                         from {} to {}",
+                        audit.count_before, audit.count_after
+                    ));
+                }
+            }
+            RetentionRule::GainDrift { max_rel_change } => {
+                if audit.count_before <= 0.0 {
+                    return Err(format!("temporal condition {label} saw no spikes to drift"));
+                }
+                if audit.counts_preserved {
+                    return Err(format!(
+                        "temporal condition {label} preserved counts - gain drift did nothing"
+                    ));
+                }
+                let rel_change =
+                    (audit.count_after - audit.count_before).abs() / audit.count_before;
+                if rel_change > max_rel_change + 1e-6 {
+                    return Err(format!(
+                        "temporal condition {label} changed total count by {:.6}, past its \
+                         registered gain-drift bound of {max_rel_change:.6}",
+                        rel_change
                     ));
                 }
             }
@@ -762,7 +912,8 @@ pub fn apply_temporal(
                 .count();
             sample.hidden_time_permutation = Some(permutation);
         }
-        TemporalCondition::SpikeDropout { percent } => {
+        TemporalCondition::SpikeDropout { percent }
+        | TemporalCondition::TestOnlySpikeDropout { percent } => {
             // Nothing moves; individual spikes disappear. Draws are taken in
             // (bin, channel) order — bins ascending, and within a bin the
             // channels ascending, which `rebuild` and `frame_events` both
@@ -812,6 +963,67 @@ pub fn apply_temporal(
                 // sparsity statistic describe a frame shape the pipeline
                 // cannot otherwise produce.
                 frame.retain(|&(_, count)| count != 0.0);
+            }
+        }
+        TemporalCondition::TestOnlyBurstNoise { rate, burst_len } => {
+            let mut rng = PortableRng::new(seed);
+            let n_inputs = sample.n_inputs.max(1);
+            let channels_per_burst = (n_inputs / 10).max(1);
+            let mut remaining = 0usize;
+            let mut injected_any = false;
+            for (bin, frame) in sample.frames.iter_mut().enumerate() {
+                for _ in frame.iter() {
+                    stats.saw(bin, bin);
+                }
+                if remaining == 0 && rng.next_u64() % 100 < u64::from(rate) {
+                    remaining = burst_len;
+                }
+                if remaining > 0 {
+                    remaining -= 1;
+                    for _ in 0..channels_per_burst {
+                        let ch = (rng.next_u64() as usize) % n_inputs;
+                        match frame.binary_search_by_key(&ch, |&(c, _)| c) {
+                            Ok(pos) => frame[pos].1 += 1.0,
+                            Err(pos) => frame.insert(pos, (ch, 1.0)),
+                        }
+                        injected_any = true;
+                    }
+                }
+            }
+            if !injected_any && steps > 0 {
+                let start = (rng.next_u64() as usize) % steps;
+                let end = (start + burst_len).min(steps);
+                let ch = (rng.next_u64() as usize) % n_inputs;
+                for frame in &mut sample.frames[start..end] {
+                    match frame.binary_search_by_key(&ch, |&(c, _)| c) {
+                        Ok(pos) => frame[pos].1 += 1.0,
+                        Err(pos) => frame.insert(pos, (ch, 1.0)),
+                    }
+                }
+            }
+        }
+        TemporalCondition::ChannelGainDrift { rate } => {
+            let mut rng = PortableRng::new(seed);
+            let max_delta = f32::from(rate as u16) / 100.0;
+            let mut gains = Vec::with_capacity(sample.n_inputs);
+            for _ in 0..sample.n_inputs {
+                let sign = if rng.next_u64() & 1 == 0 {
+                    1.0_f32
+                } else {
+                    -1.0_f32
+                };
+                // Magnitude in [0.25 * max_delta, max_delta] so gain drift is
+                // non-degenerate on every active channel.
+                let frac = 0.25 + 0.75 * rng.uniform(0.0, 1.0);
+                gains.push((1.0 + sign * max_delta * frac).max(0.0));
+            }
+            for (bin, frame) in sample.frames.iter_mut().enumerate() {
+                for entry in frame.iter_mut() {
+                    let gain = gains.get(entry.0).copied().unwrap_or(1.0);
+                    entry.1 *= gain;
+                    stats.saw(bin, bin);
+                }
+                frame.retain(|&(_, count)| count > 0.0);
             }
         }
     }
@@ -1697,5 +1909,80 @@ mod tests {
             .check("bin-shuffled", &audit)
             .expect_err("bin-shuffled must not carry a read-out permutation");
         assert!(error.contains("read-out's timesteps"), "{error}");
+    }
+
+    #[test]
+    fn temporal_condition_all_remains_four_elements() {
+        assert_eq!(TemporalCondition::ALL.len(), 4);
+    }
+
+    #[test]
+    fn test_only_and_gain_drift_operators_parse_label_and_pass_own_invariants() {
+        let cases = [
+            (
+                "test-only-spike-dropout-p50",
+                TemporalCondition::TestOnlySpikeDropout { percent: 50 },
+            ),
+            (
+                "test-only-burst-noise-r25-l4",
+                TemporalCondition::TestOnlyBurstNoise {
+                    rate: 25,
+                    burst_len: 4,
+                },
+            ),
+            (
+                "channel-gain-drift-r30",
+                TemporalCondition::ChannelGainDrift { rate: 30 },
+            ),
+        ];
+
+        for (text, expected) in cases {
+            let parsed = TemporalCondition::parse(text).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.label(), text);
+            assert!(parsed.is_test_only());
+
+            let mut s = dense_sample(11);
+            let audit = apply_temporal(&mut s, parsed, 0xCAFE_1234).unwrap();
+            parsed.invariants().check(text, &audit).unwrap();
+        }
+
+        // Degenerate parameterisations are rejected.
+        assert!(TemporalCondition::parse("test-only-spike-dropout-p0").is_err());
+        assert!(TemporalCondition::parse("test-only-spike-dropout-p100").is_err());
+        assert!(TemporalCondition::parse("test-only-burst-noise-r0-l2").is_err());
+        assert!(TemporalCondition::parse("test-only-burst-noise-r20-l0").is_err());
+        assert!(TemporalCondition::parse("channel-gain-drift-r0").is_err());
+        assert!(TemporalCondition::parse("channel-gain-drift-r100").is_err());
+
+        // Intact audit must be rejected by the new drift/burst operators.
+        let mut untouched = dense_sample(11);
+        let intact_audit =
+            apply_temporal(&mut untouched, TemporalCondition::Intact, 0xCAFE_1234).unwrap();
+        assert!(TemporalCondition::TestOnlyBurstNoise {
+            rate: 25,
+            burst_len: 4
+        }
+        .invariants()
+        .check("test-only-burst-noise-r25-l4", &intact_audit)
+        .is_err());
+        assert!(TemporalCondition::ChannelGainDrift { rate: 30 }
+            .invariants()
+            .check("channel-gain-drift-r30", &intact_audit)
+            .is_err());
+    }
+
+    #[test]
+    fn existing_spike_dropout_still_rejects_redrawn_mask_and_stays_non_test_only() {
+        let cond = TemporalCondition::SpikeDropout { percent: 50 };
+        assert!(!cond.is_test_only());
+        let mut s = dense_sample(7);
+        let mut audit = apply_temporal(&mut s, cond, 42).unwrap();
+        // Simulate double-applied / redrawn mask survival ~ 0.25 instead of 0.50.
+        audit.count_after = audit.count_before * 0.25;
+        assert!(cond
+            .invariants()
+            .check("spike-dropout-p50", &audit)
+            .is_err());
     }
 }

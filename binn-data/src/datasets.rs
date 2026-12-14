@@ -91,6 +91,7 @@ impl CoincidenceTask {
             sequence_len: sequence_len.max(max_lag + 2),
             difficulty: 0.05,
             depth: 1,
+            drift: None,
         };
         Self {
             stream: SyntheticStream::new(cfg),
