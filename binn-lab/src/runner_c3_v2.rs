@@ -15,7 +15,7 @@ use binn_learn::{
     FixedRandomFeedback, Modulators, PostSynapticCredit, RunningMeanBaseline, ThreeFactor,
 };
 
-use crate::c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_PROTOCOL_VERSION};
+use crate::c3_v2_config::{C3V2Arm, C3V2Config};
 use crate::runner::{clear_eligibility, mean_var};
 
 pub const C3_V2_MATCHED_GRADIENT_REFERENCE: &str =
@@ -185,7 +185,7 @@ impl C3V2Runner {
             C3V2Verdict::Measured
         };
         C3V2Report {
-            protocol_version: C3_V2_PROTOCOL_VERSION,
+            protocol_version: config.protocol_version(),
             verdict,
             depth_results,
             arm_results,
@@ -203,11 +203,12 @@ impl C3V2Runner {
              production `ThreeFactor` learner.\n\n",
         );
         md.push_str(&format!(
-            "- protocol version: {}\n- verdict: **{}**\n- seeds: {}\n\
+            "- protocol version: {}\n- verdict: **{}**\n- trial isolation: {}\n- seeds: {}\n\
              - depth: {}..={}\n- train/test per depth×seed: {}/{}\n\
              - D* accuracy floor: {:.3}\n- production forward parity: **{}**\n\n",
             report.protocol_version,
             report.verdict.as_str(),
+            config.trial_isolation,
             config.n_seeds,
             config.min_depth,
             config.max_depth,
@@ -329,6 +330,7 @@ struct C3ProductionGraph {
     n_operations: usize,
     layer_stride: usize,
     t_cursor: Tick,
+    trial_isolation: bool,
     topology_fingerprint: u64,
     initial_weight_fingerprint: u64,
 }
@@ -369,6 +371,7 @@ impl C3ProductionGraph {
             n_operations: config.n_operations,
             layer_stride,
             t_cursor: 0,
+            trial_isolation: config.trial_isolation,
             topology_fingerprint,
             initial_weight_fingerprint,
         }
@@ -473,6 +476,9 @@ impl C3ProductionGraph {
                 }
             }
             clear_eligibility(&mut self.engine);
+            if self.trial_isolation {
+                self.learner.reset_pairing_state();
+            }
 
             // Identical post-forward oracle correction pulses for every arm.
             // Only the matched reference converts them into a weight update.
@@ -497,8 +503,20 @@ impl C3ProductionGraph {
                 self.learner.observe_spikes(&mut self.engine);
             }
             clear_eligibility(&mut self.engine);
+        } else if self.trial_isolation {
+            // Advance `spike_cursor` past evaluation spikes and clear their
+            // eligibility traces so test spikes cannot leak into `last_spike`
+            // or a later training trial's STDP window.
+            self.learner.observe_spikes(&mut self.engine);
+            clear_eligibility(&mut self.engine);
         }
 
+        if self.trial_isolation {
+            // Isolate STDP pairing state unconditionally at trial end (covering
+            // both post-forward oracle pulses on training trials and evaluation
+            // trials where `train == false`).
+            self.learner.reset_pairing_state();
+        }
         self.reset_dynamic_state(&trace.saved_cells);
         self.engine.close_inhibited_cycle();
         self.t_cursor = self.engine.time() + 5;
@@ -814,5 +832,159 @@ mod tests {
         let seed = config.seeds()[0];
         let split = FrozenDepthSplit::new(&config, seed, 2);
         assert!(parity_probe(&config, seed, 2, &split).target_independent_forward);
+    }
+
+    #[test]
+    fn legacy_c3v2_replay_is_bit_identical_when_trial_isolation_is_false() {
+        let mut config = C3V2Config::quick();
+        config.kill_gate_override = true;
+        config.n_seeds = 1;
+        config.max_depth = 2;
+        config.n_train = 24;
+        config.n_test = 16;
+        assert!(!config.trial_isolation);
+
+        let mut runner_a = C3V2Runner::new();
+        let mut runner_b = C3V2Runner::new();
+        let report_a = runner_a.run(&config);
+        let report_b = runner_b.run(&config);
+
+        assert_eq!(report_a, report_b);
+        assert_eq!(report_a.protocol_version, 2);
+        assert!(report_a.parity.all_pass());
+        for arm_res in &report_a.arm_results {
+            assert!(arm_res.config_hash.starts_with("c3v2-"));
+            assert!(!arm_res.config_hash.starts_with("c3v2-iso-"));
+        }
+    }
+
+    #[test]
+    fn trial_isolation_eliminates_negative_ltd_on_unspiked_targets() {
+        let legacy_cfg = C3V2Config::quick();
+        let mut iso_cfg = legacy_cfg.clone();
+        iso_cfg.trial_isolation = true;
+
+        let seed = legacy_cfg.seeds()[0];
+        let split = FrozenDepthSplit::new(&legacy_cfg, seed, 1);
+
+        // Find two examples where trial 2's forward winner differs from trial 1's
+        // oracle target, guaranteeing trial 1's post-forward oracle pulse leaves a
+        // stale `last_spike` on an unspiked output cell in trial 2 when unisolated.
+        let mut probe_graph = C3ProductionGraph::new(&legacy_cfg, seed, 1);
+        let ex1 = &split.train[0];
+        let trace1_probe = probe_graph.forward(ex1);
+        let oracle_target_1 = trace1_probe.layers[0].true_next;
+        let _ = probe_graph.learn_and_finish(trace1_probe, C3V2Arm::Eprop, true);
+        let ex2 = split
+            .train
+            .iter()
+            .skip(1)
+            .find(|ex| {
+                let mut g = C3ProductionGraph::new(&legacy_cfg, seed, 1);
+                let t1 = g.forward(ex1);
+                let _ = g.learn_and_finish(t1, C3V2Arm::Eprop, true);
+                let t2 = g.forward(ex);
+                t2.layers[0].predicted_next != oracle_target_1
+            })
+            .expect("expected an example whose winner differs from trial 1 oracle target");
+
+        // Legacy (trial_isolation = false): stale last_spike from trial 1 oracle
+        // pulse deposits negative LTD on the unspiked target in trial 2.
+        let mut legacy_graph = C3ProductionGraph::new(&legacy_cfg, seed, 1);
+        let t1_leg = legacy_graph.forward(ex1);
+        let _ = legacy_graph.learn_and_finish(t1_leg, C3V2Arm::Eprop, true);
+        let t2_leg = legacy_graph.forward(ex2);
+        let src_leg = t2_leg.layers[0].source;
+        let win_leg = t2_leg.layers[0].predicted_next;
+        legacy_graph
+            .learner
+            .observe_spikes(&mut legacy_graph.engine);
+        let mut saw_legacy_negative_ltd = false;
+        for s in 0..legacy_cfg.n_states {
+            if s == win_leg {
+                continue;
+            }
+            let edge = edge_index_local(
+                &legacy_graph.engine.conn,
+                src_leg,
+                legacy_graph.output(0, s),
+            )
+            .expect("source->output edge");
+            let elig = legacy_graph.engine.syn.get(edge).unwrap().eligibility;
+            if elig < 0.0 {
+                saw_legacy_negative_ltd = true;
+            }
+        }
+        assert!(
+            saw_legacy_negative_ltd,
+            "legacy unisolated path should exhibit negative LTD on unspiked targets"
+        );
+
+        // Isolated (trial_isolation = true): zero negative LTD on all unspiked
+        // targets, and positive LTP on the winner edge.
+        let mut iso_graph = C3ProductionGraph::new(&iso_cfg, seed, 1);
+        let t1_iso = iso_graph.forward(ex1);
+        let _ = iso_graph.learn_and_finish(t1_iso, C3V2Arm::Eprop, true);
+        let t2_iso = iso_graph.forward(ex2);
+        let src_iso = t2_iso.layers[0].source;
+        let win_iso = t2_iso.layers[0].predicted_next;
+        iso_graph.learner.observe_spikes(&mut iso_graph.engine);
+        for s in 0..iso_cfg.n_states {
+            let edge = edge_index_local(&iso_graph.engine.conn, src_iso, iso_graph.output(0, s))
+                .expect("source->output edge");
+            let elig = iso_graph.engine.syn.get(edge).unwrap().eligibility;
+            if s == win_iso {
+                assert!(
+                    elig > 0.0,
+                    "expected positive LTP on winner edge under trial isolation, got {elig}"
+                );
+            } else {
+                assert_eq!(
+                    elig, 0.0,
+                    "expected zero eligibility (no negative LTD) on unspiked target {s}, got {elig}"
+                );
+            }
+        }
+
+        // Finish trial 2 cleanly, then verify an evaluation trial (`train = false`)
+        // also resets pairing state at trial end.
+        let _ = iso_graph.learn_and_finish(t2_iso, C3V2Arm::Eprop, true);
+        let eval_trace = iso_graph.forward(ex1);
+        let _ = iso_graph.learn_and_finish(eval_trace, C3V2Arm::Eprop, false);
+        let after_eval = iso_graph.forward(ex2);
+        let src_after = after_eval.layers[0].source;
+        let win_after = after_eval.layers[0].predicted_next;
+        iso_graph.learner.observe_spikes(&mut iso_graph.engine);
+        for s in 0..iso_cfg.n_states {
+            if s == win_after {
+                continue;
+            }
+            let edge = edge_index_local(&iso_graph.engine.conn, src_after, iso_graph.output(0, s))
+                .expect("source->output edge");
+            let elig = iso_graph.engine.syn.get(edge).unwrap().eligibility;
+            assert!(
+                elig >= 0.0,
+                "evaluation trial leaked negative LTD onto unspiked target {s}: {elig}"
+            );
+        }
+    }
+
+    #[test]
+    fn trial_isolation_quick_passes_full_parity_evidence() {
+        let mut config = C3V2Config::quick_isolation();
+        config.kill_gate_override = true;
+        config.n_seeds = 1;
+        config.max_depth = 2;
+        config.n_train = 16;
+        config.n_test = 8;
+
+        let mut runner = C3V2Runner::new();
+        let report = runner.run(&config);
+        assert_eq!(report.protocol_version, 12);
+        assert_eq!(report.verdict, C3V2Verdict::Pilot);
+        assert!(report.parity.all_pass());
+        for arm_res in &report.arm_results {
+            assert!(arm_res.config_hash.starts_with("c3v2-iso-"));
+        }
     }
 }

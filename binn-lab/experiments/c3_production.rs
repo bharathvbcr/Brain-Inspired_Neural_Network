@@ -11,6 +11,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut quick = false;
     let mut enabled = false;
+    let mut trial_isolation = false;
     let mut bptt_reference = false;
     let mut hash: Option<String> = None;
     let mut out: Option<PathBuf> = None;
@@ -19,6 +20,7 @@ fn main() -> ExitCode {
     while i < args.len() {
         match args[i].as_str() {
             "--quick" => quick = true,
+            "--trial-isolation" => trial_isolation = true,
             "--list-hashes" => list_hashes = true,
             "--enable-c3-v2" => enabled = true,
             "--bptt-reference" => bptt_reference = true,
@@ -63,6 +65,10 @@ fn main() -> ExitCode {
         }
         i += 1;
     }
+    if bptt_reference && trial_isolation {
+        eprintln!("--trial-isolation cannot combine with --bptt-reference");
+        return ExitCode::from(2);
+    }
     if list_hashes {
         if bptt_reference {
             for preset in C3BpttConfig::known_presets() {
@@ -81,16 +87,27 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         for preset in C3V2Config::known_presets() {
+            let family = if preset.trial_isolation {
+                " [trial-isolation / c3v2-iso-*]"
+            } else {
+                ""
+            };
             println!(
-                "{}",
+                "{}{}",
                 if preset.quick {
                     "PILOT/development"
                 } else {
                     "SCIENTIFIC/held-out"
-                }
+                },
+                family
             );
             for arm in C3V2Arm::ALL {
-                println!("  {} {}", arm.as_str(), preset.hash_string_for_arm(arm));
+                println!(
+                    "  {} protocol={} {}",
+                    arm.as_str(),
+                    preset.protocol_version(),
+                    preset.hash_string_for_arm(arm)
+                );
             }
         }
         return ExitCode::SUCCESS;
@@ -123,6 +140,10 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    } else if trial_isolation && quick {
+        (C3V2Config::quick_isolation(), None)
+    } else if trial_isolation {
+        (C3V2Config::scientific_isolation(), None)
     } else if quick {
         (C3V2Config::quick(), None)
     } else {
@@ -130,13 +151,19 @@ fn main() -> ExitCode {
     };
     config.kill_gate_override = true;
     println!(
-        "C3 v2 schedule={} seeds={} depths={}..={}",
+        "C3 v2 schedule={} seeds={} depths={}..={} trial_isolation={}",
         if config.quick { "PILOT" } else { "SCIENTIFIC" },
         config.n_seeds,
         config.min_depth,
-        config.max_depth
+        config.max_depth,
+        config.trial_isolation
     );
     println!("canonical C1 remains c1-118207fbc3eaba53 (FAIL)");
+    if config.trial_isolation {
+        println!("hash family: c3v2-iso-* (frozen c3v2-* unchanged)");
+    } else {
+        println!("hash family: c3v2-* (legacy non-isolated baseline)");
+    }
     if let Some(arm) = replay_arm {
         println!(
             "hash replay requested for `{}`; complete paired suite will run",
@@ -155,7 +182,13 @@ fn main() -> ExitCode {
     let report = runner.run(&config);
     let markdown = C3V2Runner::render_markdown(&report, &config);
     let out_path = out.unwrap_or_else(|| {
-        PathBuf::from(if config.quick {
+        PathBuf::from(if config.trial_isolation {
+            if config.quick {
+                "results/c3_v2_iso_production_quick.md"
+            } else {
+                "results/c3_v2_iso_production.md"
+            }
+        } else if config.quick {
             "results/c3_v2_production_quick.md"
         } else {
             "results/c3_v2_production.md"
@@ -285,10 +318,13 @@ fn env_override() -> bool {
 
 fn print_help() {
     eprintln!(
-        "Usage: c3-production --enable-c3-v2 [--quick] [--bptt-reference] [--config-hash HASH] [--out PATH]\n\
+        "Usage: c3-production --enable-c3-v2 [--quick] [--trial-isolation] [--bptt-reference] [--config-hash HASH] [--out PATH]\n\
          c3-production --list-hashes\n\
          \n\
          Runs C3 v2 on the production event engine and ThreeFactor eligibility.\n\
+         `--trial-isolation` selects the `c3v2-iso-*` protocol that resets\n\
+         ThreeFactor STDP pairing state at trial boundaries (writing to\n\
+         `results/c3_v2_iso_production.md` by default).\n\
          `--bptt-reference` selects the separate real SuperSpike BPTT family\n\
          (`c3-bptt-*`). C3 v1 remains a separate tabular proxy. `--quick` is PILOT only."
     );
