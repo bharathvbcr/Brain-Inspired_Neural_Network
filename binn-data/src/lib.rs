@@ -8,6 +8,7 @@ pub mod credit_depth;
 pub mod datasets;
 pub mod decoder;
 pub mod encoder;
+pub mod headroom_temporal;
 pub mod metrics;
 pub mod shd;
 pub mod shd_contract;
@@ -23,6 +24,10 @@ pub use credit_depth::{
 pub use datasets::{CoincidenceTask, TemporalClassification};
 pub use decoder::{Decoder, LatencyDecoder, PopulationDecoder, Prediction, SpikeLog};
 pub use encoder::{CellId, Encoder, LatencyEncoder, PopulationEncoder, Sample, SpikeEvent};
+pub use headroom_temporal::{
+    adapt_temporal_order_split, HeadroomTemporalConfig, HeadroomTemporalExample,
+    HeadroomTemporalSplit, HeadroomTemporalTask, HEADROOM_CHANCE, HEADROOM_DIFFICULTIES,
+};
 pub use metrics::{ActivityComputeAccount, Metrics, WorkCosts, WorkCounters};
 pub use shd::{
     default_shd_dir, load_fixture, load_shd_split, load_shd_split_capped, synthesize_fixture,

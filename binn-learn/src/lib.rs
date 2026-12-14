@@ -14,6 +14,7 @@ pub mod input_rate_control;
 pub mod matched_deep_gradient;
 pub mod matched_dfa_baseline;
 pub mod matched_eventprop_baseline;
+pub mod matched_headroom_baseline;
 pub mod matched_local_baseline;
 pub mod matched_mech_baseline;
 pub mod matched_rl_baseline;
@@ -65,6 +66,16 @@ pub use matched_dfa_baseline::{
     MatchedBroadcastErr, MatchedDfa, MATCHED_BROADCAST_ERR_LABEL, MATCHED_DFA_LABEL,
 };
 pub use matched_eventprop_baseline::{MatchedEventProp, MATCHED_EVENTPROP_LABEL};
+pub use matched_headroom_baseline::{
+    run_headroom_arm, HeadroomArm, HeadroomTrainSpec, RuntimeArmEval, RuntimeForwardCache,
+    RuntimeMatchedArch, RuntimeMatchedBroadcastErr, RuntimeMatchedDfa, RuntimeMatchedEventProp,
+    RuntimeMatchedGradient, RuntimeMatchedLocal, RuntimeMatchedRlLearnedFb,
+    RuntimeMatchedRlReinforceFb, RuntimeMatchedRlRpe, RuntimeTemporalExample,
+    DEFAULT_HEADROOM_BATCH, DEFAULT_LEARNED_FB_ETA, DEFAULT_RPE_CRITIC_ETA,
+    HEADROOM_BROADCAST_ERR_LABEL, HEADROOM_DFA_LABEL, HEADROOM_EVENTPROP_LABEL,
+    HEADROOM_GRADIENT_LABEL, HEADROOM_LEARNED_FB_LABEL, HEADROOM_LOCAL_LABEL, HEADROOM_RL_FB_LABEL,
+    HEADROOM_RPE_CRITIC_LABEL,
+};
 pub use matched_local_baseline::{
     MatchedArch, MatchedForward, MatchedGradient, MatchedLocal, DEFAULT_MATCHED_BETA,
     MATCHED_GRADIENT_LABEL, MATCHED_INPUT_SCALE, MATCHED_LOCAL_LABEL,

@@ -1507,11 +1507,16 @@ fn run_spiking_condition(
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
     // Spike / project protocols also isolate trial boundaries so new mechanisms
     // are not confounded by sticky last_spike / dendrite residue.
-    let trial_isolation = config.is_isolation_protocol()
+    let legacy_trial_isolation = config.is_isolation_protocol()
         || config.is_spike_protocol()
         || config.is_project_protocol()
         || config.is_structured_fb_finth_protocol();
-    let natural_spiking = config.is_spike_protocol() || config.is_structured_fb_finth_protocol();
+    let f1_clear_pairing = legacy_trial_isolation || config.f1_clear_pairing;
+    let f2_full_membrane_reset = legacy_trial_isolation || config.f2_full_membrane_reset;
+    let natural_spiking = config.is_spike_protocol()
+        || config.is_structured_fb_finth_protocol()
+        || config.f3_natural_spiking;
+    let all_units_update = config.f4_all_units_update;
     let spike_count_wta = config.is_spike_s_protocol();
     let use_project = config.is_project_protocol();
     // Opt-in live ReinforceFeedback family (v13–v19, v21, v23–v25). Default C1
@@ -1689,8 +1694,10 @@ fn run_spiking_condition(
                 readout_1,
                 t_cursor,
                 true,
-                trial_isolation,
+                f1_clear_pairing,
+                f2_full_membrane_reset,
                 natural_spiking,
+                all_units_update,
                 spike_count_wta,
                 use_project,
                 reinforce_fb.as_ref(),
@@ -1769,8 +1776,10 @@ fn run_spiking_condition(
             readout_1,
             t_cursor,
             false,
-            trial_isolation,
+            f1_clear_pairing,
+            f2_full_membrane_reset,
             natural_spiking,
+            all_units_update,
             spike_count_wta,
             use_project,
             reinforce_fb.as_ref(),
@@ -2063,8 +2072,10 @@ fn run_trial(
     readout_1: CellId,
     t0: Tick,
     train: bool,
-    trial_isolation: bool,
+    f1_clear_pairing: bool,
+    f2_full_membrane_reset: bool,
     natural_spiking: bool,
+    all_units_update: bool,
     spike_count_wta: bool,
     use_project: bool,
     reinforce_fb: Option<&ReinforceFeedback>,
@@ -2195,7 +2206,10 @@ fn run_trial(
                 })
                 .collect()
         };
-        let active_cells = if let Some(temp) = soft_wta_temp {
+        let active_cells = if all_units_update {
+            // F4: all hidden units fire and receive credit (bypasses k-WTA cap).
+            hidden_range.clone().collect()
+        } else if let Some(temp) = soft_wta_temp {
             soft_k_wta(&scores, area.effective_k(), temp, soft_wta_seed ^ t0)
         } else {
             k_wta(&scores, area.effective_k())
@@ -2434,10 +2448,9 @@ fn run_trial(
         let _ = eng.step_until(until);
     }
 
-    if trial_isolation {
-        // Protocol v5 / c1-iso: C3-style full dynamic reset + clear STDP pairing.
+    // F2: full dynamic membrane reset vs canonical soma v + theta only.
+    if f2_full_membrane_reset {
         reset_c1_dynamic_state_range(eng, hidden_range, saved_thresholds.as_deref());
-        learner.reset_pairing_state();
     } else if let Some(ref saved) = saved_thresholds {
         // Canonical protocol v2: soma v + theta only (H2 incomplete reset).
         for (cell, &theta) in hidden_range.zip(saved.iter()) {
@@ -2451,6 +2464,10 @@ fn run_trial(
             hidden.theta = binn_engine::THETA_REST;
             hidden.v = 0.0;
         }
+    }
+    // F1: clear STDP pairing residency independently of membrane reset.
+    if f1_clear_pairing {
+        learner.reset_pairing_state();
     }
     eng.close_inhibited_cycle();
 
@@ -3955,6 +3972,8 @@ mod tests {
                 readout_1,
                 t_cursor,
                 true,
+                false,
+                false,
                 false,
                 false,
                 false,
