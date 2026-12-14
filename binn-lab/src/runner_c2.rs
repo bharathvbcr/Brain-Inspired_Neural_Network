@@ -605,10 +605,10 @@ fn run_multiclass_trial(
     let hidden_cells: Vec<CellId> = area.cells.clone().collect();
     let saved_thresholds: Vec<f32> = hidden_cells
         .iter()
-        .map(|&cell| eng.cell(cell).theta)
+        .map(|&cell| eng.cell_theta(cell))
         .collect();
     for &cell in &hidden_cells {
-        eng.cell_mut(cell).theta = f32::INFINITY;
+        eng.set_cell_theta(cell, f32::INFINITY);
     }
 
     let mut latest_input_at = t0;
@@ -631,10 +631,7 @@ fn run_multiclass_trial(
 
     let mut scores: Vec<(CellId, f32)> = hidden_cells
         .iter()
-        .map(|&cell| {
-            eng.cell_mut(cell).advance_to(selection_until);
-            (cell, eng.cell(cell).v)
-        })
+        .map(|&cell| (cell, eng.advance_cell_and_v(cell, selection_until)))
         .filter(|(_, v)| v.is_finite() && *v > 0.0)
         .collect();
 
@@ -661,7 +658,7 @@ fn run_multiclass_trial(
     area.log_activity(active);
 
     for &cell in &hidden_cells {
-        eng.cell_mut(cell).v = 0.0;
+        eng.set_cell_v(cell, 0.0);
     }
     let winner_at = selection_until
         .checked_add(1)
@@ -726,9 +723,8 @@ fn run_multiclass_trial(
     }
 
     for (&cell, &theta) in hidden_cells.iter().zip(saved_thresholds.iter()) {
-        let hidden = eng.cell_mut(cell);
-        hidden.theta = theta;
-        hidden.v = 0.0;
+        eng.set_cell_theta(cell, theta);
+        eng.set_cell_v(cell, 0.0);
     }
     eng.close_inhibited_cycle();
 

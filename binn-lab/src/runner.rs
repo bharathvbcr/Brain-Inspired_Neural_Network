@@ -2083,14 +2083,14 @@ fn run_trial(
     let hidden_range = area.cells.clone();
     let saved_thresholds: Option<Vec<f32>> = if hidden_range
         .clone()
-        .all(|cell| eng.cell(cell).theta.to_bits() == binn_engine::THETA_REST.to_bits())
+        .all(|cell| eng.cell_theta(cell).to_bits() == binn_engine::THETA_REST.to_bits())
     {
         None
     } else {
         Some(
             hidden_range
                 .clone()
-                .map(|cell| eng.cell(cell).theta)
+                .map(|cell| eng.cell_theta(cell))
                 .collect(),
         )
     };
@@ -2125,7 +2125,7 @@ fn run_trial(
         // Canonical / isolation / spike paths mute or keep finite θ then score.
         if !natural_spiking {
             for cell in hidden_range.clone() {
-                eng.cell_mut(cell).theta = f32::INFINITY;
+                eng.set_cell_theta(cell, f32::INFINITY);
             }
         }
 
@@ -2172,8 +2172,7 @@ fn run_trial(
                 .clone()
                 .enumerate()
                 .map(|(i, cell)| {
-                    eng.cell_mut(cell).advance_to(selection_until);
-                    let v = eng.cell(cell).v;
+                    let v = eng.advance_cell_and_v(cell, selection_until);
                     let score = if any_spikes {
                         counts[i] as f32 + (v.max(0.0) * 1e-3)
                     } else {
@@ -2189,8 +2188,7 @@ fn run_trial(
             hidden_range
                 .clone()
                 .filter_map(|cell| {
-                    eng.cell_mut(cell).advance_to(selection_until);
-                    let v = eng.cell(cell).v;
+                    let v = eng.advance_cell_and_v(cell, selection_until);
                     (v.is_finite() && v > 0.0).then_some((cell, v))
                 })
                 .collect()
@@ -2236,7 +2234,7 @@ fn run_trial(
     }
 
     for cell in hidden_range.clone() {
-        eng.cell_mut(cell).v = 0.0;
+        eng.set_cell_v(cell, 0.0);
     }
     let winner_at = selection_until
         .checked_add(1)
@@ -2441,15 +2439,13 @@ fn run_trial(
     } else if let Some(ref saved) = saved_thresholds {
         // Canonical protocol v2: soma v + theta only (H2 incomplete reset).
         for (cell, &theta) in hidden_range.zip(saved.iter()) {
-            let hidden = eng.cell_mut(cell);
-            hidden.theta = theta;
-            hidden.v = 0.0;
+            eng.set_cell_theta(cell, theta);
+            eng.set_cell_v(cell, 0.0);
         }
     } else {
         for cell in hidden_range {
-            let hidden = eng.cell_mut(cell);
-            hidden.theta = binn_engine::THETA_REST;
-            hidden.v = 0.0;
+            eng.set_cell_theta(cell, binn_engine::THETA_REST);
+            eng.set_cell_v(cell, 0.0);
         }
     }
     eng.close_inhibited_cycle();
@@ -2944,13 +2940,13 @@ pub(crate) fn reset_c1_dynamic_state(
     let now = eng.time();
     let n = eng.num_cells();
     for i in 0..n {
-        let cell = eng.cell_mut(i as CellId);
-        cell.v = 0.0;
-        cell.v_dend = [0.0; K];
-        cell.last = now;
+        let id = i as CellId;
+        eng.set_cell_v(id, 0.0);
+        eng.set_cell_v_dend(id, [0.0; K]);
+        eng.set_cell_last(id, now);
     }
     for (&cell, &theta) in hidden_cells.iter().zip(saved_thresholds.iter()) {
-        eng.cell_mut(cell).theta = theta;
+        eng.set_cell_theta(cell, theta);
     }
 }
 
@@ -2962,18 +2958,18 @@ fn reset_c1_dynamic_state_range(
     let now = eng.time();
     let n = eng.num_cells();
     for i in 0..n {
-        let cell = eng.cell_mut(i as CellId);
-        cell.v = 0.0;
-        cell.v_dend = [0.0; K];
-        cell.last = now;
+        let id = i as CellId;
+        eng.set_cell_v(id, 0.0);
+        eng.set_cell_v_dend(id, [0.0; K]);
+        eng.set_cell_last(id, now);
     }
     if let Some(saved) = saved_thresholds {
         for (cell, &theta) in hidden_range.zip(saved.iter()) {
-            eng.cell_mut(cell).theta = theta;
+            eng.set_cell_theta(cell, theta);
         }
     } else {
         for cell in hidden_range {
-            eng.cell_mut(cell).theta = binn_engine::THETA_REST;
+            eng.set_cell_theta(cell, binn_engine::THETA_REST);
         }
     }
 }
@@ -4116,7 +4112,7 @@ mod tests {
         let frame_stride = enc.max_delay().saturating_add(1);
         let hidden_cells: Vec<CellId> = area.cells.clone().collect();
         for &cell in &hidden_cells {
-            eng.cell_mut(cell).theta = f32::INFINITY;
+            eng.set_cell_theta(cell, f32::INFINITY);
         }
         let t0 = 0u64;
         let mut latest = t0;
@@ -4137,10 +4133,7 @@ mod tests {
         let _ = eng.step_until(selection_until);
         let scores: Vec<(CellId, f32)> = hidden_cells
             .iter()
-            .map(|&cell| {
-                eng.cell_mut(cell).advance_to(selection_until);
-                (cell, eng.cell(cell).v)
-            })
+            .map(|&cell| (cell, eng.advance_cell_and_v(cell, selection_until)))
             .collect();
         let positive: Vec<(CellId, f32)> = scores
             .iter()
@@ -4226,17 +4219,17 @@ mod tests {
     #[test]
     fn incomplete_reset_leaves_dendrite_residue_for_next_window() {
         let mut eng = Engine::with_cells(2);
-        eng.cell_mut(0).v_dend[0] = 3.0;
-        eng.cell_mut(0).v = 1.5;
-        eng.cell_mut(0).last = 0;
+        eng.set_cell_v_dend_branch(0, 0, 3.0);
+        eng.set_cell_v(0, 1.5);
+        eng.set_cell_last(0, 0);
         // Advance engine clock without touching cell 0.
         let _ = eng.step_until(50);
-        eng.cell_mut(0).advance_to(50);
+        eng.advance_cell_to(0, 50);
         assert!(
-            eng.cell(0).v_dend[0].abs() > 1e-3 || eng.cell(0).v.abs() > 1e-3,
+            eng.cell_v_dend(0)[0].abs() > 1e-3 || eng.cell_v(0).abs() > 1e-3,
             "residue should remain after incomplete path (got v_dend={:?} v={})",
-            eng.cell(0).v_dend,
-            eng.cell(0).v
+            eng.cell_v_dend(0),
+            eng.cell_v(0)
         );
     }
 
@@ -4247,27 +4240,25 @@ mod tests {
         let hidden = [2u32, 3u32];
         let saved_theta = [1.0f32, 1.0];
         for i in 0..4 {
-            let c = eng.cell_mut(i);
-            c.v = 2.0 + i as f32;
-            c.v_dend = [4.0, 3.0, 2.0, 1.0];
-            c.theta = 9.0;
-            c.last = 0;
+            eng.set_cell_v(i, 2.0 + i as f32);
+            eng.set_cell_v_dend(i, [4.0, 3.0, 2.0, 1.0]);
+            eng.set_cell_theta(i, 9.0);
+            eng.set_cell_last(i, 0);
         }
         let _ = eng.step_until(40);
         reset_c1_dynamic_state(&mut eng, &hidden, &saved_theta);
         let now = eng.time();
         for i in 0..4 {
-            let c = eng.cell(i);
-            assert_eq!(c.v, 0.0, "cell {i} soma");
-            assert_eq!(c.v_dend, [0.0; K], "cell {i} dendrites");
-            assert_eq!(c.last, now, "cell {i} last");
+            assert_eq!(eng.cell_v(i), 0.0, "cell {i} soma");
+            assert_eq!(eng.cell_v_dend(i), [0.0; K], "cell {i} dendrites");
+            assert_eq!(eng.cell_last(i), now, "cell {i} last");
         }
-        assert_eq!(eng.cell(2).theta, 1.0);
-        assert_eq!(eng.cell(3).theta, 1.0);
+        assert_eq!(eng.cell_theta(2), 1.0);
+        assert_eq!(eng.cell_theta(3), 1.0);
         // After isolation reset, a fresh advance must stay at rest (no leak).
-        eng.cell_mut(2).advance_to(now + 10);
+        eng.advance_cell_to(2, now + 10);
         assert!(
-            eng.cell(2).v.abs() < 1e-6 && eng.cell(2).v_dend.iter().all(|v| v.abs() < 1e-6),
+            eng.cell_v(2).abs() < 1e-6 && eng.cell_v_dend(2).iter().all(|v| v.abs() < 1e-6),
             "isolated membrane must not resurrect residue into next k-WTA window"
         );
     }
@@ -4338,8 +4329,8 @@ mod tests {
         eng_nat.set_connectivity(conn, weights);
 
         for cell in hidden_start..hidden_end {
-            eng_mute.cell_mut(cell).theta = f32::INFINITY;
-            eng_nat.cell_mut(cell).theta = 1.0; // finite resting-scale threshold
+            eng_mute.set_cell_theta(cell, f32::INFINITY);
+            eng_nat.set_cell_theta(cell, 1.0); // finite resting-scale threshold
         }
 
         eng_mute.force_spike(0, 1);

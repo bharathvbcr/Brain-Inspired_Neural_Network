@@ -389,10 +389,10 @@ impl ExactGraph {
         let hidden_cells: Vec<CellId> = self.area.cells.clone().collect();
         let saved_thresholds: Vec<f32> = hidden_cells
             .iter()
-            .map(|&cell| self.engine.cell(cell).theta)
+            .map(|&cell| self.engine.cell_theta(cell))
             .collect();
         for &cell in &hidden_cells {
-            self.engine.cell_mut(cell).theta = f32::INFINITY;
+            self.engine.set_cell_theta(cell, f32::INFINITY);
         }
 
         let mut latest_input_at = t0;
@@ -415,10 +415,7 @@ impl ExactGraph {
         let _ = self.engine.step_until(selection_until);
         let scores: Vec<(CellId, f32)> = hidden_cells
             .iter()
-            .map(|&cell| {
-                self.engine.cell_mut(cell).advance_to(selection_until);
-                (cell, self.engine.cell(cell).v)
-            })
+            .map(|&cell| (cell, self.engine.advance_cell_and_v(cell, selection_until)))
             .filter(|(_, score)| {
                 if self.kwta_all_finite {
                     score.is_finite()
@@ -430,7 +427,7 @@ impl ExactGraph {
         let winners = k_wta(&scores, self.area.effective_k());
         self.area.log_activity(winners.len());
         for &cell in &hidden_cells {
-            self.engine.cell_mut(cell).v = 0.0;
+            self.engine.set_cell_v(cell, 0.0);
         }
         let winner_at = selection_until.checked_add(1).expect("winner overflow");
         for &winner in &winners {
@@ -572,9 +569,8 @@ impl ExactGraph {
         } else {
             // Canonical c1x-* scientific/quick presets: incomplete C1 reset (H2).
             for (&cell, &theta) in trace.hidden_cells.iter().zip(trace.saved_thresholds.iter()) {
-                let hidden = self.engine.cell_mut(cell);
-                hidden.theta = theta;
-                hidden.v = 0.0;
+                self.engine.set_cell_theta(cell, theta);
+                self.engine.set_cell_v(cell, 0.0);
             }
         }
         self.engine.close_inhibited_cycle();

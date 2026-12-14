@@ -661,7 +661,7 @@ impl ProductionGraph {
         assert_eq!(example.operations.len(), self.depth);
         clear_eligibility(&mut self.engine);
         self.learner.reset_pairing_state();
-        let saved_cells = self.engine.cells().to_vec();
+        let saved_cells = self.engine.snapshot_cells();
         let mut state = example.start;
         let mut layers = Vec::with_capacity(self.depth);
         let mut at = self.t_cursor;
@@ -671,7 +671,7 @@ impl ProductionGraph {
                 .map(|next| self.output(next))
                 .collect::<Vec<_>>();
             for &output in &outputs {
-                self.engine.cell_mut(output).theta = f32::INFINITY;
+                self.engine.set_cell_theta(output, f32::INFINITY);
             }
             self.engine.force_spike(source, at);
             let score_at = at + self.engine.max_synaptic_delay().max(1);
@@ -680,10 +680,7 @@ impl ProductionGraph {
             let _ = self.engine.step_until(score_at);
             let scores = outputs
                 .iter()
-                .map(|&output| {
-                    self.engine.cell_mut(output).advance_to(score_at);
-                    self.engine.cell(output).v
-                })
+                .map(|&output| self.engine.advance_cell_and_v(output, score_at))
                 .collect::<Vec<_>>();
             let scored = outputs
                 .iter()
@@ -694,7 +691,7 @@ impl ProductionGraph {
             let predicted_next = winner as usize - N_STATES * N_OPERATIONS;
             let true_next = true_transition(state, operation, N_STATES);
             for &output in &outputs {
-                self.engine.cell_mut(output).v = 0.0;
+                self.engine.set_cell_v(output, 0.0);
             }
             let winner_at = score_at + 1;
             self.engine.force_spike(winner, winner_at);
@@ -840,15 +837,14 @@ impl ProductionGraph {
     fn restore_cells(&mut self, saved_cells: &[Cell]) {
         let now = self.engine.time();
         for (index, previous) in saved_cells.iter().enumerate() {
-            let cell = self.engine.cell_mut(index as CellId);
-            cell.v = previous.v;
-            cell.v_dend = [0.0; K];
-            cell.theta = previous.theta;
-            cell.tau_m = previous.tau_m;
-            cell.tau_d = previous.tau_d;
-            cell.g_c = previous.g_c;
-            cell.branches = previous.branches;
-            cell.last = now;
+            let id = index as CellId;
+            self.engine.set_cell_v(id, previous.v);
+            self.engine.set_cell_v_dend(id, [0.0; K]);
+            self.engine.set_cell_theta(id, previous.theta);
+            self.engine
+                .set_cell_params(id, previous.tau_m, previous.tau_d, previous.g_c);
+            self.engine.set_cell_branches(id, previous.branches);
+            self.engine.set_cell_last(id, now);
         }
     }
 

@@ -171,8 +171,8 @@ mod tests {
         assert_eq!(parallel.spikes(), sequential.spikes());
         assert_eq!(parallel.work(), sequential.work());
         for cell in 0..5u32 {
-            assert_eq!(parallel.cell(cell).v, sequential.cell(cell).v);
-            assert_eq!(parallel.cell(cell).theta, sequential.cell(cell).theta);
+            assert_eq!(parallel.cell_v(cell), sequential.cell_v(cell));
+            assert_eq!(parallel.cell_theta(cell), sequential.cell_theta(cell));
         }
     }
 

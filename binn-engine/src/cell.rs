@@ -7,6 +7,8 @@
 //! leak toward its tonic branch current. The soma couples to compartments via
 //! conductance [`Cell::g_c`] and alone owns spike threshold / reset.
 
+use std::sync::OnceLock;
+
 use binn_core::time::Tick;
 
 /// Cell index into the engine's cell table.
@@ -36,6 +38,411 @@ pub const DEFAULT_G_C: f32 = 1.0;
 pub const INJECT_WEIGHT: f32 = 1.0;
 /// Voltage threshold for dendritic plateau detection.
 pub const PLATEAU_THRESHOLD: f32 = 0.8;
+
+/// Maximum integer `dt` covered by the exact default-parameter decay lookup table.
+pub(crate) const DECAY_LUT_MAX_DT: usize = 64;
+
+const DEFAULT_ALPHA: f32 = (1.0 + (K as f32) * DEFAULT_G_C) / DEFAULT_TAU_M;
+const DEFAULT_SCALE: f32 = DEFAULT_G_C / DEFAULT_TAU_M;
+const DEFAULT_INV_TD: f32 = 1.0 / DEFAULT_TAU_D;
+const DEFAULT_DIFF: f32 = DEFAULT_ALPHA - DEFAULT_INV_TD;
+
+/// Exact precomputed decay factors for default cell parameters at integer `dt` in `1..=64`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DefaultDecayEntry {
+    pub(crate) decay_d: f32,
+    pub(crate) e_a: f32,
+    pub(crate) integral: f32,
+    pub(crate) decay_th: f32,
+}
+
+/// Lazily initialized exact lookup table for integer `dt` in `1..=64`.
+#[inline]
+pub(crate) fn default_decay_lut() -> &'static [DefaultDecayEntry; DECAY_LUT_MAX_DT] {
+    static LUT: OnceLock<[DefaultDecayEntry; DECAY_LUT_MAX_DT]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let k_g = (K as f32) * DEFAULT_G_C;
+        let alpha = (1.0 + k_g) / DEFAULT_TAU_M;
+        let inv_td = 1.0 / DEFAULT_TAU_D;
+        let diff = alpha - inv_td;
+        std::array::from_fn(|idx| {
+            let dt = (idx + 1) as Tick;
+            let dtf = dt as f32;
+            let decay_d = (-dtf / DEFAULT_TAU_D).exp();
+            let e_a = (-alpha * dtf).exp();
+            let integral = if diff.abs() < 1e-7 {
+                dtf * e_a
+            } else {
+                (decay_d - e_a) / diff
+            };
+            let decay_th = (-dtf / TAU_THETA).exp();
+            DefaultDecayEntry {
+                decay_d,
+                e_a,
+                integral,
+                decay_th,
+            }
+        })
+    })
+}
+
+/// Compact 32-byte hot dynamic cell state (zero padding) for SoA gather/scatter
+/// and parallel wide-tick jobs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CellHot {
+    pub(crate) last: Tick,
+    pub(crate) v_dend: [f32; K],
+    pub(crate) v: f32,
+    pub(crate) theta: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<CellHot>() == 32);
+
+impl CellHot {
+    #[inline]
+    pub(crate) fn try_fire(&mut self) -> bool {
+        if self.v < self.theta {
+            return false;
+        }
+        self.v = V_RESET;
+        self.theta += DELTA_THETA;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn deposit_with_g_c(&mut self, branch: u8, amount: f32, g_c: f32) -> bool {
+        let b = branch as usize;
+        assert!(b < K, "branch index {branch} out of range (K={K})");
+        assert!(amount.is_finite(), "deposit amount must be finite");
+        self.v_dend[b] += amount;
+        self.v += g_c * amount;
+        self.try_fire()
+    }
+}
+
+/// Exact lazy integration for a cell with uniform default parameters
+/// (`DEFAULT_TAU_M`, `DEFAULT_TAU_D`, `DEFAULT_G_C`, and zero `branches`),
+/// touching only the 32 bytes of hot dynamic state.
+#[inline]
+pub(crate) fn advance_hot_default(
+    v: &mut f32,
+    v_dend: &mut [f32; K],
+    theta: &mut f32,
+    last: &mut Tick,
+    t: Tick,
+) {
+    assert!(
+        t >= *last,
+        "Cell::advance_to requires t >= last (t={t}, last={})",
+        *last
+    );
+    let dt = t - *last;
+    if dt == 0 {
+        return;
+    }
+
+    let dend_all_pos_zero =
+        (v_dend[0].to_bits() | v_dend[1].to_bits() | v_dend[2].to_bits() | v_dend[3].to_bits())
+            == 0;
+
+    if dt <= DECAY_LUT_MAX_DT as Tick {
+        let entry = &default_decay_lut()[(dt - 1) as usize];
+        if !dend_all_pos_zero {
+            let decay_d = entry.decay_d;
+            let mut sum_dev0 = 0.0f32;
+            for vd in v_dend.iter_mut() {
+                let vd0 = *vd;
+                sum_dev0 += vd0 - 0.0;
+                *vd = 0.0 + (vd0 - 0.0) * decay_d;
+            }
+            let particular_exp = if sum_dev0.abs() < 1e-20 {
+                0.0
+            } else {
+                DEFAULT_SCALE * sum_dev0 * entry.integral
+            };
+            *v = entry.e_a * *v + 0.0 + particular_exp;
+        } else if v.to_bits() != 0 {
+            *v = entry.e_a * *v + 0.0 + 0.0;
+        }
+        if *theta != THETA_REST && theta.to_bits() != f32::INFINITY.to_bits() {
+            *theta = THETA_REST + (*theta - THETA_REST) * entry.decay_th;
+        }
+    } else {
+        let dtf = dt as f32;
+        let (decay_d, sum_dev0) = if dend_all_pos_zero {
+            (0.0f32, 0.0f32)
+        } else {
+            let decay_d = (-dtf / DEFAULT_TAU_D).exp();
+            let mut sum_dev0 = 0.0f32;
+            for vd in v_dend.iter_mut() {
+                let vd0 = *vd;
+                sum_dev0 += vd0 - 0.0;
+                *vd = 0.0 + (vd0 - 0.0) * decay_d;
+            }
+            (decay_d, sum_dev0)
+        };
+        if !(dend_all_pos_zero && v.to_bits() == 0) {
+            let e_a = (-DEFAULT_ALPHA * dtf).exp();
+            let particular_exp = if sum_dev0.abs() < 1e-20 {
+                0.0
+            } else {
+                let integral = (decay_d - e_a) / DEFAULT_DIFF;
+                DEFAULT_SCALE * sum_dev0 * integral
+            };
+            *v = e_a * *v + 0.0 + particular_exp;
+        }
+        if *theta != THETA_REST {
+            if theta.to_bits() == f32::INFINITY.to_bits() && dtf <= 2000.0 {
+                // +INF stays +INF bit-identically for dtf <= 2000.0.
+            } else {
+                let decay_th = (-dtf / TAU_THETA).exp();
+                *theta = THETA_REST + (*theta - THETA_REST) * decay_th;
+            }
+        }
+    }
+
+    *last = t;
+}
+
+/// Exact batched integration of compact hot-state records under uniform default
+/// parameters. When every record in `hots` shares the same `last` tick, decay
+/// constants are resolved once for the entire batch.
+pub(crate) fn batch_advance_hot_default(hots: &mut [CellHot], t: Tick) {
+    if hots.is_empty() {
+        return;
+    }
+    let last0 = hots[0].last;
+    if hots.iter().all(|h| h.last == last0) {
+        assert!(
+            t >= last0,
+            "Cell::advance_to requires t >= last (t={t}, last={last0})"
+        );
+        let dt = t - last0;
+        if dt == 0 {
+            return;
+        }
+        let dtf = dt as f32;
+        let (decay_d, e_a, integral, decay_th) = if dt <= DECAY_LUT_MAX_DT as Tick {
+            let entry = &default_decay_lut()[(dt - 1) as usize];
+            (entry.decay_d, entry.e_a, entry.integral, entry.decay_th)
+        } else {
+            let decay_d = (-dtf / DEFAULT_TAU_D).exp();
+            let e_a = (-DEFAULT_ALPHA * dtf).exp();
+            let integral = (decay_d - e_a) / DEFAULT_DIFF;
+            let decay_th = (-dtf / TAU_THETA).exp();
+            (decay_d, e_a, integral, decay_th)
+        };
+        let keep_inf_theta = dtf <= 2000.0;
+        for hot in hots.iter_mut() {
+            let dend_all_pos_zero = (hot.v_dend[0].to_bits()
+                | hot.v_dend[1].to_bits()
+                | hot.v_dend[2].to_bits()
+                | hot.v_dend[3].to_bits())
+                == 0;
+            if !dend_all_pos_zero {
+                let mut sum_dev0 = 0.0f32;
+                for vd in hot.v_dend.iter_mut() {
+                    let vd0 = *vd;
+                    sum_dev0 += vd0 - 0.0;
+                    *vd = 0.0 + (vd0 - 0.0) * decay_d;
+                }
+                let particular_exp = if sum_dev0.abs() < 1e-20 {
+                    0.0
+                } else {
+                    DEFAULT_SCALE * sum_dev0 * integral
+                };
+                hot.v = e_a * hot.v + 0.0 + particular_exp;
+            } else if hot.v.to_bits() != 0 {
+                hot.v = e_a * hot.v + 0.0 + 0.0;
+            }
+            if hot.theta != THETA_REST
+                && !(keep_inf_theta && hot.theta.to_bits() == f32::INFINITY.to_bits())
+            {
+                hot.theta = THETA_REST + (hot.theta - THETA_REST) * decay_th;
+            }
+            hot.last = t;
+        }
+    } else {
+        for hot in hots.iter_mut() {
+            advance_hot_default(
+                &mut hot.v,
+                &mut hot.v_dend,
+                &mut hot.theta,
+                &mut hot.last,
+                t,
+            );
+        }
+    }
+}
+
+/// Exact lazy integration for arbitrary per-cell parameters, using the exact
+/// default decay LUT whenever a parameter matches its default and `dt <= 64`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_hot_general(
+    v: &mut f32,
+    v_dend: &mut [f32; K],
+    theta: &mut f32,
+    last: &mut Tick,
+    tau_m: f32,
+    tau_d: f32,
+    g_c: f32,
+    branches: &[f32; K],
+    t: Tick,
+) {
+    assert!(
+        t >= *last,
+        "Cell::advance_to requires t >= last (t={t}, last={})",
+        *last
+    );
+    let dt = t - *last;
+    if dt == 0 {
+        return;
+    }
+    let dtf = dt as f32;
+    let lut_entry = if dt <= DECAY_LUT_MAX_DT as Tick {
+        Some(&default_decay_lut()[(dt - 1) as usize])
+    } else {
+        None
+    };
+
+    // Dendrites: exact independent LIF toward tonic branch current.
+    // When all four branches and dendritic voltages hold exact `+0.0` (with
+    // finite positive `tau_d`), every compartment stays at `+0.0` and
+    // `decay_d` is unused downstream as well (`sum_dev0 == 0.0`).
+    let dend_all_pos_zero = (v_dend[0].to_bits()
+        | v_dend[1].to_bits()
+        | v_dend[2].to_bits()
+        | v_dend[3].to_bits()
+        | branches[0].to_bits()
+        | branches[1].to_bits()
+        | branches[2].to_bits()
+        | branches[3].to_bits())
+        == 0
+        && tau_d.is_finite()
+        && tau_d > 0.0;
+
+    let default_tau_d = tau_d.to_bits() == DEFAULT_TAU_D.to_bits();
+
+    let (decay_d, sum_i, sum_dev0) = if dend_all_pos_zero {
+        (0.0f32, 0.0f32, 0.0f32)
+    } else {
+        let decay_d = match (lut_entry, default_tau_d) {
+            (Some(entry), true) => entry.decay_d,
+            _ => (-dtf / tau_d).exp(),
+        };
+        let mut sum_i = 0.0f32;
+        let mut sum_dev0 = 0.0f32;
+        for i in 0..K {
+            let i_branch = branches[i];
+            let vd0 = v_dend[i];
+            sum_i += i_branch;
+            sum_dev0 += vd0 - i_branch;
+            v_dend[i] = i_branch + (vd0 - i_branch) * decay_d;
+        }
+        (decay_d, sum_i, sum_dev0)
+    };
+
+    // Soma: τ_m v' = −v + Σ g_c (v_d − v) = −(1 + K g_c) v + g_c Σ v_d(t)
+    let g = g_c;
+    if g == 0.0 {
+        if !(v.to_bits() == 0 && tau_m.is_finite() && tau_m > 0.0) {
+            let decay_s = (-dtf / tau_m).exp();
+            *v *= decay_s;
+        }
+    } else {
+        // Check resting guard BEFORE `alpha` and `scale` divisions so resting
+        // cells execute zero divisions for normal finite parameters.
+        let soma_resting = dend_all_pos_zero
+            && v.to_bits() == 0
+            && tau_m.is_finite()
+            && tau_m > 0.0
+            && g.is_finite()
+            && g >= 0.0
+            && ((tau_m >= 1.0 && g <= 1e30)
+                || (((1.0 + (K as f32) * g) / tau_m).is_finite() && (g / tau_m).is_finite()));
+        if !soma_resting {
+            let default_soma =
+                tau_m.to_bits() == DEFAULT_TAU_M.to_bits() && g.to_bits() == DEFAULT_G_C.to_bits();
+            let (alpha, scale) = if default_soma {
+                (DEFAULT_ALPHA, DEFAULT_SCALE)
+            } else {
+                let k_g = (K as f32) * g;
+                ((1.0 + k_g) / tau_m, g / tau_m)
+            };
+            // v_d[i](s) = I[i] + (vd0[i]−I[i]) e^{−s/τ_d}
+            // v' = −α v + scale · (Σ I + Σ(vd0−I) e^{−s/τ_d})
+            let v0 = *v;
+            let e_a = match (lut_entry, default_soma) {
+                (Some(entry), true) => entry.e_a,
+                _ => (-alpha * dtf).exp(),
+            };
+            let particular_const = if sum_i.to_bits() == 0
+                && scale.is_finite()
+                && scale >= 0.0
+                && alpha.is_finite()
+                && alpha > 0.0
+                && e_a.is_finite()
+                && e_a <= 1.0
+            {
+                0.0
+            } else if alpha.abs() < 1e-12 {
+                scale * sum_i * dtf
+            } else {
+                scale * sum_i * (1.0 - e_a) / alpha
+            };
+            let particular_exp = if sum_dev0.abs() < 1e-20 {
+                0.0
+            } else {
+                let integral = match (lut_entry, default_soma && default_tau_d) {
+                    (Some(entry), true) => entry.integral,
+                    _ => {
+                        let inv_td = 1.0 / tau_d;
+                        let diff = alpha - inv_td;
+                        if diff.abs() < 1e-7 {
+                            // α ≈ 1/τ_d: ∫_0^dt e^{−α(dt−s)} e^{−s/τ_d} ds = dt · e^{−α dt}
+                            dtf * e_a
+                        } else {
+                            // (e^{−dt/τ_d} − e^{−α dt}) / (α − 1/τ_d)
+                            (decay_d - e_a) / diff
+                        }
+                    }
+                };
+                scale * sum_dev0 * integral
+            };
+            *v = e_a * v0 + particular_const + particular_exp;
+        }
+    }
+
+    // Adaptive threshold relaxes toward rest (`THETA_REST + 0.0 * decay_th == THETA_REST`
+    // bit-identically for every `dt >= 1` because `dtf` is finite positive).
+    if *theta != THETA_REST {
+        if theta.to_bits() == f32::INFINITY.to_bits() && dtf <= 2000.0 {
+            // For 0 < dtf <= 2000.0, (-dtf / TAU_THETA).exp() >= exp(-100) > 0.0 is
+            // strictly positive and finite, so THETA_REST + (+INF - THETA_REST) * decay_th
+            // evaluates to +INF bit-identically without calling expf on muted silent cells.
+        } else {
+            let decay_th = match lut_entry {
+                Some(entry) => entry.decay_th,
+                None => (-dtf / TAU_THETA).exp(),
+            };
+            *theta = THETA_REST + (*theta - THETA_REST) * decay_th;
+        }
+    }
+
+    *last = t;
+}
+
+/// Nonlinear sub-compartment dendritic coincidence score from `v_dend`.
+#[inline]
+pub(crate) fn dendritic_coincidence_score_from_v_dend(v_dend: &[f32; K]) -> f32 {
+    let mut s = 0.0f32;
+    for &vd in v_dend {
+        if vd > 0.0 {
+            s += vd * vd;
+        }
+    }
+    s
+}
 
 /// Multi-compartment dendritic LIF cell with adaptive somatic threshold.
 ///
@@ -130,110 +537,17 @@ impl Cell {
     /// When `g_c = 0`, dendrites and soma decouple: each dendrite is an
     /// independent LIF toward its branch current, and the soma is pure leak.
     pub fn advance_to(&mut self, t: Tick) {
-        assert!(
-            t >= self.last,
-            "Cell::advance_to requires t >= last (t={t}, last={})",
-            self.last
+        advance_hot_general(
+            &mut self.v,
+            &mut self.v_dend,
+            &mut self.theta,
+            &mut self.last,
+            self.tau_m,
+            self.tau_d,
+            self.g_c,
+            &self.branches,
+            t,
         );
-        let dt = t - self.last;
-        if dt == 0 {
-            return;
-        }
-        let dtf = dt as f32;
-
-        // Dendrites: exact independent LIF toward tonic branch current.
-        // When all four branches and dendritic voltages hold exact `+0.0` (with
-        // finite positive `tau_d`), every compartment stays at `+0.0` and
-        // `decay_d` is unused downstream as well (`sum_dev0 == 0.0`).
-        let dend_all_pos_zero = (self.v_dend[0].to_bits()
-            | self.v_dend[1].to_bits()
-            | self.v_dend[2].to_bits()
-            | self.v_dend[3].to_bits()
-            | self.branches[0].to_bits()
-            | self.branches[1].to_bits()
-            | self.branches[2].to_bits()
-            | self.branches[3].to_bits())
-            == 0
-            && self.tau_d.is_finite()
-            && self.tau_d > 0.0;
-
-        let (decay_d, sum_i, sum_dev0) = if dend_all_pos_zero {
-            (0.0f32, 0.0f32, 0.0f32)
-        } else {
-            let decay_d = (-dtf / self.tau_d).exp();
-            let mut sum_i = 0.0f32;
-            let mut sum_dev0 = 0.0f32;
-            for i in 0..K {
-                let i_branch = self.branches[i];
-                let vd0 = self.v_dend[i];
-                sum_i += i_branch;
-                sum_dev0 += vd0 - i_branch;
-                self.v_dend[i] = i_branch + (vd0 - i_branch) * decay_d;
-            }
-            (decay_d, sum_i, sum_dev0)
-        };
-
-        // Soma: τ_m v' = −v + Σ g_c (v_d − v) = −(1 + K g_c) v + g_c Σ v_d(t)
-        let g = self.g_c;
-        if g == 0.0 {
-            if !(self.v.to_bits() == 0 && self.tau_m.is_finite() && self.tau_m > 0.0) {
-                let decay_s = (-dtf / self.tau_m).exp();
-                self.v *= decay_s;
-            }
-        } else {
-            let k_g = (K as f32) * g;
-            let alpha = (1.0 + k_g) / self.tau_m;
-            let scale = g / self.tau_m;
-            if !(dend_all_pos_zero
-                && self.v.to_bits() == 0
-                && self.tau_m.is_finite()
-                && self.tau_m > 0.0
-                && g.is_finite()
-                && g >= 0.0
-                && alpha.is_finite()
-                && scale.is_finite())
-            {
-                // v_d[i](s) = I[i] + (vd0[i]−I[i]) e^{−s/τ_d}
-                // v' = −α v + scale · (Σ I + Σ(vd0−I) e^{−s/τ_d})
-                let v0 = self.v;
-                let e_a = (-alpha * dtf).exp();
-                let particular_const = if alpha.abs() < 1e-12 {
-                    scale * sum_i * dtf
-                } else {
-                    scale * sum_i * (1.0 - e_a) / alpha
-                };
-                let particular_exp = if sum_dev0.abs() < 1e-20 {
-                    0.0
-                } else {
-                    let inv_td = 1.0 / self.tau_d;
-                    let diff = alpha - inv_td;
-                    let integral = if diff.abs() < 1e-7 {
-                        // α ≈ 1/τ_d: ∫_0^dt e^{−α(dt−s)} e^{−s/τ_d} ds = dt · e^{−α dt}
-                        dtf * e_a
-                    } else {
-                        // (e^{−dt/τ_d} − e^{−α dt}) / (α − 1/τ_d)
-                        (decay_d - e_a) / diff
-                    };
-                    scale * sum_dev0 * integral
-                };
-                self.v = e_a * v0 + particular_const + particular_exp;
-            }
-        }
-
-        // Adaptive threshold relaxes toward rest (`THETA_REST + 0.0 * decay_th == THETA_REST`
-        // bit-identically for every `dt >= 1` because `dtf` is finite positive).
-        if self.theta != THETA_REST {
-            if self.theta.to_bits() == f32::INFINITY.to_bits() && dtf <= 2000.0 {
-                // For 0 < dtf <= 2000.0, (-dtf / TAU_THETA).exp() >= exp(-100) > 0.0 is
-                // strictly positive and finite, so THETA_REST + (+INF - THETA_REST) * decay_th
-                // evaluates to +INF bit-identically without calling expf on muted silent cells.
-            } else {
-                let decay_th = (-dtf / TAU_THETA).exp();
-                self.theta = THETA_REST + (self.theta - THETA_REST) * decay_th;
-            }
-        }
-
-        self.last = t;
     }
 
     /// Apply an instantaneous voltage impulse into dendritic compartment `branch`.
@@ -296,13 +610,7 @@ impl Cell {
     /// Nonlinear sub-compartment dendritic coincidence score.
     #[inline]
     pub fn dendritic_coincidence_score(&self) -> f32 {
-        let mut s = 0.0f32;
-        for &vd in &self.v_dend {
-            if vd > 0.0 {
-                s += vd * vd;
-            }
-        }
-        s
+        dendritic_coincidence_score_from_v_dend(&self.v_dend)
     }
 
     /// True when dendritic branch `branch` voltage crosses the plateau threshold.
@@ -658,5 +966,113 @@ mod tests {
             }
         }
         assert_eq!(checked, templates.len() * dts.len());
+    }
+
+    #[test]
+    fn decay_lut_and_batched_hot_default_are_ieee754_bit_identical() {
+        let mut templates = Vec::new();
+        // Resting default cell.
+        templates.push(Cell::default_params());
+        // Negative-zero dynamic state (default params, zero branches).
+        let mut neg_zero = Cell::default_params();
+        neg_zero.v = -0.0;
+        neg_zero.v_dend = [0.0, -0.0, 0.0, -0.0];
+        templates.push(neg_zero);
+        // Active sub-threshold cell.
+        let mut sub_th = Cell::default_params();
+        sub_th.v = 0.42;
+        sub_th.v_dend = [0.2, 0.0, 0.5, 0.1];
+        templates.push(sub_th);
+        // Post-spike cell with elevated threshold.
+        let mut post_spk = Cell::default_params();
+        post_spk.theta = THETA_REST + DELTA_THETA;
+        post_spk.v_dend = [0.65, 0.0, 0.15, 0.0];
+        templates.push(post_spk);
+        // Muted cell with +INF threshold.
+        let mut muted = Cell::default_params();
+        muted.theta = f32::INFINITY;
+        muted.v = 0.3;
+        muted.v_dend[1] = 0.4;
+        templates.push(muted);
+
+        let dts = [1u64, 2, 7, 17, 64, 65, 500, 100_000];
+        for &dt in &dts {
+            // Test shared-last batch path.
+            let mut hots: Vec<CellHot> = templates
+                .iter()
+                .map(|c| CellHot {
+                    last: c.last,
+                    v_dend: c.v_dend,
+                    v: c.v,
+                    theta: c.theta,
+                })
+                .collect();
+            batch_advance_hot_default(&mut hots, dt);
+
+            for (i, base) in templates.iter().enumerate() {
+                let mut exp = base.clone();
+                advance_to_unshortcircuited_reference(&mut exp, dt);
+
+                let mut single = CellHot {
+                    last: base.last,
+                    v_dend: base.v_dend,
+                    v: base.v,
+                    theta: base.theta,
+                };
+                advance_hot_default(
+                    &mut single.v,
+                    &mut single.v_dend,
+                    &mut single.theta,
+                    &mut single.last,
+                    dt,
+                );
+
+                for (label, got) in [("single", single), ("batch_shared", hots[i])] {
+                    assert_eq!(
+                        got.v.to_bits(),
+                        exp.v.to_bits(),
+                        "{label} v mismatch template={i} dt={dt}"
+                    );
+                    assert_eq!(
+                        got.theta.to_bits(),
+                        exp.theta.to_bits(),
+                        "{label} theta mismatch template={i} dt={dt}"
+                    );
+                    for b in 0..K {
+                        assert_eq!(
+                            got.v_dend[b].to_bits(),
+                            exp.v_dend[b].to_bits(),
+                            "{label} v_dend[{b}] mismatch template={i} dt={dt}"
+                        );
+                    }
+                    assert_eq!(got.last, exp.last);
+                }
+            }
+        }
+
+        // Test mixed-last batch path.
+        let mut mixed_hots: Vec<CellHot> = templates
+            .iter()
+            .enumerate()
+            .map(|(i, c)| CellHot {
+                last: (i as Tick) * 3,
+                v_dend: c.v_dend,
+                v: c.v,
+                theta: c.theta,
+            })
+            .collect();
+        let target_t = 80;
+        batch_advance_hot_default(&mut mixed_hots, target_t);
+        for (i, base) in templates.iter().enumerate() {
+            let mut exp = base.clone();
+            exp.last = (i as Tick) * 3;
+            advance_to_unshortcircuited_reference(&mut exp, target_t);
+            assert_eq!(mixed_hots[i].v.to_bits(), exp.v.to_bits());
+            assert_eq!(mixed_hots[i].theta.to_bits(), exp.theta.to_bits());
+            for b in 0..K {
+                assert_eq!(mixed_hots[i].v_dend[b].to_bits(), exp.v_dend[b].to_bits());
+            }
+            assert_eq!(mixed_hots[i].last, exp.last);
+        }
     }
 }

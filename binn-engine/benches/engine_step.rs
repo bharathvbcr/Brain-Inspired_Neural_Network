@@ -1,8 +1,135 @@
 use std::hint::black_box;
 
 use binn_core::{Csr, Rng};
-use binn_engine::{matched_null, Engine, RestingNull, RestingRaster};
-use criterion::{criterion_group, criterion_main, Criterion, Throughput};
+use binn_engine::{matched_null, CellId, Engine, PartitionPlan, RestingNull, RestingRaster, K};
+use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
+
+const ACTIVE_N_CELLS: usize = 1_024;
+const ACTIVE_SEEDS: [u64; 5] = [
+    0xA11C_E001,
+    0xA11C_E002,
+    0xA11C_E003,
+    0xA11C_E004,
+    0xA11C_E005,
+];
+
+type ScheduledEvent = (u64, CellId, u8, f32);
+
+fn build_active_schedule(
+    seed: u64,
+    n_cells: usize,
+    n_ticks: u64,
+    events_per_tick: usize,
+) -> (Vec<ScheduledEvent>, Vec<ScheduledEvent>) {
+    let mut rng = Rng::new(seed);
+    // Warmup at tick 1: mix of sub-threshold (0.35..0.75) and supra-threshold
+    // (1.15..1.45 -> spike, theta=1.2, active v_dend) so every cell is active.
+    let mut warmup = Vec::with_capacity(n_cells);
+    for cell in 0..n_cells as CellId {
+        let branch = rng.gen_index(K) as u8;
+        let amount = if rng.gen_index(2) == 0 {
+            0.35 + 0.40 * rng.next_f32()
+        } else {
+            1.15 + 0.30 * rng.next_f32()
+        };
+        warmup.push((1u64, cell, branch, amount));
+    }
+
+    // Measured schedule over ticks 2..=n_ticks+1: mixed sub-threshold and
+    // post-spike transitions across varied dt (1..=8 ticks).
+    let mut measured = Vec::with_capacity(n_ticks as usize * events_per_tick);
+    for step in 0..n_ticks {
+        let tick = 2 + step;
+        for _ in 0..events_per_tick {
+            let cell = rng.gen_index(n_cells) as CellId;
+            let branch = rng.gen_index(K) as u8;
+            let amount = if rng.gen_index(3) == 0 {
+                1.10 + 0.35 * rng.next_f32()
+            } else {
+                0.25 + 0.45 * rng.next_f32()
+            };
+            measured.push((tick, cell, branch, amount));
+        }
+    }
+    (warmup, measured)
+}
+
+fn active_cell_stepping(c: &mut Criterion) {
+    let mut group = c.benchmark_group("active_cell_stepping_1024");
+    let seq_ticks = 32u64;
+    let seq_events_per_tick = 256usize;
+    let seq_updates = (seq_ticks as usize * seq_events_per_tick) as u64;
+    group.throughput(Throughput::Elements(seq_updates));
+
+    for (seed_idx, &seed) in ACTIVE_SEEDS.iter().enumerate() {
+        let (warmup, measured) =
+            build_active_schedule(seed, ACTIVE_N_CELLS, seq_ticks, seq_events_per_tick);
+        let horizon = 2 + seq_ticks;
+        group.bench_with_input(
+            BenchmarkId::new("seq_subth_postspike", format!("seed{seed_idx}_{seed:#x}")),
+            &seed,
+            |b, _| {
+                b.iter_batched(
+                    || {
+                        let mut eng = Engine::with_cells(ACTIVE_N_CELLS);
+                        for &(t, cell, branch, amount) in &warmup {
+                            eng.inject_weighted(cell, branch, t, amount);
+                        }
+                        let _ = eng.step_until(1);
+                        for &(t, cell, branch, amount) in &measured {
+                            eng.inject_weighted(cell, branch, t, amount);
+                        }
+                        eng
+                    },
+                    |mut eng| {
+                        black_box(eng.step_until(horizon));
+                        black_box(eng.work())
+                    },
+                    BatchSize::SmallInput,
+                );
+            },
+        );
+    }
+
+    let wide_ticks = 16u64;
+    let wide_events_per_tick = ACTIVE_N_CELLS;
+    let wide_updates = (wide_ticks as usize * wide_events_per_tick) as u64;
+    let empty_conn = Csr::empty(ACTIVE_N_CELLS);
+    let plan = PartitionPlan::degree_balanced(&empty_conn, 4);
+    group.throughput(Throughput::Elements(wide_updates));
+
+    for (seed_idx, &seed) in ACTIVE_SEEDS.iter().enumerate() {
+        let (warmup, measured) =
+            build_active_schedule(seed, ACTIVE_N_CELLS, wide_ticks, wide_events_per_tick);
+        let horizon = 2 + wide_ticks;
+        group.bench_with_input(
+            BenchmarkId::new("wide_partitioned", format!("seed{seed_idx}_{seed:#x}")),
+            &seed,
+            |b, _| {
+                b.iter_batched(
+                    || {
+                        let mut eng = Engine::with_cells(ACTIVE_N_CELLS);
+                        for &(t, cell, branch, amount) in &warmup {
+                            eng.inject_weighted(cell, branch, t, amount);
+                        }
+                        let _ = eng.step_until(1);
+                        for &(t, cell, branch, amount) in &measured {
+                            eng.inject_weighted(cell, branch, t, amount);
+                        }
+                        eng
+                    },
+                    |mut eng| {
+                        black_box(eng.step_until_partitioned(horizon, &plan));
+                        black_box(eng.work())
+                    },
+                    BatchSize::SmallInput,
+                );
+            },
+        );
+    }
+
+    group.finish();
+}
 
 fn engine_step(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine_step");
@@ -81,5 +208,5 @@ fn resting_nulls(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, engine_step, resting_nulls);
+criterion_group!(benches, engine_step, active_cell_stepping, resting_nulls);
 criterion_main!(benches);

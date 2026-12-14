@@ -84,8 +84,10 @@ fn present_stimulus(engine: &mut Engine, w_in: &[f32], sample: &Sample) -> Vec<(
 
     (0..HIDDEN as CellId)
         .map(|id| {
-            let c = engine.cell(id);
-            (id, c.v + c.dendritic_coincidence_score())
+            (
+                id,
+                engine.cell_v(id) + engine.cell_dendritic_coincidence_score(id),
+            )
         })
         .collect()
 }
