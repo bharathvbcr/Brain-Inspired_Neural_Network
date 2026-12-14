@@ -21,6 +21,7 @@ pub mod logging;
 pub mod mac_probe_config;
 pub mod match_config;
 pub mod mech_config;
+pub mod online_parity;
 #[cfg(feature = "plots")]
 pub mod paper_figures;
 pub mod plots;
@@ -41,6 +42,7 @@ pub mod runner_eprop_true;
 pub mod runner_eventprop_match;
 pub mod runner_match;
 pub mod runner_mech;
+pub mod runner_online_suite;
 pub mod runner_r1;
 pub mod runner_r2;
 pub mod runner_r2_credit;
@@ -134,6 +136,10 @@ pub use match_config::{
 pub use mech_config::{
     MechConfig, C1_MECH_EXPERIMENT, C1_MECH_HASH_PREFIX, C1_MECH_PROTOCOL_VERSION,
 };
+pub use online_parity::{
+    format_violations, verify_post_run_memory, verify_pre_run_parity, ArmBudgetSpec,
+    ParityTolerance, ParityViolation,
+};
 pub use plots::{PlotKind, PlotRequest, PlotResult, Plots};
 pub use r1_config::{R1Config, R1_EXPERIMENT, R1_HASH_PREFIX, R1_PROTOCOL_VERSION};
 pub use r2_config::{R2Config, R2_EXPERIMENT, R2_HASH_PREFIX, R2_PROTOCOL_VERSION};
@@ -183,6 +189,9 @@ pub use runner_eventprop_match::{
 };
 pub use runner_match::{gap_closed_matched, MatchReport, MatchRunner, MatchSeedResult};
 pub use runner_mech::{MechReport, MechRunner, MechSeedResult};
+pub use runner_online_suite::{
+    OnlineArmResult, OnlineProtocol, OnlineSuiteConfig, OnlineSuiteReport, OnlineSuiteRunner,
+};
 pub use runner_r1::{AreaSweepPoint, R1Report, R1Runner, R1Verdict};
 pub use runner_r2::{CurveShape, GateG4Decision, LogLinearFit, R2Report, R2Runner, ScalingPoint};
 pub use runner_r2_credit::{

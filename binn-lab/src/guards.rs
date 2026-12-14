@@ -265,6 +265,88 @@ impl ReadoutAudit {
         }
     }
 
+    /// Audit multi-class predictions against ground-truth class labels.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `predictions.len() != truths.len()`.
+    pub fn new_multiclass(
+        predictions: &[u32],
+        truths: &[u32],
+        probe: Option<&StimulusProbe>,
+    ) -> Self {
+        assert_eq!(
+            predictions.len(),
+            truths.len(),
+            "predictions and truths must be the same length"
+        );
+        let n = predictions.len();
+        let n_correct = predictions
+            .iter()
+            .zip(truths.iter())
+            .filter(|(p, t)| p == t)
+            .count();
+        let accuracy = if n == 0 {
+            0.0
+        } else {
+            n_correct as f32 / n as f32
+        };
+
+        let mut truth_counts = std::collections::BTreeMap::<u32, usize>::new();
+        for &t in truths {
+            *truth_counts.entry(t).or_insert(0) += 1;
+        }
+        let max_truth_count = truth_counts.values().copied().max().unwrap_or(0);
+        let majority_class_rate = if n == 0 {
+            0.0
+        } else {
+            max_truth_count as f32 / n as f32
+        };
+        let constant_predictor_accuracy = majority_class_rate;
+
+        let distinct_preds: BTreeSet<u32> = predictions.iter().copied().collect();
+        let n_distinct_predictions = distinct_preds.len();
+        let n_predicted_true = n_correct;
+
+        let (accuracy_lcb95, accuracy_ucb95) = wilson_interval(n_correct, n, Z_95);
+
+        let mut defects = Vec::new();
+        if n < MIN_EVAL_SAMPLES {
+            defects.push(Degeneracy::UnderpoweredEvalSet);
+        }
+        if n > 0 && truth_counts.len() <= 1 {
+            defects.push(Degeneracy::SingleClassEvalSet);
+        }
+        if n > 0 && n_distinct_predictions <= 1 {
+            defects.push(Degeneracy::ConstantPrediction);
+        }
+        if n > 0 && (accuracy - constant_predictor_accuracy).abs() <= CONSTANT_PREDICTOR_EPS {
+            defects.push(Degeneracy::EqualsMajorityClass);
+        }
+        let n_distinct_states = probe.map(|p| p.n_distinct_states());
+        if let Some(states) = n_distinct_states {
+            if n > 1 && states <= 1 {
+                defects.push(Degeneracy::StimulusNotDelivered);
+            }
+        }
+        defects.sort_unstable();
+        defects.dedup();
+
+        Self {
+            n,
+            n_correct,
+            accuracy,
+            majority_class_rate,
+            constant_predictor_accuracy,
+            n_predicted_true,
+            n_distinct_predictions,
+            n_distinct_states,
+            accuracy_lcb95,
+            accuracy_ucb95,
+            defects,
+        }
+    }
+
     /// Any defect that invalidates the number outright.
     pub fn fatal_defects(&self) -> Vec<Degeneracy> {
         self.defects

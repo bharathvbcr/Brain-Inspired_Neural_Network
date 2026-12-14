@@ -78,7 +78,6 @@ const KNOWN_UNAUDITED: &[&str] = &[
     "experiments/track_b_rescue.rs",
     "experiments/transfer_falsifier.rs",
     "experiments/c3.rs",
-    "experiments/continual_learning.rs",
     "experiments/credit_assignment.rs",
     "experiments/efficiency.rs",
     "experiments/extensions.rs",

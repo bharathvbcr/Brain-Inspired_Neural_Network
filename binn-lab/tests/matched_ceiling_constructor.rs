@@ -25,10 +25,11 @@ use std::fs;
 use std::path::Path;
 
 /// Binaries whose treatment arms are feedforward, so whose ceiling must be too.
+/// (`continual_learning.rs` was migrated to `runner_online_suite` with runtime
+/// `online_parity::verify_pre_run_parity` enforcement.)
 const FEEDFORWARD_ARM_BINARIES: &[&str] = &[
     "track_b_rescue.rs",
     "live_transfer_rescue.rs",
-    "continual_learning.rs",
     "a6_ceiling_health.rs",
 ];
 
@@ -133,4 +134,61 @@ fn every_matched_runner_names_its_forward_graph() {
          produces numbers that cannot be compared with another runner's without \
          checking the source to find out what they ran on."
     );
+}
+
+#[test]
+fn online_parity_verifier_rejects_mismatched_params_and_compute_before_execution() {
+    use binn_lab::online_parity::{
+        verify_post_run_memory, verify_pre_run_parity, ArmBudgetSpec, ParityTolerance,
+        ParityViolation,
+    };
+    use binn_learn::TemporalMemoryOrder;
+
+    let base = ArmBudgetSpec {
+        arm_name: "binn-three-factor".to_string(),
+        param_count: 1024,
+        ops_per_step: 2048,
+        step_state_bytes: 256,
+        peak_temporal_bytes: 256,
+        temporal_memory_order: TemporalMemoryOrder::ConstantO1,
+    };
+    let matched = ArmBudgetSpec {
+        arm_name: "baseline-ottt".to_string(),
+        ..base.clone()
+    };
+    let tol = ParityTolerance::default();
+    assert!(verify_pre_run_parity(&[base.clone(), matched], &tol).is_ok());
+
+    let extra_params = ArmBudgetSpec {
+        arm_name: "mismatched-baseline".to_string(),
+        param_count: 2048,
+        ..base.clone()
+    };
+    let err = verify_pre_run_parity(&[base.clone(), extra_params], &tol)
+        .expect_err("must reject mismatched parameter count before execution");
+    assert!(err
+        .iter()
+        .any(|v| matches!(v, ParityViolation::ParamCountMismatch { .. })));
+
+    let extra_ops = ArmBudgetSpec {
+        arm_name: "heavy-compute-baseline".to_string(),
+        ops_per_step: 4096,
+        ..base.clone()
+    };
+    let err = verify_pre_run_parity(&[base.clone(), extra_ops], &tol)
+        .expect_err("must reject mismatched compute budget before execution");
+    assert!(err
+        .iter()
+        .any(|v| matches!(v, ParityViolation::ComputeBudgetMismatch { .. })));
+
+    let leaky_o1 = ArmBudgetSpec {
+        arm_name: "leaky-o1-arm".to_string(),
+        peak_temporal_bytes: 8192,
+        ..base
+    };
+    let err = verify_post_run_memory(&[leaky_o1], &tol)
+        .expect_err("must reject O(T) buffer on an arm claiming O(1) temporal memory");
+    assert!(err
+        .iter()
+        .any(|v| matches!(v, ParityViolation::ConstantMemoryViolation { .. })));
 }

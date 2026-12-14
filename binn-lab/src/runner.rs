@@ -1082,6 +1082,8 @@ fn parse_condition_json(line: &str) -> Option<CondOutcome> {
                 synaptic_deliveries,
                 cell_updates,
                 plasticity_updates,
+                peak_temporal_bytes: 0,
+                step_state_bytes: 0,
             },
             wall_secs,
             peak_rss_bytes,
@@ -1225,6 +1227,8 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
         cell_updates: (config.bptt_epochs * train.len() * config.n_hidden * config.sequence_len)
             as u64,
         plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
+        peak_temporal_bytes: 0,
+        step_state_bytes: 0,
     };
     let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy.max(1e-6) as f64);
     CondOutcome {
@@ -1274,6 +1278,8 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
         cell_updates: (config.bptt_epochs * train.len() * config.n_hidden * config.sequence_len)
             as u64,
         plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
+        peak_temporal_bytes: 0,
+        step_state_bytes: 0,
     };
     let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy.max(1e-6) as f64);
     CondOutcome {
@@ -1845,6 +1851,8 @@ fn run_spiking_condition(
         synaptic_deliveries: ew.synaptic_deliveries,
         cell_updates: ew.cell_updates,
         plasticity_updates,
+        peak_temporal_bytes: 0,
+        step_state_bytes: 0,
     };
     // Ensure disclosure is non-empty even if a path produced zero events.
     if work.source_spikes == 0 && work.synaptic_deliveries == 0 {
