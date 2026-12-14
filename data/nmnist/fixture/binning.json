@@ -1,0 +1,18 @@
+{
+"schema": "binnevt1-binning-v1",
+"dataset": "nmnist",
+"modality": "vision-2d",
+"sensor_width": 34,
+"sensor_height": 34,
+"polarities": 2,
+"n_classes": 10,
+"train_horizon_s": 0.299993992,
+"test_horizon_s": 0.299686998,
+"shared_horizon_s": 0.299993992,
+"pool_x": 2,
+"pool_y": 2,
+"n_train": 40,
+"n_test": 20,
+"train_sha256": "210b0022b38760a92aab9e972cc816d190ca56ece71bcb6b9dc554001095f42f",
+"test_sha256": "70bcb1dfb2faac784cff22db5db9d9b810806e7e75634d5c07196f37c54e2fb2"
+}

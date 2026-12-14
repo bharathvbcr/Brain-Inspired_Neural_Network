@@ -68,10 +68,10 @@ impl TerminalTeacher for TerminalTraceTeacher {
         }
 
         let mut edge_deltas = vec![0.0f32; model.engine.edge_w.len()];
-        for pre in 0..model.n_cells() {
+        for (pre, &pre_act) in trace.activations.iter().take(model.n_cells()).enumerate() {
             for edge in edge_range(&model.engine.conn, pre) {
                 let post = model.engine.conn.col[edge] as usize;
-                let delta = learning_rate * trace.activations[pre] * cell_credit[post];
+                let delta = learning_rate * pre_act * cell_credit[post];
                 edge_deltas[edge] = delta;
             }
         }

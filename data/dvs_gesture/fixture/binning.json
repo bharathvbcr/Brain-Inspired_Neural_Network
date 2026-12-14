@@ -1,0 +1,18 @@
+{
+"schema": "binnevt1-binning-v1",
+"dataset": "dvs_gesture",
+"modality": "vision-2d",
+"sensor_width": 128,
+"sensor_height": 128,
+"polarities": 2,
+"n_classes": 11,
+"train_horizon_s": 1.498927951,
+"test_horizon_s": 1.499550939,
+"shared_horizon_s": 1.499550939,
+"pool_x": 4,
+"pool_y": 4,
+"n_train": 44,
+"n_test": 22,
+"train_sha256": "9f5d9b7e922f10a7ed3e7ba680a22465995392d00ea7833f6c031b3e905f7634",
+"test_sha256": "9e9e18d82d7a1646e3a4b40e333259a4d288e12c04d3b29ded9c19ffdbdaf6d1"
+}

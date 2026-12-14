@@ -265,6 +265,96 @@ impl ReadoutAudit {
         }
     }
 
+    /// Audit multi-class predictions (`0..n_classes`) against ground-truth labels.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `predictions.len() != truths.len()` or `n_classes < 2`.
+    pub fn new_multiclass(
+        predictions: &[u32],
+        truths: &[u32],
+        n_classes: usize,
+        n_distinct_states: Option<usize>,
+    ) -> Self {
+        assert_eq!(
+            predictions.len(),
+            truths.len(),
+            "predictions and truths must be the same length"
+        );
+        assert!(
+            n_classes >= 2,
+            "multiclass readout audit needs >= 2 classes"
+        );
+        let n = predictions.len();
+        let n_correct = predictions
+            .iter()
+            .zip(truths.iter())
+            .filter(|(p, t)| p == t)
+            .count();
+        let accuracy = if n == 0 {
+            0.0
+        } else {
+            n_correct as f32 / n as f32
+        };
+
+        let mut truth_counts = vec![0usize; n_classes];
+        let mut pred_counts = vec![0usize; n_classes];
+        for &t in truths {
+            if (t as usize) < n_classes {
+                truth_counts[t as usize] += 1;
+            }
+        }
+        for &p in predictions {
+            if (p as usize) < n_classes {
+                pred_counts[p as usize] += 1;
+            }
+        }
+        let distinct_truths = truth_counts.iter().filter(|&&c| c > 0).count();
+        let n_distinct_predictions = pred_counts.iter().filter(|&&c| c > 0).count();
+        let majority_class_rate = if n == 0 {
+            0.0
+        } else {
+            truth_counts.iter().copied().max().unwrap_or(0) as f32 / n as f32
+        };
+        let constant_predictor_accuracy = majority_class_rate;
+        let (accuracy_lcb95, accuracy_ucb95) = wilson_interval(n_correct, n, Z_95);
+
+        let mut defects = Vec::new();
+        if n < MIN_EVAL_SAMPLES {
+            defects.push(Degeneracy::UnderpoweredEvalSet);
+        }
+        if n > 0 && distinct_truths <= 1 {
+            defects.push(Degeneracy::SingleClassEvalSet);
+        }
+        if n > 0 && n_distinct_predictions <= 1 {
+            defects.push(Degeneracy::ConstantPrediction);
+        }
+        if n > 0 && (accuracy - constant_predictor_accuracy).abs() <= CONSTANT_PREDICTOR_EPS {
+            defects.push(Degeneracy::EqualsMajorityClass);
+        }
+        if let Some(states) = n_distinct_states {
+            if n > 1 && states <= 1 {
+                defects.push(Degeneracy::StimulusNotDelivered);
+            }
+        }
+        defects.sort_unstable();
+        defects.dedup();
+
+        Self {
+            n,
+            n_correct,
+            accuracy,
+            majority_class_rate,
+            constant_predictor_accuracy,
+            n_predicted_true: pred_counts.first().copied().unwrap_or(0),
+            n_distinct_predictions,
+            n_distinct_states,
+            accuracy_lcb95,
+            accuracy_ucb95,
+            defects,
+        }
+    }
+
     /// Any defect that invalidates the number outright.
     pub fn fatal_defects(&self) -> Vec<Degeneracy> {
         self.defects

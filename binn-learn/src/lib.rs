@@ -19,6 +19,7 @@ pub mod matched_mech_baseline;
 pub mod matched_rl_baseline;
 pub mod modulators;
 pub mod multi_area_learn;
+pub mod neuromorphic_baseline;
 pub mod numerics;
 pub mod pruning;
 pub mod scan_training;
@@ -80,6 +81,11 @@ pub use matched_rl_baseline::{
     MATCHED_RL_RPE_LABEL,
 };
 pub use modulators::Modulators;
+pub use neuromorphic_baseline::{
+    dense_temporal_to_shd_example, run_neuromorphic_arm, verify_forward_and_gradient_parity,
+    BpttCeiling, ForwardGradientParityReport, NeuromorphicArmKind, NeuromorphicArmOutcome,
+    OnlineBpttEpropCeiling, THREE_FACTOR_SPIKING_LABEL,
+};
 pub use numerics::{Numerics, BLAS_UNAVAILABLE};
 pub use pruning::{prune, PruneReport, PruningStrategy};
 pub use scan_training::{forward_scan_training, ScanTrainingTrace};

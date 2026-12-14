@@ -32,9 +32,20 @@
 use std::path::Path;
 
 use binn_data::{
-    frame_events, read_event_cache, FramedShdSample, FrequencyGeometry, ShdEventContract, ShdSample,
+    frame_events, read_event_cache, FramedEventSample, FramedShdSample, FrequencyGeometry,
+    ShdEventContract, ShdSample,
 };
 use binn_learn::{DenseTemporalExample, ShdExample, MATCHED_PHYSICAL_TAU_MS};
+
+/// Bridge a unified [`FramedEventSample`] (audio or vision `BINNEVT1`) into a
+/// [`DenseTemporalExample`] using the exact same row-major layout and padding
+/// rules as [`framed_to_dense_temporal_example`].
+pub fn framed_event_to_dense_temporal_example(
+    framed: &FramedEventSample,
+    timesteps: usize,
+) -> DenseTemporalExample {
+    framed_to_dense_temporal_example(&framed.to_framed_shd_sample(), timesteps)
+}
 
 /// One cached SHD sample in the form the SHD learning stack takes.
 ///
