@@ -272,8 +272,13 @@ fn main() {
         let mut header = String::from("| Network size (N) | nnz |");
         let mut sep = String::from("|---:|---:|");
         for a in &arms {
-            header.push_str(&format!(" {} (ms/iter) |", a.label()));
-            sep.push_str("---:|");
+            header.push_str(&format!(
+                " {} static (ms/iter) | {} PreparedSpmvOp static (ms/iter) | {} PreparedSpmvOp 0.1% plastic (ms/iter) |",
+                a.label(),
+                a.label(),
+                a.label()
+            ));
+            sep.push_str("---:|---:|---:|");
         }
         report_lines.push(format!("{header}\n{sep}\n"));
 
@@ -310,8 +315,44 @@ fn main() {
                     op.spmv(&x, &mut y).expect("resident SpMV");
                 }
                 let ms = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
-                println!("N = {n:5}: {} = {ms:.3} ms/iter", backend.label());
-                row.push_str(&format!(" {ms:.3} |"));
+
+                let mut prep = backend
+                    .prepare_op(&csr, &weights)
+                    .expect("valid prepared op");
+                y.fill(0.0);
+                prep.spmv(&x, &mut y);
+                let start = Instant::now();
+                for _ in 0..iterations {
+                    y.fill(0.0);
+                    prep.spmv(&x, &mut y);
+                }
+                let prep_static_ms = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+
+                let mut plastic_weights = weights.clone();
+                let edits_per_iter = ((csr.nnz() as f64) * 0.001).round().max(1.0) as usize;
+                let stride = (csr.nnz() / edits_per_iter).max(1);
+                let start = Instant::now();
+                for iter in 0..iterations {
+                    let base = (iter * 13) % csr.nnz();
+                    for k in 0..edits_per_iter {
+                        let idx = (base + k * stride) % csr.nnz();
+                        plastic_weights[idx] += 1e-4;
+                        prep.mark_weight_dirty(idx);
+                    }
+                    prep.flush_dirty_weights(&plastic_weights)
+                        .expect("flush dirty weights");
+                    y.fill(0.0);
+                    prep.spmv(&x, &mut y);
+                }
+                let prep_plastic_ms = start.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+
+                println!(
+                    "N = {n:5}: {} legacy={ms:.3} ms, PreparedSpmvOp static={prep_static_ms:.3} ms, 0.1% plastic={prep_plastic_ms:.3} ms/iter",
+                    backend.label()
+                );
+                row.push_str(&format!(
+                    " {ms:.3} | {prep_static_ms:.3} | {prep_plastic_ms:.3} |"
+                ));
             }
             report_lines.push(format!("{row}\n"));
         }

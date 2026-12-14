@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["patches/sparsl"]
 members = [
     "binn-core",
     "binn-engine",
@@ -80,4 +81,8 @@ overflow-checks = true
 [profile.bench]
 lto = "fat"
 codegen-units = 1
+
+[patch.crates-io]
+sparsl = { path = "patches/sparsl" }
+
 

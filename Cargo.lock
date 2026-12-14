@@ -2966,8 +2966,6 @@ dependencies = [
 [[package]]
 name = "sparsl"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "763134357633fbad02c411630c77549f85a2f6db4d037c4bb3aee118909249c9"
 dependencies = [
  "objc2",
  "objc2-foundation",
