@@ -80,6 +80,8 @@ fn main() -> ExitCode {
     let mut matched_eventprop = false;
     let mut shd_cal = false;
     let mut shd_full = false;
+    let mut shd_alif = false;
+    let mut shd_alif_attn = false;
     let mut shd_smoke = false;
     let mut isolation = false;
     let mut spike = false;
@@ -151,6 +153,15 @@ fn main() -> ExitCode {
             "--shd-full" | "--shd-corpus" => {
                 shd_cal = true;
                 shd_full = true;
+            }
+            "--shd-alif" => {
+                shd_cal = true;
+                shd_alif = true;
+            }
+            "--shd-alif-attn" => {
+                shd_cal = true;
+                shd_alif = true;
+                shd_alif_attn = true;
             }
             "--smoke" | "--shd-smoke" => shd_smoke = true,
             "--isolation" | "--iso" => isolation = true,
@@ -551,6 +562,8 @@ fn main() -> ExitCode {
             out,
             shd_hidden,
             shd_full,
+            shd_alif,
+            shd_alif_attn,
             shd_smoke,
             sensitivity.is_some()
                 || isolation
@@ -1944,6 +1957,8 @@ fn run_shd_cal(
     out: Option<PathBuf>,
     shd_hidden: Option<usize>,
     shd_full: bool,
+    shd_alif: bool,
+    shd_alif_attn: bool,
     shd_smoke: bool,
     conflicting_flag: bool,
 ) -> ExitCode {
@@ -1967,6 +1982,18 @@ fn run_shd_cal(
             }
             return ExitCode::from(2);
         }
+    } else if quick && shd_alif {
+        let mut c = ShdCalConfig::quick_alif();
+        if shd_alif_attn {
+            c.frozen_attention = Some((8, 1));
+        }
+        c
+    } else if shd_alif_attn {
+        ShdCalConfig::scientific_alif_attention()
+    } else if shd_alif && shd_hidden == Some(128) {
+        ShdCalConfig::scientific_alif_h128()
+    } else if shd_alif {
+        ShdCalConfig::scientific_alif()
     } else if quick && shd_full {
         ShdCalConfig::quick_full()
     } else if quick {
@@ -1992,7 +2019,17 @@ fn run_shd_cal(
             );
             return ExitCode::from(2);
         }
-        if config.protocol_version == binn_lab::C1_SHD_FULL_PROTOCOL_VERSION {
+        if config.protocol_version == binn_lab::C1_SHD_ALIF_PROTOCOL_VERSION {
+            if quick {
+                config.shd_hidden = h;
+            } else if h == 128 && !shd_alif_attn {
+                config = ShdCalConfig::scientific_alif_h128();
+            } else if h == 96 && !shd_alif_attn {
+                config = ShdCalConfig::scientific_alif();
+            } else if hash.is_none() && h != config.shd_hidden {
+                config.shd_hidden = h;
+            }
+        } else if config.protocol_version == binn_lab::C1_SHD_FULL_PROTOCOL_VERSION {
             if !quick && !shd_smoke && hash.is_none() && h != config.shd_hidden {
                 eprintln!(
                     "warning: --shd-hidden {h} on --shd-full overrides geometry; hash will not round-trip"
@@ -2067,10 +2104,20 @@ fn run_shd_cal(
 
     let out_path = out.unwrap_or_else(|| {
         let default_name = if config.quick {
-            if config.include_superspike {
+            if config.use_alif {
+                "results/c1_shd_alif_quick.md"
+            } else if config.include_superspike {
                 "results/c1_shd_full_quick.md"
             } else {
                 "results/c1_shd_quick.md"
+            }
+        } else if config.protocol_version == binn_lab::C1_SHD_ALIF_PROTOCOL_VERSION {
+            if config.frozen_attention.is_some() {
+                "results/c1_shd_alif_attn.md"
+            } else if config.shd_hidden == 128 {
+                "results/c1_shd_alif_h128.md"
+            } else {
+                "results/c1_shd_alif.md"
             }
         } else if config.protocol_version == binn_lab::C1_SHD_FULL_PROTOCOL_VERSION {
             if config.max_train > 0 {

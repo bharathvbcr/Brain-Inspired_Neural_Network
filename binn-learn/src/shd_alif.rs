@@ -58,14 +58,26 @@
 use binn_core::Rng;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 
+use crate::credit::{
+    CreditSignal, LearnedReinforceFeedback, ReinforceFeedback, RunningMeanBaseline,
+};
 use crate::matched_deep_gradient::ModulatorScale;
 use crate::shd_attention::{attention_forward, AttentionConfig, AttentionParams};
-use crate::shd_eprop_baseline::{shd_out_scale, ShdArmReport, ShdExample};
+use crate::shd_eprop_baseline::{
+    shd_out_scale, ShdArmReport, ShdExample, SILENCE_FREE_INPUT_SCALE,
+};
 
 /// Stable arm labels.
 pub const SHD_ALIF_DFA_LABEL: &str = "SHD_ALIF_DFA";
 pub const SHD_ALIF_EPROP_LABEL: &str = "SHD_ALIF_EPROP_CEILING";
 pub const SHD_ALIF_BROADCAST_LABEL: &str = "SHD_ALIF_BROADCAST_PM1";
+pub const SHD_ALIF_RL_REINFORCE_FB_LABEL: &str = "SHD_ALIF_RL_REINFORCE_FB";
+pub const SHD_ALIF_RL_LEARNED_FB_LABEL: &str = "SHD_ALIF_RL_LEARNED_FB";
+
+/// Maximum permitted spectral radius (upper-bounded by spectral norm `||W_rec||_2`)
+/// for recurrent weights, strictly below the `1 / 2.5 = 0.40` surrogate peak
+/// stability boundary derived in `results/WEIGHT_SPACE_PROGRAMMING.md`.
+pub const MAX_RECURRENT_SPECTRAL_RADIUS: f32 = 0.35;
 
 /// Default adaptation time constant (matches `binn_engine::TAU_THETA`).
 pub const DEFAULT_TAU_A: f32 = 20.0;
@@ -81,6 +93,10 @@ pub enum ShdAlifRule {
     EpropCeiling,
     /// Scalar ±1 reward broadcast to every hidden unit.
     BroadcastPm1,
+    /// Directional REINFORCE projected through frozen per-unit feedback `B_i`.
+    RlReinforceFb,
+    /// Directional REINFORCE projected through online-learned per-unit feedback `B_i`.
+    RlLearnedFb,
 }
 
 impl ShdAlifRule {
@@ -89,6 +105,8 @@ impl ShdAlifRule {
             ShdAlifRule::Dfa => SHD_ALIF_DFA_LABEL,
             ShdAlifRule::EpropCeiling => SHD_ALIF_EPROP_LABEL,
             ShdAlifRule::BroadcastPm1 => SHD_ALIF_BROADCAST_LABEL,
+            ShdAlifRule::RlReinforceFb => SHD_ALIF_RL_REINFORCE_FB_LABEL,
+            ShdAlifRule::RlLearnedFb => SHD_ALIF_RL_LEARNED_FB_LABEL,
         }
     }
 
@@ -360,6 +378,123 @@ fn normalize_hidden_modulator(mods: &mut [f32], output_delta: &[f32], hidden: us
     }
 }
 
+/// Deterministic spectral-norm estimate `||W_rec||_2` via power iteration on
+/// `W_rec^T W_rec`. Since `rho(W_rec) <= ||W_rec||_2`, bounding this quantity
+/// strictly guarantees `rho(W_rec) <= max_radius` even for non-normal recurrent
+/// matrices. Fails closed (`NaN`) if any entry is non-finite.
+fn spectral_norm_upper_bound(wrec: &[f32], h: usize) -> f32 {
+    if h <= 1 || wrec.is_empty() {
+        return 0.0;
+    }
+    if !wrec.iter().all(|v| v.is_finite()) {
+        return f32::NAN;
+    }
+    let frob = root_mean_square(wrec, 1.0);
+    if frob == 0.0 || !frob.is_finite() {
+        return frob;
+    }
+
+    let mut v: Vec<f32> = (0..h).map(|k| 1.0 + 0.01 * ((k % 7) as f32)).collect();
+    let v0_norm = root_mean_square(&v, 1.0);
+    for x in &mut v {
+        *x /= v0_norm;
+    }
+    let mut u = vec![0.0f32; h];
+    let mut v_next = vec![0.0f32; h];
+    let mut sigma = 0.0f32;
+
+    for _ in 0..16 {
+        for i in 0..h {
+            let row = &wrec[i * h..(i + 1) * h];
+            let mut acc = 0.0f32;
+            for k in 0..h {
+                acc += row[k] * v[k];
+            }
+            u[i] = acc;
+        }
+        sigma = root_mean_square(&u, 1.0);
+        if sigma <= f32::EPSILON || !sigma.is_finite() {
+            return sigma;
+        }
+        v_next.fill(0.0);
+        for i in 0..h {
+            let ui = u[i];
+            let row = &wrec[i * h..(i + 1) * h];
+            for k in 0..h {
+                v_next[k] += row[k] * ui;
+            }
+        }
+        let vn = root_mean_square(&v_next, 1.0);
+        if vn <= f32::EPSILON || !vn.is_finite() {
+            return sigma;
+        }
+        for k in 0..h {
+            v[k] = v_next[k] / vn;
+        }
+    }
+    sigma
+}
+
+/// Project `wrec` so its diagonal stays zero and its spectral norm (and thus
+/// spectral radius `rho(W_rec)`) stays `<= max_radius`. Fails closed if any
+/// entry is non-finite so divergence is reported rather than masked.
+fn contract_recurrent_weights(wrec: &mut [f32], h: usize, max_radius: f32) {
+    if h <= 1 || wrec.is_empty() {
+        return;
+    }
+    if !wrec.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    for i in 0..h {
+        wrec[i * h + i] = 0.0;
+    }
+    let frob = root_mean_square(wrec, 1.0);
+    if !frob.is_finite() || frob <= max_radius {
+        return;
+    }
+    let sigma = spectral_norm_upper_bound(wrec, h);
+    if sigma.is_finite() && sigma > max_radius {
+        let scale = max_radius / sigma;
+        for w in wrec.iter_mut() {
+            *w *= scale;
+        }
+    }
+}
+
+/// Per-row zero-mean RMS homeostasis on `win`.
+///
+/// Prevents uniform negative weight drift on 20-class 700-channel SHD while
+/// preserving each hidden neuron's learned receptive-field direction. Fails
+/// closed on non-finite rows so genuine divergence is still detected.
+fn apply_win_row_homeostasis(win: &mut [f32], h: usize, n_in: usize) {
+    if h == 0 || n_in == 0 {
+        return;
+    }
+    let target_rms = (SILENCE_FREE_INPUT_SCALE / (n_in as f32).sqrt()) / 3.0f32.sqrt();
+    for i in 0..h {
+        let row = &mut win[i * n_in..(i + 1) * n_in];
+        if !row.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        if n_in > 1 {
+            let mean = row.iter().sum::<f32>() / n_in as f32;
+            if !mean.is_finite() {
+                continue;
+            }
+            for w in row.iter_mut() {
+                *w -= mean;
+            }
+        }
+        let rms = root_mean_square(row, n_in as f32);
+        if rms > f32::EPSILON && rms.is_finite() {
+            let scale = target_rms / rms;
+            for w in row.iter_mut() {
+                *w *= scale;
+            }
+        }
+    }
+}
+
 impl ShdAlifArch {
     pub fn new(ex: &ShdExample, cfg: &ShdAlifConfig, seed: u64) -> Self {
         assert!(ex.n_in >= 1 && ex.t >= 1);
@@ -368,7 +503,7 @@ impl ShdAlifArch {
         assert!(cfg.tau_a > 0.0, "adaptation tau must be positive");
 
         let mut rng = Rng::new(seed ^ 0x54D0_A11F_0000_00F1);
-        let in_scale = 0.35f32 / (ex.n_in as f32).sqrt();
+        let in_scale = SILENCE_FREE_INPUT_SCALE / (ex.n_in as f32).sqrt();
         let rec_scale = 0.3f32 / (cfg.hidden as f32).sqrt();
         let out_scale = shd_out_scale(cfg.hidden);
 
@@ -387,6 +522,7 @@ impl ShdAlifArch {
                     }
                 }
             }
+            contract_recurrent_weights(&mut wrec, cfg.hidden, MAX_RECURRENT_SPECTRAL_RADIUS);
         }
 
         // Drawn once, from a stream that cannot alias the trained weights, and
@@ -577,46 +713,52 @@ impl ShdAlifArch {
                     }
                 }
                 if self.adaptive {
-                    let is_last = t + 1 == t_len;
                     for i in 0..h {
                         let sg = ws.surr[i];
                         let decay_a = self.rho - sg * self.beta_a;
                         let row = i * n_in;
                         let eps_a_row = &mut ws.eps_a_in[row..row + n_in];
-                        if is_last {
-                            let e_in_row = &mut ws.e_in[row..row + n_in];
-                            for ((e_out, ea), &ev) in e_in_row
-                                .iter_mut()
-                                .zip(eps_a_row.iter_mut())
-                                .zip(&ws.eps_v_in)
-                            {
-                                let next_ea = sg * ev + decay_a * *ea;
-                                *ea = next_ea;
-                                *e_out = sg * (ev - self.beta_a * next_ea);
-                            }
-                        } else {
-                            for (ea, &ev) in eps_a_row.iter_mut().zip(&ws.eps_v_in) {
-                                *ea = sg * ev + decay_a * *ea;
-                            }
+                        let e_in_row = &mut ws.e_in[row..row + n_in];
+                        for ((e_out, ea), &ev) in e_in_row
+                            .iter_mut()
+                            .zip(eps_a_row.iter_mut())
+                            .zip(&ws.eps_v_in)
+                        {
+                            let next_ea = sg * ev + decay_a * *ea;
+                            *ea = next_ea;
+                            *e_out += sg * (ev - self.beta_a * next_ea);
                         }
                         if self.recurrent {
                             let rrow = i * h;
                             let eps_a_rrow = &mut ws.eps_a_rec[rrow..rrow + h];
-                            if is_last {
-                                let e_rec_rrow = &mut ws.e_rec[rrow..rrow + h];
-                                for ((e_out, ea), &ev) in e_rec_rrow
-                                    .iter_mut()
-                                    .zip(eps_a_rrow.iter_mut())
-                                    .zip(&ws.eps_v_rec)
-                                {
-                                    let next_ea = sg * ev + decay_a * *ea;
-                                    *ea = next_ea;
-                                    *e_out = sg * (ev - self.beta_a * next_ea);
-                                }
-                            } else {
-                                for (ea, &ev) in eps_a_rrow.iter_mut().zip(&ws.eps_v_rec) {
-                                    *ea = sg * ev + decay_a * *ea;
-                                }
+                            let e_rec_rrow = &mut ws.e_rec[rrow..rrow + h];
+                            for ((e_out, ea), &ev) in e_rec_rrow
+                                .iter_mut()
+                                .zip(eps_a_rrow.iter_mut())
+                                .zip(&ws.eps_v_rec)
+                            {
+                                let next_ea = sg * ev + decay_a * *ea;
+                                *ea = next_ea;
+                                *e_out += sg * (ev - self.beta_a * next_ea);
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0..h {
+                        let sg = ws.surr[i];
+                        if sg == 0.0 {
+                            continue;
+                        }
+                        let row = i * n_in;
+                        for (e_out, &ev) in ws.e_in[row..row + n_in].iter_mut().zip(&ws.eps_v_in) {
+                            *e_out += sg * ev;
+                        }
+                        if self.recurrent {
+                            let rrow = i * h;
+                            for (e_out, &ev) in
+                                ws.e_rec[rrow..rrow + h].iter_mut().zip(&ws.eps_v_rec)
+                            {
+                                *e_out += sg * ev;
                             }
                         }
                     }
@@ -624,22 +766,6 @@ impl ShdAlifArch {
             }
 
             ws.s_prev.copy_from_slice(&ws.s_now);
-        }
-
-        if want_elig && !self.adaptive && t_len > 0 {
-            for i in 0..h {
-                let sg = ws.surr[i];
-                let row = i * n_in;
-                for (e_out, &ev) in ws.e_in[row..row + n_in].iter_mut().zip(&ws.eps_v_in) {
-                    *e_out = sg * ev;
-                }
-                if self.recurrent {
-                    let rrow = i * h;
-                    for (e_out, &ev) in ws.e_rec[rrow..rrow + h].iter_mut().zip(&ws.eps_v_rec) {
-                        *e_out = sg * ev;
-                    }
-                }
-            }
         }
 
         // `features` is `rates` alone unless a frozen block is attached, in
@@ -665,6 +791,24 @@ impl ShdAlifArch {
         }
 
         total_spikes / (h as f32 * t_len as f32)
+    }
+
+    /// Upper bound (`||W_rec||_2`) on the recurrent spectral radius.
+    pub fn recurrent_spectral_radius(&self) -> f32 {
+        if self.recurrent {
+            spectral_norm_upper_bound(&self.wrec, self.hidden)
+        } else {
+            0.0
+        }
+    }
+
+    /// Fraction of input-to-hidden weights that are strictly negative.
+    pub fn negative_win_fraction(&self) -> f32 {
+        if self.win.is_empty() {
+            return 0.0;
+        }
+        let neg = self.win.iter().filter(|&&w| w < 0.0).count();
+        neg as f32 / self.win.len() as f32
     }
 
     pub fn evaluate(&self, test: &[ShdExample]) -> (f32, f32) {
@@ -817,6 +961,12 @@ pub struct ShdAlifArm {
     lr: f32,
     /// `hidden × n_classes`, used only by [`ShdAlifRule::Dfa`].
     feedback: Vec<f32>,
+    /// Frozen per-unit RL feedback `B_i ∈ [-1, 1]`, used by [`ShdAlifRule::RlReinforceFb`].
+    rl_feedback: ReinforceFeedback,
+    /// Online-learned per-unit RL feedback `B_i ∈ [-1, 1]`, used by [`ShdAlifRule::RlLearnedFb`].
+    learned_feedback: LearnedReinforceFeedback,
+    /// Causal running-mean reward baseline for RL arms.
+    reward_baseline: RunningMeanBaseline,
     modulator: ModulatorScale,
     /// Mean hidden activity over the last training epoch (sparsity disclosure).
     last_activity: f32,
@@ -833,11 +983,16 @@ impl ShdAlifArm {
         let feedback: Vec<f32> = (0..cfg.hidden * cfg.n_classes)
             .map(|_| (rng.next_f32() * 2.0 - 1.0) * fb_scale)
             .collect();
+        let rl_feedback = ReinforceFeedback::new(cfg.hidden, seed ^ 0xA11F_F1B0);
+        let learned_feedback = LearnedReinforceFeedback::new(cfg.hidden, seed ^ 0xA11F_F1B1, 0.01);
         Self {
             arch,
             rule,
             lr: cfg.lr,
             feedback,
+            rl_feedback,
+            learned_feedback,
+            reward_baseline: RunningMeanBaseline::new(),
             modulator: ModulatorScale::new(),
             last_activity: 0.0,
             rng: Rng::new(seed ^ 0xA11F_B10A_0000_00F1),
@@ -855,6 +1010,21 @@ impl ShdAlifArm {
 
     pub fn arch(&self) -> &ShdAlifArch {
         &self.arch
+    }
+
+    /// Current online-learned RL feedback vector `B_i` (used by [`ShdAlifRule::RlLearnedFb`]).
+    pub fn learned_feedback_weights(&self) -> &[f32] {
+        self.learned_feedback.weights()
+    }
+
+    /// Fraction of input-to-hidden weights that are strictly negative.
+    pub fn negative_win_fraction(&self) -> f32 {
+        self.arch.negative_win_fraction()
+    }
+
+    /// Upper bound (`||W_rec||_2`) on the recurrent spectral radius.
+    pub fn recurrent_spectral_radius(&self) -> f32 {
+        self.arch.recurrent_spectral_radius()
     }
 
     /// Per-example predictions retained by the paired 0c-1 protocol.
@@ -933,9 +1103,15 @@ impl ShdAlifArm {
         let h = self.arch.hidden;
         let n_in = self.arch.n_in;
         let c = self.arch.n_classes;
+        let f = self.arch.feature_len;
         let y = ex.label as usize;
 
-        // Hidden modulator, per rule. All three are built at comparable scale.
+        // Readout rate centering: subtract the per-example mean hidden rate when
+        // updating `wout` so all-positive spike counts do not induce correlated
+        // DC drift across readout rows (`bout` absorbs the class bias).
+        let mean_rate = self.workspace.features[..h].iter().sum::<f32>() / h as f32;
+
+        // Hidden modulator, per rule. All arms are built at comparable scale.
         match self.rule {
             ShdAlifRule::Dfa | ShdAlifRule::EpropCeiling => {
                 softmax_into(&self.workspace.logits, &mut self.workspace.probs);
@@ -953,11 +1129,15 @@ impl ShdAlifArm {
                 // The read-out is one layer with a local error signal, so
                 // widening it changes nothing about the locality of the rule -
                 // the extra columns are just more presynaptic features.
-                let f = self.arch.feature_len;
                 for (k, &dk) in delta.iter().enumerate() {
                     let wout_row = &mut self.arch.wout[k * f..(k + 1) * f];
-                    for (w, &feat) in wout_row.iter_mut().zip(&self.workspace.features[..f]) {
-                        *w -= self.lr * dk * feat;
+                    for (idx, (w, &feat)) in wout_row
+                        .iter_mut()
+                        .zip(&self.workspace.features[..f])
+                        .enumerate()
+                    {
+                        let centered = if idx < h { feat - mean_rate } else { feat };
+                        *w -= self.lr * dk * centered;
                     }
                     self.arch.bout[k] -= self.lr * dk;
                 }
@@ -982,27 +1162,52 @@ impl ShdAlifArm {
                 }
                 normalize_hidden_modulator(&mut self.workspace.mods, delta, h);
             }
-            ShdAlifRule::BroadcastPm1 => {
+            ShdAlifRule::BroadcastPm1 | ShdAlifRule::RlReinforceFb | ShdAlifRule::RlLearnedFb => {
                 softmax_into(&self.workspace.logits, &mut self.workspace.probs);
                 let probs = &self.workspace.probs;
                 let action = sample_categorical(probs, &mut self.rng);
-                let reward = if action == y { 1.0f32 } else { -1.0 };
+                let raw_reward = if action == y { 1.0f32 } else { -1.0 };
+                let reward = self.reward_baseline.advantage_and_observe(raw_reward);
                 let adv = 1.0 - probs[action];
-                let f = self.arch.feature_len;
                 for (k, &pk) in probs.iter().enumerate() {
                     let indicator = if k == action { 1.0f32 } else { 0.0 };
                     let g = reward * (indicator - pk);
                     let wout_row = &mut self.arch.wout[k * f..(k + 1) * f];
-                    for (w, &feat) in wout_row.iter_mut().zip(&self.workspace.features[..f]) {
-                        *w += self.lr * g * feat;
+                    for (idx, (w, &feat)) in wout_row
+                        .iter_mut()
+                        .zip(&self.workspace.features[..f])
+                        .enumerate()
+                    {
+                        let centered = if idx < h { feat - mean_rate } else { feat };
+                        *w += self.lr * g * centered;
                     }
                     self.arch.bout[k] += self.lr * g;
                 }
-                // Scale the scalar broadcast so its magnitude is comparable to
-                // the graded arms rather than arbitrarily larger.
-                let scalar = reward * adv * shd_out_scale(h);
+                // Scale the directional RL term so its magnitude is comparable
+                // to the graded arms rather than arbitrarily larger.
+                let directional = reward * adv * shd_out_scale(h);
                 self.workspace.mods.clear();
-                self.workspace.mods.resize(h, scalar);
+                match self.rule {
+                    ShdAlifRule::BroadcastPm1 => {
+                        self.workspace.mods.resize(h, directional);
+                    }
+                    ShdAlifRule::RlReinforceFb => {
+                        self.workspace.mods.reserve(h);
+                        for &b in self.rl_feedback.weights() {
+                            self.workspace.mods.push(b * directional);
+                        }
+                    }
+                    ShdAlifRule::RlLearnedFb => {
+                        let fb_sig = self.learned_feedback.credit(directional);
+                        self.learned_feedback
+                            .update(directional, &self.workspace.features[..h]);
+                        self.workspace.mods.reserve(h);
+                        for i in 0..h {
+                            self.workspace.mods.push(fb_sig.for_post(i as u32));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
             }
         }
 
@@ -1035,6 +1240,14 @@ impl ShdAlifArm {
                     }
                 }
             }
+        }
+
+        // Per-row zero-mean RMS homeostasis on `win` prevents negative weight
+        // drift on 20-class 700-channel SHD.
+        apply_win_row_homeostasis(&mut self.arch.win, h, n_in);
+        // Project `wrec` back inside the surrogate-peak stability ball `rho <= 0.35`.
+        if self.arch.recurrent {
+            contract_recurrent_weights(&mut self.arch.wrec, h, MAX_RECURRENT_SPECTRAL_RADIUS);
         }
 
         activity
@@ -1220,6 +1433,8 @@ mod tests {
             ShdAlifRule::Dfa,
             ShdAlifRule::EpropCeiling,
             ShdAlifRule::BroadcastPm1,
+            ShdAlifRule::RlReinforceFb,
+            ShdAlifRule::RlLearnedFb,
         ] {
             let mut arm = ShdAlifArm::new(&train[0], &config, rule, 7);
             let before: Vec<u32> = arm
@@ -1819,7 +2034,7 @@ mod tests {
                 let row = i * n_in;
                 for j in 0..n_in {
                     let pre = frames[base + j];
-                    e_in[row + j] = alif_eligibility_step(
+                    e_in[row + j] += alif_eligibility_step(
                         &mut epsilon_v_in[row + j],
                         &mut epsilon_a_in[row + j],
                         pre,
@@ -1833,7 +2048,7 @@ mod tests {
                 if arch.recurrent {
                     let rrow = i * h;
                     for k in 0..h {
-                        e_rec[rrow + k] = alif_eligibility_step(
+                        e_rec[rrow + k] += alif_eligibility_step(
                             &mut epsilon_v_rec[rrow + k],
                             &mut epsilon_a_rec[rrow + k],
                             s_prev[k],
@@ -1927,5 +2142,226 @@ mod tests {
             }
         }
         assert_eq!(runs_checked, 8 * 6);
+    }
+
+    /// Full-sequence factored eligibility traces must match an explicit scalar
+    /// reference loop across all `T` timesteps within `1e-5` relative error,
+    /// and early-timestep spikes must retain credit even when late timesteps
+    /// are completely silent.
+    #[test]
+    fn full_sequence_factored_eligibility_matches_scalar_reference_and_keeps_early_credit() {
+        let (n_in, t_len, h, n_classes) = (16usize, 20usize, 12usize, 4usize);
+        let mut early_only = vec![0.0f32; t_len * n_in];
+        // Active only at t = 0..2; completely silent for t = 2..20.
+        for tt in 0..2 {
+            for ch in 0..4 {
+                early_only[tt * n_in + ch] = 2.0;
+            }
+        }
+        let ex = ShdExample {
+            frames: early_only,
+            t: t_len,
+            n_in,
+            label: 0,
+        };
+        for &rec in &[false, true] {
+            for &ad in &[false, true] {
+                let c = cfg(h, n_classes).with_recurrent(rec).with_adaptive(ad);
+                let arch = ShdAlifArch::new(&ex, &c, 101);
+                let ref_fwd = forward_per_synapse_reference(&arch, &ex.frames);
+                let mut ws = AlifWorkspace::default();
+                arch.forward_into(&ex.frames, true, &mut ws);
+
+                assert_eq!(ws.e_in.len(), ref_fwd.e_in.len());
+                let mut max_rel_err = 0.0f32;
+                let mut early_energy = 0.0f32;
+                for (&got, &want) in ws.e_in.iter().zip(&ref_fwd.e_in) {
+                    let denom = want.abs().max(1e-6);
+                    max_rel_err = max_rel_err.max((got - want).abs() / denom);
+                    early_energy += got.abs();
+                }
+                assert!(
+                    max_rel_err <= 1e-5,
+                    "e_in relative error {max_rel_err:.2e} > 1e-5 at rec={rec} ad={ad}"
+                );
+                assert!(
+                    early_energy > 1e-3,
+                    "early-timestep spikes lost eligibility credit at rec={rec} ad={ad}"
+                );
+                if rec {
+                    let mut rec_rel_err = 0.0f32;
+                    for (&got, &want) in ws.e_rec.iter().zip(&ref_fwd.e_rec) {
+                        let denom = want.abs().max(1e-6);
+                        rec_rel_err = rec_rel_err.max((got - want).abs() / denom);
+                    }
+                    assert!(
+                        rec_rel_err <= 1e-5,
+                        "e_rec relative error {rec_rel_err:.2e} > 1e-5 at rec={rec} ad={ad}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Recurrent spectral radius stays bounded `<= MAX_RECURRENT_SPECTRAL_RADIUS`
+    /// (0.35) at initialization and after multi-epoch training across 5 seeds,
+    /// eliminating the 24/24 recurrent divergence.
+    #[test]
+    fn recurrent_spectral_radius_stays_bounded_with_zero_diverged_seeds() {
+        let train = toy(40, 24, 12, 4, 201);
+        let test = toy(20, 24, 12, 4, 202);
+        let c = ShdAlifConfig::feedforward_fixed(32, 4, 0.05, 5)
+            .with_recurrent(true)
+            .with_adaptive(true);
+        for seed in 1u64..=5 {
+            let mut arm = ShdAlifArm::new(&train[0], &c, ShdAlifRule::Dfa, seed * 31);
+            let rho_init = arm.recurrent_spectral_radius();
+            assert!(
+                rho_init <= MAX_RECURRENT_SPECTRAL_RADIUS + 1e-4,
+                "seed {seed}: initial spectral radius {rho_init:.4} > {MAX_RECURRENT_SPECTRAL_RADIUS}"
+            );
+            let eval = arm.train_and_evaluate_detailed(c.epochs, &train, &test);
+            assert!(!eval.diverged, "seed {seed} diverged: {:?}", eval.defects());
+            let rho_end = arm.recurrent_spectral_radius();
+            assert!(
+                rho_end <= MAX_RECURRENT_SPECTRAL_RADIUS + 1e-4,
+                "seed {seed}: post-training spectral radius {rho_end:.4} > {MAX_RECURRENT_SPECTRAL_RADIUS}"
+            );
+        }
+    }
+
+    /// On a 20-class 700-channel SHD-shaped fixture, all 4 ablation cells
+    /// (`ff+fixed`, `ff+alif`, `rec+fixed`, `rec+alif`) run without divergence,
+    /// avoid constant-predictor collapse (`n_distinct_predicted > 1`), stay in
+    /// the healthy spiking band, and keep negative input weights `< 80%`.
+    #[test]
+    fn four_ablation_cells_stay_healthy_on_20_class_700_channel_fixture() {
+        let (n_in, t_len, n_classes) = (700usize, 12usize, 20usize);
+        let mut rng = Rng::new(0x0005_4D07_0020);
+        let mut make_split = |n: usize| -> Vec<ShdExample> {
+            (0..n)
+                .map(|idx| {
+                    let label = (idx % n_classes) as u32;
+                    let mut frames = vec![0.0f32; t_len * n_in];
+                    for tt in 0..t_len {
+                        for rep in 0..6 {
+                            let ch = (label as usize * 35 + rep * 4 + rng.gen_index(3)) % n_in;
+                            frames[tt * n_in + ch] = 1.0;
+                        }
+                    }
+                    ShdExample {
+                        frames,
+                        t: t_len,
+                        n_in,
+                        label,
+                    }
+                })
+                .collect()
+        };
+        let train = make_split(60);
+        let test = make_split(40);
+
+        for &rec in &[false, true] {
+            for &ad in &[false, true] {
+                let c = ShdAlifConfig::feedforward_fixed(32, n_classes, 0.02, 3)
+                    .with_recurrent(rec)
+                    .with_adaptive(ad);
+                let label = c.arch_label();
+                let mut arm = ShdAlifArm::new(&train[0], &c, ShdAlifRule::Dfa, 77);
+                let eval = arm.train_and_evaluate_detailed(c.epochs, &train, &test);
+                assert!(
+                    !eval.diverged,
+                    "{label} diverged on 20-class 700ch fixture: {:?}",
+                    eval.defects()
+                );
+                assert!(
+                    eval.n_distinct_predicted > 1,
+                    "{label} collapsed to {} distinct class (defects: {:?})",
+                    eval.n_distinct_predicted,
+                    eval.defects()
+                );
+                assert!(
+                    eval.mean_activity >= ACTIVITY_MIN && eval.mean_activity <= ACTIVITY_MAX,
+                    "{label} mean_activity {:.4} outside [{ACTIVITY_MIN}, {ACTIVITY_MAX}]",
+                    eval.mean_activity
+                );
+                let neg_frac = arm.negative_win_fraction();
+                assert!(
+                    neg_frac < 0.80,
+                    "{label} negative win fraction {neg_frac:.3} >= 0.80"
+                );
+            }
+        }
+    }
+
+    /// Comprehensive unit test for `ShdAlifRule::RlLearnedFb`: verifies
+    /// non-collapse, `< 80%` negative input weights on a 20-class fixture,
+    /// feedback weight updates, spectral stability, and GC3 bit-determinism.
+    #[test]
+    fn alif_rl_learned_fb_non_collapse_updates_feedback_and_is_gc3_deterministic() {
+        let (n_in, t_len, n_classes) = (40usize, 10usize, 20usize);
+        let train = toy(80, n_in, t_len, n_classes, 301);
+        let test = toy(40, n_in, t_len, n_classes, 302);
+        let c = ShdAlifConfig::feedforward_fixed(32, n_classes, 0.02, 4)
+            .with_recurrent(true)
+            .with_adaptive(true);
+
+        let mut a = ShdAlifArm::new(&train[0], &c, ShdAlifRule::RlLearnedFb, 0xA11F_0030);
+        let before_fb = a.learned_feedback_weights().to_vec();
+        let eval_a = a.train_and_evaluate_detailed(c.epochs, &train, &test);
+
+        assert_eq!(
+            ShdAlifRule::RlLearnedFb.label(),
+            SHD_ALIF_RL_LEARNED_FB_LABEL
+        );
+        assert!(
+            !eval_a.diverged,
+            "RlLearnedFb diverged: {:?}",
+            eval_a.defects()
+        );
+        assert!(
+            eval_a.n_distinct_predicted > 1,
+            "RlLearnedFb collapsed to {} predicted class",
+            eval_a.n_distinct_predicted
+        );
+        assert!(
+            a.negative_win_fraction() < 0.80,
+            "RlLearnedFb negative win fraction {:.3} >= 0.80",
+            a.negative_win_fraction()
+        );
+        assert!(
+            a.recurrent_spectral_radius() <= MAX_RECURRENT_SPECTRAL_RADIUS + 1e-4,
+            "RlLearnedFb spectral radius {:.4} > {MAX_RECURRENT_SPECTRAL_RADIUS}",
+            a.recurrent_spectral_radius()
+        );
+        assert_ne!(
+            a.learned_feedback_weights(),
+            before_fb.as_slice(),
+            "RlLearnedFb did not update its learned feedback weights"
+        );
+
+        // GC3 bit-determinism: identical seed produces bit-identical eval and weights.
+        let mut b = ShdAlifArm::new(&train[0], &c, ShdAlifRule::RlLearnedFb, 0xA11F_0030);
+        let eval_b = b.train_and_evaluate_detailed(c.epochs, &train, &test);
+        assert_eq!(eval_a.accuracy.to_bits(), eval_b.accuracy.to_bits());
+        assert_eq!(eval_a.loss.to_bits(), eval_b.loss.to_bits());
+        assert_eq!(
+            eval_a.mean_activity.to_bits(),
+            eval_b.mean_activity.to_bits()
+        );
+        assert_eq!(
+            a.learned_feedback_weights()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            b.learned_feedback_weights()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            a.arch.win.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b.arch.win.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        );
     }
 }

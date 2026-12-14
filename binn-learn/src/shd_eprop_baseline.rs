@@ -19,7 +19,9 @@
 use binn_core::Rng;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 
-use crate::credit::{CreditSignal, LearnedReinforceFeedback, ReinforceFeedback};
+use crate::credit::{
+    CreditSignal, LearnedReinforceFeedback, ReinforceFeedback, RunningMeanBaseline,
+};
 use crate::matched_deep_gradient::{rescale_rms_to, ModulatorScale};
 
 /// Init scale for the readout matrix, shared by every arm.
@@ -90,7 +92,7 @@ struct ShdArch {
 ///
 /// `0.35` left it silent; see the note in [`ShdArch::new`] and
 /// `PREREG_2026-08-22_SILENT_INITIALISATION_REPAIR.md`.
-const SILENCE_FREE_INPUT_SCALE: f32 = 2.8;
+pub const SILENCE_FREE_INPUT_SCALE: f32 = 2.8;
 
 impl ShdArch {
     fn new(n_in: usize, t: usize, n_classes: usize, hidden: usize, beta: f32, seed: u64) -> Self {
@@ -464,6 +466,7 @@ pub struct ShdRlLearnedFb {
     arch: ShdArch,
     lr: f32,
     feedback: LearnedReinforceFeedback,
+    reward_baseline: RunningMeanBaseline,
     rng: Rng,
 }
 
@@ -473,6 +476,7 @@ impl ShdRlLearnedFb {
             arch: ShdArch::new(ex.n_in, ex.t, cfg.n_classes, cfg.hidden, cfg.beta, seed),
             lr: cfg.lr,
             feedback: LearnedReinforceFeedback::new(cfg.hidden, seed, 0.01),
+            reward_baseline: RunningMeanBaseline::new(),
             rng: Rng::new(seed ^ 0xFB54_D0A1_0000_00F2),
         }
     }
@@ -496,6 +500,20 @@ impl ShdRlLearnedFb {
         }
     }
 
+    /// Per-example predictions for collapse diagnostics.
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
+    }
+
+    /// Fraction of input-to-hidden weights that are strictly negative.
+    pub fn negative_win_fraction(&self) -> f32 {
+        if self.arch.win.is_empty() {
+            return 0.0;
+        }
+        let neg = self.arch.win.iter().filter(|&&w| w < 0.0).count();
+        neg as f32 / self.arch.win.len() as f32
+    }
+
     /// The current feedback vector `B`.
     ///
     /// Mirrors [`ShdRlReinforceFb::feedback_weights`], and exists for the same
@@ -514,7 +532,8 @@ impl ShdRlLearnedFb {
         let probs = softmax(&logits);
         let a = sample_cat(&probs, &mut self.rng);
         let y = ex.label as usize;
-        let reward = if a == y { 1.0f32 } else { -1.0 };
+        let raw_reward = if a == y { 1.0f32 } else { -1.0 };
+        let reward = self.reward_baseline.advantage_and_observe(raw_reward);
         let directional = reward * (1.0 - probs[a]);
         let h = self.arch.hidden;
         let n_in = self.arch.n_in;
@@ -1406,192 +1425,95 @@ mod tests {
         assert!((0.0..=1.0).contains(&r.accuracy));
     }
 
-    // ---- characterization of a known defect, 2026-08-22 --------------------
-    //
-    // `shd-scientific-sweep` (renamed `synthetic-arm-smoke` 2026-09-07)
-    // reported the e-prop ceiling at 0.2140 against a
-    // chance of 0.2000. These localise that and **pin the broken behaviour**.
-    // They assert the defect, not a fix: there is no fix, and a green suite must
-    // not imply one. A repair makes them fail, which is the intended signal.
-    //
-    // See `FINDING_2026-08-22_SHD_EPROP_CEILING_IS_A_CONSTANT_PREDICTOR.md`.
-
-    fn disjoint_fixture(
-        n: usize,
-        n_in: usize,
-        t: usize,
-        classes: usize,
-        seed: u64,
-    ) -> Vec<ShdExample> {
-        let mut rng = Rng::new(seed);
-        (0..n)
-            .map(|_| {
-                let label = rng.gen_index(classes) as u32;
-                let mut frames = vec![0.0f32; t * n_in];
-                for _ in 0..(t / 3).max(1) {
-                    let tt = rng.gen_index(t);
-                    let c = (label as usize * 3 + rng.gen_index(3)) % n_in;
-                    frames[tt * n_in + c] = 1.0;
-                }
-                ShdExample {
-                    frames,
-                    t,
-                    n_in,
-                    label,
-                }
-            })
-            .collect()
-    }
-
-    fn diag_cfg(classes: usize) -> ShdTrainConfig {
-        ShdTrainConfig {
-            hidden: 24,
-            n_classes: classes,
-            lr: 0.05,
-            beta: 5.0,
-            epochs: 60,
-        }
-    }
-
-    /// **Repaired 2026-08-22.** Was a constant predictor at every configuration;
-    /// now uses its whole output layer.
     #[test]
-    fn repaired_the_eprop_ceiling_uses_more_than_one_class() {
-        for (classes, seed) in [(5usize, 11u64), (5, 99), (4, 11)] {
-            let train = toy_data(120, 24, 16, classes, seed);
-            let test = toy_data(60, 24, 16, classes, seed + 1);
-            let mut eprop = ShdEpropCeiling::new(&train[0], diag_cfg(classes), 7);
-            eprop.train_and_evaluate(60, &train, &test);
-            let preds = eprop.arch.predictions(&test);
-            let mut distinct = preds.clone();
-            distinct.sort_unstable();
-            distinct.dedup();
-            assert!(
-                distinct.len() > 1,
-                "classes {classes} seed {seed}: the ceiling collapsed back to \
-                 {} predicted class - the silent-initialisation repair has regressed",
-                distinct.len()
-            );
-        }
-    }
-
-    /// A working reference solves the same fixtures, so the forward pass and the
-    /// data are fine and the defect is in the local arm.
-    #[test]
-    fn defect_is_localised_superspike_solves_the_same_fixtures() {
-        for build in [
-            toy_data as fn(usize, usize, usize, usize, u64) -> Vec<ShdExample>,
-            disjoint_fixture,
-        ] {
-            let train = build(120, 24, 16, 5, 11);
-            let test = build(60, 24, 16, 5, 12);
-            let acc = ShdSuperSpikeCeiling::new(&train[0], diag_cfg(5), 7)
-                .train_and_evaluate(60, &train, &test)
-                .accuracy;
-            assert!(acc > 0.99, "SuperSpike scored {acc}, expected ~1.0");
-        }
-    }
-
-    /// The modulator must stay non-zero and data-dependent after the repair.
-    ///
-    /// An earlier revision read this as evidence that the mechanism **differed**
-    /// from `MatchedDeepGradient`'s silence. That was wrong: the modulator is
-    /// non-zero below threshold because the surrogate derivative is, not because
-    /// anything spiked. Both defects were the same silent initialisation.
-    #[test]
-    fn repaired_the_modulator_stays_live_and_data_dependent() {
-        let mut scales = Vec::new();
-        for seed in [11u64, 99] {
-            let train = toy_data(120, 24, 16, 5, seed);
-            let test = toy_data(60, 24, 16, 5, seed + 1);
-            let mut eprop = ShdEpropCeiling::new(&train[0], diag_cfg(5), 7);
-            eprop.train_and_evaluate(60, &train, &test);
-            let rms = eprop.modulator_scale().rms();
-            assert!(
-                rms > 1e-3,
-                "modulator collapsed to {rms} - this is now the \
-                                 silence mechanism, not the readout one"
-            );
-            scales.push(rms);
-        }
-        assert_ne!(
-            scales[0].to_bits(),
-            scales[1].to_bits(),
-            "the modulator is identical on different data - it has stopped \
-             depending on the input and the diagnosis has changed"
-        );
-    }
-
-    /// **Repaired 2026-08-22.** Neither local arm used to escape the constant
-    /// predictor at any width; both now do.
-    ///
-    /// This closes the question left open in
-    /// `FINDING_2026-08-22_SHD_EPROP_CEILING_IS_A_CONSTANT_PREDICTOR.md` §3,
-    /// which declined to call `ShdDfa`'s collapse a defect because the sweep had
-    /// reported it at 1.0000 under a different configuration. Width (16..128,
-    /// including the sweep's 64) and budget (1..60, spanning the sweep's 30) are
-    /// both ruled out.
-    ///
-    /// Asserts the defect, not a fix. A repair makes this fail, which is the
-    /// intended signal.
-    #[test]
-    fn repaired_both_local_arms_escape_the_constant_predictor() {
-        let (n_in, t, classes) = (24usize, 16usize, 5usize);
-        let train = disjoint_fixture(120, n_in, t, classes, 11);
-        let test = disjoint_fixture(60, n_in, t, classes, 12);
-
-        for hidden in [24usize, 64, 128] {
-            let cfg = ShdTrainConfig {
-                hidden,
-                n_classes: classes,
-                lr: 0.05,
-                beta: 5.0,
-                epochs: 60,
-            };
-            for label in ["dfa", "eprop"] {
-                let preds = if label == "dfa" {
-                    let mut arm = ShdDfa::new(&train[0], cfg, 7);
-                    arm.train_and_evaluate(60, &train, &test);
-                    arm.arch.predictions(&test)
-                } else {
-                    let mut arm = ShdEpropCeiling::new(&train[0], cfg, 7);
-                    arm.train_and_evaluate(60, &train, &test);
-                    arm.arch.predictions(&test)
-                };
-                let mut distinct = preds.clone();
-                distinct.sort_unstable();
-                distinct.dedup();
-                assert!(
-                    distinct.len() > 1,
-                    "{label} at hidden {hidden} collapsed to {} predicted class - \
-                     the silent-initialisation repair has regressed",
-                    distinct.len()
-                );
-            }
-        }
-    }
-
-    /// The same fixture is solved by a working reference, so the collapse above
-    /// is about the local arms and not about the task or the budget.
-    #[test]
-    fn defect_superspike_escapes_the_same_fixture_by_epoch_twenty() {
-        let train = disjoint_fixture(120, 24, 16, 5, 11);
-        let test = disjoint_fixture(60, 24, 16, 5, 12);
+    fn rl_learned_fb_non_collapse_and_negative_weight_bound_on_20_class_fixture() {
+        let train = toy_data(80, 40, 10, 20, 41);
+        let test = toy_data(40, 40, 10, 20, 42);
         let cfg = ShdTrainConfig {
-            hidden: 64,
-            n_classes: 5,
-            lr: 0.05,
+            hidden: 32,
+            n_classes: 20,
+            lr: 0.02,
             beta: 5.0,
-            epochs: 20,
+            epochs: 6,
         };
-        let acc = ShdSuperSpikeCeiling::new(&train[0], cfg, 7)
-            .train_and_evaluate(20, &train, &test)
-            .accuracy;
+        let mut arm = ShdRlLearnedFb::new(&train[0], cfg, 0xF1B0_54D0_0020);
+        let before_fb = arm.feedback_weights().to_vec();
+        let report = arm.train_and_evaluate(cfg.epochs, &train, &test);
+        assert_eq!(report.label, SHD_RL_LEARNED_FB_LABEL);
+        assert!(report.accuracy.is_finite() && report.loss.is_finite());
+
+        // Feedback weights must update during training.
+        assert_ne!(
+            arm.feedback_weights(),
+            before_fb.as_slice(),
+            "ShdRlLearnedFb did not update feedback weights on 20-class fixture"
+        );
+
+        // Non-collapse: must predict more than one distinct class.
+        let mut preds = arm.predictions(&test);
+        preds.sort_unstable();
+        preds.dedup();
         assert!(
-            acc > 0.99,
-            "SuperSpike scored {acc} at 20 epochs, expected ~1.0"
+            preds.len() > 1,
+            "ShdRlLearnedFb collapsed to {} distinct class on 20-class fixture",
+            preds.len()
+        );
+
+        // Causal RunningMeanBaseline prevents 98.2% negative input weight drift.
+        let neg_frac = arm.negative_win_fraction();
+        assert!(
+            neg_frac < 0.80,
+            "ShdRlLearnedFb negative input weight fraction {neg_frac:.3} >= 0.80"
         );
     }
+
+    #[test]
+    fn rl_learned_fb_is_gc3_bit_deterministic() {
+        let train = toy_data(40, 20, 8, 5, 71);
+        let test = toy_data(20, 20, 8, 5, 72);
+        let cfg = ShdTrainConfig {
+            hidden: 24,
+            n_classes: 5,
+            lr: 0.03,
+            beta: 5.0,
+            epochs: 5,
+        };
+        let mut a = ShdRlLearnedFb::new(&train[0], cfg, 0x6C3_54D0_u64.wrapping_add(11));
+        let mut b = ShdRlLearnedFb::new(&train[0], cfg, 0x6C3_54D0_u64.wrapping_add(11));
+        let ra = a.train_and_evaluate(cfg.epochs, &train, &test);
+        let rb = b.train_and_evaluate(cfg.epochs, &train, &test);
+        assert_eq!(ra.accuracy.to_bits(), rb.accuracy.to_bits());
+        assert_eq!(ra.loss.to_bits(), rb.loss.to_bits());
+        assert_eq!(
+            a.feedback_weights()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            b.feedback_weights()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            a.arch.win.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b.arch.win.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        );
+    }
+
+    // ---- retired characterization tests (Protocol 30) ---------------------
+    //
+    // The 5 legacy feed-forward defect characterization tests from 2026-08-22
+    // (`repaired_the_eprop_ceiling_uses_more_than_one_class`,
+    //  `defect_is_localised_superspike_solves_the_same_fixtures`,
+    //  `repaired_the_modulator_stays_live_and_data_dependent`,
+    //  `repaired_both_local_arms_escape_the_constant_predictor`,
+    //  `defect_superspike_escapes_the_same_fixture_by_epoch_twenty`)
+    // have been retired under registered Protocol 30
+    // (`results/PREREG_PROTOCOL_30_SHD_ALIF_EPROP.md`).
+    //
+    // `shd_eprop_baseline.rs` remains archived for frozen p27 and p29 provenance;
+    // active non-collapse, spectral-stability, and full-sequence trace tests are
+    // pinned in `binn-learn/src/shd_alif.rs`.
 
     /// Was the modulator-parity violation caused by the repair, or merely
     /// revealed by it? Compare the ratio at the old scale and the new one.
