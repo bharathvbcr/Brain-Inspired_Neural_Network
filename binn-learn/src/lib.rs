@@ -95,8 +95,9 @@ pub use shd_alif::{
     SHD_ALIF_DFA_LABEL, SHD_ALIF_EPROP_LABEL,
 };
 pub use shd_attention::{
-    attention_forward, attention_gradient, attention_logits, AttentionBlock, AttentionCache,
-    AttentionConfig, AttentionGradient, AttentionParams, ATTENTION_MAX_CYCLES,
+    attention_forward, attention_forward_presented_with_workspace, attention_gradient,
+    attention_gradient_with_workspace, attention_logits, AttentionBlock, AttentionCache,
+    AttentionConfig, AttentionGradient, AttentionParams, AttentionWorkspace, ATTENTION_MAX_CYCLES,
     ATTENTION_MIN_CYCLES, DEFAULT_ATTENTION_DIM, DEFAULT_ATTENTION_LAYERS,
 };
 pub use shd_eprop_baseline::{

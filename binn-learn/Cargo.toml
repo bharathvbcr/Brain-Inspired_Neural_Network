@@ -11,6 +11,14 @@ default = []
 # for the attention read-out). macOS only; a system framework, not a crate.
 # Off by default: without it `Numerics::Blas` is refused, never emulated.
 accelerate = []
+# Link system OpenBLAS (`libopenblas`) on Linux and enable `--numerics blas`
+# (`cblas_sgemm` for the attention read-out). Linux only; system library, not a crate.
+# Off by default: without it `Numerics::Blas` is refused, never emulated.
+openblas = []
+# Link system BLIS (`libblis`) on Linux and enable `--numerics blas`
+# (`cblas_sgemm` for the attention read-out). Linux only; system library, not a crate.
+# Mutually exclusive with `openblas` on Linux.
+blis = []
 
 [dependencies]
 binn-core = { workspace = true }

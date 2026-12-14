@@ -17,17 +17,23 @@
 //! switch would let one test's mode leak into another's; the spike that this is
 //! ported from used one, and this is the reason it was not merged as it was.
 //!
-//! # The `accelerate` feature
+//! # Opt-in BLAS backends
 //!
-//! Accelerate is a macOS system framework, not a crate. It is linked only when
-//! the `accelerate` cargo feature is on **and** the target is macOS. In every
-//! other build [`Numerics::Blas`] is refused by [`Numerics::require_available`]
-//! with [`BLAS_UNAVAILABLE`]; it never falls back to the exact path silently.
+//! * On macOS, `accelerate` links Apple's Accelerate system framework.
+//! * On Linux, `openblas` links system `libopenblas` and `blis` links system
+//!   `libblis` (mutually exclusive). None of these add third-party Rust crates.
+//!
+//! In every other build [`Numerics::Blas`] is refused by
+//! [`Numerics::require_available`] with [`BLAS_UNAVAILABLE`]; it never falls
+//! back to the exact path silently.
+
+#[cfg(all(target_os = "linux", feature = "openblas", feature = "blis"))]
+compile_error!("features `openblas` and `blis` are mutually exclusive on Linux; enable only one");
 
 /// The refusal for a build that cannot run [`Numerics::Blas`]. The wording is
 /// part of the contract with the launchers, which look for it.
 pub const BLAS_UNAVAILABLE: &str =
-    "--numerics blas needs a build with the accelerate feature on macOS";
+    "--numerics blas needs a build with the accelerate feature on macOS, or the openblas or blis feature on Linux";
 
 /// Which arithmetic the attention read-out uses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -58,9 +64,22 @@ impl Numerics {
         }
     }
 
-    /// Whether this build links Accelerate.
+    /// Whether this build links a supported BLAS backend (Accelerate on macOS,
+    /// OpenBLAS or BLIS on Linux).
     pub const fn blas_compiled() -> bool {
-        cfg!(all(feature = "accelerate", target_os = "macos"))
+        cfg!(any(
+            all(feature = "accelerate", target_os = "macos"),
+            all(
+                feature = "openblas",
+                target_os = "linux",
+                not(feature = "blis")
+            ),
+            all(
+                feature = "blis",
+                target_os = "linux",
+                not(feature = "openblas")
+            ),
+        ))
     }
 
     /// `Ok` unless the mode needs Accelerate and this build has none.
@@ -97,16 +116,48 @@ pub fn platform_label() -> Result<String, String> {
     ))
 }
 
+/// `"Linux OpenBLAS (<config>; core=<corename>; isa=<isa>)"`, read from
+/// OpenBLAS runtime metadata and CPU feature detection with no subprocess.
+#[cfg(all(feature = "openblas", target_os = "linux", not(feature = "blis")))]
+pub fn platform_label() -> Result<String, String> {
+    blas::openblas_platform_label()
+}
+
+/// `"Linux BLIS <version> (isa=<isa>)"`, read from BLIS runtime metadata and
+/// CPU feature detection with no subprocess.
+#[cfg(all(feature = "blis", target_os = "linux", not(feature = "openblas")))]
+pub fn platform_label() -> Result<String, String> {
+    blas::blis_platform_label()
+}
+
 /// Single-precision GEMM and the per-thread threading pin.
 ///
-/// Without the feature (or off macOS) the types still exist so the call sites
-/// compile, but [`Numerics::require_available`] refuses before any of them can
-/// run, and [`sgemm`] panics if reached.
+/// Without a matching BLAS feature for the current OS, the types still exist so
+/// the call sites compile, but [`Numerics::require_available`] refuses before
+/// any of them can run, and [`sgemm`] panics if reached.
 pub mod blas {
-    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
     use std::cell::Cell;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            all(feature = "openblas", not(feature = "blis")),
+            all(feature = "blis", not(feature = "openblas")),
+        )
+    ))]
+    use std::ffi::CStr;
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
+    use std::ffi::{c_char, c_int};
     #[cfg(all(feature = "accelerate", target_os = "macos"))]
-    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::ffi::{c_void, CString};
 
     #[cfg(all(feature = "accelerate", target_os = "macos"))]
     #[link(name = "Accelerate", kind = "framework")]
@@ -144,6 +195,56 @@ pub mod blas {
         fn BLASGetThreading() -> u32;
     }
 
+    #[cfg(all(feature = "openblas", target_os = "linux", not(feature = "blis")))]
+    #[link(name = "openblas")]
+    extern "C" {
+        fn cblas_sgemm(
+            order: c_int,
+            trans_a: c_int,
+            trans_b: c_int,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            alpha: f32,
+            a: *const f32,
+            lda: c_int,
+            b: *const f32,
+            ldb: c_int,
+            beta: f32,
+            c: *mut f32,
+            ldc: c_int,
+        );
+        fn openblas_set_num_threads(num_threads: c_int);
+        fn openblas_get_num_threads() -> c_int;
+        fn openblas_get_config() -> *const c_char;
+        fn openblas_get_corename() -> *const c_char;
+    }
+
+    #[cfg(all(feature = "blis", target_os = "linux", not(feature = "openblas")))]
+    #[link(name = "blis")]
+    extern "C" {
+        fn cblas_sgemm(
+            order: c_int,
+            trans_a: c_int,
+            trans_b: c_int,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            alpha: f32,
+            a: *const f32,
+            lda: c_int,
+            b: *const f32,
+            ldb: c_int,
+            beta: f32,
+            c: *mut f32,
+            ldc: c_int,
+        );
+        // BLIS `dim_t` is `gint_t` (pointer-width signed integer on 64-bit Linux).
+        fn bli_thread_set_num_threads(value: isize);
+        fn bli_thread_get_num_threads() -> isize;
+        fn bli_info_get_version_str() -> *const c_char;
+    }
+
     // libSystem; <sys/sysctl.h>:810 in the same SDK:
     //   int sysctlbyname(const char *, void *oldp, size_t *oldlenp,
     //                    void *newp, size_t newlen);
@@ -159,22 +260,38 @@ pub mod blas {
     }
 
     // cblas.h:34 `enum CBLAS_ORDER {CblasRowMajor=101, CblasColMajor=102}`.
-    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
     const CBLAS_ROW_MAJOR: c_int = 101;
     // cblas.h:35 `enum CBLAS_TRANSPOSE {CblasNoTrans=111, CblasTrans=112, ...}`.
-    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
     const CBLAS_NO_TRANS: c_int = 111;
-    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
     const CBLAS_TRANS: c_int = 112;
     // thread_api.h:16-17: MULTI_THREADED = 0, SINGLE_THREADED = 1.
     #[cfg(all(feature = "accelerate", target_os = "macos"))]
     const BLAS_THREADING_SINGLE_THREADED: u32 = 1;
 
-    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
     thread_local! {
         /// Set once this thread has been pinned to single-threaded BLAS.
-        /// `BLASSetThreading` is per thread, so every rayon worker has to make
-        /// the call itself; a call on the main thread pins only the main thread.
+        /// Every rayon worker calls `pin_this_thread()` on first use so BLAS
+        /// never oversubscribes and summation order stays deterministic.
         static PINNED: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -204,11 +321,148 @@ pub mod blas {
         });
     }
 
-    /// This thread's current BLAS threading model (0 multi, 1 single).
+    #[cfg(all(feature = "openblas", target_os = "linux", not(feature = "blis")))]
+    fn pin_this_thread() {
+        PINNED.with(|pinned| {
+            if pinned.get() {
+                return;
+            }
+            // SAFETY: integer-only C API call; sets OpenBLAS to 1 thread and verifies the setting.
+            let threads = unsafe {
+                openblas_set_num_threads(1);
+                openblas_get_num_threads()
+            };
+            assert_eq!(
+                threads, 1,
+                "openblas_set_num_threads(1) left openblas_get_num_threads()={threads}: \
+                 cannot guarantee single-threaded deterministic GEMM"
+            );
+            pinned.set(true);
+        });
+    }
+
+    #[cfg(all(feature = "blis", target_os = "linux", not(feature = "openblas")))]
+    fn pin_this_thread() {
+        PINNED.with(|pinned| {
+            if pinned.get() {
+                return;
+            }
+            // SAFETY: integer-only C API call; sets BLIS to 1 thread and verifies the setting.
+            let threads = unsafe {
+                bli_thread_set_num_threads(1);
+                bli_thread_get_num_threads()
+            };
+            assert_eq!(
+                threads, 1,
+                "bli_thread_set_num_threads(1) left bli_thread_get_num_threads()={threads}: \
+                 cannot guarantee single-threaded deterministic GEMM"
+            );
+            pinned.set(true);
+        });
+    }
+
+    /// This thread's current BLAS threading model (macOS: 0 multi, 1 single).
     #[cfg(all(test, feature = "accelerate", target_os = "macos"))]
     pub(super) fn current_threading() -> u32 {
         // SAFETY: no arguments and no pointers; it only reads this thread's setting.
         unsafe { BLASGetThreading() }
+    }
+
+    /// Current OpenBLAS thread count (1 after pinning).
+    #[cfg(all(test, feature = "openblas", target_os = "linux", not(feature = "blis")))]
+    pub(super) fn current_threading() -> u32 {
+        // SAFETY: no arguments and no pointers; reads OpenBLAS thread count.
+        let threads = unsafe { openblas_get_num_threads() };
+        u32::try_from(threads).unwrap_or(0)
+    }
+
+    /// Current BLIS thread count (1 after pinning).
+    #[cfg(all(test, feature = "blis", target_os = "linux", not(feature = "openblas")))]
+    pub(super) fn current_threading() -> u32 {
+        // SAFETY: no arguments and no pointers; reads BLIS thread count.
+        let threads = unsafe { bli_thread_get_num_threads() };
+        u32::try_from(threads).unwrap_or(0)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            all(feature = "openblas", not(feature = "blis")),
+            all(feature = "blis", not(feature = "openblas")),
+        )
+    ))]
+    fn cpu_isa_label() -> &'static str {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx512f") {
+                "x86_64/avx512f"
+            } else if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+            {
+                "x86_64/avx2+fma"
+            } else if std::is_x86_feature_detected!("avx2") {
+                "x86_64/avx2"
+            } else if std::is_x86_feature_detected!("avx") {
+                "x86_64/avx"
+            } else {
+                "x86_64/sse2"
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            "aarch64/neon"
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            std::env::consts::ARCH
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            all(feature = "openblas", not(feature = "blis")),
+            all(feature = "blis", not(feature = "openblas")),
+        )
+    ))]
+    fn sanitize_json_field(raw: &str) -> String {
+        raw.trim()
+            .chars()
+            .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
+            .collect()
+    }
+
+    #[cfg(all(feature = "openblas", target_os = "linux", not(feature = "blis")))]
+    pub(super) fn openblas_platform_label() -> Result<String, String> {
+        // SAFETY: `openblas_get_config` and `openblas_get_corename` return static NUL-terminated C strings.
+        let (config_ptr, core_ptr) = unsafe { (openblas_get_config(), openblas_get_corename()) };
+        if config_ptr.is_null() || core_ptr.is_null() {
+            return Err("OpenBLAS metadata pointers were null".to_string());
+        }
+        // SAFETY: both pointers were verified non-null and point to static NUL-terminated strings owned by libopenblas.
+        let (config, core) = unsafe {
+            (
+                CStr::from_ptr(config_ptr).to_string_lossy().into_owned(),
+                CStr::from_ptr(core_ptr).to_string_lossy().into_owned(),
+            )
+        };
+        let config = sanitize_json_field(&config);
+        let core = sanitize_json_field(&core);
+        let isa = cpu_isa_label();
+        Ok(format!("Linux OpenBLAS ({config}; core={core}; isa={isa})"))
+    }
+
+    #[cfg(all(feature = "blis", target_os = "linux", not(feature = "openblas")))]
+    pub(super) fn blis_platform_label() -> Result<String, String> {
+        // SAFETY: `bli_info_get_version_str` returns a static NUL-terminated C string owned by libblis.
+        let version_ptr = unsafe { bli_info_get_version_str() };
+        if version_ptr.is_null() {
+            return Err("BLIS version pointer was null".to_string());
+        }
+        // SAFETY: pointer was verified non-null and points to a static NUL-terminated string owned by libblis.
+        let version = unsafe { CStr::from_ptr(version_ptr).to_string_lossy().into_owned() };
+        let version = sanitize_json_field(&version);
+        let isa = cpu_isa_label();
+        Ok(format!("Linux BLIS {version} (isa={isa})"))
     }
 
     /// A string-valued sysctl, e.g. `kern.osversion`.
@@ -300,7 +554,11 @@ pub mod blas {
             "sgemm: C [{m},{n}] ldc {ldc} does not fit a slice of {}",
             c.len()
         );
-        #[cfg(all(feature = "accelerate", target_os = "macos"))]
+        #[cfg(any(
+            all(feature = "accelerate", target_os = "macos"),
+            all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+            all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+        ))]
         {
             let extent =
                 |value: usize| c_int::try_from(value).expect("sgemm extent does not fit a C int");
@@ -330,7 +588,11 @@ pub mod blas {
                 );
             }
         }
-        #[cfg(not(all(feature = "accelerate", target_os = "macos")))]
+        #[cfg(not(any(
+            all(feature = "accelerate", target_os = "macos"),
+            all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+            all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+        )))]
         {
             let _ = (trans_a, trans_b, a, b, c);
             panic!("{}", super::BLAS_UNAVAILABLE);
@@ -363,13 +625,17 @@ mod tests {
         }
     }
 
-    /// In a build without Accelerate `blas` is refused with the contract
-    /// message rather than falling back, from both entry points.
-    #[cfg(not(all(feature = "accelerate", target_os = "macos")))]
+    /// In a build without a compiled BLAS backend `blas` is refused with the
+    /// contract message rather than falling back, from both entry points.
+    #[cfg(not(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    )))]
     #[test]
     fn blas_without_the_feature_is_refused_with_the_contract_message() {
         assert!(!Numerics::blas_compiled());
-        let expected = "--numerics blas needs a build with the accelerate feature on macOS";
+        let expected = BLAS_UNAVAILABLE;
         assert_eq!(Numerics::from_flag(Some("blas")), Err(expected.to_string()));
         assert_eq!(
             Numerics::Blas.require_available(),
@@ -378,7 +644,11 @@ mod tests {
         assert_eq!(Numerics::Exact.require_available(), Ok(()));
     }
 
-    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
     #[test]
     fn blas_with_the_feature_is_accepted() {
         assert!(Numerics::blas_compiled());
@@ -401,6 +671,31 @@ mod tests {
         assert!(!build.is_empty() && build.chars().all(|c| c.is_ascii_alphanumeric()));
     }
 
+    #[cfg(all(feature = "openblas", target_os = "linux", not(feature = "blis")))]
+    #[test]
+    fn the_platform_label_names_this_linux_openblas() {
+        let label = platform_label().expect("openblas metadata");
+        assert!(
+            label.starts_with("Linux OpenBLAS (") && label.ends_with(')'),
+            "unexpected label: {label:?}"
+        );
+        assert!(label.contains("core="), "missing core in {label:?}");
+        assert!(label.contains("isa="), "missing isa in {label:?}");
+        assert!(!label.contains('"') && !label.contains('\\'));
+    }
+
+    #[cfg(all(feature = "blis", target_os = "linux", not(feature = "openblas")))]
+    #[test]
+    fn the_platform_label_names_this_linux_blis() {
+        let label = platform_label().expect("blis metadata");
+        assert!(
+            label.starts_with("Linux BLIS ") && label.ends_with(')'),
+            "unexpected label: {label:?}"
+        );
+        assert!(label.contains("isa="), "missing isa in {label:?}");
+        assert!(!label.contains('"') && !label.contains('\\'));
+    }
+
     /// `sgemm` against an f64 triple loop, all four transpose combinations and
     /// shapes that are not multiples of any register block.
     ///
@@ -409,9 +704,13 @@ mod tests {
     /// (1 - k u)` and `u = 2^-24` (Higham, *Accuracy and Stability of Numerical
     /// Algorithms*, eq. 3.5 and the inner-product bound of section 3.1). The
     /// bound holds for every summation order, so it does not depend on how
-    /// Accelerate blocks the loop. It is doubled here to leave room for the
+    /// BLAS blocks the loop. It is doubled here to leave room for the
     /// operands being rounded to f32 from the f64 generator.
-    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
     #[test]
     fn sgemm_matches_an_f64_reference_within_the_inner_product_bound() {
         let shapes = [
@@ -509,7 +808,31 @@ mod tests {
         assert_eq!((before, after_empty, after), (0, 0, 1));
     }
 
-    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            all(feature = "openblas", not(feature = "blis")),
+            all(feature = "blis", not(feature = "openblas")),
+        )
+    ))]
+    #[test]
+    fn the_first_sgemm_on_a_thread_pins_that_thread_to_one_blas_thread() {
+        let after = std::thread::spawn(|| {
+            let a = [1.0_f32, 2.0, 3.0, 4.0];
+            let mut c = [0.0_f32; 4];
+            blas::sgemm(false, false, 2, 2, 2, &a, 2, &a, 2, &mut c, 2);
+            blas::current_threading()
+        })
+        .join()
+        .expect("worker");
+        assert_eq!(after, 1);
+    }
+
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
     #[test]
     fn sgemm_with_a_zero_contraction_writes_zeros_and_respects_ldc() {
         let a: Vec<f32> = Vec::new();

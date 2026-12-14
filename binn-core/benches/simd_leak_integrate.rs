@@ -4,8 +4,19 @@
 //! planned file set (GC3 still requires this file to exist; the GC3 *test*
 //! itself runs as a unit test in `src/lib.rs`).
 
-use binn_core::{assoc_scan, simd_leak_integrate, Rng, State};
+use binn_core::{
+    assoc_scan, scalar_leak_integrate, simd_leak_integrate, simd_leak_integrate_prepared,
+    PreparedTau, Rng, State,
+};
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+
+const PINNED_SEEDS: [u64; 5] = [
+    0x51_4D_44_BE,
+    0x51_4D_44_BF,
+    0x51_4D_44_C0,
+    0x51_4D_44_C1,
+    0x51_4D_44_C2,
+];
 
 fn fill_leak_inputs(n: usize, seed: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let mut rng = Rng::new(seed);
@@ -30,7 +41,7 @@ fn bench_simd_leak_integrate(c: &mut Criterion) {
     let mut group = c.benchmark_group("simd_leak_integrate");
     for &n in &[1_024usize, 16_384, 262_144] {
         group.throughput(Throughput::Elements(n as u64));
-        let (v0, input, tau) = fill_leak_inputs(n, 0x51_4D_44_BE);
+        let (v0, input, tau) = fill_leak_inputs(n, PINNED_SEEDS[0]);
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
             let mut v = v0.clone();
             b.iter(|| {
@@ -44,6 +55,67 @@ fn bench_simd_leak_integrate(c: &mut Criterion) {
         });
     }
     group.finish();
+
+    let mut prep_group = c.benchmark_group("simd_leak_integrate_prepared");
+    for &n in &[1_024usize, 16_384, 262_144] {
+        prep_group.throughput(Throughput::Elements(n as u64));
+        let (v0, input, tau) = fill_leak_inputs(n, PINNED_SEEDS[0]);
+        let prepared = PreparedTau::new(&tau);
+        prep_group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
+            let mut v = v0.clone();
+            b.iter(|| {
+                simd_leak_integrate_prepared(
+                    black_box(&mut v),
+                    black_box(&input),
+                    black_box(&prepared),
+                    black_box(1),
+                );
+            });
+        });
+    }
+    prep_group.finish();
+
+    let n = 262_144usize;
+    let mut seed_group = c.benchmark_group("simd_leak_integrate_262144_5seeds");
+    seed_group.throughput(Throughput::Elements(n as u64));
+    for (idx, &seed) in PINNED_SEEDS.iter().enumerate() {
+        let (v0, input, tau) = fill_leak_inputs(n, seed);
+        let prepared = PreparedTau::new(&tau);
+        seed_group.bench_with_input(BenchmarkId::new("scalar", idx), &seed, |b, _| {
+            let mut v = v0.clone();
+            b.iter(|| {
+                scalar_leak_integrate(
+                    black_box(&mut v),
+                    black_box(&input),
+                    black_box(&tau),
+                    black_box(1),
+                );
+            });
+        });
+        seed_group.bench_with_input(BenchmarkId::new("simd", idx), &seed, |b, _| {
+            let mut v = v0.clone();
+            b.iter(|| {
+                simd_leak_integrate(
+                    black_box(&mut v),
+                    black_box(&input),
+                    black_box(&tau),
+                    black_box(1),
+                );
+            });
+        });
+        seed_group.bench_with_input(BenchmarkId::new("prepared", idx), &seed, |b, _| {
+            let mut v = v0.clone();
+            b.iter(|| {
+                simd_leak_integrate_prepared(
+                    black_box(&mut v),
+                    black_box(&input),
+                    black_box(&prepared),
+                    black_box(1),
+                );
+            });
+        });
+    }
+    seed_group.finish();
 }
 
 fn bench_assoc_scan(c: &mut Criterion) {

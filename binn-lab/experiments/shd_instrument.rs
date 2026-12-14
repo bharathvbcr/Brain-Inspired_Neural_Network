@@ -115,8 +115,9 @@ fn print_help() {
            --numerics exact|blas  arithmetic of the attention read-out's matrix\n\
                                products (default exact, the registered kernel).\n\
                                blas needs a build with the accelerate feature on\n\
-                               macOS and is a different corpus: its cells are\n\
-                               never paired against exact ones\n\
+                               macOS, or the openblas or blis feature on Linux,\n\
+                               and is a different corpus: its cells are never\n\
+                               paired against exact ones\n\
            --tau-m MS          membrane time constant (default 10.05, the calibrated\n\
                                value; anything else is a different substrate and\n\
                                its cells are not comparable to the corpus)\n\
@@ -657,12 +658,20 @@ fn numerics_fields(numerics: Numerics) -> Result<String, String> {
     }
 }
 
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
+#[cfg(any(
+    all(feature = "accelerate", target_os = "macos"),
+    all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+    all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+))]
 fn numerics_platform() -> Result<String, String> {
     binn_learn::numerics::platform_label()
 }
 
-#[cfg(not(all(feature = "accelerate", target_os = "macos")))]
+#[cfg(not(any(
+    all(feature = "accelerate", target_os = "macos"),
+    all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+    all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+)))]
 fn numerics_platform() -> Result<String, String> {
     Err(binn_learn::BLAS_UNAVAILABLE.to_string())
 }
@@ -3505,17 +3514,18 @@ mod tests {
     /// `train-cell` reads the mode before it reads anything else, so a build
     /// that cannot honour `blas` refuses at once with the contract message and
     /// does not touch an event file.
-    #[cfg(not(all(feature = "accelerate", target_os = "macos")))]
+    #[cfg(not(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    )))]
     #[test]
     fn blas_without_the_feature_is_refused_before_anything_is_read() {
         let error = train_cell(&owned(&["--numerics", "blas"])).expect_err("must refuse");
-        assert_eq!(
-            error,
-            "--numerics blas needs a build with the accelerate feature on macOS"
-        );
+        assert_eq!(error, binn_learn::BLAS_UNAVAILABLE);
         assert_eq!(
             numerics_fields(Numerics::Blas).unwrap_err(),
-            "--numerics blas needs a build with the accelerate feature on macOS"
+            binn_learn::BLAS_UNAVAILABLE
         );
     }
 
@@ -3608,11 +3618,18 @@ mod tests {
     /// Base arms never touch BLAS, so `--numerics blas` changes nothing about
     /// them but the recorded label: final weights are byte-identical and so is
     /// every measured field of the cell.
-    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
     #[test]
     fn a_base_arm_is_byte_identical_in_both_modes() {
         let directory = std::env::temp_dir().join("shd-instrument-numerics-base");
         let _ = fs::remove_dir_all(&directory);
+        let platform = binn_learn::numerics::platform_label().unwrap();
+        let expected_suffix =
+            format!(",\"numerics\":\"blas\",\"numerics_platform\":\"{platform}\"");
         for arm in ["ff+fixed", "ff+alif", "rec+fixed", "rec+alif"] {
             let (exact, exact_weights) = tiny_cell(&directory, &format!("{arm}-e"), arm, &[]);
             let (blas, blas_weights) = tiny_cell(
@@ -3632,17 +3649,18 @@ mod tests {
                 .unwrap_or_else(|| panic!("{arm}: {exact_body}"));
             let blas_stem = blas_body.split(",\"numerics\":\"blas\"").next().unwrap();
             assert_eq!(exact_stem, blas_stem, "{arm}: measured fields differ");
-            assert!(
-                blas.contains(",\"numerics\":\"blas\",\"numerics_platform\":\"macOS "),
-                "{blas}"
-            );
+            assert!(blas.contains(&expected_suffix), "{blas}");
         }
     }
 
     /// The attention arm in blas mode: a different corpus, so it is *not*
     /// required to match exact — but it must run, say so and where, and train to
     /// a finite result.
-    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
     #[test]
     fn an_attention_cell_in_blas_mode_records_its_mode_and_platform() {
         let directory = std::env::temp_dir().join("shd-instrument-numerics-attn");
@@ -3670,7 +3688,11 @@ mod tests {
     /// attention arm. `BLASSetThreading` is per thread, so a rayon worker that
     /// missed its pin would run a multithreaded GEMM whose partitioning depends
     /// on the machine's load; 1, 3 and 8 workers must give the same bits.
-    #[cfg(all(feature = "accelerate", target_os = "macos"))]
+    #[cfg(any(
+        all(feature = "accelerate", target_os = "macos"),
+        all(feature = "openblas", target_os = "linux", not(feature = "blis")),
+        all(feature = "blis", target_os = "linux", not(feature = "openblas")),
+    ))]
     #[test]
     fn blas_is_bit_identical_across_thread_counts_and_runs() {
         let train: Vec<_> = (0..24).map(sample).collect();

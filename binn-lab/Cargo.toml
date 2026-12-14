@@ -25,6 +25,10 @@ enable-r2 = []
 # `shd-instrument train-cell --numerics blas`: Accelerate cblas_sgemm for the
 # attention read-out. macOS only; off by default.
 accelerate = ["binn-learn/accelerate"]
+# `shd-instrument train-cell --numerics blas`: system OpenBLAS cblas_sgemm on Linux.
+openblas = ["binn-learn/openblas"]
+# `shd-instrument train-cell --numerics blas`: system BLIS cblas_sgemm on Linux.
+blis = ["binn-learn/blis"]
 
 [dependencies]
 binn-data = { workspace = true }
