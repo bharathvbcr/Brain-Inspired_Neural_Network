@@ -77,6 +77,10 @@ const KNOWN_UNAUDITED: &[&str] = &[
     "experiments/temporal_optimizer_control.rs",
     "experiments/track_b_rescue.rs",
     "experiments/transfer_falsifier.rs",
+    // Thin CLI wrapper around `src/runner_c2.rs` (already listed below).
+    // C2 is a 4-class continual-learning harness whereas `ReadoutAudit` is
+    // binary-only; PR #5 surfaced `final_accuracy_sleep` in the CLI summary.
+    "experiments/c2.rs",
     "experiments/c3.rs",
     "experiments/continual_learning.rs",
     "experiments/credit_assignment.rs",

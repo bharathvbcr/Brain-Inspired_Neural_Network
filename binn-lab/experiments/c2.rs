@@ -25,6 +25,7 @@ use binn_lab::{C2Config, C2Runner};
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut quick = false;
+    let mut sleep_consolidation = false;
     let mut hash: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut enable_c2 = false;
@@ -32,6 +33,7 @@ fn main() -> ExitCode {
     while i < args.len() {
         match args[i].as_str() {
             "--quick" => quick = true,
+            "--sleep-consolidation" => sleep_consolidation = true,
             "--enable-c2" => enable_c2 = true,
             "--override-g2-for" => {
                 i += 1;
@@ -105,10 +107,21 @@ fn main() -> ExitCode {
             None => {
                 eprintln!("unknown C2 config hash `{h}` — known presets:");
                 for p in C2Config::known_presets() {
-                    eprintln!("  {}  (quick={})", p.hash_string(), p.quick);
+                    eprintln!(
+                        "  {}  (quick={}, sleep={})",
+                        p.hash_string(),
+                        p.quick,
+                        p.sleep.is_some()
+                    );
                 }
                 return ExitCode::from(2);
             }
+        }
+    } else if sleep_consolidation {
+        if quick {
+            C2Config::c2_sleep_quick()
+        } else {
+            C2Config::c2_sleep_default()
         }
     } else if quick {
         C2Config::c2_quick()
@@ -118,7 +131,7 @@ fn main() -> ExitCode {
     config.kill_gate_override = true;
 
     println!("C2 config hash: {}", config.hash_string());
-    println!("protocol version: {}", binn_lab::C2_PROTOCOL_VERSION);
+    println!("protocol version: {}", config.protocol_version());
     println!("seeds: {:?}", config.seeds());
     println!("WARNING: kill-gate override active — G2 FAIL (c1-118207fbc3eaba53) still stands");
 
@@ -127,10 +140,11 @@ fn main() -> ExitCode {
     let md = C2Runner::render_results_markdown(&report, &config);
 
     let out_path = out.unwrap_or_else(|| {
-        let default_name = if config.quick {
-            "results/c2_g3_quick.md"
-        } else {
-            "results/c2_g3.md"
+        let default_name = match (config.sleep.is_some(), config.quick) {
+            (true, true) => "results/c2_sleep_g3_quick.md",
+            (true, false) => "results/c2_sleep_g3.md",
+            (false, true) => "results/c2_g3_quick.md",
+            (false, false) => "results/c2_g3.md",
         };
         let candidates = [
             PathBuf::from(default_name),
@@ -152,8 +166,27 @@ fn main() -> ExitCode {
 
     println!("G3 verdict: {}", report.verdict.as_str());
     println!(
-        "forgetting: local={:.4} baseline={:.4}  below_baseline={}",
-        report.mean_forgetting_local, report.mean_forgetting_baseline, report.below_baseline
+        "forgetting: local={:.4}±{:.4} baseline={:.4}±{:.4}  below_baseline={}",
+        report.mean_forgetting_local,
+        report.std_forgetting_local,
+        report.mean_forgetting_baseline,
+        report.std_forgetting_baseline,
+        report.below_baseline
+    );
+    if let (Some(sf), Some(sf_std), Some(sa), Some(sp_sleep)) = (
+        report.mean_forgetting_sleep,
+        report.std_forgetting_sleep,
+        report.final_accuracy_sleep,
+        report.activity_sparsity_sleep,
+    ) {
+        println!(
+            "sleep consolidation: forgetting={:.4}±{:.4} final_acc={:.4} activity_sparsity={:.5}",
+            sf, sf_std, sa, sp_sleep
+        );
+    }
+    println!(
+        "activity_sparsity (GC7, local): {:.5}",
+        report.activity_sparsity
     );
     println!(
         "overlap intervention: high={:.4} low={:.4} shuffle={:.4}  direction_ok={}",
@@ -176,15 +209,18 @@ fn env_override_c2() -> bool {
 
 fn print_help() {
     eprintln!(
-        "Usage: c2 --enable-c2 [--quick] [--config-hash HASH] [--out PATH]\n\
+        "Usage: c2 --enable-c2 [--quick] [--sleep-consolidation] [--config-hash HASH] [--out PATH]\n\
          \n\
          Kill-gate override (required; pick one):\n\
            --enable-c2\n\
            --override-g2-for c2\n\
            BINN_OVERRIDE_G2_FOR=c2\n\
          \n\
+         Options:\n\
+           --sleep-consolidation  Enable opt-in SpikingSleepConsolidator (protocol v2)\n\
+           --quick                PILOT only (never a scientific PASS/FAIL)\n\
+         \n\
          Class-incremental continual learning (U14 / Gate G3). Opt-in only.\n\
-         Does not reopen protocol-v2 kill-gate c1-118207fbc3eaba53.\n\
-         --quick is PILOT only (never a scientific PASS/FAIL)."
+         Does not reopen protocol-v2 kill-gate c1-118207fbc3eaba53."
     );
 }
