@@ -1,5 +1,9 @@
 # Matched Online-FB Schedule Contrast Report
 
+<!-- BEGIN RETIREMENT BANNER -->
+> **WITHDRAWN 2026-08-23 — see [`RESULT_2026-08-23_TRACK_B_REREAD.md`](RESULT_2026-08-23_TRACK_B_REREAD.md).** saturated task produced INVALID_HARNESS (3/20 ceiling inversions); superseded by preregistered Track B re-read.
+<!-- END RETIREMENT BANNER -->
+
 **Protocol Version:** 132  
 **Experiment ID:** live-transfer-rescue (historical name; **matched-only**)  
 **Schedule:** FULL SCIENTIFIC (n=20)  

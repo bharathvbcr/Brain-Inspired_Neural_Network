@@ -1,5 +1,9 @@
 # Matched Online-FB Schedule Contrast Report
 
+<!-- BEGIN RETIREMENT BANNER -->
+> **SUPERSEDED 2026-08-19 by [`RESULT_2026-08-19_TRACK_B_V130_PASS_WITHDRAWN.md`](RESULT_2026-08-19_TRACK_B_V130_PASS_WITHDRAWN.md)** — unclamped gap-closed (1.0244) inverted the gradient ceiling; superseded by v132 INVALID_HARNESS and Track B re-read.
+<!-- END RETIREMENT BANNER -->
+
 **Protocol Version:** 131  
 **Experiment ID:** `live-transfer-rescue` (historical name; **matched-only**)  
 **Schedule:** FULL SCIENTIFIC (n=20)  

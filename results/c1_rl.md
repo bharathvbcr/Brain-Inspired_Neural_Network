@@ -1,5 +1,9 @@
 # BINN matched-architecture in-family RL recipe (C1-RL)
 
+<!-- BEGIN RETIREMENT BANNER -->
+> **SUPERSEDED 2026-08-25 by [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md)** — archived silent-forward run (c1-rl-42eddc9c801308e9, zero spikes, inverted ceiling); replaced by c1-rl-d35e13c758e522f8.
+<!-- END RETIREMENT BANNER -->
+
 **Does not reopen protocol-v2:** hash `c1-118207fbc3eaba53` and every G2 threshold remain unchanged. This is matched-arch protocol **v12** with a fresh `c1-rl-*` hash. Mechanism: **REINFORCE × fixed-random feedback** (`rl_reinforce_fb`) as the **primary** gated arm on the dense-LIF matched forward (feed-forward `wrec=0`). Graded / flat remain contrasts. Does **not** retune failed v11 `rl_graded` (`c1-rl-ef504db58916720d`), mutate `c1-dfa-*`, or remassage `c1x-dfa-spike-*`.
 
 - schedule: **SCIENTIFIC**

@@ -1,0 +1,510 @@
+[meta]
+schema_version = 1
+description = "Immutable claim provenance ledger for BINN: preregistrations, reports, claims, and directed provenance edges."
+generated_readme = "README.md"
+generated_index = "results/INDEX.md"
+
+# ============================================================================
+# PREREGISTRATIONS
+# Directed edges: attested_by (git commit SHA), verified_by (repo paths)
+# ============================================================================
+
+[[preregistrations]]
+id = "prereg_matched_arch_rerun_2026_08_25"
+track = "g2_c1_matched_rerun"
+title = "Matched-architecture rerun on both forward graphs (post silent-init repair)"
+path = "results/PREREG_2026-08-25_MATCHED_ARCH_RERUN_ON_BOTH_FORWARDS.md"
+status = "attested"
+attested_by = "c57a74926654b9a5736a300383e85453124c930c"
+verified_by = ["binn-lab/Cargo.toml"]
+
+[[preregistrations]]
+id = "prereg_shd_attention_campaign_2026_08_19"
+track = "shd_attention"
+title = "SHD temporal attention readout campaign (Waves 1–10)"
+path = "results/PREREG_2026-08-19_SHD_ATTENTION_CAMPAIGN.md"
+status = "attested"
+attested_by = "a3dafd1c9544fa20d83eb4205b57153f36707e65"
+verified_by = ["scripts/did_confidence_intervals.py", "scripts/verify_published_numbers.py"]
+
+[[preregistrations]]
+id = "prereg_shd_mechanism_design_space_2026_08_27"
+track = "shd_attention_mechanism"
+title = "The temporal-order mechanism across the SHD design space (n=32 anchor & 21 points)"
+path = "results/PREREG_2026-08-27_THE_MECHANISM_ACROSS_THE_DESIGN_SPACE.md"
+status = "attested"
+attested_by = "d4a64f747b791c12a217a32dcfb2d2f334316725"
+verified_by = ["scripts/did_confidence_intervals.py", "scripts/mechanism_coverage.py"]
+
+[[preregistrations]]
+id = "prereg_shd_w29_asymmetry_2026_09_07"
+track = "shd_w29_asymmetry"
+title = "Wave 29: one-sided spike-dropout asymmetry bar on disjoint seed block"
+path = "results/PREREG_2026-09-07_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md"
+status = "attested"
+attested_by = "20b7a20475e82596abe2797d2f0502ab9d871fb5"
+verified_by = ["scripts/aws/analyse_wave29.py"]
+
+# --- Next-wave governed draft preregistrations (must stay draft until checklist complete + attested commit) ---
+
+[[preregistrations]]
+id = "prereg_next_wave_g2_controls"
+track = "g2_controls"
+title = "Next-wave Gate G2 (C1) strengthened controls on non-saturated headroom task"
+path = ""
+status = "draft"
+attested_by = ""
+verified_by = ["binn-lab/Cargo.toml"]
+notes = "Remains in draft until a headroom task preregistration is committed with completed pre-commit checklist."
+
+[[preregistrations]]
+id = "prereg_next_wave_g3_controls"
+track = "g3_controls"
+title = "Next-wave Gate G3 (C2) continual learning controls with confidence intervals"
+path = ""
+status = "draft"
+attested_by = ""
+verified_by = ["binn-lab/Cargo.toml"]
+notes = "Remains in draft until preregistered G3 control protocol is committed and attested."
+
+[[preregistrations]]
+id = "prereg_next_wave_g4_controls"
+track = "g4_controls"
+title = "Next-wave Gate G4 (R2) multi-area scaling controls"
+path = ""
+status = "draft"
+attested_by = ""
+verified_by = ["binn-lab/Cargo.toml"]
+notes = "Remains in draft until preregistered G4 control protocol is committed and attested."
+
+[[preregistrations]]
+id = "prereg_next_wave_g5_controls"
+track = "g5_controls"
+title = "Next-wave Gate G5 efficiency and activity-vs-compute controls"
+path = ""
+status = "draft"
+attested_by = ""
+verified_by = ["binn-lab/Cargo.toml"]
+notes = "Remains in draft until preregistered G5 control protocol is committed and attested."
+
+[[preregistrations]]
+id = "prereg_next_wave_u21_spiking_controls"
+track = "u21_spiking_controls"
+title = "Next-wave spiking U21 sleep-provenance consolidation controls"
+path = ""
+status = "draft"
+attested_by = ""
+verified_by = ["binn-lab/Cargo.toml"]
+notes = "Remains in draft until preregistered spiking U21 control protocol with confidence intervals is committed and attested."
+
+[[preregistrations]]
+id = "prereg_next_wave_wsp"
+track = "wsp_next_wave"
+title = "Next-wave Weight-Space Programming confirmatory study with in-repo harness"
+path = ""
+status = "draft"
+attested_by = ""
+verified_by = ["binn-lab/Cargo.toml"]
+notes = "Remains in draft until WSP probe crate is checked in, pre-commit checklist is completed, and preregistration is attested."
+
+[[preregistrations]]
+id = "prereg_2026_11_08_attention_on_delays"
+track = "shd_delays"
+title = "Attention read-out on the learned-delay substrate (DCLS)"
+path = "results/PREREG_2026-11-08_ATTENTION_ON_THE_DELAY_SUBSTRATE.md"
+status = "draft"
+attested_by = ""
+verified_by = ["scripts/analyse_attention_on_delays.py"]
+notes = "Status: DRAFT in file header and unchecked pre-commit checklist items in section 8."
+
+[[preregistrations]]
+id = "prereg_2026_11_11_fast_numerics_bridge"
+track = "shd_fast_numerics"
+title = "Fast-numerics bridge: --numerics blas vs exact at the SHD anchor (n=24)"
+path = "results/PREREG_2026-11-11_FAST_NUMERICS_BRIDGE.md"
+status = "draft"
+attested_by = ""
+verified_by = ["scripts/analyse_fast_numerics_bridge.py"]
+notes = "Status: DRAFT in file header and unchecked pre-commit checklist items in section 10."
+
+# ============================================================================
+# REPORTS
+# Directed edges: produced_by (repo manifest/script path), supersedes (report IDs)
+# ============================================================================
+
+# --- Eight retired reports (preserved on disk with synchronized banners) ---
+
+[[reports]]
+id = "report_deep_snn_results"
+path = "results/deep_snn_results.md"
+status = "retired"
+produced_by = "binn-lab/Cargo.toml"
+retirement_kind = "WITHDRAWN"
+retirement_date = "2026-08-20"
+superseded_by = "RESULT_2026-08-20_DEEP_SNN_V134_CEILING_IS_AT_CHANCE.md"
+retirement_reason = "v134 re-run showed every depth-matched gradient ceiling sits at chance (INVALID_HARNESS)."
+
+[[reports]]
+id = "report_track_b_results"
+path = "results/track_b_results.md"
+status = "retired"
+produced_by = "binn-lab/Cargo.toml"
+retirement_kind = "WITHDRAWN"
+retirement_date = "2026-08-19"
+superseded_by = "RESULT_2026-08-19_TRACK_B_V130_PASS_WITHDRAWN.md"
+retirement_reason = "v130 unclamped gap-closed (1.0155) inverted the gradient ceiling; withdrawn as INVALID_HARNESS at v131."
+
+[[reports]]
+id = "report_c1_match_retired"
+path = "results/c1_match.md"
+status = "retired"
+produced_by = "binn-lab/Cargo.toml"
+retirement_kind = "SUPERSEDED"
+retirement_date = "2026-08-25"
+superseded_by = "RESULT_2026-08-25_MATCHED_ARCH_RERUN.md"
+retirement_reason = "archived silent-forward run (c1-match-5dc6822e71229e9e, zero spikes); replaced by post-repair rerun c1-match-6f6000f148f7d30c."
+
+[[reports]]
+id = "report_c1_dfa_retired"
+path = "results/c1_dfa.md"
+status = "retired"
+produced_by = "binn-lab/Cargo.toml"
+retirement_kind = "SUPERSEDED"
+retirement_date = "2026-08-25"
+superseded_by = "RESULT_2026-08-25_MATCHED_ARCH_RERUN.md"
+retirement_reason = "archived silent-forward run (c1-dfa-c8c4fe0899908b84, zero spikes, inverted ceiling); replaced by c1-dfa-f79c01ea36fe27d7."
+
+[[reports]]
+id = "report_c1_rl_retired"
+path = "results/c1_rl.md"
+status = "retired"
+produced_by = "binn-lab/Cargo.toml"
+retirement_kind = "SUPERSEDED"
+retirement_date = "2026-08-25"
+superseded_by = "RESULT_2026-08-25_MATCHED_ARCH_RERUN.md"
+retirement_reason = "archived silent-forward run (c1-rl-42eddc9c801308e9, zero spikes, inverted ceiling); replaced by c1-rl-d35e13c758e522f8."
+
+[[reports]]
+id = "report_c1_eventprop_retired"
+path = "results/c1_eventprop.md"
+status = "retired"
+produced_by = "binn-lab/Cargo.toml"
+retirement_kind = "SUPERSEDED"
+retirement_date = "2026-08-25"
+superseded_by = "RESULT_2026-08-25_MATCHED_ARCH_RERUN.md"
+retirement_reason = "archived silent-forward FAIL (c1-eventprop-5bb083d5e88d0ad2, zero spikes) reversed to PASS on repaired forward (c1-eventprop-f1e841c29755b1c8)."
+
+[[reports]]
+id = "report_live_transfer_results_retired"
+path = "results/live_transfer_results.md"
+status = "retired"
+produced_by = "binn-lab/Cargo.toml"
+retirement_kind = "SUPERSEDED"
+retirement_date = "2026-08-19"
+superseded_by = "RESULT_2026-08-19_TRACK_B_V130_PASS_WITHDRAWN.md"
+retirement_reason = "unclamped gap-closed (1.0244) inverted the gradient ceiling; superseded by v132 INVALID_HARNESS and Track B re-read."
+
+[[reports]]
+id = "report_live_transfer_rescue_v132_retired"
+path = "results/live_transfer_rescue_v132.md"
+status = "retired"
+produced_by = "binn-lab/Cargo.toml"
+retirement_kind = "WITHDRAWN"
+retirement_date = "2026-08-23"
+superseded_by = "RESULT_2026-08-23_TRACK_B_REREAD.md"
+retirement_reason = "saturated task produced INVALID_HARNESS (3/20 ceiling inversions); superseded by preregistered Track B re-read."
+
+# --- Live confirmatory & superseding reports ---
+
+[[reports]]
+id = "report_deep_snn_v134_result"
+path = "results/RESULT_2026-08-20_DEEP_SNN_V134_CEILING_IS_AT_CHANCE.md"
+status = "live"
+produced_by = "binn-lab/Cargo.toml"
+supersedes = ["report_deep_snn_results"]
+
+[[reports]]
+id = "report_track_b_withdrawn_result"
+path = "results/RESULT_2026-08-19_TRACK_B_V130_PASS_WITHDRAWN.md"
+status = "live"
+produced_by = "binn-lab/Cargo.toml"
+supersedes = ["report_track_b_results", "report_live_transfer_results_retired"]
+
+[[reports]]
+id = "report_track_b_reread_result"
+path = "results/RESULT_2026-08-23_TRACK_B_REREAD.md"
+status = "live"
+produced_by = "binn-lab/Cargo.toml"
+supersedes = ["report_live_transfer_rescue_v132_retired"]
+
+[[reports]]
+id = "report_matched_arch_rerun_2026_08_25"
+path = "results/RESULT_2026-08-25_MATCHED_ARCH_RERUN.md"
+status = "live"
+produced_by = "binn-lab/Cargo.toml"
+supersedes = [
+    "report_c1_match_retired",
+    "report_c1_dfa_retired",
+    "report_c1_rl_retired",
+    "report_c1_eventprop_retired",
+]
+
+[[reports]]
+id = "report_shd_w9_result"
+path = "results/RESULT_2026-08-21_W9_THE_MECHANISM_HOLDS_AT_THE_HEADLINE.md"
+status = "live"
+produced_by = "scripts/did_confidence_intervals.py"
+
+[[reports]]
+id = "report_shd_amendment_2026_09_29"
+path = "results/AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md"
+status = "live"
+produced_by = "scripts/did_confidence_intervals.py"
+
+[[reports]]
+id = "report_shd_did_intervals_2026_09_29"
+path = "results/DID_INTERVALS_2026-09-29.md"
+status = "live"
+produced_by = "scripts/did_confidence_intervals.py"
+
+[[reports]]
+id = "report_shd_w29_result"
+path = "results/RESULT_2026-09-09_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md"
+status = "live"
+produced_by = "scripts/aws/analyse_wave29.py"
+
+# --- Exploratory reports ---
+
+[[reports]]
+id = "report_code_first_transfer_status"
+path = "results/CODE_FIRST_TRANSFER_STATUS.md"
+status = "exploratory"
+produced_by = "binn-lab/Cargo.toml"
+
+[[reports]]
+id = "report_c2_g3"
+path = "results/c2_g3.md"
+status = "exploratory"
+produced_by = "binn-lab/Cargo.toml"
+
+[[reports]]
+id = "report_r2_scaling"
+path = "results/r2_scaling.md"
+status = "exploratory"
+produced_by = "binn-lab/Cargo.toml"
+
+[[reports]]
+id = "report_u21_consolidation"
+path = "results/u21_consolidation.md"
+status = "exploratory"
+produced_by = "binn-lab/Cargo.toml"
+
+[[reports]]
+id = "report_wsp_exploratory"
+path = "results/WEIGHT_SPACE_PROGRAMMING.md"
+status = "exploratory"
+produced_by = ""
+quarantine_reason = "Unpreregistered exploratory report; cited probe manifest scratch/binn_wsp_probe/Cargo.toml is absent from the repository."
+
+# ============================================================================
+# CLAIMS
+# Directed edges: preregistration, report, produced_by, verified_by, supersedes
+# ============================================================================
+
+# --- Retired historical claims (preserved for audit lineage) ---
+
+[[claims]]
+id = "claim_c1_match_2026_07_retired"
+track = "g2_c1"
+title = "Archived 2026-07 matched-architecture broadcast ±1 three-factor (silent forward)"
+status = "retired"
+readme_section = "none"
+metric = "0.5000 FAIL (c1-match-5dc6822e71229e9e)"
+ci = "gap LCB 0.0000 (n=20, silent forward)"
+sample_size = "n=20"
+summary = "Archived July 2026 run on silent forward pass; superseded by post-repair rerun."
+report = "report_c1_match_retired"
+preregistration = ""
+produced_by = "binn-lab/Cargo.toml"
+verified_by = ["binn-lab/Cargo.toml"]
+
+[[claims]]
+id = "claim_c1_dfa_rl_2026_07_retired"
+track = "g2_c1"
+title = "Archived 2026-07 matched DFA (0.9387) and matched RL (0.9200) on silent forward"
+status = "retired"
+readme_section = "none"
+metric = "DFA 0.9387 / RL 0.9200 (retired hashes)"
+ci = "gap LCB 0.6894 / 0.6846 (n=20, inverted ceiling)"
+sample_size = "n=20"
+summary = "Archived July 2026 runs emitted zero spikes and inverted the ceiling; superseded by post-repair rerun."
+report = "report_c1_dfa_retired"
+preregistration = ""
+produced_by = "binn-lab/Cargo.toml"
+verified_by = ["binn-lab/Cargo.toml"]
+
+[[claims]]
+id = "claim_shd_order_share_n12_96pct_retired"
+track = "shd_attention"
+title = "SHD anchor temporal-order share at n=12 (96%)"
+status = "retired"
+readme_section = "none"
+metric = "~96% of intact advantage lost (n=12)"
+ci = "none (retired point ratio)"
+sample_size = "n=12"
+summary = "Wave 9 n=12 point ratio (0.1337 drop leaving 0.0050); retired by 2026-09-29 amendment in favor of n=32 94.5% [90.9%, 97.9%]."
+report = "report_shd_w9_result"
+preregistration = "prereg_shd_attention_campaign_2026_08_19"
+produced_by = "scripts/did_confidence_intervals.py"
+verified_by = ["scripts/did_confidence_intervals.py"]
+
+# --- Live confirmatory claims (rendered in README.md confirmatory table) ---
+
+[[claims]]
+id = "claim_g2_broadcast_pm1_insufficiency"
+track = "g2_c1"
+title = "Broadcast ±1 Three-Factor Insufficiency (Gate G2 / C1 Lead Negative)"
+status = "confirmatory"
+readme_section = "confirmatory"
+metric = "**0.5000** FF / **0.5100** Rec (`FAIL`, `c1-match-6f6000f148f7d30c`, n=20)"
+ci = "95% gap LCB **0.0000** (FF) / **−0.0192** (Rec) vs 0.50 bar"
+sample_size = "n=20"
+summary = "Broadcast ±1 scalar reward stays at chance on both repaired dense-LIF forward graphs; survives the silent-init repair unchanged."
+report = "report_matched_arch_rerun_2026_08_25"
+preregistration = "prereg_matched_arch_rerun_2026_08_25"
+produced_by = "binn-lab/Cargo.toml"
+verified_by = ["binn-lab/Cargo.toml"]
+verify_command = "cargo run --locked --release -p binn-lab --bin c1 -- --matched-arch --config-hash c1-match-6f6000f148f7d30c"
+supersedes = ["claim_c1_match_2026_07_retired"]
+
+[[claims]]
+id = "claim_g2_matched_dfa_rl_controls"
+track = "g2_c1"
+title = "Matched DFA & Matched RL Controls (Post-Repair Dense-LIF)"
+status = "confirmatory"
+readme_section = "confirmatory"
+metric = "DFA **0.9925** FF / **0.9875** Rec (`PASS`); RL **0.9950** FF / **0.9812** Rec (`PASS`, n=20)"
+ci = "95% gap LCB **0.9689** (DFA, `c1-dfa-f79c01ea36fe27d7`) / **0.9765** (RL, `c1-rl-d35e13c758e522f8`)"
+sample_size = "n=20"
+summary = "Graded feedback alignment and REINFORCE × frozen B_i pass on repaired spiking forwards (disclose broadcast-graded 0.9975; EventProp reversed to PASS 0.8900/0.9450)."
+report = "report_matched_arch_rerun_2026_08_25"
+preregistration = "prereg_matched_arch_rerun_2026_08_25"
+produced_by = "binn-lab/Cargo.toml"
+verified_by = ["binn-lab/Cargo.toml"]
+verify_command = "cargo run --locked --release -p binn-lab --bin c1 -- --matched-dfa --config-hash c1-dfa-f79c01ea36fe27d7"
+supersedes = ["claim_c1_dfa_rl_2026_07_retired"]
+
+[[claims]]
+id = "claim_shd_attention_anchor_gain"
+track = "shd_attention"
+title = "SHD Temporal Attention Readout Gain over Rate Readout (Anchor)"
+status = "confirmatory"
+readme_section = "confirmatory"
+metric = "**0.8320** (`+0.1258`, 12/12 ≥ 0.80); **0.8332** (`+0.1275` at n=32, glibc fleet, BPTT)"
+ci = "Intact gain **+0.1275 [+0.1228, +0.1322]** (95% paired bootstrap CI, n=32)"
+sample_size = "n=32"
+summary = "Full-sequence self-attention readout over feedforward LIF spikes clears 0.80 on 12/12 anchor seeds and sustains +0.1275 gain across 32 seeds."
+report = "report_shd_did_intervals_2026_09_29"
+preregistration = "prereg_shd_mechanism_design_space_2026_08_27"
+produced_by = "scripts/did_confidence_intervals.py"
+verified_by = ["scripts/did_confidence_intervals.py", "scripts/verify_published_numbers.py"]
+verify_command = "python3 scripts/did_confidence_intervals.py"
+
+[[claims]]
+id = "claim_shd_order_dependence_n32"
+track = "shd_attention"
+title = "SHD Anchor Temporal-Order Dependence (Bin-Shuffled Share & DiD)"
+status = "confirmatory"
+readme_section = "confirmatory"
+metric = "**94.5%** of intact gain lost under bin-shuffling (`DiD +0.1205`, 32/32 seeds)"
+ci = "Share **90.9%–97.9%**, DiD **+0.1205 [+0.1142, +0.1267]** (95% paired bootstrap CI, n=32)"
+sample_size = "n=32"
+summary = "Destroying temporal order removes 94.5% of the anchor gain (post-hoc share with paired bootstrap CI; replaces retired n=12 96% figure)."
+report = "report_shd_amendment_2026_09_29"
+preregistration = "prereg_shd_mechanism_design_space_2026_08_27"
+produced_by = "scripts/did_confidence_intervals.py"
+verified_by = ["scripts/did_confidence_intervals.py"]
+verify_command = "python3 scripts/did_confidence_intervals.py --share"
+supersedes = ["claim_shd_order_share_n12_96pct_retired"]
+
+[[claims]]
+id = "claim_shd_w29_spike_dropout_robustness"
+track = "shd_attention"
+title = "SHD Spike-Dropout Robustness (Wave 29, 90% Spike Destruction)"
+status = "confirmatory"
+readme_section = "confirmatory"
+metric = "DiD **−0.0467** (attention gain grows 0.1193 → 0.1659 at p90, Apple libm, n=12)"
+ci = "Seed DiD span **[−0.0795, −0.0172]** (H29-1: 12/12 < +0.03; H29-2: 11/12 < −0.03)"
+sample_size = "n=12"
+summary = "Destroying 90% of spikes hurts the rate readout (−0.1112) more than attention (−0.0646), confirming the mechanism does not run through spike counts."
+report = "report_shd_w29_result"
+preregistration = "prereg_shd_w29_asymmetry_2026_09_07"
+produced_by = "scripts/aws/analyse_wave29.py"
+verified_by = ["scripts/aws/analyse_wave29.py"]
+verify_command = "python3 scripts/aws/analyse_wave29.py results/shd_attention_wave29_local"
+
+# --- Quarantined exploratory claims (rendered in README.md exploratory table) ---
+
+[[claims]]
+id = "claim_exploratory_live_kwta_transfer_barrier"
+track = "live_transfer"
+title = "Live k-WTA Transfer Barrier (v13–v24)"
+status = "exploratory"
+readme_section = "exploratory"
+metric = "Severe accuracy drop under hard k-WTA & muted thresholds (v13–v24)"
+ci = ""
+sample_size = "multi-protocol"
+summary = "Transferring continuous credit rules to event-driven k-WTA architectures stalls; historical 0.51 gap estimate is retired."
+report = "report_code_first_transfer_status"
+preregistration = ""
+produced_by = "binn-lab/Cargo.toml"
+verified_by = ["binn-lab/Cargo.toml"]
+verify_command = "cargo run --locked --release -p binn-lab --bin c1 -- --config-hash c1-118207fbc3eaba53"
+
+[[claims]]
+id = "claim_exploratory_g3_g4_overrides"
+track = "g3_g4_overrides"
+title = "Post-G2 Overrides: G3 Continual Forgetting (C2) & G4 Scaling (R2)"
+status = "exploratory"
+readme_section = "exploratory"
+metric = "G3 `FAIL` (local forgetting 0.8948 vs replay 0.2725, n=10); G4 `NO-GO` (slope −0.1924, n=8)"
+ci = ""
+sample_size = "n=10 / n=8"
+summary = "Exploratory post-G2 branches; no confidence intervals computed yet — governed by draft next-wave G3/G4 preregistrations."
+report = "report_c2_g3"
+preregistration = ""
+produced_by = "binn-lab/Cargo.toml"
+verified_by = ["binn-lab/Cargo.toml"]
+verify_command = "cargo run --release -p binn-lab --bin c2 -- --enable-c2 --out results/c2_g3.md"
+
+[[claims]]
+id = "claim_exploratory_u21_consolidation"
+track = "u21_consolidation"
+title = "Sleep-Provenance Consolidation (U21 / binn-learn::consolidation)"
+status = "exploratory"
+readme_section = "exploratory"
+metric = "0.0000 mean forgetting, 1.0000 final mean accuracy vs 0.8000 / 0.2000 FIFO replay (n=10)"
+ci = ""
+sample_size = "n=10"
+summary = "Unpreregistered exploratory post-G2 override without CIs; quarantined until spiking U21 preregistered controls complete."
+report = "report_u21_consolidation"
+preregistration = ""
+produced_by = "binn-lab/Cargo.toml"
+verified_by = ["binn-lab/Cargo.toml"]
+verify_command = "cargo run --release -p binn-lab --bin extensions -- --enable-u21"
+
+[[claims]]
+id = "claim_exploratory_weight_space_programming"
+track = "wsp"
+title = "Weight-Space Programming & Direct Synaptic Synthesis"
+status = "exploratory"
+readme_section = "exploratory"
+metric = "0/150 trained .weights; c1-spike-s 0.4700→0.9887; C3 D*=3→8; C2 forgetting 0.8948→0.1760"
+ci = ""
+sample_size = "exploratory"
+summary = "Unpreregistered diagnostic & zero-gradient surgery without CIs; original probe manifest scratch/binn_wsp_probe/Cargo.toml is absent from repository."
+report = "report_wsp_exploratory"
+preregistration = ""
+produced_by = ""
+verified_by = []
+verify_command = "Quarantined (missing scratch/binn_wsp_probe/Cargo.toml; pending next-wave WSP preregistration)"

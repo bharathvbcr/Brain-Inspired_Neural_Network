@@ -1,5 +1,9 @@
 # Track B Rescue Experiment Report
 
+<!-- BEGIN RETIREMENT BANNER -->
+> **WITHDRAWN 2026-08-19 — see [`RESULT_2026-08-19_TRACK_B_V130_PASS_WITHDRAWN.md`](RESULT_2026-08-19_TRACK_B_V130_PASS_WITHDRAWN.md).** v130 unclamped gap-closed (1.0155) inverted the gradient ceiling; withdrawn as INVALID_HARNESS at v131.
+<!-- END RETIREMENT BANNER -->
+
 > **STALE — DO NOT CITE. This report is v130; the source is v131, and the
 > 130→131 bump is the fix for the defect visible in this report.**
 >

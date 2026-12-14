@@ -1,5 +1,9 @@
 # BINN matched-architecture EventProp H2H (C1-EVENTPROP)
 
+<!-- BEGIN RETIREMENT BANNER -->
+> **SUPERSEDED 2026-08-25 by [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](RESULT_2026-08-25_MATCHED_ARCH_RERUN.md)** — archived silent-forward FAIL (c1-eventprop-5bb083d5e88d0ad2, zero spikes) reversed to PASS on repaired forward (c1-eventprop-f1e841c29755b1c8).
+<!-- END RETIREMENT BANNER -->
+
 **Does not reopen protocol-v2:** hash `c1-118207fbc3eaba53` and every G2 threshold remain unchanged. Does **not** mutate frozen `c1-match-5dc6822e71229e9e`, `c1-dfa-*`, or `c1-rl-*`. This is protocol **v28** with a fresh `c1-eventprop-*` hash. Mechanism: **discrete EventProp-style spike-triggered adjoint** vs SuperSpike BPTT on the recurrent dense-LIF matched coincidence forward (rule-only; same architecture).
 
 - schedule: **SCIENTIFIC**
