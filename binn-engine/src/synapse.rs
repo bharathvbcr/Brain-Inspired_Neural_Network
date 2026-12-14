@@ -319,17 +319,47 @@ impl Synapses {
         }
     }
 
-    /// Apply a closure over every synapse in a single pass when the caller
-    /// mirrors updated weights into `Engine::edge_w` (zero extra per-synapse
-    /// buffer writes or checks).
+    /// Apply a closure over every synapse in ascending index order when the
+    /// caller mirrors updated weights into `Engine::edge_w`, rebuilding
+    /// `weights_clean_finite` and sparse dirty-eligibility tracking so
+    /// [`Self::can_sparse_apply_weights`] can recover once activity drops.
     #[inline]
     pub fn apply_all_weights(&mut self, mut f: impl FnMut(usize, &mut Synapse)) {
         self.flush_elig_floor_tick();
         self.elig_all_dirty = true;
         self.weights_clean_finite = false;
         self.edge_w_synced = true;
-        for (idx, syn) in self.items.iter_mut().enumerate() {
+        self.dirty_elig_edges.clear();
+        let len = self.items.len();
+        if self.elig_dirty_flag.len() != len {
+            self.elig_dirty_flag.resize(len, 0);
+        }
+        let sparse_limit = len / 2;
+        let items = self.items.as_mut_slice();
+        let flags = self.elig_dirty_flag.as_mut_slice();
+        let mut clean = true;
+        let mut nonzero_count = 0usize;
+        for (idx, syn) in items.iter_mut().enumerate() {
             f(idx, syn);
+            if !is_clean_finite_weight(syn.weight) {
+                clean = false;
+            }
+            if syn.eligibility.to_bits() != 0 {
+                nonzero_count += 1;
+                if nonzero_count <= sparse_limit {
+                    flags[idx] = 1;
+                    self.dirty_elig_edges.push(idx as u32);
+                }
+            } else if flags[idx] != 0 {
+                flags[idx] = 0;
+            }
+        }
+        self.weights_clean_finite = clean;
+        if nonzero_count <= sparse_limit {
+            self.elig_all_dirty = false;
+        } else {
+            self.dirty_elig_edges.clear();
+            self.elig_all_dirty = true;
         }
     }
 
@@ -532,5 +562,70 @@ mod tests {
         s.flush_elig_floor_tick();
         assert_eq!(s.get(1).expect("syn 1").last_elig_update, 20);
         assert_eq!(s.get(3).expect("syn 3").last_elig_update, 20);
+    }
+
+    #[test]
+    fn dense_burst_recovers_sparse_tracking_after_traces_flush_to_zero() {
+        let mut s = Synapses::new();
+        s.rebuild_from_weights(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], 1);
+        assert!(s.can_sparse_apply_weights());
+
+        // Dirty 6 of 8 edges (> len / 2 = 4) to force the dense fallback path.
+        for idx in 0..6 {
+            s.touch_elig(idx).eligibility = 0.5;
+        }
+        assert!(!s.can_sparse_apply_weights());
+
+        // Dense scan while 6 edges remain nonzero keeps `elig_all_dirty = true`
+        // and clears `dirty_elig_edges` to cap memory.
+        let mut visited = Vec::new();
+        s.apply_all_weights(|idx, syn| {
+            visited.push(idx);
+            syn.weight += 0.01 * syn.eligibility;
+        });
+        assert_eq!(visited, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert!(s.is_all_elig_dirty());
+        assert!(!s.can_sparse_apply_weights());
+        assert!(s.dirty_elig_edges.is_empty());
+
+        // Flush 4 of the 6 traces to +0.0 during a dense scan so only 2 (<= 4) remain.
+        s.apply_all_weights(|idx, syn| {
+            if idx < 4 {
+                syn.eligibility = 0.0;
+            }
+        });
+        assert!(!s.is_all_elig_dirty());
+        assert!(s.can_sparse_apply_weights());
+        assert_eq!(s.dirty_elig_edges, vec![4, 5]);
+        for idx in 0..8 {
+            assert_eq!(s.is_elig_dirty(idx), idx == 4 || idx == 5);
+        }
+
+        // Subsequent sparse update visits only the rebuilt dirty edges and evicts them once 0.0.
+        let mut sparse_visited = Vec::new();
+        s.apply_dirty_elig_weights(100, |idx, syn| {
+            sparse_visited.push(idx);
+            syn.eligibility = 0.0;
+        });
+        assert_eq!(sparse_visited, vec![4, 5]);
+        assert!(s.can_sparse_apply_weights());
+        assert!(s.dirty_elig_edges.is_empty());
+
+        // Non-clean weight (-0.0 or NaN) during dense scan keeps sparse apply disabled.
+        s.apply_all_weights(|idx, syn| {
+            if idx == 0 {
+                syn.weight = -0.0;
+            }
+        });
+        assert!(!s.is_all_elig_dirty());
+        assert!(!s.can_sparse_apply_weights());
+
+        // Restoring a clean finite weight re-enables sparse apply.
+        s.apply_all_weights(|idx, syn| {
+            if idx == 0 {
+                syn.weight = 0.1;
+            }
+        });
+        assert!(s.can_sparse_apply_weights());
     }
 }

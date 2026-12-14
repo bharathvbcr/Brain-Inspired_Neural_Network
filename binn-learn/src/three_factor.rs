@@ -1254,4 +1254,210 @@ mod tests {
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
     }
+
+    #[test]
+    fn flushed_sparse_three_factor_matches_unflushed_reference_across_seeds() {
+        use binn_core::Csr;
+
+        fn stdp_unflushed(dt: f32) -> f32 {
+            if dt > 0.0 {
+                eligibility::A_PLUS * (-dt / eligibility::TAU_PLUS).exp()
+            } else if dt < 0.0 {
+                -eligibility::A_MINUS * (dt / eligibility::TAU_MINUS).exp()
+            } else {
+                0.0
+            }
+        }
+
+        fn decay_unflushed(e: f32, dt: f32, tau_e: f32) -> f32 {
+            if dt <= 0.0 {
+                e
+            } else {
+                e * (-dt / tau_e).exp()
+            }
+        }
+
+        fn build_seeded_engine(n_cells: usize, fanout: usize, seed: u64) -> Engine {
+            let mut eng = Engine::with_cells(n_cells);
+            let mut row_ptr = Vec::with_capacity(n_cells + 1);
+            let mut col = Vec::with_capacity(n_cells * fanout);
+            row_ptr.push(0);
+            let stride = ((seed as usize) * 2 + 17) | 1;
+            let offset = (seed as usize).wrapping_mul(31) + 1;
+            for pre in 0..n_cells {
+                let base = pre.wrapping_mul(131).wrapping_add(offset);
+                let mut row_cols: Vec<u32> = (0..fanout)
+                    .map(|k| ((base + k * stride) % n_cells) as u32)
+                    .collect();
+                row_cols.sort_unstable();
+                row_cols.dedup();
+                col.extend_from_slice(&row_cols);
+                row_ptr.push(col.len() as u32);
+            }
+            let nnz = col.len();
+            let conn = Csr::from_parts(row_ptr, col).expect("seeded CSR");
+            eng.set_connectivity(conn, vec![0.05; nnz]);
+            eng
+        }
+
+        let pinned_seeds = [11u64, 29, 47, 73, 101];
+        let n_cells = 64usize;
+        let fanout = 8usize;
+        let eta = 0.05f32;
+        let lambda = 1e-4f32;
+        let tau_e = 15.0f32;
+
+        for seed in pinned_seeds {
+            let mut prod_eng = build_seeded_engine(n_cells, fanout, seed);
+            let mut ref_eng = build_seeded_engine(n_cells, fanout, seed);
+            let mut prod_learner = ThreeFactor::new(eta, lambda, tau_e);
+
+            let mut ref_last_spike: Vec<Option<Tick>> = vec![None; n_cells];
+            let mut ref_spike_cursor = 0usize;
+            let mut saw_dense_fallback = false;
+            let mut tick = 10u64;
+
+            for step in 0..140usize {
+                // First 12 steps create a dense burst (> 50% dirty edges); remaining
+                // steps run sparse 1-cell injections with long intervals so burst traces
+                // decay below f32::MIN_POSITIVE and flush to +0.0.
+                let (active_count, step_dt) = if step < 12 {
+                    (48usize, 5u64)
+                } else {
+                    (1usize, 20u64)
+                };
+                for k in 0..active_count {
+                    let cell = (((seed as u32)
+                        .wrapping_mul(97)
+                        .wrapping_add((tick as u32).wrapping_mul(37))
+                        .wrapping_add((k as u32).wrapping_mul(13)))
+                        as usize)
+                        % n_cells;
+                    prod_eng.inject_weighted(cell as u32, 0, tick, 2.0);
+                    ref_eng.inject_weighted(cell as u32, 0, tick, 2.0);
+                }
+
+                let until = tick + 2;
+                prod_eng.step_until(until);
+                ref_eng.step_until(until);
+
+                let reward = if step % 3 == 0 { -1.0 } else { 1.0 };
+                prod_learner.update(&mut prod_eng, Modulators::reward(reward));
+                if !prod_eng.syn.can_sparse_apply_weights() {
+                    saw_dense_fallback = true;
+                }
+
+                // Unflushed dense reference update.
+                let now = ref_eng.time();
+                let new_spikes: Vec<(CellId, Tick)> = {
+                    let spikes = ref_eng.spikes().as_slice();
+                    let mut v: Vec<(CellId, Tick)> = spikes[ref_spike_cursor..]
+                        .iter()
+                        .map(|sp| (sp.cell, sp.t))
+                        .collect();
+                    ref_spike_cursor = spikes.len();
+                    v.sort_by_key(|&(_, t)| t);
+                    v
+                };
+                {
+                    let (_, conn, conn_rev, syns) = ref_eng.spikes_and_topology_with_syn_mut();
+                    let items = syns.as_mut_slice_keeping_delays();
+                    for (cell, t) in new_spikes {
+                        let c = cell as usize;
+                        if c < conn.nrows() {
+                            let start = conn.row_ptr[c] as usize;
+                            let end = conn.row_ptr[c + 1] as usize;
+                            for e in start..end {
+                                let syn = &mut items[e];
+                                let dt = if t >= syn.last_elig_update {
+                                    (t - syn.last_elig_update) as f32
+                                } else {
+                                    0.0
+                                };
+                                syn.eligibility = decay_unflushed(syn.eligibility, dt, tau_e);
+                                syn.last_elig_update = t;
+                                let post = conn.col[e] as usize;
+                                if let Some(t_post) = ref_last_spike[post] {
+                                    syn.eligibility += stdp_unflushed(t_post as f32 - t as f32);
+                                }
+                            }
+                        }
+                        if c < conn_rev.ncols() {
+                            for (pre, edge) in conn_rev.incoming(c) {
+                                let syn = &mut items[edge as usize];
+                                let dt = if t >= syn.last_elig_update {
+                                    (t - syn.last_elig_update) as f32
+                                } else {
+                                    0.0
+                                };
+                                syn.eligibility = decay_unflushed(syn.eligibility, dt, tau_e);
+                                syn.last_elig_update = t;
+                                if let Some(t_pre) = ref_last_spike[pre as usize] {
+                                    syn.eligibility += stdp_unflushed(t as f32 - t_pre as f32);
+                                }
+                            }
+                        }
+                        ref_last_spike[c] = Some(t);
+                    }
+                }
+                {
+                    let syns = ref_eng.syn.as_mut_slice_keeping_delays();
+                    for (i, syn) in syns.iter_mut().enumerate() {
+                        let dt = if now >= syn.last_elig_update {
+                            (now - syn.last_elig_update) as f32
+                        } else {
+                            0.0
+                        };
+                        syn.eligibility = decay_unflushed(syn.eligibility, dt, tau_e);
+                        syn.last_elig_update = now;
+                        let e = syn.eligibility;
+                        let decay_term = if e.abs() > 1e-8 {
+                            lambda * syn.weight
+                        } else {
+                            0.0
+                        };
+                        let dw = eta * e * reward - decay_term;
+                        syn.weight += dw;
+                        ref_eng.edge_w[i] = syn.weight;
+                    }
+                    ref_eng.syn.mark_edge_w_synced();
+                }
+
+                tick += step_dt;
+            }
+
+            assert!(
+                saw_dense_fallback,
+                "seed={seed}: burst phase must trigger dense fallback"
+            );
+            assert!(
+                prod_eng.syn.can_sparse_apply_weights(),
+                "seed={seed}: sparse weight apply must recover after burst traces flush to +0.0"
+            );
+
+            let prod_spikes: Vec<(Tick, CellId)> = prod_eng
+                .spikes()
+                .as_slice()
+                .iter()
+                .map(|s| (s.t, s.cell))
+                .collect();
+            let ref_spikes: Vec<(Tick, CellId)> = ref_eng
+                .spikes()
+                .as_slice()
+                .iter()
+                .map(|s| (s.t, s.cell))
+                .collect();
+            assert_eq!(
+                prod_spikes, ref_spikes,
+                "seed={seed}: spike histories must match unflushed reference"
+            );
+
+            let prod_w_bits: Vec<u32> = prod_eng.edge_w.iter().map(|w| w.to_bits()).collect();
+            let ref_w_bits: Vec<u32> = ref_eng.edge_w.iter().map(|w| w.to_bits()).collect();
+            assert_eq!(
+                prod_w_bits, ref_w_bits,
+                "seed={seed}: weights must match unflushed reference bit-for-bit"
+            );
+        }
+    }
 }
