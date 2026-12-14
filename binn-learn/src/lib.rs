@@ -31,6 +31,7 @@ pub mod shd_matched_arms;
 pub mod shd_temporal;
 pub mod surrogate_lif_baseline;
 pub mod three_factor;
+pub mod traces_propagation;
 
 pub use multi_area_learn::{winners_to_activity, MultiAreaLearner};
 
@@ -92,7 +93,7 @@ pub use shared_bptt::{
 pub use shd_alif::{
     shuffle_labels, AlifEval, ShdAlifArch, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ACTIVITY_MAX,
     ACTIVITY_MIN, DEFAULT_BETA_A, DEFAULT_TAU_A, MAJORITY_PRED_MAX, SHD_ALIF_BROADCAST_LABEL,
-    SHD_ALIF_DFA_LABEL, SHD_ALIF_EPROP_LABEL,
+    SHD_ALIF_DFA_LABEL, SHD_ALIF_EPROP_LABEL, SHD_ALIF_TRACES_PROP_LABEL,
 };
 pub use shd_attention::{
     attention_forward, attention_gradient, attention_logits, AttentionBlock, AttentionCache,
@@ -132,3 +133,7 @@ pub use surrogate_lif_baseline::{
     SurrogateLifReference, DEFAULT_SURROGATE_BETA, SURROGATE_LIF_REFERENCE_LABEL,
 };
 pub use three_factor::{CandidateSpike, Learner, ThreeFactor};
+pub use traces_propagation::{
+    GlobalTargetProjector, TracesEligibilityMode, TracesPropLearner,
+    DEFAULT_CONTRASTIVE_TEMPERATURE, DEFAULT_TRACE_TAU, GLOBAL_PROJECTOR_SEED_MIX,
+};

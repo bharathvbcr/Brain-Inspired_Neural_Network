@@ -5,9 +5,10 @@ use binn_engine::Engine;
 use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
     shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
-    ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    AttentionConfig, AttentionParams, GlobalTargetProjector, Learner, MatchedArm, MatchedShdSample,
+    Modulators, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights,
+    ShdArmWorkspace, ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor,
+    TracesPropLearner, MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -166,7 +167,40 @@ fn plasticity_update(c: &mut Criterion) {
             );
         });
     });
+
+    let mut alif_tp = ShdAlifArm::new(&shd_ex, &alif_rec_cfg, ShdAlifRule::TracesProp, 42);
+    alif_group.bench_function("alif_rec_adaptive_traces_prop_700x128_t100", |b| {
+        b.iter(|| {
+            black_box(alif_tp.train_and_evaluate(1, std::slice::from_ref(&shd_ex), &shd_test));
+        });
+    });
     alif_group.finish();
+
+    // Traces Propagation sparse engine plasticity update (GC5).
+    let mut tp_engine = build_sparse_engine(1024, 64);
+    let tp_nnz = tp_engine.edge_w.len() as u64;
+    let tp_proj = GlobalTargetProjector::new(20, 128, 42);
+    let mut tp_learner = TracesPropLearner::new(0.05, 1e-4, 30.0, 20.0, 0.5, tp_proj);
+    let mut tp_tick = 10u64;
+    let mut tp_group = c.benchmark_group("traces_propagation_plasticity");
+    tp_group.throughput(Throughput::Elements(tp_nnz));
+    tp_group.bench_function("n1024_nnz64k_1pct_active", |b| {
+        b.iter(|| {
+            for k in 0..10u32 {
+                let cell = ((tp_tick as u32).wrapping_mul(37).wrapping_add(k * 97)) & 1023;
+                tp_engine.inject_weighted(cell, 0, tp_tick, 2.0);
+            }
+            tp_engine.step_until(tp_tick + 2);
+            tp_learner.update_for_class(
+                &mut tp_engine,
+                (tp_tick as usize) % 20,
+                Modulators::reward(1.0),
+            );
+            tp_tick += 5;
+            black_box(tp_engine.edge_w[0]);
+        });
+    });
+    tp_group.finish();
 }
 
 criterion_group!(benches, plasticity_update);

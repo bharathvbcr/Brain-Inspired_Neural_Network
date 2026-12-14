@@ -21,8 +21,10 @@ use binn_data::{
 use binn_engine::{CellId, Engine, K};
 use binn_learn::{
     margin_weight, reinforce_term, BpttBaseline, CandidateSpike, DenseTemporalExample,
-    EpropReference, FixedRandomFeedback, GradientExample, LearnedReinforceFeedback, Modulators,
-    ReinforceFeedback, ShdExample, SurrogateLifReference, ThreeFactor, REFERENCE_SEQUENCE_LEN,
+    EpropReference, FixedRandomFeedback, GlobalTargetProjector, GradientExample,
+    LearnedReinforceFeedback, Learner, Modulators, ReinforceFeedback, ShdExample,
+    SurrogateLifReference, ThreeFactor, TracesPropLearner, DEFAULT_CONTRASTIVE_TEMPERATURE,
+    DEFAULT_TRACE_TAU, REFERENCE_SEQUENCE_LEN,
 };
 
 use crate::config::{
@@ -61,6 +63,8 @@ pub enum ConditionLabel {
     GradientReference,
     /// Labeled e-prop-compatible eligibility reference (GC1 baseline).
     EligibilityReference,
+    /// Forward-only Traces Propagation with a frozen global contrastive projector.
+    TracesPropagation,
 }
 
 impl ConditionLabel {
@@ -71,6 +75,7 @@ impl ConditionLabel {
             ConditionLabel::DenseMatched => "dense-matched",
             ConditionLabel::GradientReference => "gradient-reference",
             ConditionLabel::EligibilityReference => "eligibility-reference",
+            ConditionLabel::TracesPropagation => "traces-propagation",
         }
     }
 
@@ -82,6 +87,7 @@ impl ConditionLabel {
             "dense-matched" => Some(Self::DenseMatched),
             "gradient-reference" => Some(Self::GradientReference),
             "eligibility-reference" => Some(Self::EligibilityReference),
+            "traces-propagation" => Some(Self::TracesPropagation),
             _ => None,
         }
     }
@@ -825,7 +831,7 @@ impl Runner {
         md.push_str("| condition | n_cells | n_params | wall_secs | peak_rss_bytes | work_per_accuracy | spikes | deliveries | cell_updates | plasticity | event_work | naive_activity_work | work_vs_activity |\n");
         md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         // Aggregate first-seed budgets for a compact disclosure table.
-        let mut seen = [false; 5];
+        let mut seen = [false; 6];
         for (cond, b) in &report.budgets {
             let idx = match cond {
                 ConditionLabel::LocalAssembly => 0,
@@ -833,6 +839,7 @@ impl Runner {
                 ConditionLabel::DenseMatched => 2,
                 ConditionLabel::GradientReference => 3,
                 ConditionLabel::EligibilityReference => 4,
+                ConditionLabel::TracesPropagation => 5,
             };
             if seen[idx] {
                 continue;
@@ -973,6 +980,143 @@ fn run_labeled_condition(
         ConditionLabel::DenseMatched => run_dense_local(config, seed, split, match_nnz),
         ConditionLabel::GradientReference => run_gradient_reference(config, seed, split),
         ConditionLabel::EligibilityReference => run_eligibility_reference(config, seed, split),
+        ConditionLabel::TracesPropagation => run_traces_propagation(config, seed, split),
+    }
+}
+
+/// Run the sparse-assembly C1 substrate with [`TracesPropLearner`] and a frozen
+/// [`GlobalTargetProjector`], recording `activity_sparsity` (GC7) and `WorkCounters`.
+fn run_traces_propagation(config: &Config, seed: u64, split: &FrozenSplit) -> CondOutcome {
+    let t0 = Instant::now();
+    let n_in = 2usize;
+    let n_hid = config.n_hidden;
+    let n_out = 2usize;
+    let readout_0 = (n_in + n_hid) as CellId;
+    let readout_1 = readout_0 + 1;
+    let n_cells = n_in + n_hid + n_out;
+
+    let (conn, init_w) = build_sparse_assembly(config, seed, n_in, n_hid, readout_0, readout_1);
+    let nnz = conn.nnz();
+
+    let mut eng = Engine::with_cells(n_cells);
+    eng.set_connectivity(conn, vec![init_w; nnz]);
+    boost_readout_incoming(&mut eng, readout_0, readout_1, 1.5);
+
+    let projector = GlobalTargetProjector::new(n_out, n_hid, seed ^ 0x72A5_E502);
+    let mut learner = TracesPropLearner::new(
+        config.eta,
+        config.lambda,
+        config.tau_e,
+        DEFAULT_TRACE_TAU,
+        DEFAULT_CONTRASTIVE_TEMPERATURE,
+        projector,
+    );
+
+    let enc = LatencyEncoder::new(n_in, 10, 0);
+    let mut work = WorkCounters::default();
+    let mut active_sum = 0.0f64;
+    let mut trial_count = 0usize;
+    let mut tick = 1u64;
+
+    let run_trial = |eng: &mut Engine,
+                     samples: &[Sample],
+                     tick: &mut Tick,
+                     work: &mut WorkCounters|
+     -> (usize, f32) {
+        let before_spikes = eng.spikes().as_slice().len();
+        for s in samples {
+            let evs = enc.encode(s);
+            for ev in evs {
+                let cell = (ev.cell as usize) % n_in;
+                eng.inject_weighted(cell as CellId, 0, *tick + ev.t, 1.5);
+                work.source_spikes += 1;
+            }
+            *tick += 12;
+            eng.step_until(*tick);
+            work.cell_updates += n_cells as u64;
+        }
+        let after_spikes = eng.spikes().as_slice().len();
+        let new_spikes = after_spikes.saturating_sub(before_spikes) as u64;
+        work.synaptic_deliveries += new_spikes;
+
+        let hid_start = n_in;
+        let hid_end = n_in + n_hid;
+        let v_hid: Vec<(CellId, f32)> = (hid_start..hid_end)
+            .map(|c| (c as CellId, eng.cell(c as CellId).v))
+            .collect();
+        let winners = k_wta(&v_hid, config.k_wta.min(n_hid).max(1));
+        for &w in &winners {
+            eng.force_spike(w, *tick);
+        }
+        *tick += 2;
+        eng.step_until(*tick);
+
+        let out0 = eng.cell(readout_0).v;
+        let out1 = eng.cell(readout_1).v;
+        let pred = usize::from(out1 > out0);
+        let sparsity = winners.len() as f32 / n_hid.max(1) as f32;
+        (pred, sparsity)
+    };
+
+    for (samples, label) in &split.train {
+        let (_pred, sparsity) = run_trial(&mut eng, samples, &mut tick, &mut work);
+        active_sum += f64::from(sparsity);
+        trial_count += 1;
+        learner.set_target_class(Some((*label as usize) % n_out));
+        Learner::update(&mut learner, &mut eng, Modulators::reward(1.0));
+        work.plasticity_updates += nnz as u64;
+    }
+
+    let mut correct = 0usize;
+    for (samples, label) in &split.test {
+        let (pred, sparsity) = run_trial(&mut eng, samples, &mut tick, &mut work);
+        active_sum += f64::from(sparsity);
+        trial_count += 1;
+        if pred == (*label as usize) % n_out {
+            correct += 1;
+        }
+    }
+
+    let accuracy = correct as f32 / split.test.len().max(1) as f32;
+    let activity_sparsity = (active_sum / trial_count.max(1) as f64) as f32;
+    let wall_secs = t0.elapsed().as_secs_f64();
+    let wpa = if accuracy > 1e-6 {
+        Metrics::work_per_accuracy(work, WorkCosts::unit(), f64::from(accuracy))
+    } else {
+        f64::INFINITY
+    };
+
+    // Verify GC7 logging contract on every run.
+    let mut logger = StructuredLogger::new();
+    let mut run_log = RunLog::new(
+        config.hash_string(),
+        seed,
+        ConditionLabel::TracesPropagation.as_str(),
+    )
+    .with_activity_sparsity(activity_sparsity);
+    run_log.accuracy = accuracy;
+    let _ = logger
+        .emit_results(&run_log)
+        .expect("GC7: activity_sparsity must be present");
+
+    CondOutcome {
+        accuracy,
+        activity_sparsity,
+        n_params: nnz,
+        budget: BudgetDisclosure {
+            n_cells,
+            n_params: nnz,
+            wall_secs,
+            peak_rss_bytes: learner.resident_bytes() as u64,
+            work,
+            work_per_accuracy: wpa,
+        },
+        raster_t: Vec::new(),
+        raster_cell: Vec::new(),
+        weight_steps: Vec::new(),
+        weight_trace: Vec::new(),
+        mac_probe: None,
+        counterfactual: None,
     }
 }
 
@@ -4712,5 +4856,26 @@ mod tests {
         assert!((soft_readout_policy(0.0, 0.0) - 0.5).abs() < 1e-6);
         assert!(soft_readout_policy(0.0, 5.0) > 0.9);
         assert!(soft_readout_policy(5.0, 0.0) < 0.1);
+    }
+
+    #[test]
+    fn traces_propagation_condition_runs_deterministically_with_gc7_log() {
+        let mut cfg = Config::c1_structured_fb_quick();
+        cfg.n_train = 8;
+        cfg.n_test = 8;
+        let split = freeze_trials(&cfg, 7);
+        let out_a = run_labeled_condition(&cfg, 7, ConditionLabel::TracesPropagation, &split, None);
+        let out_b = run_labeled_condition(&cfg, 7, ConditionLabel::TracesPropagation, &split, None);
+        assert_eq!(
+            ConditionLabel::TracesPropagation.as_str(),
+            "traces-propagation"
+        );
+        assert_eq!(out_a.accuracy.to_bits(), out_b.accuracy.to_bits());
+        assert_eq!(
+            out_a.activity_sparsity.to_bits(),
+            out_b.activity_sparsity.to_bits()
+        );
+        assert!(out_a.activity_sparsity.is_finite());
+        assert!(out_a.budget.work.cell_updates > 0);
     }
 }
