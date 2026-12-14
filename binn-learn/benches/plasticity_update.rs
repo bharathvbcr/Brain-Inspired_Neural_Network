@@ -6,8 +6,9 @@ use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
     shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
     AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
-    ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    PostSynapticCredit, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights,
+    ShdArmWorkspace, ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig,
+    SpikingSleepConsolidator, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -167,6 +168,73 @@ fn plasticity_update(c: &mut Criterion) {
         });
     });
     alif_group.finish();
+
+    // GC5: SpikingSleepConsolidator wake capture and offline sleep consolidation on Engine.
+    let mut sleep_group = c.benchmark_group("spiking_sleep_consolidation");
+    let mut wake_engine = build_sparse_engine(74, 16);
+    let wake_nnz = wake_engine.edge_w.len() as u64;
+    let mut wake_learner = ThreeFactor::new(0.30, 0.002, 40.0);
+    let mut wake_consolidator = SpikingSleepConsolidator::new(74, 0.30, 0.15)
+        .with_afferent_bounds(5, 69, 0.02)
+        .with_plastic_range(5..69)
+        .with_max_trace_synapses(4);
+    wake_consolidator.record_provenance = false;
+    let mut wake_credit = PostSynapticCredit::zeros(74);
+    wake_credit.set(69, 1.0);
+    wake_credit.set(10, 0.5);
+    let mut wake_tick = 10u64;
+    sleep_group.throughput(Throughput::Elements(wake_nnz));
+    sleep_group.bench_function("capture_wake_episode_n74", |b| {
+        b.iter(|| {
+            wake_engine.force_spike(0, wake_tick);
+            wake_engine.force_spike(10, wake_tick + 2);
+            wake_engine.force_spike(69, wake_tick + 4);
+            let _ = wake_engine.step_until(wake_tick + 6);
+            let trace = wake_consolidator.capture_wake_episode(
+                &mut wake_engine,
+                &mut wake_learner,
+                &wake_credit,
+            );
+            wake_learner.reset_pairing_state();
+            wake_tick += 10;
+            black_box(trace.assembly_hash);
+        });
+    });
+
+    // Capture 8 compressed traces for bounded offline sleep burst throughput.
+    let mut sleep_engine = build_sparse_engine(74, 16);
+    let mut sleep_learner = ThreeFactor::new(0.30, 0.002, 40.0);
+    let mut sleep_consolidator = SpikingSleepConsolidator::new(74, 0.30, 0.15)
+        .with_afferent_bounds(5, 69, 0.02)
+        .with_plastic_range(5..69)
+        .with_max_trace_synapses(4);
+    sleep_consolidator.record_provenance = false;
+    let mut traces = Vec::with_capacity(8);
+    for k in 0..8u64 {
+        let base = 10 + k * 20;
+        sleep_engine.force_spike((k % 5) as u32, base);
+        sleep_engine.force_spike((5 + k) as u32, base + 2);
+        sleep_engine.force_spike((69 + (k % 5)) as u32, base + 4);
+        let _ = sleep_engine.step_until(base + 6);
+        let mut cr = PostSynapticCredit::zeros(74);
+        cr.set((69 + (k % 5)) as u32, 1.0);
+        cr.set((5 + k) as u32, 0.5);
+        traces.push(sleep_consolidator.capture_wake_episode(
+            &mut sleep_engine,
+            &mut sleep_learner,
+            &cr,
+        ));
+        sleep_learner.reset_pairing_state();
+    }
+    sleep_group.throughput(Throughput::Elements(traces.len() as u64));
+    sleep_group.bench_function("consolidate_sleep_on_engine_8traces", |b| {
+        b.iter(|| {
+            let updates =
+                sleep_consolidator.consolidate_sleep_on_engine(&mut sleep_engine, &traces);
+            black_box(updates);
+        });
+    });
+    sleep_group.finish();
 }
 
 criterion_group!(benches, plasticity_update);

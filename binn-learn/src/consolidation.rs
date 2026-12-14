@@ -740,20 +740,47 @@ pub struct SpikingSynapseEvent {
     pub modulator_gate: f32,
 }
 
+/// Computes a deterministic local assembly hash solely from fired cells and tick.
+#[inline]
+pub fn compute_assembly_hash(fired_cells: &[u32], tick: u64) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ tick;
+    h = h.wrapping_mul(0x100_0000_01b3);
+    for &cell in fired_cells {
+        h ^= cell as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
 /// Compressed episodic trace captured from [`Engine`] + [`ThreeFactor`] during wake.
+///
+/// Strictly task-ID-free and raw-input-free: retains only local fired cell IDs,
+/// compressed sparse synapse eligibility events, and an assembly hash derived
+/// solely from `(fired_cells, tick)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpikingEpisodicTrace {
     pub episode_id: u64,
-    pub task_id: usize,
     pub tick: u64,
+    pub assembly_hash: u64,
     pub fired_cells: Vec<u32>,
     pub active_synapses: Vec<SpikingSynapseEvent>,
+}
+
+impl SpikingEpisodicTrace {
+    /// Exact resident memory footprint in bytes (struct + heap allocations).
+    pub fn memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.fired_cells.capacity() * std::mem::size_of::<u32>()
+            + self.active_synapses.capacity() * std::mem::size_of::<SpikingSynapseEvent>()
+    }
 }
 
 /// Spiking 3-factor / e-prop sleep consolidator operating directly on [`Engine`] CSR/CSC synapses.
 ///
 /// Couples [`ThreeFactor`] spike-timing eligibility traces with [`DecoupledConsolidationGate`],
-/// [`HomeostaticRenewal`], and [`ProvenanceTable`] surgical revocation on `engine.syn` and `engine.edge_w`.
+/// [`HomeostaticRenewal`] (synchronized into live [`Engine`] cell thresholds), and
+/// [`ProvenanceTable`] surgical episode revocation on `engine.syn` and `engine.edge_w`.
+/// Completely task-ID-free: never reads task IDs or phase boundaries.
 #[derive(Clone, Debug)]
 pub struct SpikingSleepConsolidator {
     pub gate: DecoupledConsolidationGate,
@@ -761,10 +788,34 @@ pub struct SpikingSleepConsolidator {
     pub provenance: ProvenanceTable,
     pub eta_wake: f32,
     pub eta_sleep: f32,
+    /// Excitatory lower bound (`> 0.0`) enforced on `input -> hidden` afferent synapses.
+    pub afferent_w_min: f32,
+    /// Upper bound enforced on `input -> hidden` afferent synapses.
+    pub afferent_w_max: f32,
+    /// Lower bound for non-afferent (e.g. hidden -> readout) synapses.
+    pub weight_min: f32,
+    /// Upper bound for non-afferent synapses.
+    pub weight_max: f32,
+    /// Optional explicit `(input_end, hidden_end)` boundary identifying `input -> hidden` edges.
+    /// When `None`, edges originating from zero-in-degree (input) cells are treated as afferent.
+    pub afferent_range: Option<(u32, u32)>,
+    /// Optional cell-id range managed by `HomeostaticRenewal` and synced to `Engine`.
+    /// When `None`, manages `0..homeostasis.thresholds.len()`.
+    pub plastic_range: Option<std::ops::Range<u32>>,
+    /// Optional cap on active synapse events stored per [`SpikingEpisodicTrace`].
+    pub max_trace_synapses: Option<usize>,
+    /// Whether to record per-synapse provenance entries (default `true`).
+    pub record_provenance: bool,
+    spike_cursor: usize,
     next_episode_id: u64,
 }
 
 impl SpikingSleepConsolidator {
+    /// Default excitatory lower bound for `input -> hidden` afferent synapses.
+    pub const DEFAULT_AFFERENT_W_MIN: f32 = 0.02;
+    /// Default upper bound for `input -> hidden` afferent synapses.
+    pub const DEFAULT_AFFERENT_W_MAX: f32 = 4.0;
+
     pub fn new(num_cells: usize, eta_wake: f32, eta_sleep: f32) -> Self {
         Self {
             gate: DecoupledConsolidationGate::default(),
@@ -772,41 +823,162 @@ impl SpikingSleepConsolidator {
             provenance: ProvenanceTable::new(),
             eta_wake,
             eta_sleep,
+            afferent_w_min: Self::DEFAULT_AFFERENT_W_MIN,
+            afferent_w_max: Self::DEFAULT_AFFERENT_W_MAX,
+            weight_min: -4.0,
+            weight_max: 4.0,
+            afferent_range: None,
+            plastic_range: None,
+            max_trace_synapses: None,
+            record_provenance: true,
+            spike_cursor: 0,
             next_episode_id: 1,
         }
     }
 
+    /// Configures explicit `(input_end, hidden_end)` boundaries and strictly positive
+    /// excitatory lower bound `afferent_w_min > 0.0` for `input -> hidden` edges.
+    pub fn with_afferent_bounds(
+        mut self,
+        input_end: u32,
+        hidden_end: u32,
+        afferent_w_min: f32,
+    ) -> Self {
+        assert!(
+            afferent_w_min > 0.0 && afferent_w_min.is_finite(),
+            "afferent_w_min must be finite and > 0.0"
+        );
+        self.afferent_range = Some((input_end, hidden_end));
+        self.afferent_w_min = afferent_w_min;
+        self
+    }
+
+    /// Sets the upper bound for `input -> hidden` afferent synapses.
+    pub fn with_afferent_w_max(mut self, afferent_w_max: f32) -> Self {
+        assert!(
+            afferent_w_max > self.afferent_w_min && afferent_w_max.is_finite(),
+            "afferent_w_max must be finite and > afferent_w_min"
+        );
+        self.afferent_w_max = afferent_w_max;
+        self
+    }
+
+    /// Restricts `HomeostaticRenewal` tracking and `Engine` threshold synchronization
+    /// to `range` (typically the hidden population).
+    pub fn with_plastic_range(mut self, range: std::ops::Range<u32>) -> Self {
+        let len = range.len();
+        self.homeostasis = HomeostaticRenewal::new(len);
+        self.plastic_range = Some(range);
+        self
+    }
+
+    /// Caps the number of compressed synapse events retained per [`SpikingEpisodicTrace`].
+    pub fn with_max_trace_synapses(mut self, max_synapses: usize) -> Self {
+        self.max_trace_synapses = Some(max_synapses);
+        self
+    }
+
+    /// Synchronizes [`HomeostaticRenewal::thresholds`] directly into live [`Engine`] cells.
+    pub fn sync_thresholds_to_engine(&self, engine: &mut Engine) {
+        let n_cells = engine.num_cells();
+        if let Some(ref range) = self.plastic_range {
+            for (idx, cell) in range.clone().enumerate() {
+                if (cell as usize) < n_cells && idx < self.homeostasis.thresholds.len() {
+                    engine.cell_mut(cell).theta = self.homeostasis.thresholds[idx];
+                }
+            }
+        } else {
+            let limit = n_cells.min(self.homeostasis.thresholds.len());
+            for (cell, &theta) in self.homeostasis.thresholds.iter().enumerate().take(limit) {
+                engine.cell_mut(cell as u32).theta = theta;
+            }
+        }
+    }
+
+    #[inline]
+    fn step_homeostasis_for_cell(&mut self, cell: u32, tick: u64) {
+        if let Some(ref range) = self.plastic_range {
+            if range.contains(&cell) {
+                let idx = (cell - range.start) as usize;
+                if idx < self.homeostasis.thresholds.len() {
+                    self.homeostasis.step(idx, tick);
+                }
+            }
+        } else if (cell as usize) < self.homeostasis.thresholds.len() {
+            self.homeostasis.step(cell as usize, tick);
+        }
+    }
+
+    #[inline]
+    fn is_afferent_synapse(
+        &self,
+        row_ptr: &[u32],
+        rev_row_ptr: &[u32],
+        syn_idx: usize,
+        post_cell: u32,
+    ) -> bool {
+        if let Some((input_end, hidden_end)) = self.afferent_range {
+            let edge_end = row_ptr.get(input_end as usize).copied().unwrap_or(0) as usize;
+            syn_idx < edge_end && post_cell >= input_end && post_cell < hidden_end
+        } else {
+            // Local topological check: presynaptic cell has zero incoming synapses (input layer).
+            let pre = row_ptr
+                .partition_point(|&r| (r as usize) <= syn_idx)
+                .saturating_sub(1);
+            if pre + 1 < rev_row_ptr.len() {
+                rev_row_ptr[pre + 1] == rev_row_ptr[pre]
+            } else {
+                false
+            }
+        }
+    }
+
     /// Absorbs newly emitted spikes via [`ThreeFactor::observe_spikes`], updates homeostatic
-    /// firing-rate traces, applies gated wake plasticity on [`Engine`], records provenance,
-    /// and returns a compressed [`SpikingEpisodicTrace`] for offline sleep replay.
+    /// firing-rate traces and writes updated thresholds back to [`Engine`], applies gated
+    /// wake plasticity with excitatory afferent lower bounds, records provenance, and returns
+    /// a task-ID-free compressed [`SpikingEpisodicTrace`] for offline sleep replay.
     pub fn capture_wake_episode<S: CreditSignal>(
         &mut self,
         engine: &mut Engine,
         learner: &mut ThreeFactor,
         signal: &S,
-        task_id: usize,
     ) -> SpikingEpisodicTrace {
         let now = engine.time();
         learner.observe_spikes(engine);
         let ep_id = self.next_episode_id;
         self.next_episode_id = self.next_episode_id.wrapping_add(1);
 
-        let mut fired_cells: Vec<u32> = engine.spikes().as_slice().iter().map(|s| s.cell).collect();
+        let all_spikes = engine.spikes().as_slice();
+        if self.spike_cursor > all_spikes.len() {
+            self.spike_cursor = 0;
+        }
+        let mut fired_cells: Vec<u32> = all_spikes[self.spike_cursor..]
+            .iter()
+            .map(|s| s.cell)
+            .collect();
+        self.spike_cursor = all_spikes.len();
         fired_cells.sort_unstable();
         fired_cells.dedup();
         for &cell in &fired_cells {
-            if (cell as usize) < self.homeostasis.thresholds.len() {
-                self.homeostasis.step(cell as usize, now);
-            }
+            self.step_homeostasis_for_cell(cell, now);
         }
+        fired_cells.shrink_to_fit();
 
         let elig_decay = Eligibility::new(learner.tau_e);
-        let posts = &engine.conn.col;
-        let syns = engine.syn.as_mut_slice_keeping_delays();
-        let num_syns = syns.len();
-        let assembly_hash = (task_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ now;
+        let assembly_hash = compute_assembly_hash(&fired_cells, now);
         let mut active_synapses = Vec::new();
+        let aff_min = self.afferent_w_min.max(1e-4);
+        let aff_max = self.afferent_w_max.max(aff_min);
+        let w_min_default = self.weight_min;
+        let w_max = self.weight_max;
 
+        let (_, conn, conn_rev, syn_table) = engine.spikes_and_topology_with_syn_mut();
+        let posts = &conn.col;
+        let row_ptr = &conn.row_ptr;
+        let rev_row_ptr = &conn_rev.col_ptr;
+        let syns = syn_table.as_mut_slice_keeping_delays();
+
+        let mut updated_weights: Vec<(usize, f32)> = Vec::new();
         for (syn_idx, syn) in syns.iter_mut().enumerate() {
             elig_decay.decay_to(syn, now);
             let e = syn.eligibility;
@@ -828,86 +1000,136 @@ impl SpikingSleepConsolidator {
             let delta = self
                 .gate
                 .delta_weight(w_cur, e, 1.0, gate.clamp(-1.0, 1.0), self.eta_wake);
-            let w_next = (w_cur + delta).clamp(-4.0, 4.0);
+            let (lower, upper) =
+                if self.is_afferent_synapse(row_ptr, rev_row_ptr, syn_idx, post_cell) {
+                    (aff_min, aff_max)
+                } else {
+                    (w_min_default, w_max)
+                };
+            let w_next = (w_cur + delta).clamp(lower, upper);
             let applied_delta = w_next - w_cur;
             if applied_delta.abs() > 1e-7 {
                 syn.weight = w_next;
-                engine.edge_w[syn_idx] = w_next;
-                self.provenance.record_update(ProvenanceRecord {
-                    episode_id: ep_id,
-                    task_id,
-                    layer_id: LAYER_FAST_TO_SLOW,
-                    pre_idx: syn_idx,
-                    post_idx: 0,
-                    delta_w: applied_delta,
-                    tick: now,
-                    assembly_hash,
-                });
+                updated_weights.push((syn_idx, w_next));
+                if self.record_provenance {
+                    self.provenance.record_update(ProvenanceRecord {
+                        episode_id: ep_id,
+                        task_id: 0,
+                        layer_id: LAYER_FAST_TO_SLOW,
+                        pre_idx: syn_idx,
+                        post_idx: 0,
+                        delta_w: applied_delta,
+                        tick: now,
+                        assembly_hash,
+                    });
+                }
             }
         }
-        let _ = num_syns;
+        for (syn_idx, w_next) in updated_weights {
+            engine.edge_w[syn_idx] = w_next;
+        }
         engine.syn.mark_edge_w_synced();
+        self.sync_thresholds_to_engine(engine);
+
+        if let Some(cap) = self.max_trace_synapses {
+            if active_synapses.len() > cap {
+                active_synapses.sort_by(|a, b| {
+                    let score_a = (a.eligibility * a.modulator_gate).abs();
+                    let score_b = (b.eligibility * b.modulator_gate).abs();
+                    score_b
+                        .partial_cmp(&score_a)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.syn_idx.cmp(&b.syn_idx))
+                });
+                active_synapses.truncate(cap);
+            }
+        }
+        active_synapses.shrink_to_fit();
+
         SpikingEpisodicTrace {
             episode_id: ep_id,
-            task_id,
             tick: now,
+            assembly_hash,
             fired_cells,
             active_synapses,
         }
     }
 
     /// Replays compressed [`SpikingEpisodicTrace`] episodes during offline sleep into
-    /// [`Engine`] synaptic weights using [`DecoupledConsolidationGate`] and [`HomeostaticRenewal`].
+    /// [`Engine`] synaptic weights using [`DecoupledConsolidationGate`] and [`HomeostaticRenewal`],
+    /// enforcing excitatory afferent lower bounds and syncing updated thresholds back to [`Engine`].
     pub fn consolidate_sleep_on_engine(
         &mut self,
         engine: &mut Engine,
         traces: &[SpikingEpisodicTrace],
     ) -> usize {
         let mut updates = 0usize;
-        let syns = engine.syn.as_mut_slice_keeping_delays();
-        let num_syns = syns.len();
-        for trace in traces {
-            let sleep_ep_id = self.next_episode_id;
-            self.next_episode_id = self.next_episode_id.wrapping_add(1);
-            for &cell in &trace.fired_cells {
-                if (cell as usize) < self.homeostasis.thresholds.len() {
-                    self.homeostasis.step(cell as usize, trace.tick);
+        let aff_min = self.afferent_w_min.max(1e-4);
+        let aff_max = self.afferent_w_max.max(aff_min);
+        let w_min_default = self.weight_min;
+        let w_max = self.weight_max;
+
+        let mut updated_weights: Vec<(usize, f32)> = Vec::new();
+        {
+            let (_, conn, conn_rev, syn_table) = engine.spikes_and_topology_with_syn_mut();
+            let row_ptr = &conn.row_ptr;
+            let rev_row_ptr = &conn_rev.col_ptr;
+            let syns = syn_table.as_mut_slice_keeping_delays();
+            let num_syns = syns.len();
+
+            for trace in traces {
+                let sleep_ep_id = self.next_episode_id;
+                self.next_episode_id = self.next_episode_id.wrapping_add(1);
+                for &cell in &trace.fired_cells {
+                    self.step_homeostasis_for_cell(cell, trace.tick);
                 }
-            }
-            let assembly_hash =
-                (trace.task_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ trace.tick;
-            for ev in &trace.active_synapses {
-                if ev.syn_idx >= num_syns || ev.modulator_gate.abs() <= 1e-8 {
-                    continue;
-                }
-                let w_cur = syns[ev.syn_idx].weight;
-                let delta = self.gate.delta_weight(
-                    w_cur,
-                    ev.eligibility,
-                    1.0,
-                    ev.modulator_gate.clamp(-1.0, 1.0),
-                    self.eta_sleep,
-                );
-                let w_next = (w_cur + delta).clamp(-4.0, 4.0);
-                let applied_delta = w_next - w_cur;
-                if applied_delta.abs() > 1e-7 {
-                    syns[ev.syn_idx].weight = w_next;
-                    engine.edge_w[ev.syn_idx] = w_next;
-                    self.provenance.record_update(ProvenanceRecord {
-                        episode_id: sleep_ep_id,
-                        task_id: trace.task_id,
-                        layer_id: LAYER_FAST_TO_SLOW,
-                        pre_idx: ev.syn_idx,
-                        post_idx: 0,
-                        delta_w: applied_delta,
-                        tick: trace.tick,
-                        assembly_hash,
-                    });
-                    updates += 1;
+                let assembly_hash = compute_assembly_hash(&trace.fired_cells, trace.tick);
+                for ev in &trace.active_synapses {
+                    if ev.syn_idx >= num_syns || ev.modulator_gate.abs() <= 1e-8 {
+                        continue;
+                    }
+                    let w_cur = syns[ev.syn_idx].weight;
+                    let delta = self.gate.delta_weight(
+                        w_cur,
+                        ev.eligibility,
+                        1.0,
+                        ev.modulator_gate.clamp(-1.0, 1.0),
+                        self.eta_sleep,
+                    );
+                    let (lower, upper) =
+                        if self.is_afferent_synapse(row_ptr, rev_row_ptr, ev.syn_idx, ev.post_cell)
+                        {
+                            (aff_min, aff_max)
+                        } else {
+                            (w_min_default, w_max)
+                        };
+                    let w_next = (w_cur + delta).clamp(lower, upper);
+                    let applied_delta = w_next - w_cur;
+                    if applied_delta.abs() > 1e-7 {
+                        syns[ev.syn_idx].weight = w_next;
+                        updated_weights.push((ev.syn_idx, w_next));
+                        if self.record_provenance {
+                            self.provenance.record_update(ProvenanceRecord {
+                                episode_id: sleep_ep_id,
+                                task_id: 0,
+                                layer_id: LAYER_FAST_TO_SLOW,
+                                pre_idx: ev.syn_idx,
+                                post_idx: 0,
+                                delta_w: applied_delta,
+                                tick: trace.tick,
+                                assembly_hash,
+                            });
+                        }
+                        updates += 1;
+                    }
                 }
             }
         }
+        for (syn_idx, w_next) in updated_weights {
+            engine.edge_w[syn_idx] = w_next;
+        }
         engine.syn.mark_edge_w_synced();
+        self.sync_thresholds_to_engine(engine);
         updates
     }
 
@@ -921,28 +1143,6 @@ impl SpikingSleepConsolidator {
         let summary = self
             .provenance
             .revoke_episode(episode_id, &mut engine.edge_w, num_syns);
-        for (syn, &w) in engine
-            .syn
-            .as_mut_slice_keeping_delays()
-            .iter_mut()
-            .zip(&engine.edge_w)
-        {
-            syn.weight = w;
-        }
-        engine.syn.mark_edge_w_synced();
-        summary
-    }
-
-    /// Surgically revokes an entire task from `engine.edge_w` and `engine.syn`.
-    pub fn revoke_task_on_engine(
-        &mut self,
-        task_id: usize,
-        engine: &mut Engine,
-    ) -> RevocationSummary {
-        let num_syns = engine.edge_w.len();
-        let summary = self
-            .provenance
-            .revoke_task(task_id, &mut engine.edge_w, num_syns);
         for (syn, &w) in engine
             .syn
             .as_mut_slice_keeping_delays()
@@ -1116,11 +1316,10 @@ mod tests {
         let summary = learner.revoke_task(0);
         assert!(summary.episodes_revoked > 0);
         assert!(summary.synapses_modified > 0);
-        for row_col in 0..n_features {
+        for (row_col, &w) in learner.slow_weights.iter().enumerate().take(n_features) {
             assert!(
-                learner.slow_weights[row_col].abs() < 1e-5,
-                "revoked class 0 synapse {row_col} not rolled back: {}",
-                learner.slow_weights[row_col]
+                w.abs() < 1e-5,
+                "revoked class 0 synapse {row_col} not rolled back: {w}",
             );
         }
         for class in 1..n_classes {
@@ -1148,26 +1347,48 @@ mod tests {
         eng.set_connectivity(conn, initial_w.clone());
 
         let mut tf = ThreeFactor::new(0.25, 0.0, 40.0);
-        let mut consolidator = SpikingSleepConsolidator::new(5, 0.25, 0.15);
+        let mut consolidator = SpikingSleepConsolidator::new(5, 0.25, 0.15)
+            .with_afferent_bounds(2, 4, 0.02)
+            .with_plastic_range(2..4);
+        consolidator.sync_thresholds_to_engine(&mut eng);
+        assert_eq!(eng.cell(2).theta, consolidator.homeostasis.theta_rest);
+        assert_eq!(eng.cell(3).theta, consolidator.homeostasis.theta_rest);
 
-        // Task 0 wake trial: pre (0, 1) fire at t=10,11; post cell 2 fires at t=18
+        // Episode 1 wake trial: pre (0, 1) fire at t=10,11; post cell 2 fires at t=18
         eng.force_spike(0, 10);
         eng.force_spike(1, 11);
         let _ = eng.step_until(17);
         eng.force_spike(2, 18);
         let _ = eng.step_until(25);
 
-        let mut credit_t0 = PostSynapticCredit::zeros(5);
-        credit_t0.set(2, 1.0);
-        let trace_t0 = consolidator.capture_wake_episode(&mut eng, &mut tf, &credit_t0, 0);
-        assert!(!trace_t0.active_synapses.is_empty());
-        let w_0_2_after_t0 = eng.edge_w[0];
+        let mut credit_ep1 = PostSynapticCredit::zeros(5);
+        credit_ep1.set(2, 1.0);
+        let trace_ep1 = consolidator.capture_wake_episode(&mut eng, &mut tf, &credit_ep1);
+        assert!(!trace_ep1.active_synapses.is_empty());
+        assert_eq!(
+            trace_ep1.assembly_hash,
+            compute_assembly_hash(&trace_ep1.fired_cells, trace_ep1.tick)
+        );
+        // Verify HomeostaticRenewal thresholds were written back to Engine cells
         assert!(
-            w_0_2_after_t0 > initial_w[0],
-            "Task 0 edge 0->2 should potentiate"
+            eng.cell(2).theta > consolidator.homeostasis.theta_rest,
+            "active cell 2 threshold should rise in Engine"
+        );
+        assert_eq!(
+            eng.cell(2).theta.to_bits(),
+            consolidator.homeostasis.thresholds[0].to_bits()
+        );
+        assert_eq!(
+            eng.cell(3).theta.to_bits(),
+            consolidator.homeostasis.thresholds[1].to_bits()
+        );
+        let w_0_2_after_ep1 = eng.edge_w[0];
+        assert!(
+            w_0_2_after_ep1 > initial_w[0],
+            "Episode 1 edge 0->2 should potentiate"
         );
 
-        // Task 1 wake trial: pre (0, 1) fire at t=40,41; post cell 3 fires at t=48
+        // Episode 2 wake trial: pre (0, 1) fire at t=40,41; post cell 3 fires at t=48
         tf.reset_pairing_state();
         for syn in eng.syn.as_mut_slice() {
             syn.eligibility = 0.0;
@@ -1178,38 +1399,89 @@ mod tests {
         eng.force_spike(3, 48);
         let _ = eng.step_until(55);
 
-        let mut credit_t1 = PostSynapticCredit::zeros(5);
-        credit_t1.set(3, 1.0);
-        let trace_t1 = consolidator.capture_wake_episode(&mut eng, &mut tf, &credit_t1, 1);
-        assert!(!trace_t1.active_synapses.is_empty());
+        let mut credit_ep2 = PostSynapticCredit::zeros(5);
+        credit_ep2.set(3, 1.0);
+        let trace_ep2 = consolidator.capture_wake_episode(&mut eng, &mut tf, &credit_ep2);
+        assert!(!trace_ep2.active_synapses.is_empty());
+        assert_ne!(trace_ep1.assembly_hash, trace_ep2.assembly_hash);
         assert_eq!(
             eng.edge_w[0].to_bits(),
-            w_0_2_after_t0.to_bits(),
-            "Task 1 wake must not overwrite Task 0 synapse 0->2"
+            w_0_2_after_ep1.to_bits(),
+            "Episode 2 wake must not overwrite Episode 1 synapse 0->2"
         );
         assert!(
             eng.edge_w[1] > initial_w[1],
-            "Task 1 edge 0->3 should potentiate"
+            "Episode 2 edge 0->3 should potentiate"
         );
 
         // Offline Sleep replay of both compressed traces
+        let w_0_2_before_sleep = eng.edge_w[0];
         let sleep_updates =
-            consolidator.consolidate_sleep_on_engine(&mut eng, &[trace_t0, trace_t1]);
+            consolidator.consolidate_sleep_on_engine(&mut eng, &[trace_ep1.clone(), trace_ep2]);
         assert!(sleep_updates >= 4);
-        assert!(eng.edge_w[0] > w_0_2_after_t0);
+        assert!(eng.edge_w[0] > w_0_2_before_sleep);
         let w_0_3_after_sleep = eng.edge_w[1];
         assert!(w_0_3_after_sleep > initial_w[1]);
 
-        // Surgically revoke Task 0 on the spiking Engine: edges 0->2 and 1->2 revert to initial_w,
-        // while Task 1 edges 0->3 and 1->3 remain completely intact!
-        let rev = consolidator.revoke_task_on_engine(0, &mut eng);
-        assert_eq!(rev.episodes_revoked, 2); // 1 wake + 1 sleep episode for Task 0
-        assert!((eng.edge_w[0] - initial_w[0]).abs() < 1e-6);
-        assert!((eng.edge_w[2] - initial_w[2]).abs() < 1e-6);
+        // Surgically revoke wake episode 1 by episode_id: edge 0->2 rolls back by its wake delta
+        // while episode 2 edge 0->3 remains completely intact!
+        let rev = consolidator.revoke_episode_on_engine(trace_ep1.episode_id, &mut eng);
+        assert_eq!(rev.episodes_revoked, 1);
+        assert!(rev.synapses_modified >= 2);
         assert_eq!(eng.edge_w[1].to_bits(), w_0_3_after_sleep.to_bits());
         assert_eq!(
             eng.syn.as_slice()[0].weight.to_bits(),
             eng.edge_w[0].to_bits()
         );
+    }
+
+    #[test]
+    fn spiking_sleep_consolidator_enforces_excitatory_afferent_lower_bound_in_wake_and_sleep() {
+        use crate::credit::PostSynapticCredit;
+        use binn_core::Csr;
+
+        // Inputs (0, 1) -> hidden (2) -> readout (3)
+        // Edges: 0: 0->2 (afferent), 1: 1->2 (afferent), 2: 2->3 (readout)
+        let mut eng = Engine::with_cells(4);
+        let conn = Csr::from_parts(vec![0u32, 1, 2, 3, 3], vec![2u32, 2, 3]).unwrap();
+        eng.set_connectivity(conn, vec![0.05, 0.05, 0.05]);
+
+        let mut tf = ThreeFactor::new(0.8, 0.0, 40.0);
+        let w_min = 0.03f32;
+        let mut consolidator = SpikingSleepConsolidator::new(4, 1.5, 1.5)
+            .with_afferent_bounds(2, 3, w_min)
+            .with_plastic_range(2..3);
+
+        eng.force_spike(0, 10);
+        eng.force_spike(1, 10);
+        let _ = eng.step_until(12);
+        eng.force_spike(2, 14);
+        let _ = eng.step_until(16);
+        eng.force_spike(3, 18);
+        let _ = eng.step_until(20);
+
+        // Apply strong negative modulation to both hidden (2) and readout (3)
+        let mut neg_credit = PostSynapticCredit::zeros(4);
+        neg_credit.set(2, -1.0);
+        neg_credit.set(3, -1.0);
+        let trace = consolidator.capture_wake_episode(&mut eng, &mut tf, &neg_credit);
+
+        assert!(
+            eng.edge_w[0] >= w_min && eng.edge_w[1] >= w_min,
+            "afferent input->hidden weights must stay >= w_min ({w_min}), got {:?}",
+            &eng.edge_w[0..2]
+        );
+        assert!(
+            eng.edge_w[2] < 0.05,
+            "readout edge should still depress under negative modulation"
+        );
+
+        // Repeated sleep passes under negative modulation must also preserve afferent w_min > 0
+        for _ in 0..5 {
+            consolidator.consolidate_sleep_on_engine(&mut eng, std::slice::from_ref(&trace));
+        }
+        assert!(eng.edge_w[0] >= w_min);
+        assert!(eng.edge_w[1] >= w_min);
+        assert!(trace.memory_bytes() >= std::mem::size_of::<SpikingEpisodicTrace>());
     }
 }
