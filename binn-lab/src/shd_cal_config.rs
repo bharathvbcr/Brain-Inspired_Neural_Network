@@ -20,9 +20,13 @@ pub const C1_SHD_CAL_PROTOCOL_VERSION: u64 = 27;
 pub const C1_SHD_CAL_PROTOCOL_VERSION_V26: u64 = 26;
 /// Full-corpus SHD + SuperSpike ceiling (distinct from p27 / proto-135).
 pub const C1_SHD_FULL_PROTOCOL_VERSION: u64 = 29;
+/// Protocol 30: centered local arms + causal reward baseline + row homeostasis
+/// + ShdRlLearnedFb + GC7 diagnostics + shuffled-label control.
+pub const C1_SHD_CAL_PROTOCOL_VERSION_V30: u64 = 30;
 
 pub const C1_SHD_CAL_EXPERIMENT: &str = "c1-shd-cal";
 pub const C1_SHD_FULL_EXPERIMENT: &str = "c1-shd-full";
+pub const C1_SHD_V30_EXPERIMENT: &str = "c1-shd-cal-v30";
 pub const C1_SHD_CAL_HASH_PREFIX: &str = "c1-shd-cal-";
 pub const C1_SHD_FULL_HASH_PREFIX: &str = "c1-shd-full-";
 /// Frozen scientific hash for protocol-26 (broadcast / DFA / e-prop only).
@@ -60,8 +64,12 @@ pub struct ShdCalConfig {
     pub max_test: usize,
     /// When true, run REINFORCE×frozen B arm (protocol ≥ 27).
     pub include_rl_fb: bool,
-    /// When true, ceiling is true SuperSpike BPTT (protocol 29); else e-prop.
+    /// When true, run REINFORCE×learned B arm (`ShdRlLearnedFb`, protocol ≥ 30).
+    pub include_rl_learned_fb: bool,
+    /// When true, ceiling is true SuperSpike BPTT (protocol 29/30); else e-prop.
     pub include_superspike: bool,
+    /// When true, run shuffled-label negative controls for every arm (protocol ≥ 30).
+    pub run_shuffled_control: bool,
 }
 
 impl ShdCalConfig {
@@ -84,7 +92,9 @@ impl ShdCalConfig {
             max_train: 2000,
             max_test: 500,
             include_rl_fb: true,
+            include_rl_learned_fb: false,
             include_superspike: false,
+            run_shuffled_control: false,
             base,
         }
     }
@@ -134,7 +144,9 @@ impl ShdCalConfig {
             max_train: 0,
             max_test: 0,
             include_rl_fb: true,
+            include_rl_learned_fb: false,
             include_superspike: true,
+            run_shuffled_control: false,
             base,
         }
     }
@@ -190,6 +202,55 @@ impl ShdCalConfig {
         c
     }
 
+    /// Protocol-30 scientific schedule: all 4 repaired local arms (including
+    /// `ShdRlLearnedFb`) + both `ShdEpropCeiling` and `ShdSuperSpikeCeiling` +
+    /// GC7 diagnostics + shuffled-label negative controls on full SHD.
+    ///
+    /// Distinct deterministic hash — does not mutate frozen p27 or p29 hashes.
+    pub fn scientific_v30() -> Self {
+        let mut base = Config::c1_default();
+        base.experiment = C1_SHD_V30_EXPERIMENT.into();
+        base.master_seed = 0xC154_0030_0001;
+        base.n_seeds = 5;
+        base.quick = false;
+        Self {
+            protocol_version: C1_SHD_CAL_PROTOCOL_VERSION_V30,
+            chance_baseline: C1_SHD_CAL_CHANCE,
+            scientific_n_seeds: 5,
+            quick: false,
+            use_fixture: false,
+            shd_hidden: 128,
+            shd_epochs: 20,
+            shd_lr: 0.02,
+            max_train: 0,
+            max_test: 0,
+            include_rl_fb: true,
+            include_rl_learned_fb: true,
+            include_superspike: true,
+            run_shuffled_control: true,
+            base,
+        }
+    }
+
+    /// Protocol-30 CI / smoke schedule on the fixture (exercises all 6 arms +
+    /// shuffled-label controls + GC7 diagnostics).
+    pub fn quick_v30() -> Self {
+        let mut c = Self::scientific_v30();
+        c.base.experiment = format!("{C1_SHD_V30_EXPERIMENT}-quick");
+        c.base.master_seed = 0xC154_0030_D3ED;
+        c.base.n_seeds = 2;
+        c.base.quick = true;
+        c.quick = true;
+        c.use_fixture = true;
+        c.scientific_n_seeds = 2;
+        c.shd_hidden = 32;
+        c.shd_epochs = 4;
+        c.shd_lr = 0.05;
+        c.max_train = 24;
+        c.max_test = 8;
+        c
+    }
+
     pub fn known_presets() -> Vec<Self> {
         vec![
             Self::scientific(),
@@ -198,8 +259,10 @@ impl ShdCalConfig {
             Self::scientific_v26(),
             Self::scientific_full(),
             Self::scientific_full_smoke(),
+            Self::scientific_v30(),
             Self::quick(),
             Self::quick_full(),
+            Self::quick_v30(),
         ]
     }
 
@@ -245,6 +308,14 @@ impl ShdCalConfig {
         // when include_superspike=false.
         if self.include_superspike {
             mix(&mut h, 0x5055_B177_0000_0001);
+        }
+        // Protocol-30 markers: only mixed when enabled so frozen v26/p27/p29
+        // hashes remain bit-identical.
+        if self.include_rl_learned_fb {
+            mix(&mut h, 0xF1B0_54D0_0000_0030);
+        }
+        if self.run_shuffled_control {
+            mix(&mut h, 0x540F_F1E0_0000_0030);
         }
         h
     }
@@ -356,5 +427,38 @@ mod tests {
         assert_eq!(smoke.hash_string(), C1_SHD_FULL_SMOKE_HASH);
         assert!(ShdCalConfig::from_hash(&full.hash_string()).is_some());
         assert!(ShdCalConfig::from_hash(&smoke.hash_string()).is_some());
+    }
+
+    #[test]
+    fn protocol30_hashes_are_distinct_deterministic_and_preserve_frozen_hashes() {
+        // Frozen p27 and p29 hashes must remain completely unchanged.
+        assert_eq!(
+            ShdCalConfig::scientific().hash_string(),
+            C1_SHD_CAL_SCIENTIFIC_HASH
+        );
+        assert_eq!(
+            ShdCalConfig::scientific_full().hash_string(),
+            C1_SHD_FULL_SCIENTIFIC_HASH
+        );
+
+        let v30 = ShdCalConfig::scientific_v30();
+        let v30_q = ShdCalConfig::quick_v30();
+        assert_eq!(v30.protocol_version, C1_SHD_CAL_PROTOCOL_VERSION_V30);
+        assert!(v30.include_rl_fb);
+        assert!(v30.include_rl_learned_fb);
+        assert!(v30.include_superspike);
+        assert!(v30.run_shuffled_control);
+        assert_eq!(v30.shd_hidden, 128);
+        assert_eq!(v30.base.n_seeds, 5);
+
+        let h_v30 = v30.hash_string();
+        let h_v30_q = v30_q.hash_string();
+        assert!(h_v30.starts_with(C1_SHD_CAL_HASH_PREFIX));
+        assert_eq!(h_v30, ShdCalConfig::scientific_v30().hash_string());
+        assert_ne!(h_v30, C1_SHD_CAL_SCIENTIFIC_HASH);
+        assert_ne!(h_v30, C1_SHD_FULL_SCIENTIFIC_HASH);
+        assert_ne!(h_v30, h_v30_q);
+        assert_eq!(ShdCalConfig::from_hash(&h_v30), Some(v30));
+        assert_eq!(ShdCalConfig::from_hash(&h_v30_q), Some(v30_q));
     }
 }

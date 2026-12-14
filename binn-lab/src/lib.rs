@@ -189,13 +189,17 @@ pub use runner_r2_credit::{
     R2CreditArmCurve, R2CreditReport, R2CreditRunner, FROZEN_G2_HASH, FROZEN_R2_G4_HASH,
 };
 pub use runner_rl_match::{RlMatchReport, RlMatchRunner, RlMatchSeedResult};
-pub use runner_shd_cal::{ShdCalReport, ShdCalRunner, ShdCalSeedResult};
+pub use runner_shd_cal::{
+    ShdCalArmSummary, ShdCalReport, ShdCalRunner, ShdCalSeedResult, SHD_ATTN_BPTT_CEILING_REF,
+    SHD_RATE_BPTT_CEILING_REF,
+};
 pub use shd_cal_config::{
     ShdCalConfig, C1_SHD_CAL_CHANCE, C1_SHD_CAL_EXPERIMENT, C1_SHD_CAL_HASH_PREFIX,
     C1_SHD_CAL_HIDDEN256_SCIENTIFIC_HASH, C1_SHD_CAL_PROTOCOL_VERSION,
-    C1_SHD_CAL_PROTOCOL_VERSION_V26, C1_SHD_CAL_SCIENTIFIC_HASH, C1_SHD_CAL_V26_SCIENTIFIC_HASH,
-    C1_SHD_FULL_EXPERIMENT, C1_SHD_FULL_HASH_PREFIX, C1_SHD_FULL_PROTOCOL_VERSION,
-    C1_SHD_FULL_SCIENTIFIC_HASH, C1_SHD_FULL_SMOKE_HASH,
+    C1_SHD_CAL_PROTOCOL_VERSION_V26, C1_SHD_CAL_PROTOCOL_VERSION_V30, C1_SHD_CAL_SCIENTIFIC_HASH,
+    C1_SHD_CAL_V26_SCIENTIFIC_HASH, C1_SHD_FULL_EXPERIMENT, C1_SHD_FULL_HASH_PREFIX,
+    C1_SHD_FULL_PROTOCOL_VERSION, C1_SHD_FULL_SCIENTIFIC_HASH, C1_SHD_FULL_SMOKE_HASH,
+    C1_SHD_V30_EXPERIMENT,
 };
 pub use shd_dense::{
     class_histogram, contract_alpha, contract_timesteps, framed_to_dense_temporal_example,
