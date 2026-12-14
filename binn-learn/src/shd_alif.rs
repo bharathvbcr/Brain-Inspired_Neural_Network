@@ -61,11 +61,15 @@ use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 use crate::matched_deep_gradient::ModulatorScale;
 use crate::shd_attention::{attention_forward, AttentionConfig, AttentionParams};
 use crate::shd_eprop_baseline::{shd_out_scale, ShdArmReport, ShdExample};
+use crate::traces_propagation::{
+    GlobalTargetProjector, DEFAULT_CONTRASTIVE_TEMPERATURE, DEFAULT_TRACE_TAU,
+};
 
 /// Stable arm labels.
 pub const SHD_ALIF_DFA_LABEL: &str = "SHD_ALIF_DFA";
 pub const SHD_ALIF_EPROP_LABEL: &str = "SHD_ALIF_EPROP_CEILING";
 pub const SHD_ALIF_BROADCAST_LABEL: &str = "SHD_ALIF_BROADCAST_PM1";
+pub const SHD_ALIF_TRACES_PROP_LABEL: &str = "SHD_ALIF_TRACES_PROP";
 
 /// Default adaptation time constant (matches `binn_engine::TAU_THETA`).
 pub const DEFAULT_TAU_A: f32 = 20.0;
@@ -81,6 +85,8 @@ pub enum ShdAlifRule {
     EpropCeiling,
     /// Scalar ±1 reward broadcast to every hidden unit.
     BroadcastPm1,
+    /// Forward-only Traces Propagation with a single frozen global contrastive projector.
+    TracesProp,
 }
 
 impl ShdAlifRule {
@@ -89,6 +95,7 @@ impl ShdAlifRule {
             ShdAlifRule::Dfa => SHD_ALIF_DFA_LABEL,
             ShdAlifRule::EpropCeiling => SHD_ALIF_EPROP_LABEL,
             ShdAlifRule::BroadcastPm1 => SHD_ALIF_BROADCAST_LABEL,
+            ShdAlifRule::TracesProp => SHD_ALIF_TRACES_PROP_LABEL,
         }
     }
 
@@ -241,6 +248,8 @@ struct AlifWorkspace {
     wout_snapshot: Vec<f32>,
     probs: Vec<f32>,
     mods: Vec<f32>,
+    /// O(hidden) exponentially filtered hidden spike traces for [`ShdAlifRule::TracesProp`].
+    filtered_trace: Vec<f32>,
 }
 
 impl AlifWorkspace {
@@ -455,6 +464,16 @@ impl ShdAlifArch {
     }
 
     fn forward_into(&self, frames: &[f32], want_elig: bool, ws: &mut AlifWorkspace) -> f32 {
+        self.forward_into_with_trace_decay(frames, want_elig, 0.0, ws)
+    }
+
+    fn forward_into_with_trace_decay(
+        &self,
+        frames: &[f32],
+        want_elig: bool,
+        trace_decay: f32,
+        ws: &mut AlifWorkspace,
+    ) -> f32 {
         let h = self.hidden;
         let n_in = self.n_in;
         let t_len = self.t;
@@ -477,6 +496,11 @@ impl ShdAlifArch {
         AlifWorkspace::clear_zeroed(&mut ws.s_now, h);
         AlifWorkspace::clear_zeroed(&mut ws.features, h);
         AlifWorkspace::clear_zeroed(&mut ws.surr, h);
+        if trace_decay > 0.0 {
+            AlifWorkspace::clear_zeroed(&mut ws.filtered_trace, h);
+        } else {
+            ws.filtered_trace.clear();
+        }
 
         if want_elig {
             AlifWorkspace::clear_zeroed(&mut ws.e_in, h * n_in);
@@ -560,6 +584,9 @@ impl ShdAlifArch {
                 }
                 ws.s_now[i] = spike;
                 ws.features[i] += spike;
+                if trace_decay > 0.0 {
+                    ws.filtered_trace[i] = trace_decay * ws.filtered_trace[i] + spike;
+                }
                 total_spikes += spike;
             }
 
@@ -687,6 +714,13 @@ impl ShdAlifArch {
                     .unwrap_or(0)
             })
             .collect()
+    }
+
+    /// Pre-readout hidden rate features for one example (for `StimulusProbe` auditing).
+    pub fn hidden_features(&self, frames: &[f32]) -> Vec<f32> {
+        let mut ws = AlifWorkspace::default();
+        self.forward_into(frames, false, &mut ws);
+        ws.features
     }
 
     /// Evaluation with the diagnostics needed to detect a degenerate arm.
@@ -817,6 +851,12 @@ pub struct ShdAlifArm {
     lr: f32,
     /// `hidden × n_classes`, used only by [`ShdAlifRule::Dfa`].
     feedback: Vec<f32>,
+    /// Frozen global contrastive target projector, used only by [`ShdAlifRule::TracesProp`].
+    projector: Option<GlobalTargetProjector>,
+    /// Contrastive temperature `τ` for [`ShdAlifRule::TracesProp`].
+    contrastive_temperature: f32,
+    /// Filtered spike-trace decay factor `exp(-1 / τ_trace)` for [`ShdAlifRule::TracesProp`].
+    trace_decay: f32,
     modulator: ModulatorScale,
     /// Mean hidden activity over the last training epoch (sparsity disclosure).
     last_activity: f32,
@@ -833,16 +873,49 @@ impl ShdAlifArm {
         let feedback: Vec<f32> = (0..cfg.hidden * cfg.n_classes)
             .map(|_| (rng.next_f32() * 2.0 - 1.0) * fb_scale)
             .collect();
+        let projector = if matches!(rule, ShdAlifRule::TracesProp) {
+            Some(GlobalTargetProjector::new(
+                cfg.n_classes,
+                cfg.hidden,
+                seed ^ 0xA11F_7ACE_0000_00F1,
+            ))
+        } else {
+            None
+        };
         Self {
             arch,
             rule,
             lr: cfg.lr,
             feedback,
+            projector,
+            contrastive_temperature: DEFAULT_CONTRASTIVE_TEMPERATURE,
+            trace_decay: (-1.0f32 / DEFAULT_TRACE_TAU).exp(),
             modulator: ModulatorScale::new(),
             last_activity: 0.0,
             rng: Rng::new(seed ^ 0xA11F_B10A_0000_00F1),
             workspace: AlifWorkspace::default(),
         }
+    }
+
+    /// Configure contrastive temperature `τ > 0` for [`ShdAlifRule::TracesProp`].
+    pub fn with_contrastive_temperature(mut self, temperature: f32) -> Self {
+        assert!(
+            temperature.is_finite() && temperature > 0.0,
+            "contrastive temperature must be finite and positive"
+        );
+        self.contrastive_temperature = temperature;
+        self
+    }
+
+    /// Configure filtered hidden spike-trace decay constant `τ_trace > 0` for
+    /// [`ShdAlifRule::TracesProp`].
+    pub fn with_trace_decay(mut self, tau_trace: f32) -> Self {
+        assert!(
+            tau_trace.is_finite() && tau_trace > 0.0,
+            "trace decay tau must be finite and positive"
+        );
+        self.trace_decay = (-1.0f32 / tau_trace).exp();
+        self
     }
 
     pub fn modulator_scale(&self) -> ModulatorScale {
@@ -927,9 +1000,17 @@ impl ShdAlifArm {
 
     /// One example. Returns the mean hidden activity for this example.
     fn step(&mut self, ex: &ShdExample) -> f32 {
-        let activity = self
-            .arch
-            .forward_into(&ex.frames, true, &mut self.workspace);
+        let trace_decay = if matches!(self.rule, ShdAlifRule::TracesProp) {
+            self.trace_decay
+        } else {
+            0.0
+        };
+        let activity = self.arch.forward_into_with_trace_decay(
+            &ex.frames,
+            true,
+            trace_decay,
+            &mut self.workspace,
+        );
         let h = self.arch.hidden;
         let n_in = self.arch.n_in;
         let c = self.arch.n_classes;
@@ -1003,6 +1084,37 @@ impl ShdAlifArm {
                 let scalar = reward * adv * shd_out_scale(h);
                 self.workspace.mods.clear();
                 self.workspace.mods.resize(h, scalar);
+            }
+            ShdAlifRule::TracesProp => {
+                // Local readout layer update (zero weight transport to hidden).
+                softmax_into(&self.workspace.logits, &mut self.workspace.probs);
+                let delta = &mut self.workspace.probs;
+                delta[y] -= 1.0;
+
+                let f = self.arch.feature_len;
+                for (k, &dk) in delta.iter().enumerate() {
+                    let wout_row = &mut self.arch.wout[k * f..(k + 1) * f];
+                    for (w, &feat) in wout_row.iter_mut().zip(&self.workspace.features[..f]) {
+                        *w -= self.lr * dk * feat;
+                    }
+                    self.arch.bout[k] -= self.lr * dk;
+                }
+
+                // Layer-wise local contrastive credit from filtered hidden spike
+                // traces and the single frozen GlobalTargetProjector (no weight
+                // transport, no per-layer feedback matrices).
+                let proj = self
+                    .projector
+                    .as_ref()
+                    .expect("TracesProp arm carries a GlobalTargetProjector");
+                let _loss = proj.contrastive_credit_into(
+                    &self.workspace.filtered_trace,
+                    y,
+                    self.contrastive_temperature,
+                    &mut self.workspace.mods,
+                );
+                // Enforce modulator-scale parity with DFA and EpropCeiling.
+                normalize_hidden_modulator(&mut self.workspace.mods, delta, h);
             }
         }
 
@@ -1927,5 +2039,37 @@ mod tests {
             }
         }
         assert_eq!(runs_checked, 8 * 6);
+    }
+
+    #[test]
+    fn traces_prop_arm_is_deterministic_and_uses_no_weight_transport() {
+        let train = toy(40, 16, 10, 4, 301);
+        let test = toy(20, 16, 10, 4, 302);
+        let c = cfg(24, 4).with_recurrent(true).with_adaptive(true);
+
+        let mut a = ShdAlifArm::new(&train[0], &c, ShdAlifRule::TracesProp, 88)
+            .with_contrastive_temperature(0.5)
+            .with_trace_decay(20.0);
+        let mut b = ShdAlifArm::new(&train[0], &c, ShdAlifRule::TracesProp, 88)
+            .with_contrastive_temperature(0.5)
+            .with_trace_decay(20.0);
+
+        let ra = a.train_and_evaluate_detailed(3, &train, &test);
+        let rb = b.train_and_evaluate_detailed(3, &train, &test);
+
+        assert_eq!(ra.accuracy.to_bits(), rb.accuracy.to_bits());
+        assert_eq!(ra.loss.to_bits(), rb.loss.to_bits());
+        assert_eq!(
+            a.arch.win.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b.arch.win.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "TracesProp input weights must be bit-identical for same seed"
+        );
+        assert_eq!(
+            a.arch.wrec.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b.arch.wrec.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "TracesProp recurrent weights must be bit-identical for same seed"
+        );
+        assert_eq!(ShdAlifRule::TracesProp.label(), SHD_ALIF_TRACES_PROP_LABEL);
+        assert!(!ShdAlifRule::TracesProp.is_ceiling());
     }
 }

@@ -46,6 +46,7 @@ pub mod runner_r2;
 pub mod runner_r2_credit;
 pub mod runner_rl_match;
 pub mod runner_shd_cal;
+pub mod runner_traces_prop;
 pub mod shd_cal_config;
 pub mod shd_dense;
 pub mod shd_sweep_runner;
@@ -190,6 +191,12 @@ pub use runner_r2_credit::{
 };
 pub use runner_rl_match::{RlMatchReport, RlMatchRunner, RlMatchSeedResult};
 pub use runner_shd_cal::{ShdCalReport, ShdCalRunner, ShdCalSeedResult};
+pub use runner_traces_prop::{
+    ArmStats, GridPoint, TracesPropConfig, TracesPropReport, TracesPropRunner,
+    TracesPropSeedResult, KILL_MAX_SHUFFLE_EXCESS, KILL_MIN_GAP_CLOSED_LCB95,
+    KILL_MIN_MEAN_ACCURACY, PILOT_SEEDS, SCIENTIFIC_MIN_SEEDS, TRACES_PROP_SHD_HASH_PREFIX,
+    TRACES_PROP_SHD_PROTOCOL_VERSION,
+};
 pub use shd_cal_config::{
     ShdCalConfig, C1_SHD_CAL_CHANCE, C1_SHD_CAL_EXPERIMENT, C1_SHD_CAL_HASH_PREFIX,
     C1_SHD_CAL_HIDDEN256_SCIENTIFIC_HASH, C1_SHD_CAL_PROTOCOL_VERSION,
