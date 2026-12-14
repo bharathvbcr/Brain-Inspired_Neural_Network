@@ -22,7 +22,7 @@ pub struct ReplayExample {
     pub label: u32,
 }
 
-/// Multiclass logistic regressor with optional fixed-capacity replay.
+/// Multiclass logistic regressor with optional fixed-capacity reservoir replay.
 #[derive(Clone, Debug)]
 pub struct C2ReplayBaseline {
     n_in: usize,
@@ -34,7 +34,8 @@ pub struct C2ReplayBaseline {
     /// Fixed-capacity raw replay buffer (disclosed; baseline-only).
     replay: Vec<ReplayExample>,
     replay_capacity: usize,
-    replay_cursor: usize,
+    seen: usize,
+    rng: Rng,
 }
 
 impl C2ReplayBaseline {
@@ -60,7 +61,8 @@ impl C2ReplayBaseline {
             b: vec![0.0; n_classes],
             replay: Vec::with_capacity(replay_capacity),
             replay_capacity,
-            replay_cursor: 0,
+            seen: 0,
+            rng: Rng::new(seed ^ 0xC2_5E5E_0001),
         }
     }
 
@@ -82,7 +84,7 @@ impl C2ReplayBaseline {
         self.replay_capacity
     }
 
-    /// Observe one example: update online, then maybe store in replay.
+    /// Observe one example: update online, then insert via Algorithm-R reservoir sampling.
     pub fn observe(&mut self, features: &[f32], label: u32) {
         assert_eq!(features.len(), self.n_in);
         self.sgd_step(features, label);
@@ -93,17 +95,19 @@ impl C2ReplayBaseline {
             features: features.to_vec(),
             label,
         };
+        self.seen = self.seen.saturating_add(1);
         if self.replay.len() < self.replay_capacity {
             self.replay.push(ex);
         } else {
-            self.replay[self.replay_cursor % self.replay_capacity] = ex;
-            self.replay_cursor = self.replay_cursor.wrapping_add(1);
+            let slot = self.rng.gen_index(self.seen);
+            if slot < self.replay_capacity {
+                self.replay[slot] = ex;
+            }
         }
-        // Replay rehearsal under the same capacity budget.
+        // Deterministic replay rehearsal under the same capacity budget.
         let n_replay = (self.replay.len() / 4).max(1).min(self.replay.len());
-        let start = self.replay_cursor % self.replay.len().max(1);
-        for i in 0..n_replay {
-            let j = (start + i) % self.replay.len();
+        for _ in 0..n_replay {
+            let j = self.rng.gen_index(self.replay.len());
             let feat = self.replay[j].features.clone();
             let lab = self.replay[j].label;
             self.sgd_step(&feat, lab);
@@ -198,5 +202,23 @@ mod tests {
             })
             .collect();
         assert!(b.accuracy(&probe) >= 0.99);
+    }
+
+    #[test]
+    fn reservoir_retains_early_classes_after_long_stream() {
+        let mut b = C2ReplayBaseline::new(5, 5, 0.25, 32, 11);
+        for class in 0..5u32 {
+            let mut x = vec![0.1; 5];
+            x[class as usize] = 0.9;
+            for _ in 0..80 {
+                b.observe(&x, class);
+            }
+        }
+        assert_eq!(b.replay_len(), 32);
+        let early = b.replay.iter().filter(|e| e.label < 4).count();
+        assert!(
+            early >= 12,
+            "expected Algorithm-R reservoir to retain earlier classes, got {early}/32"
+        );
     }
 }

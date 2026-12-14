@@ -6,6 +6,7 @@ pub mod c3_bptt_config;
 pub mod c3_config;
 pub mod c3_v2_config;
 pub mod config;
+pub mod continual_campaign;
 pub mod credit_config;
 pub mod credit_depth_dense;
 pub mod dfa_match_config;
@@ -74,6 +75,11 @@ pub use config::{
     C1_STRUCTURED_FB_PROTOCOL_VERSION, C1_STRUCTURED_FB_SOFT_EXPERIMENT_PREFIX,
     C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION, C1_STRUCTURED_FB_TEACH_EXPERIMENT_PREFIX,
     C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION,
+};
+pub use continual_campaign::{
+    current_binary_sha256, render_campaign_markdown, run_continual_campaign, CampaignCellRecord,
+    ContinualCampaignConfig, ContinualCampaignReport, CONTINUAL_CAMPAIGN_HASH_PREFIX,
+    CONTINUAL_CAMPAIGN_PROTOCOL_VERSION,
 };
 pub use credit_config::{
     CreditArm, CreditConfig, CREDIT_DFA_PROTOCOL_VERSION, CREDIT_EPROP_PROTOCOL_VERSION,
