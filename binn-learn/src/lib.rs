@@ -8,6 +8,7 @@ pub mod c2_replay_baseline;
 pub mod consolidation;
 pub mod contrastive;
 pub mod credit;
+pub mod drift_bptt_baseline;
 pub mod eligibility;
 pub mod eprop_baseline;
 pub mod input_rate_control;
@@ -50,6 +51,9 @@ pub use credit::{
     margin_weight, reinforce_term, CreditSignal, FixedRandomFeedback, LearnedReinforceFeedback,
     LearnedRpeCritic, MarginScaledCredit, MultiChannelComponents, MultiChannelNeuromodulator,
     PostSynapticCredit, ReinforceFeedback, RunningMeanBaseline,
+};
+pub use drift_bptt_baseline::{
+    ContinualBpttBaseline, SlidingWindowSgdBaseline, CONTINUAL_BPTT_LABEL, SLIDING_WINDOW_SGD_LABEL,
 };
 pub use eligibility::{
     decay, stdp, stdp_surrogate, DualEligibility, Eligibility, PlateauGatedEligibility,
@@ -131,4 +135,4 @@ pub use shd_temporal::{
 pub use surrogate_lif_baseline::{
     SurrogateLifReference, DEFAULT_SURROGATE_BETA, SURROGATE_LIF_REFERENCE_LABEL,
 };
-pub use three_factor::{CandidateSpike, Learner, ThreeFactor};
+pub use three_factor::{CandidateSpike, LearnWorkCounters, Learner, ThreeFactor};

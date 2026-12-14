@@ -25,7 +25,41 @@
 //! the trace the credit signal multiplies gets richer.
 
 use binn_core::{Csc, Csr, Tick};
-use binn_engine::{CellId, Engine};
+use binn_engine::{CellId, Engine, EngineWorkCounters};
+
+/// Disjoint operation counters exposed by `binn-learn` learners and baselines.
+///
+/// Mirrors `binn_data::WorkCounters` without creating a crate cycle; `binn-lab`
+/// copies these fields into `binn_data::WorkCounters` for F5 accounting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LearnWorkCounters {
+    pub source_spikes: u64,
+    pub synaptic_deliveries: u64,
+    pub cell_updates: u64,
+    pub plasticity_updates: u64,
+}
+
+impl LearnWorkCounters {
+    /// Combine engine forward counters with learner plasticity updates.
+    #[inline]
+    pub const fn from_engine(engine: EngineWorkCounters, plasticity_updates: u64) -> Self {
+        Self {
+            source_spikes: engine.source_spikes,
+            synaptic_deliveries: engine.synaptic_deliveries,
+            cell_updates: engine.cell_updates,
+            plasticity_updates,
+        }
+    }
+
+    /// Total unweighted operation count across all four disjoint buckets.
+    #[inline]
+    pub const fn total_ops(self) -> u64 {
+        self.source_spikes
+            .saturating_add(self.synaptic_deliveries)
+            .saturating_add(self.cell_updates)
+            .saturating_add(self.plasticity_updates)
+    }
+}
 
 use crate::eligibility::{self, Eligibility};
 use crate::modulators::Modulators;
@@ -74,6 +108,8 @@ pub struct ThreeFactor {
     last_spike: Vec<Option<Tick>>,
     /// Near-miss events to fold into the next absorb, then drained.
     pending_candidates: Vec<CandidateSpike>,
+    /// Cumulative synapse-application updates performed by this learner.
+    plasticity_updates: u64,
 }
 
 impl ThreeFactor {
@@ -90,7 +126,32 @@ impl ThreeFactor {
             spike_cursor: 0,
             last_spike: Vec::new(),
             pending_candidates: Vec::new(),
+            plasticity_updates: 0,
         }
+    }
+
+    /// Disclosed learnable parameter count on the bound engine (`nnz` synapses).
+    #[inline]
+    pub fn n_params(&self, engine: &Engine) -> usize {
+        engine.syn.len()
+    }
+
+    /// Cumulative plasticity updates recorded since creation or last reset.
+    #[inline]
+    pub fn plasticity_updates(&self) -> u64 {
+        self.plasticity_updates
+    }
+
+    /// Reset cumulative plasticity update counter.
+    #[inline]
+    pub fn reset_plasticity_updates(&mut self) {
+        self.plasticity_updates = 0;
+    }
+
+    /// Combined forward engine + plasticity work counters for compute-parity checks.
+    #[inline]
+    pub fn work_counters(&self, engine: &Engine) -> LearnWorkCounters {
+        LearnWorkCounters::from_engine(engine.work(), self.plasticity_updates)
     }
 
     /// Ablation: ignore eligibility (`e ≡ 0`).
@@ -379,6 +440,7 @@ impl ThreeFactor {
         let now = engine.time();
         self.absorb_spikes(engine);
         let n = self.apply_weights(engine, signal, now);
+        self.plasticity_updates = self.plasticity_updates.saturating_add(n);
         self.last_update = now;
         n
     }
