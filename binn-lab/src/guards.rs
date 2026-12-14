@@ -21,7 +21,7 @@
 //! The companion test `binn-lab/tests/report_verdict_guard.rs` fails the build
 //! if a verdict literal reappears in an experiment's report template.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Minimum evaluation-set size below which an accuracy is reported as
@@ -233,6 +233,91 @@ impl ReadoutAudit {
             defects.push(Degeneracy::UnderpoweredEvalSet);
         }
         if n > 0 && (n_true_labels == 0 || n_true_labels == n) {
+            defects.push(Degeneracy::SingleClassEvalSet);
+        }
+        if n > 0 && n_distinct_predictions <= 1 {
+            defects.push(Degeneracy::ConstantPrediction);
+        }
+        if n > 0 && (accuracy - constant_predictor_accuracy).abs() <= CONSTANT_PREDICTOR_EPS {
+            defects.push(Degeneracy::EqualsMajorityClass);
+        }
+        let n_distinct_states = probe.map(|p| p.n_distinct_states());
+        if let Some(states) = n_distinct_states {
+            if n > 1 && states <= 1 {
+                defects.push(Degeneracy::StimulusNotDelivered);
+            }
+        }
+        defects.sort_unstable();
+        defects.dedup();
+
+        Self {
+            n,
+            n_correct,
+            accuracy,
+            majority_class_rate,
+            constant_predictor_accuracy,
+            n_predicted_true,
+            n_distinct_predictions,
+            n_distinct_states,
+            accuracy_lcb95,
+            accuracy_ucb95,
+            defects,
+        }
+    }
+
+    /// Audit multiclass predictions (`u32` class IDs) against ground-truth labels.
+    ///
+    /// Preserves all degeneracy checks from [`ReadoutAudit::new`] for arbitrary
+    /// `K`-class problems (e.g. 4-class temporal order, 5-way few-shot, 20-class SHD).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `predictions.len() != truths.len()`.
+    pub fn new_multiclass(
+        predictions: &[u32],
+        truths: &[u32],
+        probe: Option<&StimulusProbe>,
+    ) -> Self {
+        assert_eq!(
+            predictions.len(),
+            truths.len(),
+            "predictions and truths must be the same length"
+        );
+        let n = predictions.len();
+        let n_correct = predictions
+            .iter()
+            .zip(truths.iter())
+            .filter(|(p, t)| p == t)
+            .count();
+        let accuracy = if n == 0 {
+            0.0
+        } else {
+            n_correct as f32 / n as f32
+        };
+
+        let mut truth_counts: BTreeMap<u32, usize> = BTreeMap::new();
+        for &t in truths {
+            *truth_counts.entry(t).or_insert(0) += 1;
+        }
+        let max_class_count = truth_counts.values().copied().max().unwrap_or(0);
+        let majority_class_rate = if n == 0 {
+            0.0
+        } else {
+            max_class_count as f32 / n as f32
+        };
+        let constant_predictor_accuracy = majority_class_rate;
+
+        let distinct_preds: BTreeSet<u32> = predictions.iter().copied().collect();
+        let n_distinct_predictions = distinct_preds.len();
+        let n_predicted_true = predictions.iter().filter(|&&p| p > 0).count();
+
+        let (accuracy_lcb95, accuracy_ucb95) = wilson_interval(n_correct, n, Z_95);
+
+        let mut defects = Vec::new();
+        if n < MIN_EVAL_SAMPLES {
+            defects.push(Degeneracy::UnderpoweredEvalSet);
+        }
+        if n > 0 && truth_counts.len() <= 1 {
             defects.push(Degeneracy::SingleClassEvalSet);
         }
         if n > 0 && n_distinct_predictions <= 1 {
@@ -875,5 +960,24 @@ mod tests {
         p.observe_indices(&[4, 5]);
         assert_eq!(p.n_observed(), 3);
         assert_eq!(p.n_distinct_states(), 2);
+    }
+
+    #[test]
+    fn multiclass_readout_audit_flags_constant_and_passes_healthy() {
+        let truths: Vec<u32> = (0..100).map(|i| (i % 5) as u32).collect();
+        let const_preds = vec![0u32; 100];
+        let bad = ReadoutAudit::new_multiclass(&const_preds, &truths, None);
+        assert!(bad.defects.contains(&Degeneracy::ConstantPrediction));
+        assert!(bad.is_degenerate());
+        assert_eq!(Verdict::evaluate(&bad, 0.5, true), Verdict::Degenerate);
+
+        let mut probe = StimulusProbe::new();
+        for i in 0..100 {
+            probe.observe_f32(&[i as f32, (i * 3) as f32]);
+        }
+        let good = ReadoutAudit::new_multiclass(&truths, &truths, Some(&probe));
+        assert!(!good.is_degenerate());
+        assert_eq!(good.n_distinct_predictions, 5);
+        assert_eq!(Verdict::evaluate(&good, 0.5, true), Verdict::Pass);
     }
 }
