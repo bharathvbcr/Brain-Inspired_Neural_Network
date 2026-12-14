@@ -15,6 +15,41 @@ pub const C2_PROTOCOL_VERSION: u64 = 1;
 /// Experiment name for the default C2 preset.
 pub const C2_EXPERIMENT: &str = "c2";
 
+/// Experiment name for the bounded excitatory + homeostatic C2 preset.
+pub const C2_BOUNDED_HOMEOSTATIC_EXPERIMENT: &str = "c2-bounded-homeostatic";
+
+/// Opt-in bounded excitatory plasticity, local homeostatic scaling, trial
+/// isolation, and decoupled target credit settings for C2.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundedHomeostaticConfig {
+    /// Strictly positive lower bound (`w_min > 0`) on `input -> hidden` synapses.
+    pub w_min: f32,
+    /// Upper bound on `input -> hidden` synapses during homeostatic scaling.
+    pub w_max: f32,
+    /// Sliding window (trials) for per-cell hidden firing-rate tracking.
+    pub homeostasis_window: usize,
+    /// Positive target afferent L1 norm per hidden cell.
+    pub target_afferent_norm: f32,
+    /// Per-trial multiplicative relaxation rate toward target afferent norm.
+    pub homeostasis_rate: f32,
+    /// Damping factor for over-active hidden cells (`rate > target_rate`).
+    pub overactivity_damping: f32,
+}
+
+impl BoundedHomeostaticConfig {
+    /// Default scientific parameters for bounded homeostatic C2 plasticity.
+    pub fn scientific_default() -> Self {
+        Self {
+            w_min: 0.02,
+            w_max: 1.50,
+            homeostasis_window: 32,
+            target_afferent_norm: 0.15,
+            homeostasis_rate: 0.25,
+            overactivity_damping: 0.0,
+        }
+    }
+}
+
 /// Public, hashable C2 configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct C2Config {
@@ -50,6 +85,10 @@ pub struct C2Config {
     pub quick: bool,
     /// Explicit acknowledgment that this run overrides the v8 G2 kill-gate.
     pub kill_gate_override: bool,
+    /// Opt-in bounded excitatory plasticity + homeostatic scaling + trial isolation.
+    ///
+    /// `None` preserves the canonical baseline `c2-c45f08841f2f9df9` bit-identically.
+    pub bounded_homeostatic: Option<BoundedHomeostaticConfig>,
 }
 
 impl C2Config {
@@ -72,7 +111,25 @@ impl C2Config {
             scientific_n_seeds: 10,
             quick: false,
             kill_gate_override: false,
+            bounded_homeostatic: None,
         }
+    }
+
+    /// Opt-in scientific C2 schedule with bounded excitatory plasticity,
+    /// local homeostatic scaling, trial pairing resets, and decoupled target credit.
+    pub fn c2_bounded_homeostatic() -> Self {
+        let mut c = Self::c2_default();
+        c.experiment = C2_BOUNDED_HOMEOSTATIC_EXPERIMENT.into();
+        c.bounded_homeostatic = Some(BoundedHomeostaticConfig::scientific_default());
+        c
+    }
+
+    /// Quick/PILOT schedule for bounded homeostatic C2.
+    pub fn c2_bounded_homeostatic_quick() -> Self {
+        let mut c = Self::c2_quick();
+        c.experiment = C2_BOUNDED_HOMEOSTATIC_EXPERIMENT.into();
+        c.bounded_homeostatic = Some(BoundedHomeostaticConfig::scientific_default());
+        c
     }
 
     /// Quick/PILOT schedule for CI + smoke.
@@ -90,7 +147,12 @@ impl C2Config {
 
     /// Known presets for hash round-trips.
     pub fn known_presets() -> Vec<Self> {
-        vec![Self::c2_default(), Self::c2_quick()]
+        vec![
+            Self::c2_default(),
+            Self::c2_quick(),
+            Self::c2_bounded_homeostatic(),
+            Self::c2_bounded_homeostatic_quick(),
+        ]
     }
 
     /// Reproduce a run from a previously printed hex hash of a known preset.
@@ -136,6 +198,15 @@ impl C2Config {
         mix(&mut h, self.baseline_lr.to_bits() as u64);
         mix(&mut h, self.scientific_n_seeds as u64);
         mix(&mut h, u64::from(self.quick));
+        if let Some(ref bh) = self.bounded_homeostatic {
+            mix(&mut h, 0xB00D_40AE_57A7);
+            mix(&mut h, bh.w_min.to_bits() as u64);
+            mix(&mut h, bh.w_max.to_bits() as u64);
+            mix(&mut h, bh.homeostasis_window as u64);
+            mix(&mut h, bh.target_afferent_norm.to_bits() as u64);
+            mix(&mut h, bh.homeostasis_rate.to_bits() as u64);
+            mix(&mut h, bh.overactivity_damping.to_bits() as u64);
+        }
         h
     }
 
@@ -206,6 +277,18 @@ mod tests {
     fn pinned_c2_hashes() {
         assert_eq!(C2Config::c2_default().hash_string(), "c2-c45f08841f2f9df9");
         assert_eq!(C2Config::c2_quick().hash_string(), "c2-ddc6176952829d90");
+        assert_eq!(
+            C2Config::c2_bounded_homeostatic().hash_string(),
+            "c2-4854307231dd030f"
+        );
+        assert_ne!(
+            C2Config::c2_bounded_homeostatic().hash_string(),
+            C2Config::c2_default().hash_string()
+        );
+        assert_ne!(
+            C2Config::c2_bounded_homeostatic_quick().hash_string(),
+            C2Config::c2_quick().hash_string()
+        );
     }
 
     #[test]

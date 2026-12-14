@@ -15,7 +15,10 @@ use binn_data::{
     ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample,
 };
 use binn_engine::{CellId, Engine};
-use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL};
+use binn_learn::{
+    C2ReplayBaseline, HomeostaticScaler, Modulators, PostSynapticCredit, ThreeFactor,
+    C2_REPLAY_BASELINE_LABEL,
+};
 
 use crate::c2_config::C2Config;
 use crate::runner::clear_eligibility;
@@ -66,6 +69,41 @@ impl GateG3Verdict {
     }
 }
 
+/// Multi-seed summary statistics (mean, population std dev, min, max).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpreadStats {
+    pub mean: f32,
+    pub std_dev: f32,
+    pub min: f32,
+    pub max: f32,
+}
+
+impl SpreadStats {
+    /// Compute spread statistics over an iterator of finite values.
+    pub fn from_values(iter: impl Iterator<Item = f32>) -> Self {
+        let v: Vec<f32> = iter.collect();
+        if v.is_empty() {
+            return Self {
+                mean: 0.0,
+                std_dev: 0.0,
+                min: 0.0,
+                max: 0.0,
+            };
+        }
+        let n = v.len() as f32;
+        let mean = v.iter().sum::<f32>() / n;
+        let var = v.iter().map(|&x| (x - mean) * (x - mean)).sum::<f32>() / n;
+        let min = v.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        Self {
+            mean,
+            std_dev: var.sqrt(),
+            min,
+            max,
+        }
+    }
+}
+
 /// Per-seed C2 outcomes.
 #[derive(Clone, Debug)]
 pub struct C2SeedResult {
@@ -90,6 +128,10 @@ pub struct C2SeedResult {
     pub final_accuracy_local: f32,
     /// Final mean accuracy on all classes (baseline).
     pub final_accuracy_baseline: f32,
+    /// GC7 mean hidden-area activity sparsity (`winners / N <= k / N`) over all cycles.
+    pub mean_activity_sparsity: f32,
+    /// Number of class phases in which the hidden layer fired (`winners > 0`).
+    pub active_phases: usize,
 }
 
 /// Aggregated C2 report.
@@ -102,6 +144,13 @@ pub struct C2Report {
     pub seeds: Vec<C2SeedResult>,
     pub mean_forgetting_local: f32,
     pub mean_forgetting_baseline: f32,
+    pub mean_final_accuracy_local: f32,
+    pub mean_final_accuracy_baseline: f32,
+    pub forgetting_local_spread: SpreadStats,
+    pub forgetting_baseline_spread: SpreadStats,
+    pub final_accuracy_local_spread: SpreadStats,
+    pub final_accuracy_baseline_spread: SpreadStats,
+    pub mean_activity_sparsity: f32,
     pub mean_forgetting_high: f32,
     pub mean_forgetting_low: f32,
     pub mean_forgetting_shuffle: f32,
@@ -134,8 +183,19 @@ impl C2Runner {
             seeds.push(run_c2_seed(config, seed));
         }
 
-        let mean_forgetting_local = mean_f32(seeds.iter().map(|s| s.mean_forgetting_local));
-        let mean_forgetting_baseline = mean_f32(seeds.iter().map(|s| s.mean_forgetting_baseline));
+        let forgetting_local_spread =
+            SpreadStats::from_values(seeds.iter().map(|s| s.mean_forgetting_local));
+        let forgetting_baseline_spread =
+            SpreadStats::from_values(seeds.iter().map(|s| s.mean_forgetting_baseline));
+        let final_accuracy_local_spread =
+            SpreadStats::from_values(seeds.iter().map(|s| s.final_accuracy_local));
+        let final_accuracy_baseline_spread =
+            SpreadStats::from_values(seeds.iter().map(|s| s.final_accuracy_baseline));
+        let mean_forgetting_local = forgetting_local_spread.mean;
+        let mean_forgetting_baseline = forgetting_baseline_spread.mean;
+        let mean_final_accuracy_local = final_accuracy_local_spread.mean;
+        let mean_final_accuracy_baseline = final_accuracy_baseline_spread.mean;
+        let mean_activity_sparsity = mean_f32(seeds.iter().map(|s| s.mean_activity_sparsity));
         let mean_forgetting_high = mean_f32(seeds.iter().map(|s| s.forgetting_force_high));
         let mean_forgetting_low = mean_f32(seeds.iter().map(|s| s.forgetting_force_low));
         let mean_forgetting_shuffle = mean_f32(seeds.iter().map(|s| s.forgetting_shuffle));
@@ -160,6 +220,13 @@ impl C2Runner {
             seeds,
             mean_forgetting_local,
             mean_forgetting_baseline,
+            mean_final_accuracy_local,
+            mean_final_accuracy_baseline,
+            forgetting_local_spread,
+            forgetting_baseline_spread,
+            final_accuracy_local_spread,
+            final_accuracy_baseline_spread,
+            mean_activity_sparsity,
             mean_forgetting_high,
             mean_forgetting_low,
             mean_forgetting_shuffle,
@@ -193,6 +260,17 @@ impl C2Runner {
             "- baseline: `{}` (replay_capacity={}, lr={})\n",
             report.baseline_label, config.baseline_replay_capacity, config.baseline_lr
         ));
+        if let Some(ref bh) = config.bounded_homeostatic {
+            md.push_str(&format!(
+                "- plasticity mode: `bounded-homeostatic` (w_min={}, w_max={}, window={}, target_norm={}, rate={}, damping={})\n",
+                bh.w_min,
+                bh.w_max,
+                bh.homeostasis_window,
+                bh.target_afferent_norm,
+                bh.homeostasis_rate,
+                bh.overactivity_damping
+            ));
+        }
         md.push_str(&format!(
             "- G3 verdict: **{}**\n\n",
             report.verdict.as_str()
@@ -202,15 +280,38 @@ impl C2Runner {
         md.push_str(&format!(
             "| metric | value |\n|---|---:|\n\
              | mean forgetting (local) | {:.4} |\n\
+             | forgetting spread (local: std / min / max) | {:.4} / {:.4} / {:.4} |\n\
              | mean forgetting (replay baseline) | {:.4} |\n\
+             | forgetting spread (baseline: std / min / max) | {:.4} / {:.4} / {:.4} |\n\
              | local below baseline | {} |\n\
+             | mean final accuracy (local) | {:.4} |\n\
+             | final accuracy spread (local: std / min / max) | {:.4} / {:.4} / {:.4} |\n\
+             | mean final accuracy (replay baseline) | {:.4} |\n\
+             | final accuracy spread (baseline: std / min / max) | {:.4} / {:.4} / {:.4} |\n\
+             | mean GC7 activity sparsity (cap k/N = {:.4}) | {:.4} |\n\
              | forgetting force-high | {:.4} |\n\
              | forgetting force-low | {:.4} |\n\
              | forgetting shuffle | {:.4} |\n\
              | intervention direction (high > low) | {} |\n\n",
             report.mean_forgetting_local,
+            report.forgetting_local_spread.std_dev,
+            report.forgetting_local_spread.min,
+            report.forgetting_local_spread.max,
             report.mean_forgetting_baseline,
+            report.forgetting_baseline_spread.std_dev,
+            report.forgetting_baseline_spread.min,
+            report.forgetting_baseline_spread.max,
             report.below_baseline,
+            report.mean_final_accuracy_local,
+            report.final_accuracy_local_spread.std_dev,
+            report.final_accuracy_local_spread.min,
+            report.final_accuracy_local_spread.max,
+            report.mean_final_accuracy_baseline,
+            report.final_accuracy_baseline_spread.std_dev,
+            report.final_accuracy_baseline_spread.min,
+            report.final_accuracy_baseline_spread.max,
+            config.nominal_activity_fraction(),
+            report.mean_activity_sparsity,
             report.mean_forgetting_high,
             report.mean_forgetting_low,
             report.mean_forgetting_shuffle,
@@ -219,12 +320,12 @@ impl C2Runner {
 
         md.push_str("## Per-seed\n\n");
         md.push_str(
-            "| seed | forget_local | forget_baseline | high | low | shuffle | overlap | acc_local | acc_base |\n",
+            "| seed | forget_local | forget_baseline | high | low | shuffle | overlap | acc_local | acc_base | activity_sparsity | active_phases |\n",
         );
-        md.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        md.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         for s in &report.seeds {
             md.push_str(&format!(
-                "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
+                "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {} |\n",
                 s.seed,
                 s.mean_forgetting_local,
                 s.mean_forgetting_baseline,
@@ -233,7 +334,9 @@ impl C2Runner {
                 s.forgetting_shuffle,
                 s.mean_assembly_overlap,
                 s.final_accuracy_local,
-                s.final_accuracy_baseline
+                s.final_accuracy_baseline,
+                s.mean_activity_sparsity,
+                s.active_phases
             ));
         }
         md.push('\n');
@@ -283,6 +386,8 @@ fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
         n_params_baseline: baseline.n_params,
         final_accuracy_local: natural.final_accuracy,
         final_accuracy_baseline: baseline.final_accuracy,
+        mean_activity_sparsity: natural.mean_activity_sparsity,
+        active_phases: natural.active_phases,
     }
 }
 
@@ -291,6 +396,8 @@ struct ContinualOutcome {
     mean_overlap: f32,
     final_accuracy: f32,
     n_params: usize,
+    mean_activity_sparsity: f32,
+    active_phases: usize,
 }
 
 fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
@@ -347,6 +454,8 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
         mean_overlap: 0.0,
         final_accuracy: final_acc,
         n_params: baseline.n_params(),
+        mean_activity_sparsity: 0.0,
+        active_phases: 0,
     }
 }
 
@@ -372,8 +481,26 @@ fn run_local_continual(
     let readout_boost = (1.15 / init_w.max(1e-3)).clamp(1.0, 12.0);
     boost_readouts(&mut eng, readout0, n_classes, readout_boost);
 
-    let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, config.k_wta);
+    let hidden_range = n_in as CellId..(n_in + n_hidden) as CellId;
+    let mut area = Area::new(hidden_range.clone(), config.k_wta);
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
+    let mut scaler = if let Some(ref bh) = config.bounded_homeostatic {
+        learner = learner.with_excitatory_floor(hidden_range.clone(), bh.w_min);
+        Some(HomeostaticScaler::new(
+            hidden_range,
+            0..n_in as CellId,
+            bh.homeostasis_window,
+            config.nominal_activity_fraction(),
+            bh.target_afferent_norm,
+            bh.homeostasis_rate,
+            bh.overactivity_damping,
+            bh.w_min,
+            bh.w_max,
+        ))
+    } else {
+        None
+    };
+    let bounded_mode = config.bounded_homeostatic.is_some();
     let enc = LatencyEncoder::new(n_in, (config.stream.sequence_len as Tick).max(1), 0);
 
     let mut class_assemblies: Vec<Vec<CellId>> = vec![Vec::new(); n_classes];
@@ -381,13 +508,18 @@ fn run_local_continual(
     let mut forgettings = Vec::new();
     let mut t_cursor: Tick = 0;
     let mut intervention_rng = Rng::new(seed ^ 0x0FE8_1AF0);
+    let mut active_phases = 0usize;
 
     while !stream.exhausted() {
         let class = stream.phase();
         let batch = stream.drain_phase_train();
         let mut assembly_hits: Vec<usize> = vec![0; n_hidden];
+        let mut phase_had_spike = false;
 
         for ex in &batch {
+            if bounded_mode {
+                learner.reset_pairing_state();
+            }
             let reserved = reserved_set(
                 intervention,
                 &class_assemblies,
@@ -408,15 +540,26 @@ fn run_local_continual(
                 n_classes,
                 t_cursor,
                 true,
+                bounded_mode,
                 reserved.as_ref(),
             );
+            if !active.is_empty() {
+                phase_had_spike = true;
+            }
             for &cell in &active {
                 let idx = cell as usize - n_in;
                 if idx < n_hidden {
                     assembly_hits[idx] += 1;
                 }
             }
+            if let Some(ref mut homeo) = scaler {
+                homeo.record_activity(&active);
+                homeo.apply(&mut eng);
+            }
             t_cursor = eng.time() + 20;
+        }
+        if phase_had_spike {
+            active_phases += 1;
         }
 
         // Record assembly as top-k most frequently active cells.
@@ -443,6 +586,7 @@ fn run_local_continual(
             &probe,
             readout0,
             n_classes,
+            bounded_mode,
             &mut t_cursor,
         );
 
@@ -456,6 +600,7 @@ fn run_local_continual(
                 &p,
                 readout0,
                 n_classes,
+                bounded_mode,
                 &mut t_cursor,
             );
             forgettings.push(Metrics::forgetting(initial as f64, after as f64) as f32);
@@ -477,6 +622,7 @@ fn run_local_continual(
             &p,
             readout0,
             n_classes,
+            bounded_mode,
             &mut t_cursor,
         );
     }
@@ -496,6 +642,8 @@ fn run_local_continual(
         mean_overlap: mean_f32(overlaps.into_iter()),
         final_accuracy: final_acc,
         n_params: nnz,
+        mean_activity_sparsity: area.activity.mean_activity_sparsity(),
+        active_phases,
     }
 }
 
@@ -559,6 +707,7 @@ fn eval_local(
     probe: &[ClassIncExample],
     readout0: CellId,
     n_classes: usize,
+    bounded_mode: bool,
     t_cursor: &mut Tick,
 ) -> f32 {
     if probe.is_empty() {
@@ -566,6 +715,9 @@ fn eval_local(
     }
     let mut ok = 0usize;
     for ex in probe {
+        if bounded_mode {
+            learner.reset_pairing_state();
+        }
         let (_active, correct) = run_multiclass_trial(
             eng,
             learner,
@@ -577,6 +729,7 @@ fn eval_local(
             n_classes,
             *t_cursor,
             false,
+            bounded_mode,
             None,
         );
         if correct {
@@ -599,6 +752,7 @@ fn run_multiclass_trial(
     n_classes: usize,
     t0: Tick,
     train: bool,
+    bounded_mode: bool,
     reserved: Option<&ReservedPolicy>,
 ) -> (Vec<CellId>, bool) {
     let frame_stride = enc.max_delay().saturating_add(1);
@@ -627,16 +781,46 @@ fn run_multiclass_trial(
     let selection_until = latest_input_at
         .checked_add(eng.max_synaptic_delay().max(1))
         .expect("selection window overflow");
-    let _ = eng.step_until(selection_until);
 
-    let mut scores: Vec<(CellId, f32)> = hidden_cells
-        .iter()
-        .map(|&cell| {
-            eng.cell_mut(cell).advance_to(selection_until);
-            (cell, eng.cell(cell).v)
-        })
-        .filter(|(_, v)| v.is_finite() && *v > 0.0)
-        .collect();
+    let mut scores: Vec<(CellId, f32)> = if bounded_mode {
+        // Time-to-first-spike (early-wave) k-WTA: step tick-by-tick through the
+        // input window and select as soon as at least `k` hidden cells receive
+        // positive afferent drive, matching LatencyEncoder's early-spike code.
+        let target_k = area.effective_k().max(1);
+        let mut wave_tick = selection_until;
+        let mut wave_scores = Vec::new();
+        for tick in t0..=selection_until {
+            let _ = eng.step_until(tick);
+            wave_scores.clear();
+            for &cell in &hidden_cells {
+                eng.cell_mut(cell).advance_to(tick);
+                let v = eng.cell(cell).v;
+                if v.is_finite() && v > 0.0 {
+                    wave_scores.push((cell, v));
+                }
+            }
+            if wave_scores.len() >= target_k {
+                wave_tick = tick;
+                break;
+            }
+        }
+        // Discard any remaining late-frame input events so they do not pollute
+        // subsequent readout or STDP pairing ticks.
+        if wave_tick < selection_until {
+            eng.close_inhibited_cycle();
+        }
+        wave_scores
+    } else {
+        let _ = eng.step_until(selection_until);
+        hidden_cells
+            .iter()
+            .map(|&cell| {
+                eng.cell_mut(cell).advance_to(selection_until);
+                (cell, eng.cell(cell).v)
+            })
+            .filter(|(_, v)| v.is_finite() && *v > 0.0)
+            .collect()
+    };
 
     // Mechanistic overlap intervention: bias scores before k-WTA.
     if let Some(policy) = reserved {
@@ -646,6 +830,13 @@ fn run_multiclass_trial(
                 for (cell, v) in &mut scores {
                     if set.contains(cell) {
                         *v += 10.0;
+                    }
+                }
+                if bounded_mode {
+                    for &cell in &set {
+                        if !scores.iter().any(|(c, _)| *c == cell) {
+                            scores.push((cell, 10.0));
+                        }
                     }
                 }
             }
@@ -663,7 +854,13 @@ fn run_multiclass_trial(
     for &cell in &hidden_cells {
         eng.cell_mut(cell).v = 0.0;
     }
-    let winner_at = selection_until
+    let winner_at = eng
+        .time()
+        .max(if bounded_mode {
+            eng.time()
+        } else {
+            selection_until
+        })
         .checked_add(1)
         .expect("winner time overflow");
     for &cell in &active_cells {
@@ -697,15 +894,22 @@ fn run_multiclass_trial(
 
     if train {
         let correct = pred == label;
-        let reward = if correct { 1.0 } else { -1.0 };
-        eng.force_spike(selected, action_at);
-        let until_sel = action_at
-            .checked_add(delay)
-            .expect("selected horizon overflow");
-        let _ = eng.step_until(until_sel);
-        let _ = learner.update_counted(eng, Modulators::reward(reward));
-        clear_eligibility(eng);
-        if !correct && target != selected {
+        if bounded_mode && !correct && target != selected {
+            // Decoupled target credit: isolate misprediction depression to the
+            // mispredicted `hidden -> selected` readout synapses while preserving
+            // `input -> hidden` eligibility for the `+1.0` target pass.
+            eng.force_spike(selected, action_at);
+            let until_sel = action_at
+                .checked_add(delay)
+                .expect("selected horizon overflow");
+            let _ = eng.step_until(until_sel);
+            let mut dep_credit = PostSynapticCredit::zeros(eng.num_cells());
+            dep_credit.set(selected, -1.0);
+            let _ = learner.update_with_credit_counted(eng, &dep_credit);
+            for (_, edge) in eng.conn_rev.incoming(selected as usize) {
+                eng.syn.touch_elig(edge as usize).eligibility = 0.0;
+            }
+
             let target_at = until_sel
                 .checked_add(2)
                 .expect("target action time overflow");
@@ -714,8 +918,34 @@ fn run_multiclass_trial(
                 .checked_add(delay)
                 .expect("target horizon overflow");
             let _ = eng.step_until(until_tgt);
-            let _ = learner.update_counted(eng, Modulators::reward(1.0));
+            let mut tgt_credit = PostSynapticCredit::zeros(eng.num_cells());
+            tgt_credit.set(target, 1.0);
+            for &h in &hidden_cells {
+                tgt_credit.set(h, 1.0);
+            }
+            let _ = learner.update_with_credit_counted(eng, &tgt_credit);
             clear_eligibility(eng);
+        } else {
+            let reward = if correct { 1.0 } else { -1.0 };
+            eng.force_spike(selected, action_at);
+            let until_sel = action_at
+                .checked_add(delay)
+                .expect("selected horizon overflow");
+            let _ = eng.step_until(until_sel);
+            let _ = learner.update_counted(eng, Modulators::reward(reward));
+            clear_eligibility(eng);
+            if !correct && target != selected {
+                let target_at = until_sel
+                    .checked_add(2)
+                    .expect("target action time overflow");
+                eng.force_spike(target, target_at);
+                let until_tgt = target_at
+                    .checked_add(delay)
+                    .expect("target horizon overflow");
+                let _ = eng.step_until(until_tgt);
+                let _ = learner.update_counted(eng, Modulators::reward(1.0));
+                clear_eligibility(eng);
+            }
         }
     } else {
         eng.force_spike(selected, action_at);
@@ -725,10 +955,15 @@ fn run_multiclass_trial(
         let _ = eng.step_until(until);
     }
 
+    let end_time = eng.time();
     for (&cell, &theta) in hidden_cells.iter().zip(saved_thresholds.iter()) {
         let hidden = eng.cell_mut(cell);
         hidden.theta = theta;
         hidden.v = 0.0;
+        if bounded_mode {
+            hidden.v_dend = [0.0; binn_engine::K];
+            hidden.last = end_time;
+        }
     }
     eng.close_inhibited_cycle();
 
@@ -922,5 +1157,252 @@ mod tests {
             OverlapIntervention::ShuffleOverlap.as_str(),
             "shuffle-overlap"
         );
+    }
+
+    #[test]
+    fn c2_default_parity_matches_archived_baseline() {
+        // Verify canonical hash and quick + scientific baseline parity.
+        let mut quick_cfg = C2Config::c2_quick();
+        assert_eq!(quick_cfg.hash_string(), "c2-ddc6176952829d90");
+        quick_cfg.kill_gate_override = true;
+        let mut runner = C2Runner::new();
+        let quick_a = runner.run_c2(&quick_cfg);
+        let quick_b = runner.run_c2(&quick_cfg);
+        assert_eq!(
+            quick_a.mean_forgetting_local.to_bits(),
+            quick_b.mean_forgetting_local.to_bits()
+        );
+        assert_eq!(
+            quick_a.mean_final_accuracy_local.to_bits(),
+            quick_b.mean_final_accuracy_local.to_bits()
+        );
+
+        let mut sci_cfg = C2Config::c2_default();
+        assert_eq!(sci_cfg.hash_string(), "c2-c45f08841f2f9df9");
+        sci_cfg.kill_gate_override = true;
+        let report = runner.run_c2(&sci_cfg);
+        assert_eq!(report.config_hash, "c2-c45f08841f2f9df9");
+        assert_eq!(report.verdict, GateG3Verdict::Fail);
+        assert!((report.mean_forgetting_local - 0.8948).abs() < 1e-4);
+        assert!((report.mean_forgetting_baseline - 0.2725).abs() < 1e-4);
+        assert!((report.mean_forgetting_high - 0.8360).abs() < 1e-4);
+        assert!((report.mean_forgetting_low - 0.1735).abs() < 1e-4);
+        assert!((report.mean_forgetting_shuffle - 0.6479).abs() < 1e-4);
+        assert!((report.mean_final_accuracy_local - 0.2165).abs() < 1e-4);
+        assert!((report.mean_final_accuracy_baseline - 0.6575).abs() < 1e-4);
+    }
+
+    #[test]
+    fn bounded_homeostatic_keeps_afferents_positive_and_hidden_active_all_phases() {
+        let mut cfg = C2Config::c2_bounded_homeostatic();
+        cfg.kill_gate_override = true;
+        let bh = cfg.bounded_homeostatic.as_ref().unwrap().clone();
+        let seed = cfg.seeds()[0];
+
+        // Trace the full 5-phase training loop and inspect all input->hidden weights.
+        let mut stream_cfg = cfg.stream.clone();
+        stream_cfg.seed ^= seed;
+        let mut stream = ClassIncrementalStream::new(stream_cfg);
+        let n_in = cfg.stream.n_features;
+        let n_hidden = cfg.n_hidden;
+        let n_classes = cfg.stream.n_classes;
+        let readout0 = (n_in + n_hidden) as CellId;
+        let n_cells = n_in + n_hidden + n_classes;
+        let hidden_range = n_in as CellId..(n_in + n_hidden) as CellId;
+
+        let mut eng = Engine::with_cells(n_cells);
+        let (conn, init_w) = build_multiclass_sparse(&cfg, seed, n_in, n_hidden, n_classes);
+        let nnz = conn.nnz();
+        eng.set_connectivity(conn, vec![init_w; nnz]);
+        let readout_boost = (1.15 / init_w.max(1e-3)).clamp(1.0, 12.0);
+        boost_readouts(&mut eng, readout0, n_classes, readout_boost);
+
+        let mut area = Area::new(hidden_range.clone(), cfg.k_wta);
+        let mut learner = ThreeFactor::new(cfg.eta, cfg.lambda, cfg.tau_e)
+            .with_excitatory_floor(hidden_range.clone(), bh.w_min);
+        let mut scaler = HomeostaticScaler::new(
+            hidden_range.clone(),
+            0..n_in as CellId,
+            bh.homeostasis_window,
+            cfg.nominal_activity_fraction(),
+            bh.target_afferent_norm,
+            bh.homeostasis_rate,
+            bh.overactivity_damping,
+            bh.w_min,
+            bh.w_max,
+        );
+        let enc = LatencyEncoder::new(n_in, (cfg.stream.sequence_len as Tick).max(1), 0);
+        let mut t_cursor: Tick = 0;
+        let mut active_phases = 0usize;
+
+        while !stream.exhausted() {
+            let batch = stream.drain_phase_train();
+            let mut phase_active = false;
+            for ex in &batch {
+                learner.reset_pairing_state();
+                let (active, _) = run_multiclass_trial(
+                    &mut eng,
+                    &mut learner,
+                    &mut area,
+                    &enc,
+                    &ex.sequence,
+                    ex.label,
+                    readout0,
+                    n_classes,
+                    t_cursor,
+                    true,
+                    true,
+                    None,
+                );
+                if !active.is_empty() {
+                    phase_active = true;
+                }
+                scaler.record_activity(&active);
+                scaler.apply(&mut eng);
+                t_cursor = eng.time() + 20;
+            }
+            assert!(phase_active, "hidden layer silenced during phase");
+            active_phases += 1;
+
+            // Every input->hidden synapse must remain strictly positive (>= w_min).
+            for pre in 0..n_in {
+                let start = eng.conn.row_ptr[pre] as usize;
+                let end = eng.conn.row_ptr[pre + 1] as usize;
+                for edge in start..end {
+                    let post = eng.conn.col[edge];
+                    if hidden_range.contains(&post) {
+                        assert!(
+                            eng.edge_w[edge] >= bh.w_min && eng.edge_w[edge] > 0.0,
+                            "input->hidden edge {edge} dropped to {}",
+                            eng.edge_w[edge]
+                        );
+                        assert_eq!(
+                            eng.edge_w[edge].to_bits(),
+                            eng.syn.get(edge).unwrap().weight.to_bits()
+                        );
+                    }
+                }
+            }
+            if !stream.advance_phase() {
+                break;
+            }
+        }
+        assert_eq!(active_phases, n_classes);
+        let sparsity = area.activity.mean_activity_sparsity();
+        assert!(sparsity > 0.0 && sparsity <= cfg.nominal_activity_fraction() + 1e-6);
+    }
+
+    #[test]
+    fn bounded_homeostatic_is_bit_identical_deterministic() {
+        let mut cfg = C2Config::c2_bounded_homeostatic_quick();
+        cfg.kill_gate_override = true;
+        cfg.n_seeds = 1;
+        let seed = cfg.seeds()[0];
+
+        // Check 0-ULP identical weights and spike logs on two independent runs.
+        let run_trace = || {
+            let bh = cfg.bounded_homeostatic.as_ref().unwrap();
+            let mut stream_cfg = cfg.stream.clone();
+            stream_cfg.seed ^= seed;
+            let mut stream = ClassIncrementalStream::new(stream_cfg);
+            let n_in = cfg.stream.n_features;
+            let n_hidden = cfg.n_hidden;
+            let n_classes = cfg.stream.n_classes;
+            let readout0 = (n_in + n_hidden) as CellId;
+            let hidden_range = n_in as CellId..(n_in + n_hidden) as CellId;
+
+            let mut eng = Engine::with_cells(n_in + n_hidden + n_classes);
+            let (conn, init_w) = build_multiclass_sparse(&cfg, seed, n_in, n_hidden, n_classes);
+            let nnz = conn.nnz();
+            eng.set_connectivity(conn, vec![init_w; nnz]);
+            let readout_boost = (1.15 / init_w.max(1e-3)).clamp(1.0, 12.0);
+            boost_readouts(&mut eng, readout0, n_classes, readout_boost);
+
+            let mut area = Area::new(hidden_range.clone(), cfg.k_wta);
+            let mut learner = ThreeFactor::new(cfg.eta, cfg.lambda, cfg.tau_e)
+                .with_excitatory_floor(hidden_range.clone(), bh.w_min);
+            let mut scaler = HomeostaticScaler::new(
+                hidden_range,
+                0..n_in as CellId,
+                bh.homeostasis_window,
+                cfg.nominal_activity_fraction(),
+                bh.target_afferent_norm,
+                bh.homeostasis_rate,
+                bh.overactivity_damping,
+                bh.w_min,
+                bh.w_max,
+            );
+            let enc = LatencyEncoder::new(n_in, (cfg.stream.sequence_len as Tick).max(1), 0);
+            let mut t_cursor: Tick = 0;
+
+            while !stream.exhausted() {
+                for ex in stream.drain_phase_train() {
+                    learner.reset_pairing_state();
+                    let (active, _) = run_multiclass_trial(
+                        &mut eng,
+                        &mut learner,
+                        &mut area,
+                        &enc,
+                        &ex.sequence,
+                        ex.label,
+                        readout0,
+                        n_classes,
+                        t_cursor,
+                        true,
+                        true,
+                        None,
+                    );
+                    scaler.record_activity(&active);
+                    scaler.apply(&mut eng);
+                    t_cursor = eng.time() + 20;
+                }
+                if !stream.advance_phase() {
+                    break;
+                }
+            }
+            let w_bits: Vec<u32> = eng.edge_w.iter().map(|w| w.to_bits()).collect();
+            let spikes: Vec<(CellId, Tick)> = eng
+                .spikes()
+                .as_slice()
+                .iter()
+                .map(|sp| (sp.cell, sp.t))
+                .collect();
+            (w_bits, spikes)
+        };
+
+        let (w1, s1) = run_trace();
+        let (w2, s2) = run_trace();
+        assert_eq!(w1, w2, "weights must be 0-ULP identical across runs");
+        assert_eq!(s1, s2, "spike logs must be identical across runs");
+
+        let mut runner = C2Runner::new();
+        let r1 = runner.run_c2(&cfg);
+        let r2 = runner.run_c2(&cfg);
+        assert_eq!(
+            r1.mean_forgetting_local.to_bits(),
+            r2.mean_forgetting_local.to_bits()
+        );
+        assert_eq!(
+            r1.mean_final_accuracy_local.to_bits(),
+            r2.mean_final_accuracy_local.to_bits()
+        );
+        assert_eq!(
+            r1.mean_activity_sparsity.to_bits(),
+            r2.mean_activity_sparsity.to_bits()
+        );
+    }
+
+    #[test]
+    fn render_results_markdown_emits_spread_and_gc7_sparsity() {
+        let mut cfg = C2Config::c2_bounded_homeostatic_quick();
+        cfg.kill_gate_override = true;
+        let mut runner = C2Runner::new();
+        let report = runner.run_c2(&cfg);
+        let md = C2Runner::render_results_markdown(&report, &cfg);
+        assert!(md.contains("forgetting spread (local: std / min / max)"));
+        assert!(md.contains("final accuracy spread (local: std / min / max)"));
+        assert!(md.contains("mean GC7 activity sparsity"));
+        assert!(md.contains("activity_sparsity"));
+        assert!(md.contains("active_phases"));
     }
 }
