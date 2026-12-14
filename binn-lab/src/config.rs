@@ -339,6 +339,21 @@ pub struct Config {
     pub cf_sigma_frac: f32,
     /// Protocol 29 candidate budget as a multiple of `k_wta`.
     pub cf_candidate_multiple: usize,
+    /// Transfer-gap decomposition F1: clear `ThreeFactor.last_spike` at each
+    /// trial boundary independently of membrane reset. Off by default so
+    /// `c1-118207fbc3eaba53` stays bit-identical.
+    pub f1_clear_pairing: bool,
+    /// Transfer-gap decomposition F2: apply C3-style full dynamic membrane
+    /// reset at each trial boundary independently of `last_spike` reset. Off
+    /// by default so `c1-118207fbc3eaba53` stays bit-identical.
+    pub f2_full_membrane_reset: bool,
+    /// Transfer-gap decomposition F3: keep finite hidden threshold during
+    /// integrate (natural spiking). Off by default.
+    pub f3_natural_spiking: bool,
+    /// Transfer-gap decomposition F4: all hidden units fire and receive credit
+    /// instead of hard k-WTA selection. Off by default so `c1-118207fbc3eaba53`
+    /// stays bit-identical.
+    pub f4_all_units_update: bool,
 }
 
 impl Config {
@@ -381,7 +396,36 @@ impl Config {
             cf_lambda: 0.0,
             cf_sigma_frac: 0.0,
             cf_candidate_multiple: 0,
+            f1_clear_pairing: false,
+            f2_full_membrane_reset: false,
+            f3_natural_spiking: false,
+            f4_all_units_update: false,
         }
+    }
+
+    /// Opt-in 16-rung transfer-gap decomposition preset (`{F1, F2, F3, F4}`).
+    ///
+    /// When all four booleans are `false` on `c1_default()`, the hash and
+    /// execution remain bit-identical to `c1-118207fbc3eaba53`.
+    pub fn c1_decomposition(
+        f1_clear_pairing: bool,
+        f2_full_membrane_reset: bool,
+        f3_natural_spiking: bool,
+        f4_all_units_update: bool,
+    ) -> Self {
+        let mut c = Self::c1_default();
+        c.experiment = format!(
+            "c1-decomp-f1{}-f2{}-f3{}-f4{}",
+            u8::from(f1_clear_pairing),
+            u8::from(f2_full_membrane_reset),
+            u8::from(f3_natural_spiking),
+            u8::from(f4_all_units_update),
+        );
+        c.f1_clear_pairing = f1_clear_pairing;
+        c.f2_full_membrane_reset = f2_full_membrane_reset;
+        c.f3_natural_spiking = f3_natural_spiking;
+        c.f4_all_units_update = f4_all_units_update;
+        c
     }
 
     /// Short deterministic schedule for unit tests / CI (still ≥5 seeds).
@@ -1262,7 +1306,26 @@ impl Config {
             mix(&mut h, u64::from(self.init_w_rescale));
             mix(&mut h, u64::from(self.readout_gain_normalize));
         }
+        // Transfer-gap decomposition switches (F1–F4): mix only when active so
+        // `c1-118207fbc3eaba53` and every archived G2 hash stay bit-identical.
+        if self.uses_decomposition_switches() {
+            mix(&mut h, 0xDEC0_16F4_0000_0001u64);
+            mix(&mut h, u64::from(self.f1_clear_pairing));
+            mix(&mut h, u64::from(self.f2_full_membrane_reset));
+            mix(&mut h, u64::from(self.f3_natural_spiking));
+            mix(&mut h, u64::from(self.f4_all_units_update));
+        }
         h
+    }
+
+    /// True when any F1–F4 transfer-gap decomposition switch is active.
+    #[inline]
+    pub fn uses_decomposition_switches(&self) -> bool {
+        self.f1_clear_pairing
+            || self.f2_full_membrane_reset
+            || self.f3_natural_spiking
+            || self.f4_all_units_update
+            || self.experiment.starts_with("c1-decomp")
     }
 
     /// True when width / fan / rescale knobs are part of the scientific object.

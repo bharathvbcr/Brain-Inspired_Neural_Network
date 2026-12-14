@@ -16,6 +16,7 @@ pub mod gradient_clip;
 pub mod guards;
 #[cfg(feature = "tables")]
 pub mod harvest;
+pub mod headroom_config;
 pub mod instrument_status;
 pub mod logging;
 pub mod mac_probe_config;
@@ -39,6 +40,7 @@ pub mod runner_dfa_match;
 pub mod runner_dfa_spike;
 pub mod runner_eprop_true;
 pub mod runner_eventprop_match;
+pub mod runner_headroom;
 pub mod runner_match;
 pub mod runner_mech;
 pub mod runner_r1;
@@ -102,8 +104,12 @@ pub use eventprop_match_config::{
     C1_EVENTPROP_HASH_PREFIX, C1_EVENTPROP_PROTOCOL_VERSION,
 };
 pub use guards::{
-    gap_closed_clamped, gap_closed_exceeds_ceiling, wilson_interval, Degeneracy, ReadoutAudit,
-    StimulusProbe, Verdict, CONSTANT_PREDICTOR_EPS, MIN_EVAL_SAMPLES, Z_95,
+    gap_closed_clamped, gap_closed_exceeds_ceiling, wilson_interval, CeilingHealth, Degeneracy,
+    ReadoutAudit, StimulusProbe, Verdict, CONSTANT_PREDICTOR_EPS, MIN_EVAL_SAMPLES, Z_95,
+};
+pub use headroom_config::{
+    HeadroomConfig, C1_HEADROOM_EXPERIMENT, C1_HEADROOM_HASH_PREFIX, C1_HEADROOM_PROTOCOL_VERSION,
+    HEADROOM_CAL_MASTER_SEED, HEADROOM_CONF_MASTER_SEED, T4_CEILING_MAX, T4_CEILING_MIN,
 };
 pub use instrument_status::{
     authorize_campaign, CampaignKind, InstrumentState, SHD_INSTRUMENT_STATE,
@@ -180,6 +186,9 @@ pub use runner_eprop_true::{
 };
 pub use runner_eventprop_match::{
     EventPropMatchReport, EventPropMatchRunner, EventPropMatchSeedResult,
+};
+pub use runner_headroom::{
+    HeadroomArmSummary, HeadroomReport, HeadroomRunner, HeadroomSeedEval, SelectedGridPoint,
 };
 pub use runner_match::{gap_closed_matched, MatchReport, MatchRunner, MatchSeedResult};
 pub use runner_mech::{MechReport, MechRunner, MechSeedResult};

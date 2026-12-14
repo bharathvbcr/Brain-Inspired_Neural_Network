@@ -41,11 +41,12 @@ use std::process::ExitCode;
 
 use binn_lab::{
     scaled_k_wta, ConditionLabel, Config, DfaMatchConfig, DfaMatchRunner, EventPropMatchConfig,
-    EventPropMatchRunner, MacProbeConfig, MacProbeMode, MatchConfig, MatchRunner, MechConfig,
-    MechRunner, RlMatchConfig, RlMatchRunner, Runner, ShdCalConfig, ShdCalRunner,
-    DFA_LIVE_SIZE_ACC_FLOOR, DFA_LIVE_SIZE_GAP_LCB_CLEAR, FOUNDATION_MICRO_NNZ_HI,
-    FOUNDATION_MICRO_NNZ_LO, FOUNDATION_MICRO_TARGET_NNZ, FOUNDATION_MICRO_WALL_SECS_PER_SEED,
-    MAC_PROBE_FULL_C1_REFUSE_N, MAC_PROBE_K_WTA, MICRO_MAX_FAN_OUT,
+    EventPropMatchRunner, HeadroomConfig, HeadroomRunner, MacProbeConfig, MacProbeMode,
+    MatchConfig, MatchRunner, MechConfig, MechRunner, RlMatchConfig, RlMatchRunner, Runner,
+    ShdCalConfig, ShdCalRunner, DFA_LIVE_SIZE_ACC_FLOOR, DFA_LIVE_SIZE_GAP_LCB_CLEAR,
+    FOUNDATION_MICRO_NNZ_HI, FOUNDATION_MICRO_NNZ_LO, FOUNDATION_MICRO_TARGET_NNZ,
+    FOUNDATION_MICRO_WALL_SECS_PER_SEED, MAC_PROBE_FULL_C1_REFUSE_N, MAC_PROBE_K_WTA,
+    MICRO_MAX_FAN_OUT,
 };
 use binn_learn::MatchedForward;
 
@@ -78,6 +79,9 @@ fn main() -> ExitCode {
     let mut matched_rl = false;
     let mut matched_mech = false;
     let mut matched_eventprop = false;
+    let mut headroom = false;
+    let mut headroom_rung: usize = 1;
+    let mut headroom_logs: Option<PathBuf> = None;
     let mut shd_cal = false;
     let mut shd_full = false;
     let mut shd_smoke = false;
@@ -146,6 +150,24 @@ fn main() -> ExitCode {
             "--matched-mech" | "--mech" | "--credit-mech" => matched_mech = true,
             "--eventprop" | "--matched-eventprop" | "--matched-arch-eventprop" => {
                 matched_eventprop = true
+            }
+            "--headroom" | "--c1-headroom" => headroom = true,
+            "--headroom-rung" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(v) if v < binn_data::HEADROOM_DIFFICULTIES.len() => headroom_rung = v,
+                    other => {
+                        eprintln!(
+                            "--headroom-rung takes 0..{}, got {other:?}",
+                            binn_data::HEADROOM_DIFFICULTIES.len()
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--headroom-logs" => {
+                i += 1;
+                headroom_logs = args.get(i).map(PathBuf::from);
             }
             "--shd-cal" | "--shd" => shd_cal = true,
             "--shd-full" | "--shd-corpus" => {
@@ -417,6 +439,42 @@ fn main() -> ExitCode {
     if match_max_lag.is_some() && !(matched_arch || matched_dfa || matched_rl) {
         eprintln!("--max-lag requires --matched-arch, --matched-dfa or --matched-rl");
         return ExitCode::from(2);
+    }
+
+    if headroom {
+        let forward = matched_forward.unwrap_or(MatchedForward::FeedForward);
+        let cfg = if quick {
+            HeadroomConfig::quick(headroom_rung, forward)
+        } else {
+            HeadroomConfig::scientific(headroom_rung, forward)
+        };
+        if let Some(expected) = hash.as_deref() {
+            if cfg.hash_string() != expected {
+                eprintln!(
+                    "config hash mismatch: expected {expected}, got {}",
+                    cfg.hash_string()
+                );
+                return ExitCode::from(2);
+            }
+        }
+        let mut runner = HeadroomRunner::new();
+        let report = runner.run(&cfg);
+        let md = HeadroomRunner::render_markdown(&report, &cfg);
+        if let Some(path) = out {
+            if let Err(e) = binn_lab::write_report(&path, &md) {
+                eprintln!("failed to write headroom report: {e}");
+                return ExitCode::from(1);
+            }
+        } else {
+            print!("{md}");
+        }
+        if let Some(log_path) = headroom_logs {
+            if let Err(e) = binn_lab::write_report(&log_path, &report.gc7_logs_jsonl) {
+                eprintln!("failed to write headroom GC7 logs: {e}");
+                return ExitCode::from(1);
+            }
+        }
+        return ExitCode::SUCCESS;
     }
 
     if matched_arch {
