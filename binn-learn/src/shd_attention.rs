@@ -569,7 +569,7 @@ pub fn positional_code(t: usize, t_steps: usize, out: &mut [f32]) {
 }
 
 /// Everything the gradient pass needs from the forward pass.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AttentionCache {
     t_steps: usize,
     d_model: usize,
@@ -630,6 +630,140 @@ pub fn attention_logits(params: &AttentionParams, pooled: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+/// Add `W_a pooled` into `logits` in place without allocating a temporary `Vec`.
+pub fn attention_logits_add(params: &AttentionParams, pooled: &[f32], logits: &mut [f32]) {
+    let d = params.config.d_model;
+    debug_assert_eq!(logits.len(), params.n_classes);
+    for (class, logit) in logits.iter_mut().enumerate() {
+        let row = &params.w_a[class * d..(class + 1) * d];
+        let delta: f32 = row.iter().zip(pooled).map(|(w, p)| w * p).sum();
+        *logit += delta;
+    }
+}
+
+/// Pre-transposed static weight matrices for one [`AttentionBlock`].
+#[derive(Clone, Debug)]
+struct AttentionBlockLayout {
+    w_q_t: Vec<f32>,
+    w_k_t: Vec<f32>,
+    w_v_t: Vec<f32>,
+    w_o_t: Vec<f32>,
+}
+
+/// Pre-transposed static attention weight matrices (`w_e`, `w_q`, `w_k`, `w_v`, `w_o`).
+///
+/// Construct once per optimizer step and share across all samples in the batch so
+/// forward and backward passes avoid transposing static weights on every sample.
+/// Copying/transposing performs zero arithmetic, so results are bit-identical.
+#[derive(Clone, Debug)]
+pub struct AttentionWeightLayout {
+    hidden: usize,
+    d_model: usize,
+    layers: usize,
+    w_e_t: Vec<f32>,
+    blocks: Vec<AttentionBlockLayout>,
+}
+
+impl AttentionWeightLayout {
+    pub fn prepare(params: &AttentionParams) -> Self {
+        let hidden = params.hidden;
+        let d = params.config.d_model;
+        let w_e_t = transposed(&params.w_e, hidden, d);
+        let blocks = params
+            .blocks
+            .iter()
+            .map(|block| AttentionBlockLayout {
+                w_q_t: transposed(&block.w_q, d, d),
+                w_k_t: transposed(&block.w_k, d, d),
+                w_v_t: transposed(&block.w_v, d, d),
+                w_o_t: transposed(&block.w_o, d, d),
+            })
+            .collect();
+        Self {
+            hidden,
+            d_model: d,
+            layers: params.blocks.len(),
+            w_e_t,
+            blocks,
+        }
+    }
+
+    pub fn check_compatible(&self, params: &AttentionParams) -> Result<(), String> {
+        let d = params.config.d_model;
+        if self.hidden != params.hidden
+            || self.d_model != d
+            || self.layers != params.blocks.len()
+            || self.w_e_t.len() != params.w_e.len()
+            || self.blocks.len() != params.blocks.len()
+            || self.blocks.iter().any(|b| {
+                b.w_q_t.len() != d * d
+                    || b.w_k_t.len() != d * d
+                    || b.w_v_t.len() != d * d
+                    || b.w_o_t.len() != d * d
+            })
+        {
+            return Err("prepared attention weight layout/model mismatch".into());
+        }
+        Ok(())
+    }
+}
+
+/// Reusable scratch buffers for forward and backward attention passes.
+#[derive(Clone, Debug, Default)]
+struct AttentionScratch {
+    seen: Vec<bool>,
+    tau_cycles: Vec<f32>,
+    active: Vec<(usize, f32)>,
+    key_columns: Vec<f32>,
+    projected: Vec<f32>,
+    w_q_t: Vec<f32>,
+    w_k_t: Vec<f32>,
+    w_v_t: Vec<f32>,
+    w_o_t: Vec<f32>,
+    w_e_t: Vec<f32>,
+    d_pooled: Vec<f32>,
+    d_stream: Vec<f32>,
+    d_input: Vec<f32>,
+    d_context: Vec<f32>,
+    d_attention: Vec<f32>,
+    d_q: Vec<f32>,
+    d_k: Vec<f32>,
+    d_v: Vec<f32>,
+    square_scratch: Vec<f32>,
+    value_columns: Vec<f32>,
+    embedded: Vec<f32>,
+    ds_attn: Vec<f32>,
+}
+
+impl AttentionScratch {
+    #[inline]
+    fn reset_zeroed(buf: &mut Vec<f32>, len: usize) {
+        buf.clear();
+        buf.resize(len, 0.0);
+    }
+}
+
+/// Reusable per-worker workspace for [`attention_forward_presented_with_workspace`]
+/// and [`attention_gradient_with_workspace`], eliminating per-sample heap allocations
+/// across forward caches and backward scratch buffers.
+#[derive(Clone, Debug, Default)]
+pub struct AttentionWorkspace {
+    cache: AttentionCache,
+    scratch: AttentionScratch,
+}
+
+impl AttentionWorkspace {
+    /// Borrow the most recently computed forward [`AttentionCache`].
+    pub fn cache(&self) -> &AttentionCache {
+        &self.cache
+    }
+
+    /// Consume the workspace and return its [`AttentionCache`].
+    pub fn into_cache(self) -> AttentionCache {
+        self.cache
+    }
+}
+
 /// `out[j] = sum_i x[i] * columns[i * n + j]`, summed over `i` in order from
 /// `-0.0` — for each `j` the same IEEE sequence as
 /// `x.iter().zip(column_j).map(|(a, b)| a * b).sum::<f32>()` (whose neutral
@@ -684,7 +818,64 @@ fn dot_columns<const SKIP_ZERO: bool>(
         }
         dot_columns_scalar::<SKIP_ZERO>(x, columns, n, out, start, start_value);
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut start = 0;
+        if std::is_x86_feature_detected!("avx2") {
+            while start + 32 <= n {
+                // SAFETY: `is_x86_feature_detected!("avx2")` confirmed AVX2 support and `start + 32 <= n`.
+                unsafe {
+                    x86_simd::dot_block_avx2::<4, SKIP_ZERO>(x, columns, n, start, out, start_value)
+                };
+                start += 32;
+            }
+            while start + 16 <= n {
+                // SAFETY: `is_x86_feature_detected!("avx2")` confirmed AVX2 support and `start + 16 <= n`.
+                unsafe {
+                    x86_simd::dot_block_avx2::<2, SKIP_ZERO>(x, columns, n, start, out, start_value)
+                };
+                start += 16;
+            }
+            while start + 8 <= n {
+                // SAFETY: `is_x86_feature_detected!("avx2")` confirmed AVX2 support and `start + 8 <= n`.
+                unsafe {
+                    x86_simd::dot_block_avx2::<1, SKIP_ZERO>(x, columns, n, start, out, start_value)
+                };
+                start += 8;
+            }
+            while start + 4 <= n {
+                // SAFETY: SSE2 is a baseline feature of every x86_64 target and `start + 4 <= n`.
+                unsafe {
+                    x86_simd::dot_block_sse2::<1, SKIP_ZERO>(x, columns, n, start, out, start_value)
+                };
+                start += 4;
+            }
+        } else {
+            while start + 16 <= n {
+                // SAFETY: SSE2 is a baseline feature of every x86_64 target and `start + 16 <= n`.
+                unsafe {
+                    x86_simd::dot_block_sse2::<4, SKIP_ZERO>(x, columns, n, start, out, start_value)
+                };
+                start += 16;
+            }
+            while start + 8 <= n {
+                // SAFETY: SSE2 is a baseline feature of every x86_64 target and `start + 8 <= n`.
+                unsafe {
+                    x86_simd::dot_block_sse2::<2, SKIP_ZERO>(x, columns, n, start, out, start_value)
+                };
+                start += 8;
+            }
+            while start + 4 <= n {
+                // SAFETY: SSE2 is a baseline feature of every x86_64 target and `start + 4 <= n`.
+                unsafe {
+                    x86_simd::dot_block_sse2::<1, SKIP_ZERO>(x, columns, n, start, out, start_value)
+                };
+                start += 4;
+            }
+        }
+        dot_columns_scalar::<SKIP_ZERO>(x, columns, n, out, start, start_value);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     dot_columns_scalar::<SKIP_ZERO>(x, columns, n, out, 0, start_value);
 }
 
@@ -724,7 +915,18 @@ fn axpy_rowwise(dst: &mut [f32], scale: f32, src: &[f32]) {
         let done = unsafe { neon::axpy_blocks(dst, scale, src) };
         axpy_scalar(&mut dst[done..], scale, &src[done..]);
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut done = 0;
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: `is_x86_feature_detected!("avx2")` confirmed AVX2 support on this CPU.
+            done = unsafe { x86_simd::axpy_blocks_avx2(dst, scale, src) };
+        }
+        // SAFETY: SSE2 is a baseline feature of every x86_64 target.
+        done += unsafe { x86_simd::axpy_blocks_sse2(&mut dst[done..], scale, &src[done..]) };
+        axpy_scalar(&mut dst[done..], scale, &src[done..]);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     axpy_scalar(dst, scale, src);
 }
 
@@ -804,6 +1006,150 @@ mod neon {
     }
 }
 
+/// `x86_64` AVX2 and baseline SSE2 bodies. Uses separate multiply
+/// (`_mm256_mul_ps` / `_mm_mul_ps`) and add (`_mm256_add_ps` / `_mm_add_ps`)
+/// instructions — NEVER FMA — so each lane performs the exact same IEEE 754
+/// rounding as [`dot_columns_scalar`] and [`axpy_scalar`].
+#[cfg(target_arch = "x86_64")]
+mod x86_simd {
+    use std::arch::x86_64::{
+        __m128, __m256, _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps,
+        _mm256_storeu_ps, _mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps,
+    };
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    // SAFETY: invariant - `src` is a live `&[f32; 8]` and AVX2 is enabled by the caller.
+    unsafe fn load8(src: &[f32; 8]) -> __m256 {
+        // SAFETY: `src` is a live reference to 8 contiguous f32 values; `_mm256_loadu_ps` allows unaligned loads.
+        unsafe { _mm256_loadu_ps(src.as_ptr()) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    // SAFETY: invariant - `dst` is a live `&mut [f32; 8]` and AVX2 is enabled by the caller.
+    unsafe fn store8(dst: &mut [f32; 8], value: __m256) {
+        // SAFETY: `dst` is a live exclusive reference to 8 contiguous f32 values; `_mm256_storeu_ps` allows unaligned stores.
+        unsafe { _mm256_storeu_ps(dst.as_mut_ptr(), value) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    // SAFETY: invariant - `src` is a live `&[f32; 4]` and SSE2 is baseline on x86_64.
+    unsafe fn load4(src: &[f32; 4]) -> __m128 {
+        // SAFETY: `src` is a live reference to 4 contiguous f32 values; `_mm_loadu_ps` allows unaligned loads.
+        unsafe { _mm_loadu_ps(src.as_ptr()) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    // SAFETY: invariant - `dst` is a live `&mut [f32; 4]` and SSE2 is baseline on x86_64.
+    unsafe fn store4(dst: &mut [f32; 4], value: __m128) {
+        // SAFETY: `dst` is a live exclusive reference to 4 contiguous f32 values; `_mm_storeu_ps` allows unaligned stores.
+        unsafe { _mm_storeu_ps(dst.as_mut_ptr(), value) }
+    }
+
+    /// Outputs `start..start + 8 * V` of `dot_columns` using AVX2 without FMA.
+    #[target_feature(enable = "avx2")]
+    // SAFETY: invariant - caller verified AVX2 support and `start + 8 * V <= n`.
+    pub(super) unsafe fn dot_block_avx2<const V: usize, const SKIP_ZERO: bool>(
+        x: &[f32],
+        columns: &[f32],
+        n: usize,
+        start: usize,
+        out: &mut [f32],
+        start_value: f32,
+    ) {
+        let mut accumulators = [_mm256_set1_ps(start_value); V];
+        for (&scale, row) in x.iter().zip(columns.chunks_exact(n)) {
+            if SKIP_ZERO && scale == 0.0 {
+                continue;
+            }
+            let scale = _mm256_set1_ps(scale);
+            let (chunks, _) = row[start..start + 8 * V].as_chunks::<8>();
+            for (accumulator, chunk) in accumulators.iter_mut().zip(chunks) {
+                // SAFETY: AVX2 is enabled on this function and `chunk` is `&[f32; 8]`.
+                let item = unsafe { load8(chunk) };
+                *accumulator = _mm256_add_ps(*accumulator, _mm256_mul_ps(scale, item));
+            }
+        }
+        let (targets, _) = out[start..start + 8 * V].as_chunks_mut::<8>();
+        for (target, accumulator) in targets.iter_mut().zip(accumulators) {
+            // SAFETY: AVX2 is enabled on this function and `target` is `&mut [f32; 8]`.
+            unsafe { store8(target, accumulator) };
+        }
+    }
+
+    /// Outputs `start..start + 4 * V` of `dot_columns` using baseline SSE2 without FMA.
+    #[target_feature(enable = "sse2")]
+    // SAFETY: invariant - SSE2 is baseline on x86_64 and caller guarantees `start + 4 * V <= n`.
+    pub(super) unsafe fn dot_block_sse2<const V: usize, const SKIP_ZERO: bool>(
+        x: &[f32],
+        columns: &[f32],
+        n: usize,
+        start: usize,
+        out: &mut [f32],
+        start_value: f32,
+    ) {
+        let mut accumulators = [_mm_set1_ps(start_value); V];
+        for (&scale, row) in x.iter().zip(columns.chunks_exact(n)) {
+            if SKIP_ZERO && scale == 0.0 {
+                continue;
+            }
+            let scale = _mm_set1_ps(scale);
+            let (chunks, _) = row[start..start + 4 * V].as_chunks::<4>();
+            for (accumulator, chunk) in accumulators.iter_mut().zip(chunks) {
+                // SAFETY: SSE2 is enabled on this function and `chunk` is `&[f32; 4]`.
+                let item = unsafe { load4(chunk) };
+                *accumulator = _mm_add_ps(*accumulator, _mm_mul_ps(scale, item));
+            }
+        }
+        let (targets, _) = out[start..start + 4 * V].as_chunks_mut::<4>();
+        for (target, accumulator) in targets.iter_mut().zip(accumulators) {
+            // SAFETY: SSE2 is enabled on this function and `target` is `&mut [f32; 4]`.
+            unsafe { store4(target, accumulator) };
+        }
+    }
+
+    /// Process the leading multiple of 8 elements of `dst += scale * src` using AVX2 without FMA.
+    #[target_feature(enable = "avx2")]
+    // SAFETY: invariant - caller verified AVX2 support on this CPU.
+    pub(super) unsafe fn axpy_blocks_avx2(dst: &mut [f32], scale: f32, src: &[f32]) -> usize {
+        let scale = _mm256_set1_ps(scale);
+        let mut done = 0;
+        let (targets, _) = dst.as_chunks_mut::<8>();
+        let (sources, _) = src.as_chunks::<8>();
+        for (target, source) in targets.iter_mut().zip(sources) {
+            // SAFETY: AVX2 is enabled on this function and both chunks have length 8.
+            unsafe {
+                let updated = _mm256_add_ps(load8(target), _mm256_mul_ps(scale, load8(source)));
+                store8(target, updated);
+            }
+            done += 8;
+        }
+        done
+    }
+
+    /// Process the leading multiple of 4 elements of `dst += scale * src` using baseline SSE2 without FMA.
+    #[target_feature(enable = "sse2")]
+    // SAFETY: invariant - SSE2 is baseline on x86_64.
+    pub(super) unsafe fn axpy_blocks_sse2(dst: &mut [f32], scale: f32, src: &[f32]) -> usize {
+        let scale = _mm_set1_ps(scale);
+        let mut done = 0;
+        let (targets, _) = dst.as_chunks_mut::<4>();
+        let (sources, _) = src.as_chunks::<4>();
+        for (target, source) in targets.iter_mut().zip(sources) {
+            // SAFETY: SSE2 is enabled on this function and both chunks have length 4.
+            unsafe {
+                let updated = _mm_add_ps(load4(target), _mm_mul_ps(scale, load4(source)));
+                store4(target, updated);
+            }
+            done += 4;
+        }
+        done
+    }
+}
+
 /// `dst[c * rows + r] = src[r * cols + c]`: row-major `[rows, cols]` to
 /// row-major `[cols, rows]`.
 fn transpose_into(src: &[f32], rows: usize, cols: usize, dst: &mut [f32]) {
@@ -875,6 +1221,40 @@ pub fn attention_forward_presented(
     t_steps: usize,
     presentation: Option<&[usize]>,
 ) -> Result<AttentionCache, String> {
+    attention_forward_presented_with_layout(params, None, spikes, t_steps, presentation)
+}
+
+/// [`attention_forward_presented`] using a pre-transposed [`AttentionWeightLayout`],
+/// returning an owned [`AttentionCache`].
+pub fn attention_forward_presented_with_layout(
+    params: &AttentionParams,
+    layout: Option<&AttentionWeightLayout>,
+    spikes: &[f32],
+    t_steps: usize,
+    presentation: Option<&[usize]>,
+) -> Result<AttentionCache, String> {
+    let mut workspace = AttentionWorkspace::default();
+    attention_forward_presented_with_workspace(
+        params,
+        layout,
+        spikes,
+        t_steps,
+        presentation,
+        &mut workspace,
+    )?;
+    Ok(workspace.into_cache())
+}
+
+/// [`attention_forward_presented`] reusing `workspace` and optional pre-transposed
+/// `layout` so per-sample forward caches and scratch buffers are not reallocated.
+pub fn attention_forward_presented_with_workspace<'a>(
+    params: &AttentionParams,
+    layout: Option<&AttentionWeightLayout>,
+    spikes: &[f32],
+    t_steps: usize,
+    presentation: Option<&[usize]>,
+    workspace: &'a mut AttentionWorkspace,
+) -> Result<&'a AttentionCache, String> {
     let hidden = params.hidden;
     if spikes.len() != t_steps * hidden {
         return Err(format!(
@@ -885,6 +1265,9 @@ pub fn attention_forward_presented(
     }
     if t_steps == 0 {
         return Err("attention forward needs at least one timestep".into());
+    }
+    if let Some(l) = layout {
+        l.check_compatible(params)?;
     }
     if let Some(order) = presentation {
         // A "permutation" that repeated one index would show the same hidden
@@ -897,14 +1280,15 @@ pub fn attention_forward_presented(
                 order.len()
             ));
         }
-        let mut seen = vec![false; t_steps];
+        workspace.scratch.seen.clear();
+        workspace.scratch.seen.resize(t_steps, false);
         for &source in order {
-            if source >= t_steps || seen[source] {
+            if source >= t_steps || workspace.scratch.seen[source] {
                 return Err(format!(
                     "presentation order is not a permutation of 0..{t_steps}"
                 ));
             }
-            seen[source] = true;
+            workspace.scratch.seen[source] = true;
         }
     }
     params.numerics.require_available()?;
@@ -921,12 +1305,44 @@ pub fn attention_forward_presented(
         1.0 / (d as f32).sqrt()
     };
 
+    let cache = &mut workspace.cache;
+    let scratch = &mut workspace.scratch;
+    cache.t_steps = t_steps;
+    cache.d_model = d;
+    cache.variant = variant;
+    match presentation {
+        Some(order) => {
+            let slot = cache.presentation.get_or_insert_with(Vec::new);
+            slot.clear();
+            slot.extend_from_slice(order);
+        }
+        None => {
+            cache.presentation = None;
+        }
+    }
+
+    // Ensure per-layer outer Vecs match `layers` (reusing inner Vec capacities).
+    cache.z.resize_with(layers + 1, Vec::new);
+    cache.z.truncate(layers + 1);
+    for buf_list in [
+        &mut cache.q,
+        &mut cache.k,
+        &mut cache.v,
+        &mut cache.a,
+        &mut cache.c,
+        &mut cache.q_norm,
+        &mut cache.k_norm,
+    ] {
+        buf_list.resize_with(layers, Vec::new);
+        buf_list.truncate(layers);
+    }
+
     // --- embedding + position ------------------------------------------------
-    let mut z0 = vec![0.0_f32; t_steps * d];
+    AttentionScratch::reset_zeroed(&mut cache.z[0], t_steps * d);
     let pairs = d / 2;
-    let mut tau_cycles = Vec::new();
+    scratch.tau_cycles.clear();
     if !variant.no_position {
-        tau_cycles.reserve_exact(pairs);
+        scratch.tau_cycles.reserve(pairs);
         let ratio = ATTENTION_MAX_CYCLES / ATTENTION_MIN_CYCLES;
         for pair in 0..pairs {
             let exponent = if pairs > 1 {
@@ -935,24 +1351,17 @@ pub fn attention_forward_presented(
                 0.0
             };
             let cycles = ATTENTION_MIN_CYCLES * ratio.powf(exponent);
-            tau_cycles.push(std::f32::consts::TAU * cycles);
+            scratch.tau_cycles.push(std::f32::consts::TAU * cycles);
         }
     }
     // `(unit, value)`. Spikes are exactly 0.0 or 1.0 on every real trace, so
     // skipping silent units is exact; the value is carried rather than assumed
     // so that the embedding is genuinely linear in `spikes` — which is what
     // `attention_gradient` claims and what the finite-difference test checks.
-    let mut active: Vec<(usize, f32)> = Vec::with_capacity(hidden);
+    scratch.active.clear();
+    scratch.active.reserve(hidden);
+    let z0 = &mut cache.z[0];
     for t in 0..t_steps {
-        // The position code is attached to the *presentation* index, not to the
-        // source timestep. That is the whole content of the manipulation: the
-        // read-out is told this state came at time `t`, and under a shuffle it
-        // did not.
-        //
-        // Under `no_position` the code is not computed at all rather than
-        // computed and multiplied by zero: `positional_code` draws nothing and
-        // consumes no randomness either way, so the two are identical in
-        // result, and not computing it says what the arm is.
         let stream = &mut z0[t * d..(t + 1) * d];
         if variant.no_position {
             stream.fill(0.0);
@@ -962,7 +1371,7 @@ pub fn attention_forward_presented(
             } else {
                 0.0
             };
-            for (pair, &tc) in tau_cycles.iter().enumerate() {
+            for (pair, &tc) in scratch.tau_cycles.iter().enumerate() {
                 let (s, c) = sincos_pair(tc * u);
                 stream[2 * pair] = s;
                 stream[2 * pair + 1] = c;
@@ -972,88 +1381,84 @@ pub fn attention_forward_presented(
             }
         }
         let source = presentation.map_or(t, |order| order[t]);
-        active.clear();
+        scratch.active.clear();
         for h in 0..hidden {
             let spike = spikes[source * hidden + h];
             if spike != 0.0 {
-                active.push((h, spike));
+                scratch.active.push((h, spike));
             }
         }
-        for &(h, spike) in &active {
+        for &(h, spike) in &scratch.active {
             let embedding = &params.w_e[h * d..(h + 1) * d];
             axpy_rowwise(stream, spike, embedding);
         }
     }
 
-    let mut z = Vec::with_capacity(layers + 1);
-    z.push(z0);
-    let mut q_all = Vec::with_capacity(layers);
-    let mut k_all = Vec::with_capacity(layers);
-    let mut v_all = Vec::with_capacity(layers);
-    let mut a_all = Vec::with_capacity(layers);
-    let mut c_all = Vec::with_capacity(layers);
-    let mut q_norm_all = Vec::with_capacity(layers);
-    let mut k_norm_all = Vec::with_capacity(layers);
-
     for (layer, block) in params.blocks.iter().enumerate() {
-        let input = &z[layer];
-        let mut q = vec![0.0_f32; t_steps * d];
-        let mut k = vec![0.0_f32; t_steps * d];
-        let mut v = vec![0.0_f32; t_steps * d];
+        let (left_z, right_z) = cache.z.split_at_mut(layer + 1);
+        let input = &left_z[layer];
+        let next = &mut right_z[0];
+        let q = &mut cache.q[layer];
+        let k = &mut cache.k[layer];
+        let v = &mut cache.v[layer];
+        let a = &mut cache.a[layer];
+        let c = &mut cache.c[layer];
+        AttentionScratch::reset_zeroed(q, t_steps * d);
+        AttentionScratch::reset_zeroed(k, t_steps * d);
+        AttentionScratch::reset_zeroed(v, t_steps * d);
+
         if use_blas {
             // `out = X W^T` with `W` row-major `[out, in]`: pass `W` transposed
             // rather than building a transposed copy.
-            blas::sgemm(
-                false, true, t_steps, d, d, input, d, &block.w_q, d, &mut q, d,
-            );
-            blas::sgemm(
-                false, true, t_steps, d, d, input, d, &block.w_k, d, &mut k, d,
-            );
-            blas::sgemm(
-                false, true, t_steps, d, d, input, d, &block.w_v, d, &mut v, d,
-            );
+            blas::sgemm(false, true, t_steps, d, d, input, d, &block.w_q, d, q, d);
+            blas::sgemm(false, true, t_steps, d, d, input, d, &block.w_k, d, k, d);
+            blas::sgemm(false, true, t_steps, d, d, input, d, &block.w_v, d, v, d);
         } else {
-            let (w_q_columns, w_k_columns, w_v_columns) = (
-                transposed(&block.w_q, d, d),
-                transposed(&block.w_k, d, d),
-                transposed(&block.w_v, d, d),
-            );
+            let (w_q_columns, w_k_columns, w_v_columns): (&[f32], &[f32], &[f32]) =
+                if let Some(l) = layout {
+                    let bl = &l.blocks[layer];
+                    (&bl.w_q_t, &bl.w_k_t, &bl.w_v_t)
+                } else {
+                    AttentionScratch::reset_zeroed(&mut scratch.w_q_t, d * d);
+                    AttentionScratch::reset_zeroed(&mut scratch.w_k_t, d * d);
+                    AttentionScratch::reset_zeroed(&mut scratch.w_v_t, d * d);
+                    transpose_into(&block.w_q, d, d, &mut scratch.w_q_t);
+                    transpose_into(&block.w_k, d, d, &mut scratch.w_k_t);
+                    transpose_into(&block.w_v, d, d, &mut scratch.w_v_t);
+                    (&scratch.w_q_t, &scratch.w_k_t, &scratch.w_v_t)
+                };
             for t in 0..t_steps {
                 let stream = &input[t * d..(t + 1) * d];
-                dot_against_columns(stream, &w_q_columns, d, &mut q[t * d..(t + 1) * d]);
-                dot_against_columns(stream, &w_k_columns, d, &mut k[t * d..(t + 1) * d]);
-                dot_against_columns(stream, &w_v_columns, d, &mut v[t * d..(t + 1) * d]);
+                dot_against_columns(stream, w_q_columns, d, &mut q[t * d..(t + 1) * d]);
+                dot_against_columns(stream, w_k_columns, d, &mut k[t * d..(t + 1) * d]);
+                dot_against_columns(stream, w_v_columns, d, &mut v[t * d..(t + 1) * d]);
             }
         }
         // Normalise in place, keeping the divisor: the cache then holds exactly
         // what the score consumed, and the backward has the one extra number it
-        // needs. Storing the raw vectors instead would leave the score backward
-        // reading a quantity the forward never used.
-        let (q_scale, k_scale) = if variant.qk_norm {
-            (
-                normalise_rows(&mut q, t_steps, d),
-                normalise_rows(&mut k, t_steps, d),
-            )
+        // needs.
+        if variant.qk_norm {
+            normalise_rows_into(q, t_steps, d, &mut cache.q_norm[layer]);
+            normalise_rows_into(k, t_steps, d, &mut cache.k_norm[layer]);
         } else {
-            (Vec::new(), Vec::new())
-        };
+            cache.q_norm[layer].clear();
+            cache.k_norm[layer].clear();
+        }
 
-        let mut a = vec![0.0_f32; t_steps * t_steps];
-        let mut c = vec![0.0_f32; t_steps * d];
-        let key_columns = if use_blas {
+        AttentionScratch::reset_zeroed(a, t_steps * t_steps);
+        AttentionScratch::reset_zeroed(c, t_steps * d);
+        if use_blas {
             // scores = Q K^T, all rows at once; the softmax below is unchanged.
-            blas::sgemm(
-                false, true, t_steps, t_steps, d, &q, d, &k, d, &mut a, t_steps,
-            );
-            Vec::new()
+            blas::sgemm(false, true, t_steps, t_steps, d, q, d, k, d, a, t_steps);
         } else {
-            transposed(&k, t_steps, d)
-        };
+            AttentionScratch::reset_zeroed(&mut scratch.key_columns, t_steps * d);
+            transpose_into(k, t_steps, d, &mut scratch.key_columns);
+        }
         for t in 0..t_steps {
             let query = &q[t * d..(t + 1) * d];
             let scores = &mut a[t * t_steps..(t + 1) * t_steps];
             if !use_blas {
-                dot_against_columns(query, &key_columns, t_steps, scores);
+                dot_against_columns(query, &scratch.key_columns, t_steps, scores);
             }
             let mut maximum = f32::NEG_INFINITY;
             for score in scores.iter_mut() {
@@ -1075,87 +1480,85 @@ pub fn attention_forward_presented(
             // skipping: one register-blocked pass over `v` instead of `t_steps`
             // separate `d`-long axpys, with each element's sum unchanged.
             if !use_blas {
-                dot_columns::<false>(scores, &v, d, &mut c[t * d..(t + 1) * d], 0.0);
+                dot_columns::<false>(scores, v, d, &mut c[t * d..(t + 1) * d], 0.0);
             }
         }
         if use_blas {
-            blas::sgemm(
-                false, false, t_steps, d, t_steps, &a, t_steps, &v, d, &mut c, d,
-            );
+            blas::sgemm(false, false, t_steps, d, t_steps, a, t_steps, v, d, c, d);
         }
 
-        let mut next = input.clone();
+        next.clear();
+        next.extend_from_slice(input);
         if use_blas {
-            let mut projected = vec![0.0_f32; t_steps * d];
+            AttentionScratch::reset_zeroed(&mut scratch.projected, t_steps * d);
             blas::sgemm(
                 false,
                 true,
                 t_steps,
                 d,
                 d,
-                &c,
+                c,
                 d,
                 &block.w_o,
                 d,
-                &mut projected,
+                &mut scratch.projected,
                 d,
             );
-            for (value, delta) in next.iter_mut().zip(&projected) {
+            for (value, delta) in next.iter_mut().zip(&scratch.projected) {
                 *value += *delta;
             }
         } else {
-            let w_o_columns = transposed(&block.w_o, d, d);
-            let mut projected = vec![0.0_f32; d];
+            let w_o_columns: &[f32] = if let Some(l) = layout {
+                &l.blocks[layer].w_o_t
+            } else {
+                AttentionScratch::reset_zeroed(&mut scratch.w_o_t, d * d);
+                transpose_into(&block.w_o, d, d, &mut scratch.w_o_t);
+                &scratch.w_o_t
+            };
+            AttentionScratch::reset_zeroed(&mut scratch.projected, d);
             for t in 0..t_steps {
-                dot_against_columns(&c[t * d..(t + 1) * d], &w_o_columns, d, &mut projected);
-                for (value, delta) in next[t * d..(t + 1) * d].iter_mut().zip(&projected) {
+                dot_against_columns(
+                    &c[t * d..(t + 1) * d],
+                    w_o_columns,
+                    d,
+                    &mut scratch.projected,
+                );
+                for (value, delta) in next[t * d..(t + 1) * d].iter_mut().zip(&scratch.projected) {
                     *value += *delta;
                 }
             }
         }
-
-        q_norm_all.push(q_scale);
-        k_norm_all.push(k_scale);
-        q_all.push(q);
-        k_all.push(k);
-        v_all.push(v);
-        a_all.push(a);
-        c_all.push(c);
-        z.push(next);
-        let _ = layer;
     }
 
     let inverse_t = 1.0 / t_steps as f32;
-    let final_stream = &z[layers];
-    let mut pooled = vec![0.0_f32; d];
+    let final_stream = &cache.z[layers];
+    AttentionScratch::reset_zeroed(&mut cache.pooled, d);
     for t in 0..t_steps {
-        axpy_rowwise(&mut pooled, inverse_t, &final_stream[t * d..(t + 1) * d]);
+        axpy_rowwise(
+            &mut cache.pooled,
+            inverse_t,
+            &final_stream[t * d..(t + 1) * d],
+        );
     }
 
-    Ok(AttentionCache {
-        t_steps,
-        d_model: d,
-        z,
-        q: q_all,
-        k: k_all,
-        v: v_all,
-        a: a_all,
-        c: c_all,
-        pooled,
-        presentation: presentation.map(<[usize]>::to_vec),
-        q_norm: q_norm_all,
-        k_norm: k_norm_all,
-        variant,
-    })
+    Ok(&workspace.cache)
 }
 
-/// Scale each `d`-long row to unit length, returning the divisors used.
+#[cfg(test)]
+fn normalise_rows(values: &mut [f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut scales = Vec::with_capacity(rows);
+    normalise_rows_into(values, rows, cols, &mut scales);
+    scales
+}
+
+/// Scale each `d`-long row to unit length, writing the divisors into `scales`.
 ///
 /// `sqrt(sum + eps)` rather than a branch on zero: the whole path stays
 /// differentiable, so the finite-difference tests cover the degenerate case
 /// instead of stopping at its edge. See [`QK_NORM_EPSILON`].
-fn normalise_rows(values: &mut [f32], rows: usize, cols: usize) -> Vec<f32> {
-    let mut scales = Vec::with_capacity(rows);
+fn normalise_rows_into(values: &mut [f32], rows: usize, cols: usize, scales: &mut Vec<f32>) {
+    scales.clear();
+    scales.reserve(rows);
     for row in 0..rows {
         let slice = &mut values[row * cols..(row + 1) * cols];
         let square: f32 = slice.iter().map(|value| value * value).sum();
@@ -1165,7 +1568,6 @@ fn normalise_rows(values: &mut [f32], rows: usize, cols: usize) -> Vec<f32> {
         }
         scales.push(norm);
     }
-    scales
 }
 
 /// Gradient of `sum_c d_logits[c] * (W_a pooled)[c]` with respect to every
@@ -1185,7 +1587,52 @@ pub fn attention_gradient(
     spikes: &[f32],
     d_logits: &[f32],
 ) -> Result<(AttentionGradient, Vec<f32>), String> {
+    let mut scratch = AttentionScratch::default();
+    let gradient = attention_gradient_from_cache_with_scratch(
+        params,
+        None,
+        cache,
+        spikes,
+        d_logits,
+        &mut scratch,
+    )?;
+    Ok((gradient, scratch.ds_attn))
+}
+
+/// [`attention_gradient`] reusing `workspace` (reading `workspace.cache()` from
+/// [`attention_forward_presented_with_workspace`]) and optional pre-transposed
+/// `layout`, returning the parameter gradient and a slice borrowing `ds_attn`
+/// from `workspace`.
+pub fn attention_gradient_with_workspace<'a>(
+    params: &AttentionParams,
+    layout: Option<&AttentionWeightLayout>,
+    spikes: &[f32],
+    d_logits: &[f32],
+    workspace: &'a mut AttentionWorkspace,
+) -> Result<(AttentionGradient, &'a [f32]), String> {
+    let gradient = attention_gradient_from_cache_with_scratch(
+        params,
+        layout,
+        &workspace.cache,
+        spikes,
+        d_logits,
+        &mut workspace.scratch,
+    )?;
+    Ok((gradient, &workspace.scratch.ds_attn))
+}
+
+fn attention_gradient_from_cache_with_scratch(
+    params: &AttentionParams,
+    layout: Option<&AttentionWeightLayout>,
+    cache: &AttentionCache,
+    spikes: &[f32],
+    d_logits: &[f32],
+    scratch: &mut AttentionScratch,
+) -> Result<AttentionGradient, String> {
     params.numerics.require_available()?;
+    if let Some(l) = layout {
+        l.check_compatible(params)?;
+    }
     let use_blas = params.numerics == Numerics::Blas;
     let hidden = params.hidden;
     let d = params.config.d_model;
@@ -1219,32 +1666,33 @@ pub fn attention_gradient(
     let mut gradient = AttentionGradient::zeros_like(params);
 
     // --- read-out ------------------------------------------------------------
-    let mut d_pooled = vec![0.0_f32; d];
+    AttentionScratch::reset_zeroed(&mut scratch.d_pooled, d);
     for class in 0..params.n_classes {
         let error = d_logits[class];
         let row = class * d;
         for (slot, &item) in gradient.w_a[row..row + d].iter_mut().zip(&cache.pooled) {
             *slot = error * item;
         }
-        axpy_rowwise(&mut d_pooled, error, &params.w_a[row..row + d]);
+        axpy_rowwise(&mut scratch.d_pooled, error, &params.w_a[row..row + d]);
     }
 
     // Mean pooling spreads the read-out gradient evenly over timesteps. Every
     // *later* term is what makes the total signal timestep-dependent.
     let inverse_t = 1.0 / t_steps as f32;
-    let mut d_stream = vec![0.0_f32; t_steps * d];
+    AttentionScratch::reset_zeroed(&mut scratch.d_stream, t_steps * d);
     for t in 0..t_steps {
         for index in 0..d {
-            d_stream[t * d + index] = d_pooled[index] * inverse_t;
+            scratch.d_stream[t * d + index] = scratch.d_pooled[index] * inverse_t;
         }
     }
 
-    let mut d_context = vec![0.0_f32; t_steps * d];
-    let mut d_attention = vec![0.0_f32; t_steps * t_steps];
-    let mut d_q = vec![0.0_f32; t_steps * d];
-    let mut d_k = vec![0.0_f32; t_steps * d];
-    let mut d_v = vec![0.0_f32; t_steps * d];
-    let mut square_scratch = vec![0.0_f32; t_steps * t_steps];
+    AttentionScratch::reset_zeroed(&mut scratch.d_input, t_steps * d);
+    AttentionScratch::reset_zeroed(&mut scratch.d_context, t_steps * d);
+    AttentionScratch::reset_zeroed(&mut scratch.d_attention, t_steps * t_steps);
+    AttentionScratch::reset_zeroed(&mut scratch.d_q, t_steps * d);
+    AttentionScratch::reset_zeroed(&mut scratch.d_k, t_steps * d);
+    AttentionScratch::reset_zeroed(&mut scratch.d_v, t_steps * d);
+    AttentionScratch::reset_zeroed(&mut scratch.square_scratch, t_steps * t_steps);
 
     for layer in (0..params.blocks.len()).rev() {
         let block = &params.blocks[layer];
@@ -1257,29 +1705,25 @@ pub fn attention_gradient(
         let c = &cache.c[layer];
 
         // The residual carries `d_stream` through untouched; the block adds to it.
-        let mut d_input = d_stream.clone();
+        scratch.d_input.copy_from_slice(&scratch.d_stream);
 
-        d_context.iter_mut().for_each(|value| *value = 0.0);
+        scratch.d_context.fill(0.0);
         for t in 0..t_steps {
-            let upstream = &d_stream[t * d..(t + 1) * d];
+            let upstream = &scratch.d_stream[t * d..(t + 1) * d];
             let context = &c[t * d..(t + 1) * d];
-            let target = &mut d_context[t * d..(t + 1) * d];
+            let target = &mut scratch.d_context[t * d..(t + 1) * d];
             for out_index in 0..d {
                 let error = upstream[out_index];
                 if error == 0.0 {
                     continue;
                 }
                 let row = out_index * d;
-                // Two zips over pre-split rows, not one indexed loop: the
-                // gradient row and `target` are different arrays, so each
-                // element still sees the same single `+=` and the loop order
-                // (outer `out_index`) that fixes `target`'s sum is unchanged.
                 axpy_rowwise(&mut block_gradient.w_o[row..row + d], error, context);
                 axpy_rowwise(target, error, &block.w_o[row..row + d]);
             }
         }
 
-        let value_columns = if use_blas {
+        if use_blas {
             // d_attention = dC V^T
             blas::sgemm(
                 false,
@@ -1287,23 +1731,23 @@ pub fn attention_gradient(
                 t_steps,
                 t_steps,
                 d,
-                &d_context,
+                &scratch.d_context,
                 d,
                 v,
                 d,
-                &mut d_attention,
+                &mut scratch.d_attention,
                 t_steps,
             );
-            Vec::new()
         } else {
-            transposed(v, t_steps, d)
-        };
+            AttentionScratch::reset_zeroed(&mut scratch.value_columns, t_steps * d);
+            transpose_into(v, t_steps, d, &mut scratch.value_columns);
+        }
         for t in 0..t_steps {
-            let upstream = &d_context[t * d..(t + 1) * d];
+            let upstream = &scratch.d_context[t * d..(t + 1) * d];
             let weights = &a[t * t_steps..(t + 1) * t_steps];
-            let scores = &mut d_attention[t * t_steps..(t + 1) * t_steps];
+            let scores = &mut scratch.d_attention[t * t_steps..(t + 1) * t_steps];
             if !use_blas {
-                dot_against_columns(upstream, &value_columns, t_steps, scores);
+                dot_against_columns(upstream, &scratch.value_columns, t_steps, scores);
             }
             // Row softmax: `de = a * (da - sum_j a_j da_j)`.
             let shift: f32 = weights.iter().zip(scores.iter()).map(|(w, g)| w * g).sum();
@@ -1312,20 +1756,22 @@ pub fn attention_gradient(
             }
         }
 
-        // `d_v[other] = sum_t a[t][other] * d_context[t]`, `d_q[t] = sum_other
-        // e[t][other] * k[other]` and `d_k[other] = sum_t e[t][other] * q[t]`
-        // with `e = d_attention * score_scale`: each is a matrix product whose
-        // every element the original loops summed in ascending order of the
-        // contracted index, from `+0.0`, skipping a zero coefficient outright.
-        // `dot_columns::<true>` reproduces exactly that sequence while holding
-        // the `d` outputs in registers across the whole contracted index; the
-        // transposed copy only makes the contracted index the row index.
         if use_blas {
             // d_v = A^T dC ; d_q = dE K ; d_k = dE^T Q, with dE = d_attention * score_scale.
             blas::sgemm(
-                true, false, t_steps, d, t_steps, a, t_steps, &d_context, d, &mut d_v, d,
+                true,
+                false,
+                t_steps,
+                d,
+                t_steps,
+                a,
+                t_steps,
+                &scratch.d_context,
+                d,
+                &mut scratch.d_v,
+                d,
             );
-            for score in d_attention.iter_mut() {
+            for score in scratch.d_attention.iter_mut() {
                 *score *= score_scale;
             }
             blas::sgemm(
@@ -1334,11 +1780,11 @@ pub fn attention_gradient(
                 t_steps,
                 d,
                 t_steps,
-                &d_attention,
+                &scratch.d_attention,
                 t_steps,
                 k,
                 d,
-                &mut d_q,
+                &mut scratch.d_q,
                 d,
             );
             blas::sgemm(
@@ -1347,63 +1793,57 @@ pub fn attention_gradient(
                 t_steps,
                 d,
                 t_steps,
-                &d_attention,
+                &scratch.d_attention,
                 t_steps,
                 q,
                 d,
-                &mut d_k,
+                &mut scratch.d_k,
                 d,
             );
         } else {
-            transpose_into(a, t_steps, t_steps, &mut square_scratch);
+            transpose_into(a, t_steps, t_steps, &mut scratch.square_scratch);
             for other in 0..t_steps {
                 dot_columns::<true>(
-                    &square_scratch[other * t_steps..(other + 1) * t_steps],
-                    &d_context,
+                    &scratch.square_scratch[other * t_steps..(other + 1) * t_steps],
+                    &scratch.d_context,
                     d,
-                    &mut d_v[other * d..(other + 1) * d],
+                    &mut scratch.d_v[other * d..(other + 1) * d],
                     0.0,
                 );
             }
-            for score in d_attention.iter_mut() {
+            for score in scratch.d_attention.iter_mut() {
                 *score *= score_scale;
             }
-            transpose_into(&d_attention, t_steps, t_steps, &mut square_scratch);
+            transpose_into(
+                &scratch.d_attention,
+                t_steps,
+                t_steps,
+                &mut scratch.square_scratch,
+            );
             for t in 0..t_steps {
                 dot_columns::<true>(
-                    &d_attention[t * t_steps..(t + 1) * t_steps],
+                    &scratch.d_attention[t * t_steps..(t + 1) * t_steps],
                     k,
                     d,
-                    &mut d_q[t * d..(t + 1) * d],
+                    &mut scratch.d_q[t * d..(t + 1) * d],
                     0.0,
                 );
             }
             for other in 0..t_steps {
                 dot_columns::<true>(
-                    &square_scratch[other * t_steps..(other + 1) * t_steps],
+                    &scratch.square_scratch[other * t_steps..(other + 1) * t_steps],
                     q,
                     d,
-                    &mut d_k[other * d..(other + 1) * d],
+                    &mut scratch.d_k[other * d..(other + 1) * d],
                     0.0,
                 );
             }
         }
 
-        // Back through the normalisation, if there was one. `q` and `k` above
-        // are the **normalised** vectors, which is exactly what this needs:
-        //
-        //     qhat = q / n,  n = sqrt(|q|^2 + eps)
-        //     dL/dq = (dL/dqhat - (qhat . dL/dqhat) qhat) / n
-        //
-        // The projection term is the whole content of the change. Dropping it
-        // — dividing by `n` and stopping — gives a gradient that points in a
-        // plausible direction, has a plausible norm, and trains to a plausible
-        // accuracy, which is why this is checked by finite difference rather
-        // than by inspection.
         if variant.qk_norm {
             for (values, unit, norms) in [
-                (&mut d_q, q, &cache.q_norm[layer]),
-                (&mut d_k, k, &cache.k_norm[layer]),
+                (&mut scratch.d_q, q, &cache.q_norm[layer]),
+                (&mut scratch.d_k, k, &cache.k_norm[layer]),
             ] {
                 for t in 0..t_steps {
                     let row = &mut values[t * d..(t + 1) * d];
@@ -1423,11 +1863,11 @@ pub fn attention_gradient(
 
         for t in 0..t_steps {
             let stream = &input[t * d..(t + 1) * d];
-            let target = &mut d_input[t * d..(t + 1) * d];
+            let target = &mut scratch.d_input[t * d..(t + 1) * d];
             for (source, (matrix, matrix_gradient)) in [
-                (&d_q, (&block.w_q, &mut block_gradient.w_q)),
-                (&d_k, (&block.w_k, &mut block_gradient.w_k)),
-                (&d_v, (&block.w_v, &mut block_gradient.w_v)),
+                (&scratch.d_q, (&block.w_q, &mut block_gradient.w_q)),
+                (&scratch.d_k, (&block.w_k, &mut block_gradient.w_k)),
+                (&scratch.d_v, (&block.w_v, &mut block_gradient.w_v)),
             ] {
                 for out_index in 0..d {
                     let error = source[t * d + out_index];
@@ -1435,63 +1875,55 @@ pub fn attention_gradient(
                         continue;
                     }
                     let row = out_index * d;
-                    // Separate arrays, separate zips: same per-element ops and
-                    // the same accumulation order into `target`.
                     axpy_rowwise(&mut matrix_gradient[row..row + d], error, stream);
                     axpy_rowwise(target, error, &matrix[row..row + d]);
                 }
             }
         }
 
-        d_stream = d_input;
+        std::mem::swap(&mut scratch.d_stream, &mut scratch.d_input);
     }
 
     // --- embedding -----------------------------------------------------------
     // `pos` is a constant, so it takes no gradient.
-    let mut ds_attn = vec![0.0_f32; t_steps * hidden];
-    let embedding_columns = if use_blas {
-        Vec::new()
-    } else {
-        transposed(&params.w_e, hidden, d)
-    };
-    // `d_stream W_e^T` for every timestep at once; the scatter below only
-    // places each row at the source timestep it came from.
-    let embedded = if use_blas {
-        let mut out = vec![0.0_f32; t_steps * hidden];
+    AttentionScratch::reset_zeroed(&mut scratch.ds_attn, t_steps * hidden);
+    if use_blas {
+        AttentionScratch::reset_zeroed(&mut scratch.embedded, t_steps * hidden);
         blas::sgemm(
             false,
             true,
             t_steps,
             hidden,
             d,
-            &d_stream,
+            &scratch.d_stream,
             d,
             &params.w_e,
             d,
-            &mut out,
+            &mut scratch.embedded,
             hidden,
         );
-        out
+    }
+    let embedding_columns: &[f32] = if use_blas {
+        &[]
+    } else if let Some(l) = layout {
+        &l.w_e_t
     } else {
-        Vec::new()
+        AttentionScratch::reset_zeroed(&mut scratch.w_e_t, hidden * d);
+        transpose_into(&params.w_e, hidden, d, &mut scratch.w_e_t);
+        &scratch.w_e_t
     };
     for t in 0..t_steps {
-        let upstream = &d_stream[t * d..(t + 1) * d];
-        // Scatter back to the timestep the state actually came from, through
-        // the same order the forward gathered with. Assignment rather than
-        // accumulation is sound because a permutation hits every source index
-        // exactly once — checked in the forward, so this cannot silently
-        // overwrite one timestep's credit with another's.
+        let upstream = &scratch.d_stream[t * d..(t + 1) * d];
         let source = cache.presentation.as_ref().map_or(t, |order| order[t]);
         if use_blas {
-            ds_attn[source * hidden..(source + 1) * hidden]
-                .copy_from_slice(&embedded[t * hidden..(t + 1) * hidden]);
+            scratch.ds_attn[source * hidden..(source + 1) * hidden]
+                .copy_from_slice(&scratch.embedded[t * hidden..(t + 1) * hidden]);
         } else {
             dot_against_columns(
                 upstream,
-                &embedding_columns,
+                embedding_columns,
                 hidden,
-                &mut ds_attn[source * hidden..(source + 1) * hidden],
+                &mut scratch.ds_attn[source * hidden..(source + 1) * hidden],
             );
         }
         for h in 0..hidden {
@@ -1502,7 +1934,7 @@ pub fn attention_gradient(
         }
     }
 
-    Ok((gradient, ds_attn))
+    Ok(gradient)
 }
 
 /// Read-out diagnostics for `PREREG_2026-08-25_THE_H1024_COLLAPSE`.
@@ -1888,6 +2320,217 @@ mod tests {
         }
         // 16 draws per length; the lengths sum to 0+1+2+3+4+5+7+8+15+16+17+31+32+33+100.
         assert_eq!(compared.len(), 16 * 274);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_simd_dot_columns_and_axpy_match_scalar_bit_for_bit() {
+        let mut rng = PortableRng::new(0x8664_A77E);
+        for &n in &[0, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 65] {
+            for &len in &[0, 1, 5, 16] {
+                let mut x: Vec<f32> = (0..len).map(|_| awkward_value(&mut rng)).collect();
+                if len >= 2 {
+                    x[0] = 0.0;
+                    x[1] = -0.0;
+                }
+                let mut columns: Vec<f32> = (0..len * n).map(|_| awkward_value(&mut rng)).collect();
+                if len >= 2 && n >= 1 {
+                    // Verify SKIP_ZERO truly skips `0.0 * inf` (would be NaN otherwise).
+                    columns[0] = f32::INFINITY;
+                }
+                for &start_value in &[-0.0_f32, 0.0_f32] {
+                    // SKIP_ZERO = true
+                    let mut want_skip = vec![1.0_f32; n];
+                    dot_columns_scalar::<true>(&x, &columns, n, &mut want_skip, 0, start_value);
+                    let mut got_skip = vec![1.0_f32; n];
+                    dot_columns::<true>(&x, &columns, n, &mut got_skip, start_value);
+                    for j in 0..n {
+                        assert_eq!(
+                            got_skip[j].to_bits(),
+                            want_skip[j].to_bits(),
+                            "skip=true n={n} len={len} start={start_value:?} col={j}"
+                        );
+                    }
+
+                    // Direct SSE2 path check for SKIP_ZERO = true and false
+                    let mut got_sse2 = vec![1.0_f32; n];
+                    let mut pos = 0;
+                    while pos + 4 <= n {
+                        // SAFETY: SSE2 is baseline on x86_64 and `pos + 4 <= n`.
+                        unsafe {
+                            x86_simd::dot_block_sse2::<1, true>(
+                                &x,
+                                &columns,
+                                n,
+                                pos,
+                                &mut got_sse2,
+                                start_value,
+                            );
+                        }
+                        pos += 4;
+                    }
+                    dot_columns_scalar::<true>(&x, &columns, n, &mut got_sse2, pos, start_value);
+                    for j in 0..n {
+                        assert_eq!(
+                            got_sse2[j].to_bits(),
+                            want_skip[j].to_bits(),
+                            "sse2 skip=true n={n} len={len} col={j}"
+                        );
+                    }
+
+                    // Clear infinity for SKIP_ZERO = false so both paths stay finite/comparable.
+                    let mut columns_fin = columns.clone();
+                    if len >= 2 && n >= 1 {
+                        columns_fin[0] = -0.0;
+                    }
+                    let mut want_noskip = vec![1.0_f32; n];
+                    dot_columns_scalar::<false>(
+                        &x,
+                        &columns_fin,
+                        n,
+                        &mut want_noskip,
+                        0,
+                        start_value,
+                    );
+                    let mut got_noskip = vec![1.0_f32; n];
+                    dot_columns::<false>(&x, &columns_fin, n, &mut got_noskip, start_value);
+                    for j in 0..n {
+                        assert_eq!(
+                            got_noskip[j].to_bits(),
+                            want_noskip[j].to_bits(),
+                            "skip=false n={n} len={len} start={start_value:?} col={j}"
+                        );
+                    }
+                }
+            }
+
+            // axpy_blocks_sse2 & axpy_blocks_avx2 directly vs axpy_scalar
+            let scale = awkward_value(&mut rng);
+            let src: Vec<f32> = (0..n).map(|_| awkward_value(&mut rng)).collect();
+            let base: Vec<f32> = (0..n).map(|_| awkward_value(&mut rng)).collect();
+            let mut want = base.clone();
+            axpy_scalar(&mut want, scale, &src);
+
+            let mut got_sse2 = base.clone();
+            // SAFETY: SSE2 is baseline on x86_64.
+            let done_sse2 = unsafe { x86_simd::axpy_blocks_sse2(&mut got_sse2, scale, &src) };
+            axpy_scalar(&mut got_sse2[done_sse2..], scale, &src[done_sse2..]);
+            for i in 0..n {
+                assert_eq!(
+                    got_sse2[i].to_bits(),
+                    want[i].to_bits(),
+                    "sse2 axpy n={n} i={i}"
+                );
+            }
+
+            if std::is_x86_feature_detected!("avx2") {
+                let mut got_avx2 = base.clone();
+                // SAFETY: `is_x86_feature_detected!("avx2")` confirmed AVX2 on this CPU.
+                let done_avx2 = unsafe { x86_simd::axpy_blocks_avx2(&mut got_avx2, scale, &src) };
+                axpy_scalar(&mut got_avx2[done_avx2..], scale, &src[done_avx2..]);
+                for i in 0..n {
+                    assert_eq!(
+                        got_avx2[i].to_bits(),
+                        want[i].to_bits(),
+                        "avx2 axpy n={n} i={i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_and_layout_match_allocating_wrappers_bit_for_bit() {
+        let mut ws = AttentionWorkspace::default();
+        let mut rng = PortableRng::new(0x5708_5ACE);
+        let variants = [
+            ReadoutVariant::DEFAULT,
+            ReadoutVariant {
+                no_position: true,
+                qk_norm: false,
+            },
+            ReadoutVariant {
+                no_position: false,
+                qk_norm: true,
+            },
+            ReadoutVariant {
+                no_position: true,
+                qk_norm: true,
+            },
+        ];
+        // Reuse the SAME workspace across varying t_steps, layers, variants, and presentations.
+        for (idx, &variant) in variants.iter().enumerate() {
+            let layers = if idx % 2 == 0 { 2 } else { 1 };
+            let t_steps = match idx {
+                0 => 19,
+                1 => 7,
+                2 => 33,
+                _ => 11,
+            };
+            let hidden = 29;
+            let n_classes = 7;
+            let cfg = AttentionConfig::with_variant(18, layers, variant).unwrap();
+            let params =
+                AttentionParams::deterministic(hidden, n_classes, cfg, 700 + idx as u64).unwrap();
+            let layout = AttentionWeightLayout::prepare(&params);
+            let spikes: Vec<f32> = (0..t_steps * hidden)
+                .map(|_| {
+                    if rng.uniform(0.0, 1.0) > 0.7 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let d_logits: Vec<f32> = (0..n_classes).map(|_| rng.uniform(-1.0, 1.0)).collect();
+            let perm: Vec<usize> = (0..t_steps).rev().collect();
+            let presentation = if idx % 2 == 1 {
+                Some(perm.as_slice())
+            } else {
+                None
+            };
+
+            let want_cache =
+                attention_forward_presented(&params, &spikes, t_steps, presentation).unwrap();
+            let (want_grad, want_ds) =
+                attention_gradient(&params, &want_cache, &spikes, &d_logits).unwrap();
+
+            let got_pooled: Vec<f32> = {
+                let got_cache = attention_forward_presented_with_workspace(
+                    &params,
+                    Some(&layout),
+                    &spikes,
+                    t_steps,
+                    presentation,
+                    &mut ws,
+                )
+                .unwrap();
+                assert_eq!(got_cache.t_steps(), want_cache.t_steps());
+                got_cache.pooled().to_vec()
+            };
+            for (g, w) in got_pooled.iter().zip(want_cache.pooled()) {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "pooled mismatch for variant {idx}"
+                );
+            }
+
+            let (got_grad, got_ds) = attention_gradient_with_workspace(
+                &params,
+                Some(&layout),
+                &spikes,
+                &d_logits,
+                &mut ws,
+            )
+            .unwrap();
+            for (g, w) in got_grad.iter_all().zip(want_grad.iter_all()) {
+                assert_eq!(g.to_bits(), w.to_bits(), "grad mismatch for variant {idx}");
+            }
+            for (g, w) in got_ds.iter().zip(&want_ds) {
+                assert_eq!(g.to_bits(), w.to_bits(), "ds mismatch for variant {idx}");
+            }
+        }
     }
 
     #[test]
