@@ -17,8 +17,9 @@
 //! I_i[t] = Σ_j Win[i,j] x_j[t]
 //! U_i[t] = α U_i[t-1] + I_i[t]
 //! S_i[t] ≈ σ(U_i[t])                 (surrogate rate for learning)
-//! e_ij[t] = α·e_ij[t-1] + σ'(U_i[t]) · x_j[t]
-//! ΔW ∝ −η · δ · e                    (δ = y − ˆy from rate readout)
+//! x̄_j[t] = α·x̄_j[t-1] + x_j[t]
+//! E_ij   = Σ_t σ'(U_i[t]) · x̄_j[t]
+//! ΔW ∝ −η · δ · E                    (δ = ˆy − y from rate readout)
 //! ```
 
 #![allow(clippy::needless_range_loop)]
@@ -27,6 +28,7 @@ use binn_core::Rng;
 use binn_engine::DEFAULT_TAU_M;
 
 pub use crate::bptt_baseline::{GradientExample, GradientReferenceReport, REFERENCE_SEQUENCE_LEN};
+use crate::rate_eligibility_baseline::accumulate_input_eligibility;
 
 const N_IN: usize = 2;
 const T: usize = REFERENCE_SEQUENCE_LEN;
@@ -115,37 +117,40 @@ impl EpropReference {
     fn train_one(&mut self, x1: &[f32; T], x2: &[f32; T], y: f32) {
         let h = self.hidden;
         let mut u = vec![0.0f32; h];
-        let mut e = vec![0.0f32; h * N_IN];
         let mut rates = vec![0.0f32; h];
+        let mut frames = vec![0.0f32; T * N_IN];
+        let mut surr_log = vec![0.0f32; T * h];
 
         for t in 0..T {
             let x = [x1[t], x2[t]];
+            frames[t * N_IN] = x[0];
+            frames[t * N_IN + 1] = x[1];
             for i in 0..h {
                 let cur = self.win[i * N_IN] * x[0] + self.win[i * N_IN + 1] * x[1];
                 u[i] = self.alpha * u[i] + cur;
-                let surr = surrogate(u[i], self.beta);
+                surr_log[t * h + i] = surrogate(u[i], self.beta);
                 let soft = soft_spike(u[i], self.beta);
                 rates[i] += soft;
-                for j in 0..N_IN {
-                    let idx = i * N_IN + j;
-                    e[idx] = self.alpha * e[idx] + surr * x[j];
-                }
             }
         }
+        let e = accumulate_input_eligibility(&frames, &surr_log, T, N_IN, h, self.alpha);
 
         let mut logit = self.by;
         for i in 0..h {
             logit += self.wout[i] * rates[i];
         }
         let p = sigmoid(logit);
-        let delta = p - y; // learning uses −η δ e  (δ here is ˆy − y)
+        let delta = p - y; // learning uses −η δ E  (δ here is ˆy − y)
 
+        // Snapshot readout weights before updating them so hidden modulation
+        // transports through the pre-update readout that produced these logits.
+        let wout_snapshot = self.wout.clone();
         for i in 0..h {
             self.wout[i] -= self.lr * delta * rates[i];
             for j in 0..N_IN {
                 let idx = i * N_IN + j;
-                // Chain through readout: ∂L/∂win ∝ δ · wout · e
-                self.win[idx] -= self.lr * delta * self.wout[i] * e[idx];
+                // Chain through readout: ∂L/∂win ∝ δ · wout · E
+                self.win[idx] -= self.lr * delta * wout_snapshot[i] * e[idx];
             }
         }
         self.by -= self.lr * delta;
@@ -264,5 +269,65 @@ mod tests {
         let ra = a.train_and_evaluate(40, &train, &test);
         let rb = b.train_and_evaluate(40, &train, &test);
         assert_eq!(ra, rb);
+    }
+
+    #[test]
+    fn hidden_update_reads_pre_update_wout() {
+        let mut model = EpropReference::with_defaults(4, 0.5, 0xE700_0042);
+        let mut x1 = [0.0f32; T];
+        let mut x2 = [0.0f32; T];
+        x1[0] = 1.0;
+        x2[1] = 1.0;
+        let y = 1.0f32;
+
+        let win_before = model.win.clone();
+        let wout_before = model.wout.clone();
+
+        // Compute exact expected forward quantities before the step.
+        let h = model.hidden;
+        let mut u = vec![0.0f32; h];
+        let mut rates = vec![0.0f32; h];
+        let mut frames = vec![0.0f32; T * N_IN];
+        let mut surr_log = vec![0.0f32; T * h];
+        for t in 0..T {
+            frames[t * N_IN] = x1[t];
+            frames[t * N_IN + 1] = x2[t];
+            for i in 0..h {
+                let cur = win_before[i * N_IN] * x1[t] + win_before[i * N_IN + 1] * x2[t];
+                u[i] = model.alpha * u[i] + cur;
+                surr_log[t * h + i] = surrogate(u[i], model.beta);
+                rates[i] += soft_spike(u[i], model.beta);
+            }
+        }
+        let e = accumulate_input_eligibility(&frames, &surr_log, T, N_IN, h, model.alpha);
+        let mut logit = model.by;
+        for i in 0..h {
+            logit += wout_before[i] * rates[i];
+        }
+        let delta = sigmoid(logit) - y;
+
+        model.train_one(&x1, &x2, y);
+
+        let mut any_diff_from_post_update = false;
+        for i in 0..h {
+            let wout_after = model.wout[i];
+            for j in 0..N_IN {
+                let idx = i * N_IN + j;
+                let expected_pre = win_before[idx] - model.lr * delta * wout_before[i] * e[idx];
+                let wrong_post = win_before[idx] - model.lr * delta * wout_after * e[idx];
+                assert_eq!(
+                    model.win[idx].to_bits(),
+                    expected_pre.to_bits(),
+                    "win[{idx}] did not use pre-update wout[{i}]"
+                );
+                if (expected_pre - wrong_post).abs() > 1e-4 {
+                    any_diff_from_post_update = true;
+                }
+            }
+        }
+        assert!(
+            any_diff_from_post_update,
+            "test fixture must distinguish pre-update from post-update wout"
+        );
     }
 }

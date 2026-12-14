@@ -21,6 +21,7 @@ use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 
 use crate::credit::{CreditSignal, LearnedReinforceFeedback, ReinforceFeedback};
 use crate::matched_deep_gradient::{rescale_rms_to, ModulatorScale};
+use crate::rate_eligibility_baseline::accumulate_input_eligibility;
 
 /// Init scale for the readout matrix, shared by every arm.
 ///
@@ -856,7 +857,7 @@ fn forward_bptt_cache(arch: &ShdArch, frames: &[f32]) -> BpttCache {
     }
 }
 
-/// Forward with SuperSpike-style input eligibility traces.
+/// Forward with filtered-input e-prop input eligibility traces.
 fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let h = arch.hidden;
     let n_in = arch.n_in;
@@ -865,21 +866,12 @@ fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec
     let theta = THETA_REST;
     let mut u = vec![0.0f32; h];
     let mut rates = vec![0.0f32; h];
-    let mut e_in = vec![0.0f32; h * n_in];
     let frame_slice = &frames[..t_len * n_in];
-    let clean_sparse = arch.win.iter().all(|w| w.is_finite())
-        && arch.alpha.is_finite()
-        && !arch.alpha.is_sign_negative()
-        && arch.beta.is_finite()
-        && arch.beta > 0.0
-        && frame_slice
-            .iter()
-            .all(|f| f.is_finite() && !f.is_sign_negative());
+    let mut surr_log = vec![0.0f32; t_len * h];
+    let win_finite = arch.win.iter().all(|w| w.is_finite());
 
-    if clean_sparse {
+    if win_finite {
         let mut active: Vec<(usize, f32)> = Vec::with_capacity(64);
-        let mut surr_log = vec![0.0f32; t_len * h];
-        let mut surr_clean = true;
         for t in 0..t_len {
             let base = t * n_in;
             let frame = &frame_slice[base..base + n_in];
@@ -897,83 +889,30 @@ fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec
                     cur += row[j] * f;
                 }
                 let ui = arch.alpha * u[i] + cur;
-                let sg = surrogate(ui - theta, arch.beta);
-                if !sg.is_finite() || sg.is_sign_negative() {
-                    surr_clean = false;
-                }
-                surr_t[i] = sg;
+                surr_t[i] = surrogate(ui - theta, arch.beta);
                 let spike = if ui >= theta { 1.0f32 } else { 0.0 };
                 u[i] = if spike > 0.5 { V_RESET } else { ui };
                 rates[i] += spike;
-            }
-        }
-        if surr_clean {
-            let mut acc = vec![0.0f32; h];
-            for j in 0..n_in {
-                let mut first_active = None;
-                for t in 0..t_len {
-                    if frame_slice[t * n_in + j] != 0.0 {
-                        first_active = Some(t);
-                        break;
-                    }
-                }
-                let Some(t0) = first_active else {
-                    continue;
-                };
-                let f0 = frame_slice[t0 * n_in + j];
-                let s0 = &surr_log[t0 * h..(t0 + 1) * h];
-                for (a, &sg) in acc.iter_mut().zip(s0) {
-                    *a = sg * f0;
-                }
-                for t in (t0 + 1)..t_len {
-                    let f = frame_slice[t * n_in + j];
-                    if f == 0.0 {
-                        for a in &mut acc {
-                            *a *= arch.alpha;
-                        }
-                    } else {
-                        let st = &surr_log[t * h..(t + 1) * h];
-                        for (a, &sg) in acc.iter_mut().zip(st) {
-                            *a = arch.alpha * *a + sg * f;
-                        }
-                    }
-                }
-                for (i, &a) in acc.iter().enumerate() {
-                    e_in[i * n_in + j] = a;
-                }
-            }
-        } else {
-            for t in 0..t_len {
-                let base = t * n_in;
-                let st = &surr_log[t * h..(t + 1) * h];
-                for (i, &sg) in st.iter().enumerate() {
-                    for j in 0..n_in {
-                        let idx = i * n_in + j;
-                        e_in[idx] = arch.alpha * e_in[idx] + sg * frame_slice[base + j];
-                    }
-                }
             }
         }
     } else {
         for t in 0..t_len {
+            let base = t * n_in;
+            let surr_t = &mut surr_log[t * h..(t + 1) * h];
             for i in 0..h {
                 let mut cur = 0.0f32;
-                let base = t * n_in;
                 for j in 0..n_in {
-                    cur += arch.win[i * n_in + j] * frames[base + j];
+                    cur += arch.win[i * n_in + j] * frame_slice[base + j];
                 }
                 let ui = arch.alpha * u[i] + cur;
-                let surr = surrogate(ui - theta, arch.beta);
+                surr_t[i] = surrogate(ui - theta, arch.beta);
                 let spike = if ui >= theta { 1.0f32 } else { 0.0 };
                 u[i] = if spike > 0.5 { V_RESET } else { ui };
                 rates[i] += spike;
-                for j in 0..n_in {
-                    let idx = i * n_in + j;
-                    e_in[idx] = arch.alpha * e_in[idx] + surr * frames[base + j];
-                }
             }
         }
     }
+    let e_in = accumulate_input_eligibility(frame_slice, &surr_log, t_len, n_in, h, arch.alpha);
     let mut logits = arch.bout.clone();
     for c in 0..arch.n_classes {
         let mut z = logits[c];
@@ -1522,18 +1461,10 @@ mod tests {
         );
     }
 
-    /// **Repaired 2026-08-22.** Neither local arm used to escape the constant
-    /// predictor at any width; both now do.
-    ///
-    /// This closes the question left open in
-    /// `FINDING_2026-08-22_SHD_EPROP_CEILING_IS_A_CONSTANT_PREDICTOR.md` §3,
-    /// which declined to call `ShdDfa`'s collapse a defect because the sweep had
-    /// reported it at 1.0000 under a different configuration. Width (16..128,
-    /// including the sweep's 64) and budget (1..60, spanning the sweep's 30) are
-    /// both ruled out.
-    ///
-    /// Asserts the defect, not a fix. A repair makes this fail, which is the
-    /// intended signal.
+    /// **Repaired 2026-08-22 (init) and 2026-12-14 (filtered-input e-prop).**
+    /// Neither local arm used to escape the constant predictor at any width;
+    /// with filtered-input eligibility both now solve the disjoint fixture
+    /// cleanly across `H in {24, 64, 128}` (both normalised and raw transport).
     #[test]
     fn repaired_both_local_arms_escape_the_constant_predictor() {
         let (n_in, t, classes) = (24usize, 16usize, 5usize);
@@ -1548,24 +1479,36 @@ mod tests {
                 beta: 5.0,
                 epochs: 60,
             };
-            for label in ["dfa", "eprop"] {
-                let preds = if label == "dfa" {
-                    let mut arm = ShdDfa::new(&train[0], cfg, 7);
-                    arm.train_and_evaluate(60, &train, &test);
-                    arm.arch.predictions(&test)
-                } else {
-                    let mut arm = ShdEpropCeiling::new(&train[0], cfg, 7);
-                    arm.train_and_evaluate(60, &train, &test);
-                    arm.arch.predictions(&test)
+            for label in ["dfa", "eprop_norm", "eprop_raw"] {
+                let (report, preds) = match label {
+                    "dfa" => {
+                        let mut arm = ShdDfa::new(&train[0], cfg, 7);
+                        let rep = arm.train_and_evaluate(60, &train, &test);
+                        (rep, arm.arch.predictions(&test))
+                    }
+                    "eprop_norm" => {
+                        let mut arm = ShdEpropCeiling::new(&train[0], cfg, 7);
+                        let rep = arm.train_and_evaluate(60, &train, &test);
+                        (rep, arm.arch.predictions(&test))
+                    }
+                    _ => {
+                        let mut arm = ShdEpropCeiling::new(&train[0], cfg, 7).with_raw_transport();
+                        let rep = arm.train_and_evaluate(60, &train, &test);
+                        (rep, arm.arch.predictions(&test))
+                    }
                 };
                 let mut distinct = preds.clone();
                 distinct.sort_unstable();
                 distinct.dedup();
                 assert!(
                     distinct.len() > 1,
-                    "{label} at hidden {hidden} collapsed to {} predicted class - \
-                     the silent-initialisation repair has regressed",
+                    "{label} at hidden {hidden} collapsed to {} predicted class",
                     distinct.len()
+                );
+                assert!(
+                    report.accuracy >= 0.70,
+                    "{label} at hidden {hidden} scored {:.4}, below preregistered 0.70 bar",
+                    report.accuracy
                 );
             }
         }
@@ -1638,31 +1581,36 @@ mod tests {
         arch: &ShdArch,
         frames: &[f32],
     ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        use crate::rate_eligibility_baseline::accumulate_input_eligibility_dense;
         let h = arch.hidden;
         let n_in = arch.n_in;
         let t_len = arch.t;
         let theta = THETA_REST;
         let mut u = vec![0.0f32; h];
         let mut rates = vec![0.0f32; h];
-        let mut e_in = vec![0.0f32; h * n_in];
+        let mut surr_log = vec![0.0f32; t_len * h];
         for t in 0..t_len {
+            let base = t * n_in;
             for i in 0..h {
                 let mut cur = 0.0f32;
-                let base = t * n_in;
                 for j in 0..n_in {
                     cur += arch.win[i * n_in + j] * frames[base + j];
                 }
                 let ui = arch.alpha * u[i] + cur;
-                let surr = surrogate(ui - theta, arch.beta);
+                surr_log[t * h + i] = surrogate(ui - theta, arch.beta);
                 let spike = if ui >= theta { 1.0f32 } else { 0.0 };
                 u[i] = if spike > 0.5 { V_RESET } else { ui };
                 rates[i] += spike;
-                for j in 0..n_in {
-                    let idx = i * n_in + j;
-                    e_in[idx] = arch.alpha * e_in[idx] + surr * frames[base + j];
-                }
             }
         }
+        let e_in = accumulate_input_eligibility_dense(
+            &frames[..t_len * n_in],
+            &surr_log,
+            t_len,
+            n_in,
+            h,
+            arch.alpha,
+        );
         let mut logits = arch.bout.clone();
         for c in 0..arch.n_classes {
             let mut z = logits[c];
@@ -1731,5 +1679,116 @@ mod tests {
             );
         }
         assert_eq!(checked, 6);
+    }
+
+    /// For a single impulse at `t = 0` on a silent neuron, filtered-input e-prop
+    /// (`ShdEpropCeiling::with_raw_transport`) must match `ShdSuperSpikeCeiling`
+    /// reverse-mode BPTT within `1e-5` relative error at both `T = 16` and `T = 100`.
+    #[test]
+    fn single_impulse_at_t0_matches_superspike_bptt_within_1e_5() {
+        let (n_in, n_classes, hidden) = (8usize, 4usize, 6usize);
+        for &t_len in &[16usize, 100usize] {
+            let mut frames = vec![0.0f32; t_len * n_in];
+            let active_ch = 2usize;
+            frames[active_ch] = 1.0; // single impulse at t = 0
+            let ex = ShdExample {
+                frames,
+                t: t_len,
+                n_in,
+                label: 1,
+            };
+            let cfg = ShdTrainConfig {
+                hidden,
+                n_classes,
+                lr: 1.0,
+                beta: 5.0,
+                epochs: 1,
+            };
+            let mut bptt = ShdSuperSpikeCeiling::new(&ex, cfg, 0xB977_0001);
+            let mut eprop = ShdEpropCeiling::new(&ex, cfg, 0xB977_0001).with_raw_transport();
+            // Scale input weights so the hidden layer stays strictly silent (no hard reset).
+            for w in bptt.arch.win.iter_mut() {
+                *w *= 0.1;
+            }
+            for w in eprop.arch.win.iter_mut() {
+                *w *= 0.1;
+            }
+
+            let cache = forward_bptt_cache(&bptt.arch, &ex.frames);
+            assert!(
+                cache.rates.iter().all(|&r| r == 0.0),
+                "T={t_len}: test neuron must remain silent so hard-reset does not intervene"
+            );
+
+            let win_before = bptt.arch.win.clone();
+            bptt.step(&ex);
+            eprop.step(&ex);
+
+            let mut checked_nonzero = 0usize;
+            for i in 0..hidden {
+                for j in 0..n_in {
+                    let idx = i * n_in + j;
+                    let g_bptt = win_before[idx] - bptt.arch.win[idx];
+                    let g_eprop = win_before[idx] - eprop.arch.win[idx];
+                    if j == active_ch {
+                        assert!(
+                            g_bptt.abs() > 1e-6,
+                            "T={t_len} h={i}: BPTT gradient unexpectedly zero"
+                        );
+                        checked_nonzero += 1;
+                    }
+                    let denom = g_bptt.abs().max(g_eprop.abs()).max(1e-12);
+                    let rel = (g_eprop - g_bptt).abs() / denom;
+                    assert!(
+                        rel < 1e-5,
+                        "T={t_len} h={i} ch={j}: eprop={g_eprop} bptt={g_bptt} rel={rel}"
+                    );
+                }
+            }
+            assert_eq!(checked_nonzero, hidden);
+        }
+    }
+
+    /// Documents the exact behavioral delta between the filtered-input kernel
+    /// and the prior decaying-trace eligibility (`sum_t alpha^(T-1-t) surr[t] x[t]`)
+    /// on fixed seeds at `T = 16` and `T = 100`.
+    #[test]
+    fn filtered_input_kernel_recovers_early_spike_credit_over_decaying_reference() {
+        let (n_in, n_classes, hidden) = (8usize, 4usize, 6usize);
+        for &(t_len, min_gain_ratio) in &[(16usize, 20.0f32), (100usize, 10_000.0f32)] {
+            let mut frames = vec![0.0f32; t_len * n_in];
+            frames[0] = 1.0; // early impulse at t = 0
+            let mut arch = ShdArch::new(n_in, t_len, n_classes, hidden, 5.0, 0xDEC4_0001);
+            for w in arch.win.iter_mut() {
+                *w *= 0.1;
+            }
+            let (_, e_filtered, _) = forward_with_elig(&arch, &frames);
+            let cache = forward_bptt_cache(&arch, &frames);
+
+            // Prior decaying-trace closed form: sum_t alpha^(T - 1 - t) * surr[t, i] * x[t, j].
+            let mut e_decaying = vec![0.0f32; hidden * n_in];
+            for i in 0..hidden {
+                for t in 0..t_len {
+                    let sg = surrogate(cache.u[i * t_len + t] - THETA_REST, arch.beta);
+                    let decay_pow = arch.alpha.powi((t_len - 1 - t) as i32);
+                    for j in 0..n_in {
+                        e_decaying[i * n_in + j] += decay_pow * sg * frames[t * n_in + j];
+                    }
+                }
+            }
+
+            let mut ratio_sum = 0.0f32;
+            for i in 0..hidden {
+                let ef = e_filtered[i * n_in];
+                let ed = e_decaying[i * n_in];
+                assert!(ef > 0.0 && ed > 0.0);
+                ratio_sum += ef / ed;
+            }
+            let mean_ratio = ratio_sum / hidden as f32;
+            assert!(
+                mean_ratio >= min_gain_ratio,
+                "T={t_len}: expected >= {min_gain_ratio}x early-spike recovery over decaying trace, got {mean_ratio:.1}x"
+            );
+        }
     }
 }

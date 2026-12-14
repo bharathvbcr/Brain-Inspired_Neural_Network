@@ -2,15 +2,15 @@
 
 # Record index
 
-373 documents. **15 are retired** — withdrawn or superseded — and are listed here rather than removed, because a withdrawal that leaves no trace is indistinguishable from a claim that was never made.
+380 documents. **15 are retired** — withdrawn or superseded — and are listed here rather than removed, because a withdrawal that leaves no trace is indistinguishable from a claim that was never made.
 
 | section | live | retired |
 |---|---:|---:|
-| Preregistrations | 51 | 0 |
-| Results | 47 | 2 |
+| Preregistrations | 54 | 0 |
+| Results | 48 | 2 |
 | Findings | 14 | 0 |
-| Measurements | 14 | 0 |
-| Amendments | 22 | 1 |
+| Measurements | 15 | 0 |
+| Amendments | 23 | 1 |
 | Defects | 9 | 0 |
 | Hardening | 9 | 0 |
 | Audits | 8 | 0 |
@@ -30,7 +30,7 @@
 | Claim registers | 0 | 1 |
 | Reproduction | 1 | 0 |
 | Experiment reports (generated) | 116 | 3 |
-| Other | 33 | 0 |
+| Other | 34 | 0 |
 
 ## Retired documents
 
@@ -60,6 +60,9 @@ Read these only through the document that retired them.
 
 | date | document | title |
 |---|---|---|
+| 2026-12-14 | [PREREG_2026-12-14_RATE_ELIGIBILITY_REPAIR.md](PREREG_2026-12-14_RATE_ELIGIBILITY_REPAIR.md) | Preregistration — unifying filtered-input e-prop eligibility across all five rate-readout baseline modules |
+| 2026-11-11 | [PREREG_2026-11-11_FAST_NUMERICS_BRIDGE.md](PREREG_2026-11-11_FAST_NUMERICS_BRIDGE.md) | DRAFT preregistration: is the `--numerics blas` build equivalent to the exact build at the SHD anchor? |
+| 2026-11-08 | [PREREG_2026-11-08_ATTENTION_ON_THE_DELAY_SUBSTRATE.md](PREREG_2026-11-08_ATTENTION_ON_THE_DELAY_SUBSTRATE.md) | Preregistration: does the attention read-out add anything to a substrate that already has a temporal kernel? |
 | 2026-09-07 | [PREREG_2026-09-07_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md](PREREG_2026-09-07_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md) | Preregistration — wave 29: the asymmetry gets the bar it should have had |
 | 2026-09-07 | [PREREG_2026-09-07_THE_TRANSFER_GAP_DECOMPOSITION.md](PREREG_2026-09-07_THE_TRANSFER_GAP_DECOMPOSITION.md) | Preregistration — decomposing the matched-to-live transfer gap |
 | 2026-09-05 | [PREREG_2026-09-05_W28_THE_RATE_AT_WHICH_DROPOUT_BITES.md](PREREG_2026-09-05_W28_THE_RATE_AT_WHICH_DROPOUT_BITES.md) | Preregistration — the dropout rate at which the instrument can feel its own hand |
@@ -118,6 +121,7 @@ Read these only through the document that retired them.
 
 | date | document | title |
 |---|---|---|
+| 2026-12-14 | [RESULT_2026-12-14_RATE_ELIGIBILITY_REPAIR.md](RESULT_2026-12-14_RATE_ELIGIBILITY_REPAIR.md) | Result — unifying filtered-input e-prop eligibility across all five rate-readout baseline modules |
 | 2026-09-09 | [RESULT_2026-09-09_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md](RESULT_2026-09-09_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md) | Wave 29 — the asymmetry has its own bar |
 | 2026-09-06 | [RESULT_2026-09-06_W28_THE_READ_OUT_SURVIVES_WHAT_THE_SUBSTRATE_CANNOT.md](RESULT_2026-09-06_W28_THE_READ_OUT_SURVIVES_WHAT_THE_SUBSTRATE_CANNOT.md) | Wave 28 — the read-out survives what the substrate cannot |
 | 2026-09-05 | [RESULT_2026-09-05_W27_THE_TIMESCALE_IS_261_MS.md](RESULT_2026-09-05_W27_THE_TIMESCALE_IS_261_MS.md) | Wave 27 — the read-out's order-dependence has a timescale, and it is 261 ms |
@@ -195,6 +199,7 @@ Read these only through the document that retired them.
 
 | date | document | title |
 |---|---|---|
+| 2026-11-11 | [MEASUREMENT_2026-11-11_FAST_NUMERICS_SPIKE.md](MEASUREMENT_2026-11-11_FAST_NUMERICS_SPIKE.md) | MEASUREMENT draft: the fast-numerics spike, measured against the pre-stated 2.0× bar |
 | 2026-09-12 | [MEASUREMENT_2026-09-12_THE_HOT_PATH_IS_MEASURED.md](MEASUREMENT_2026-09-12_THE_HOT_PATH_IS_MEASURED.md) | Measurement — the hot path, compiled, benchmarked and profiled |
 | 2026-09-07 | [MEASUREMENT_2026-09-07_THE_DECOMPOSITION_HAS_NO_TASK.md](MEASUREMENT_2026-09-07_THE_DECOMPOSITION_HAS_NO_TASK.md) | Measurement — the transfer-gap decomposition has no task to run on |
 | 2026-08-27 | [MEASUREMENT_2026-08-27_W20_THE_PLAIN_RECURRENT_ARM_IS_COMPLETE.md](MEASUREMENT_2026-08-27_W20_THE_PLAIN_RECURRENT_ARM_IS_COMPLETE.md) | Measurement — wave 20's plain recurrent arm is complete, and H20-2 is now decidable in advance |
@@ -216,6 +221,7 @@ Read these only through the document that retired them.
 
 | date | document | title |
 |---|---|---|
+| 2026-11-11 | [AMENDMENT_2026-11-11_THE_READ_OUT_SEES_THE_PADDED_BATCH.md](AMENDMENT_2026-11-11_THE_READ_OUT_SEES_THE_PADDED_BATCH.md) | Amendment 2026-11-11 — the read-out sees the padded batch |
 | 2026-09-29 | [AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md](AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md) | Amendment 2026-09-29 — the claim holds where there is a gain to lose |
 | 2026-09-07 | [AMENDMENT_2026-09-07_WAVE_29_RUNS_ON_THE_LOCAL_PLATFORM.md](AMENDMENT_2026-09-07_WAVE_29_RUNS_ON_THE_LOCAL_PLATFORM.md) | Amendment — wave 29 is produced on `aarch64-apple-darwin`, not on the fleet |
 | 2026-09-07 | [AMENDMENT_2026-09-07_THE_ENGINE_IS_ON_THE_G2_PATH.md](AMENDMENT_2026-09-07_THE_ENGINE_IS_ON_THE_G2_PATH.md) | Amendment — `binn-engine` is on the Gate G2 path, and the register says it is not |
@@ -568,6 +574,7 @@ Read these only through the document that retired them.
 
 | date | document | title |
 |---|---|---|
+| 2026-11-11 | [PLAN_2026-11-11_FAST_NUMERICS_SERIES.md](PLAN_2026-11-11_FAST_NUMERICS_SERIES.md) | PLAN: an opt-in fast-numerics training mode, and the series that would license it |
 | 2026-11-02 | [PERF_AUDIT_2026-11-02_WAVES_1_3.md](PERF_AUDIT_2026-11-02_WAVES_1_3.md) | Performance Audit & Benchmark Report: Waves 1–4 Optimizations |
 | 2026-09-29 | [METHODS_TABLES_2026-09-29.md](METHODS_TABLES_2026-09-29.md) | Methods tables: SHD attention read-out (2026-09-29) |
 | 2026-09-29 | [DID_INTERVALS_2026-09-29.md](DID_INTERVALS_2026-09-29.md) | Bootstrap intervals on the gain and the difference-in-differences |

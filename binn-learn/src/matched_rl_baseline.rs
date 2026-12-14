@@ -34,6 +34,7 @@ use crate::credit::{
 use crate::matched_local_baseline::{
     ForwardCache, GradientExample, GradientReferenceReport, MatchedArch, MatchedForward,
 };
+use crate::rate_eligibility_baseline::accumulate_input_eligibility;
 use crate::REFERENCE_SEQUENCE_LEN;
 use binn_core::Rng;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
@@ -464,12 +465,16 @@ impl MatchedRlDeepLearnedFb {
                 let mut u2 = vec![0.0f32; self.hidden2];
                 let mut s2 = vec![0.0f32; self.hidden2];
 
-                let mut e_in = vec![0.0f32; self.hidden1 * N_IN];
-                let mut e_h = vec![0.0f32; self.hidden2 * self.hidden1];
+                let mut frames_in = vec![0.0f32; T * N_IN];
+                let mut surr1_log = vec![0.0f32; T * self.hidden1];
+                let mut r1_log = vec![0.0f32; T * self.hidden1];
+                let mut surr2_log = vec![0.0f32; T * self.hidden2];
                 let mut e_out = vec![0.0f32; self.hidden2];
 
                 for t in 0..T {
                     let in_val = [x1[t], x2[t]];
+                    frames_in[t * N_IN] = in_val[0];
+                    frames_in[t * N_IN + 1] = in_val[1];
                     // Layer 1
                     for i in 0..self.hidden1 {
                         let mut drive = 0.0f32;
@@ -483,11 +488,9 @@ impl MatchedRlDeepLearnedFb {
                         }
                         s1[i] += sp;
 
-                        let surr = 1.0 / (1.0 + self.beta * (u1[i] - THETA_REST).abs()).powi(2);
-                        for c in 0..N_IN {
-                            let idx = i * N_IN + c;
-                            e_in[idx] = alpha * e_in[idx] + surr * in_val[c];
-                        }
+                        surr1_log[t * self.hidden1 + i] =
+                            1.0 / (1.0 + self.beta * (u1[i] - THETA_REST).abs()).powi(2);
+                        r1_log[t * self.hidden1 + i] = s1[i] / T as f32;
                     }
 
                     // Layer 2
@@ -503,13 +506,26 @@ impl MatchedRlDeepLearnedFb {
                         }
                         s2[j] += sp;
 
-                        let surr = 1.0 / (1.0 + self.beta * (u2[j] - THETA_REST).abs()).powi(2);
-                        for i in 0..self.hidden1 {
-                            let idx = j * self.hidden1 + i;
-                            e_h[idx] = alpha * e_h[idx] + surr * (s1[i] / T as f32);
-                        }
+                        surr2_log[t * self.hidden2 + j] =
+                            1.0 / (1.0 + self.beta * (u2[j] - THETA_REST).abs()).powi(2);
                     }
                 }
+                let e_in = accumulate_input_eligibility(
+                    &frames_in,
+                    &surr1_log,
+                    T,
+                    N_IN,
+                    self.hidden1,
+                    alpha,
+                );
+                let e_h = accumulate_input_eligibility(
+                    &r1_log,
+                    &surr2_log,
+                    T,
+                    self.hidden1,
+                    self.hidden2,
+                    alpha,
+                );
 
                 // Readout policy
                 let mut logit = 0.0f32;
@@ -688,13 +704,18 @@ impl MatchedRl3LayerLearnedFb {
                 let mut u3 = vec![0.0f32; self.hidden3];
                 let mut s3 = vec![0.0f32; self.hidden3];
 
-                let mut e_in = vec![0.0f32; self.hidden1 * N_IN];
-                let mut e_h1 = vec![0.0f32; self.hidden2 * self.hidden1];
-                let mut e_h2 = vec![0.0f32; self.hidden3 * self.hidden2];
+                let mut frames_in = vec![0.0f32; T * N_IN];
+                let mut surr1_log = vec![0.0f32; T * self.hidden1];
+                let mut r1_log = vec![0.0f32; T * self.hidden1];
+                let mut surr2_log = vec![0.0f32; T * self.hidden2];
+                let mut r2_log = vec![0.0f32; T * self.hidden2];
+                let mut surr3_log = vec![0.0f32; T * self.hidden3];
                 let mut e_out = vec![0.0f32; self.hidden3];
 
                 for t in 0..T {
                     let in_val = [x1[t], x2[t]];
+                    frames_in[t * N_IN] = in_val[0];
+                    frames_in[t * N_IN + 1] = in_val[1];
                     // Layer 1
                     for i in 0..self.hidden1 {
                         let mut drive = 0.0f32;
@@ -707,11 +728,9 @@ impl MatchedRl3LayerLearnedFb {
                             u1[i] = V_RESET;
                         }
                         s1[i] += sp;
-                        let surr = 1.0 / (1.0 + self.beta * (u1[i] - THETA_REST).abs()).powi(2);
-                        for c in 0..N_IN {
-                            let idx = i * N_IN + c;
-                            e_in[idx] = alpha * e_in[idx] + surr * in_val[c];
-                        }
+                        surr1_log[t * self.hidden1 + i] =
+                            1.0 / (1.0 + self.beta * (u1[i] - THETA_REST).abs()).powi(2);
+                        r1_log[t * self.hidden1 + i] = s1[i] / T as f32;
                     }
 
                     // Layer 2
@@ -726,11 +745,9 @@ impl MatchedRl3LayerLearnedFb {
                             u2[j] = V_RESET;
                         }
                         s2[j] += sp;
-                        let surr = 1.0 / (1.0 + self.beta * (u2[j] - THETA_REST).abs()).powi(2);
-                        for i in 0..self.hidden1 {
-                            let idx = j * self.hidden1 + i;
-                            e_h1[idx] = alpha * e_h1[idx] + surr * (s1[i] / T as f32);
-                        }
+                        surr2_log[t * self.hidden2 + j] =
+                            1.0 / (1.0 + self.beta * (u2[j] - THETA_REST).abs()).powi(2);
+                        r2_log[t * self.hidden2 + j] = s2[j] / T as f32;
                     }
 
                     // Layer 3
@@ -745,13 +762,34 @@ impl MatchedRl3LayerLearnedFb {
                             u3[k] = V_RESET;
                         }
                         s3[k] += sp;
-                        let surr = 1.0 / (1.0 + self.beta * (u3[k] - THETA_REST).abs()).powi(2);
-                        for j in 0..self.hidden2 {
-                            let idx = k * self.hidden2 + j;
-                            e_h2[idx] = alpha * e_h2[idx] + surr * (s2[j] / T as f32);
-                        }
+                        surr3_log[t * self.hidden3 + k] =
+                            1.0 / (1.0 + self.beta * (u3[k] - THETA_REST).abs()).powi(2);
                     }
                 }
+                let e_in = accumulate_input_eligibility(
+                    &frames_in,
+                    &surr1_log,
+                    T,
+                    N_IN,
+                    self.hidden1,
+                    alpha,
+                );
+                let e_h1 = accumulate_input_eligibility(
+                    &r1_log,
+                    &surr2_log,
+                    T,
+                    self.hidden1,
+                    self.hidden2,
+                    alpha,
+                );
+                let e_h2 = accumulate_input_eligibility(
+                    &r2_log,
+                    &surr3_log,
+                    T,
+                    self.hidden2,
+                    self.hidden3,
+                    alpha,
+                );
 
                 // Readout
                 let mut logit = 0.0f32;
@@ -967,14 +1005,20 @@ impl MatchedRl4LayerLearnedFb {
                 let mut u4 = vec![0.0f32; self.hidden4];
                 let mut s4 = vec![0.0f32; self.hidden4];
 
-                let mut e_in = vec![0.0f32; self.hidden1 * N_IN];
-                let mut e_h1 = vec![0.0f32; self.hidden2 * self.hidden1];
-                let mut e_h2 = vec![0.0f32; self.hidden3 * self.hidden2];
-                let mut e_h3 = vec![0.0f32; self.hidden4 * self.hidden3];
+                let mut frames_in = vec![0.0f32; T * N_IN];
+                let mut surr1_log = vec![0.0f32; T * self.hidden1];
+                let mut r1_log = vec![0.0f32; T * self.hidden1];
+                let mut surr2_log = vec![0.0f32; T * self.hidden2];
+                let mut r2_log = vec![0.0f32; T * self.hidden2];
+                let mut surr3_log = vec![0.0f32; T * self.hidden3];
+                let mut r3_log = vec![0.0f32; T * self.hidden3];
+                let mut surr4_log = vec![0.0f32; T * self.hidden4];
                 let mut e_out = vec![0.0f32; self.hidden4];
 
                 for t in 0..T {
                     let in_val = [x1[t], x2[t]];
+                    frames_in[t * N_IN] = in_val[0];
+                    frames_in[t * N_IN + 1] = in_val[1];
                     // Layer 1
                     for i in 0..self.hidden1 {
                         let mut drive = 0.0f32;
@@ -987,11 +1031,9 @@ impl MatchedRl4LayerLearnedFb {
                             u1[i] = V_RESET;
                         }
                         s1[i] += sp;
-                        let surr = 1.0 / (1.0 + self.beta * (u1[i] - THETA_REST).abs()).powi(2);
-                        for c in 0..N_IN {
-                            let idx = i * N_IN + c;
-                            e_in[idx] = alpha * e_in[idx] + surr * in_val[c];
-                        }
+                        surr1_log[t * self.hidden1 + i] =
+                            1.0 / (1.0 + self.beta * (u1[i] - THETA_REST).abs()).powi(2);
+                        r1_log[t * self.hidden1 + i] = s1[i] / T as f32;
                     }
 
                     // Layer 2
@@ -1006,11 +1048,9 @@ impl MatchedRl4LayerLearnedFb {
                             u2[j] = V_RESET;
                         }
                         s2[j] += sp;
-                        let surr = 1.0 / (1.0 + self.beta * (u2[j] - THETA_REST).abs()).powi(2);
-                        for i in 0..self.hidden1 {
-                            let idx = j * self.hidden1 + i;
-                            e_h1[idx] = alpha * e_h1[idx] + surr * (s1[i] / T as f32);
-                        }
+                        surr2_log[t * self.hidden2 + j] =
+                            1.0 / (1.0 + self.beta * (u2[j] - THETA_REST).abs()).powi(2);
+                        r2_log[t * self.hidden2 + j] = s2[j] / T as f32;
                     }
 
                     // Layer 3
@@ -1025,11 +1065,9 @@ impl MatchedRl4LayerLearnedFb {
                             u3[k] = V_RESET;
                         }
                         s3[k] += sp;
-                        let surr = 1.0 / (1.0 + self.beta * (u3[k] - THETA_REST).abs()).powi(2);
-                        for j in 0..self.hidden2 {
-                            let idx = k * self.hidden2 + j;
-                            e_h2[idx] = alpha * e_h2[idx] + surr * (s2[j] / T as f32);
-                        }
+                        surr3_log[t * self.hidden3 + k] =
+                            1.0 / (1.0 + self.beta * (u3[k] - THETA_REST).abs()).powi(2);
+                        r3_log[t * self.hidden3 + k] = s3[k] / T as f32;
                     }
 
                     // Layer 4
@@ -1044,13 +1082,42 @@ impl MatchedRl4LayerLearnedFb {
                             u4[l] = V_RESET;
                         }
                         s4[l] += sp;
-                        let surr = 1.0 / (1.0 + self.beta * (u4[l] - THETA_REST).abs()).powi(2);
-                        for k in 0..self.hidden3 {
-                            let idx = l * self.hidden3 + k;
-                            e_h3[idx] = alpha * e_h3[idx] + surr * (s3[k] / T as f32);
-                        }
+                        surr4_log[t * self.hidden4 + l] =
+                            1.0 / (1.0 + self.beta * (u4[l] - THETA_REST).abs()).powi(2);
                     }
                 }
+                let e_in = accumulate_input_eligibility(
+                    &frames_in,
+                    &surr1_log,
+                    T,
+                    N_IN,
+                    self.hidden1,
+                    alpha,
+                );
+                let e_h1 = accumulate_input_eligibility(
+                    &r1_log,
+                    &surr2_log,
+                    T,
+                    self.hidden1,
+                    self.hidden2,
+                    alpha,
+                );
+                let e_h2 = accumulate_input_eligibility(
+                    &r2_log,
+                    &surr3_log,
+                    T,
+                    self.hidden2,
+                    self.hidden3,
+                    alpha,
+                );
+                let e_h3 = accumulate_input_eligibility(
+                    &r3_log,
+                    &surr4_log,
+                    T,
+                    self.hidden3,
+                    self.hidden4,
+                    alpha,
+                );
 
                 // Readout
                 let mut logit = 0.0f32;
@@ -1306,19 +1373,16 @@ fn eligibility_in(arch: &MatchedArch, cache: &ForwardCache) -> Vec<f32> {
     let alpha = arch.alpha;
     let beta = arch.beta;
     let theta = THETA_REST;
-    let mut e_in = vec![0.0f32; h * N_IN];
-    for i in 0..h {
-        let mut ei0 = 0.0f32;
-        let mut ei1 = 0.0f32;
-        for t in 0..T {
-            let surr = surrogate(cache.u[i][t] - theta, beta);
-            ei0 = alpha * ei0 + surr * cache.x[t][0];
-            ei1 = alpha * ei1 + surr * cache.x[t][1];
+    let mut frames = vec![0.0f32; T * N_IN];
+    let mut surr_log = vec![0.0f32; T * h];
+    for t in 0..T {
+        frames[t * N_IN] = cache.x[t][0];
+        frames[t * N_IN + 1] = cache.x[t][1];
+        for i in 0..h {
+            surr_log[t * h + i] = surrogate(cache.u[i][t] - theta, beta);
         }
-        e_in[i * N_IN] = ei0;
-        e_in[i * N_IN + 1] = ei1;
     }
-    e_in
+    accumulate_input_eligibility(&frames, &surr_log, T, N_IN, h, alpha)
 }
 
 fn train_minibatches_rpe(
