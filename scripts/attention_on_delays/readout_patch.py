@@ -38,15 +38,17 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-MODULES = (HERE / "attention_readout.py", HERE / "hidden_shuffle.py")
+MODULES = (HERE / "attention_readout.py", HERE / "hidden_shuffle.py", HERE / "v4_framing.py")
+V4_FIXED_T_IN = 124
 
 # (anchor, replacement): each anchor must occur exactly once in the pinned snn_delays.py.
 EDITS = [
     (
         "from utils import set_seed\n",
         "from utils import set_seed\n"
-        "from attention_readout import AttentionReadout\n"
-        "from hidden_shuffle import HiddenShuffle\n",
+        "from attention_readout import AttentionReadout, mask_padded_steps\n"
+        "from hidden_shuffle import HiddenShuffle\n"
+        "from v4_framing import V4_FIXED_T_IN, pop_batch_lengths\n",
     ),
     (
         "        super().__init__(config)\n\n        self.config = config\n",
@@ -57,18 +59,30 @@ EDITS = [
         "        if getattr(config, 'attention_readout', False):\n"
         "            if config.stateful_synapse or config.loss != 'sum':\n"
         "                raise RuntimeError('the read-out is registered for stateful_synapse=False, loss=sum')\n"
-        "            self.attention_readout = AttentionReadout(config.n_hidden_neurons, config.n_outputs, config.seed)\n"
+        "            self.attention_readout = AttentionReadout(\n"
+        "                config.n_hidden_neurons, config.n_outputs, config.seed,\n"
+        "                centered_position=bool(getattr(config, 'centered_position', False)))\n"
         "            self.weights.extend(self.attention_readout.parameters())\n"
         "        # Hidden-shuffle hook (amendment 2026-11-11 §6): permutes only what the read-out reads.\n"
         "        self.hidden_shuffle = None\n"
         "        if getattr(config, 'hidden_shuffle', False):\n"
         "            if self.attention_readout is None:\n"
         "                raise RuntimeError('hidden_shuffle permutes what the read-out reads; it needs attention_readout')\n"
-        "            self.hidden_shuffle = HiddenShuffle(config.seed)\n",
+        "            self.hidden_shuffle = HiddenShuffle(config.seed)\n"
+        "        # SHD v4 fixed-length framing & padded-tail masking (opt-in; disabled in v1-v3).\n"
+        "        self._fixed_t_in = getattr(config, 'fixed_t_in', None)\n"
+        "        self._mask_padded_steps = bool(\n"
+        "            getattr(config, 'mask_padded_steps', False) or self._fixed_t_in is not None)\n",
     ),
     (
         "        # Finally, we apply same transforms for the output layer\n        x = x.permute(1,2,0)\n",
         "        # Finally, we apply same transforms for the output layer\n"
+        "        valid_t_h = None\n"
+        "        if self._mask_padded_steps:\n"
+        "            lengths, t_in = pop_batch_lengths(x.shape[1])\n"
+        "            delay_growth = max(0, x.shape[0] - t_in)\n"
+        "            valid_t_h = torch.tensor(lengths, dtype=torch.long, device=x.device).add(delay_growth).clamp(max=x.shape[0])\n"
+        "            x = mask_padded_steps(x, valid_t_h)\n"
         "        readout_input = x  # post-dropout spikes of the last hidden layer, [T_h, batch, hidden]\n"
         "        x = x.permute(1,2,0)\n",
     ),
@@ -80,7 +94,7 @@ EDITS = [
         "            if self.hidden_shuffle is not None:\n"
         "                presentation = self.hidden_shuffle.presentation(\n"
         "                    readout_input.shape[1], readout_input.shape[0], readout_input.device)\n"
-        "            out = out + self.attention_readout(readout_input, presentation).unsqueeze(0)\n\n"
+        "            out = out + self.attention_readout(readout_input, presentation, valid_t_h).unsqueeze(0)\n\n"
         "        return out",
     ),
 ]
@@ -89,6 +103,12 @@ SHD_START = "def SHD_dataloaders(config):\n"
 SHD_END = "def SSC_dataloaders(config):\n"
 TRAIN_LOADER = "  train_loader = DataLoader("
 RECORDER = (
+    "  if getattr(config, 'fixed_t_in', None) is not None:\n"
+    "    # SHD v4 fixed-length framing: constant T_in (default 124) across every train/val/test batch.\n"
+    "    from v4_framing import FixedLengthDataset\n"
+    "    _fixed_t = int(config.fixed_t_in)\n"
+    "    train_dataset = FixedLengthDataset(train_dataset, _fixed_t)\n"
+    "    test_dataset = FixedLengthDataset(test_dataset, _fixed_t)\n"
     "  if getattr(config, 'hidden_shuffle', False):\n"
     "    # Hidden-shuffle hook (amendment 2026-11-11 §6): record each batch's sample indices.\n"
     "    # Outermost wrapper, so a memo hit still records; it needs num_workers=0.\n"

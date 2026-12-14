@@ -29,8 +29,8 @@ impl ShdEventContract {
     }
 
     pub fn fixed(frames: usize) -> Result<Self, String> {
-        if !matches!(frames, 100 | 250 | 500) {
-            return Err("fixed frames must be one of 100, 250, 500".into());
+        if !matches!(frames, 100 | 124 | 250 | 500) {
+            return Err("fixed frames must be one of 100, 124, 250, 500".into());
         }
         Ok(Self::FixedWindow {
             frames,
@@ -521,6 +521,29 @@ mod tests {
         assert_eq!(framed.valid_steps(), 100);
         assert_eq!(framed.retained_events, 5);
         assert_eq!(framed.clipped_events, 1);
+    }
+
+    #[test]
+    fn fixed_t124_produces_constant_length_across_durations() {
+        let contract = ShdEventContract::fixed(124).unwrap();
+        assert_eq!(contract.id(), "fixed-t124");
+        let short = ShdEventSample {
+            label: 0,
+            events: vec![ShdEvent {
+                time_s: 0.050,
+                channel: 10,
+            }],
+        };
+        let long = boundary_fixture(7);
+        let empty = ShdEventSample {
+            label: 1,
+            events: vec![],
+        };
+        for sample in [&short, &long, &empty] {
+            let framed = frame_events(sample, contract, FrequencyGeometry::AdjacentSum5);
+            assert_eq!(framed.valid_steps(), 124);
+            assert_eq!(framed.n_inputs, 140);
+        }
     }
 
     #[test]

@@ -25,10 +25,11 @@ ANCHOR = ("published-2ms", "adjacent-sum-5")
 
 
 def cell(wave, arm, hidden, epochs, seed, *, contract=ANCHOR[0], geometry=ANCHOR[1],
-         attn_dim=None, attn_layers=None, temporal="intact", surrogate_scale=None,
-         clip_grad_norm=None, n_train=8156, attn_readout=None, tau_m=None,
-         probe_epochs=None, probe_max_samples=None, val_speakers=None, numerics=None,
-         threads=None, rerun=None):
+         attn_dim=None, attn_layers=None, temporal="intact", temporal_seed=None,
+         surrogate_scale=None, clip_grad_norm=None, n_train=8156, attn_readout=None,
+         tau_m=None, probe_epochs=None, probe_max_samples=None, val_speakers=None,
+         numerics=None, threads=None, rerun=None, locked_test=False,
+         save_final_weights=False):
     """One planned cell.
 
     The keys added on 2026-09-03 -- `attn_readout`, `tau_m`, `probe_epochs`,
@@ -71,6 +72,10 @@ def cell(wave, arm, hidden, epochs, seed, *, contract=ANCHOR[0], geometry=ANCHOR
     if threads is not None and not (isinstance(threads, int) and threads >= 1
                                     and isinstance(rerun, int) and rerun >= 0):
         raise ValueError(f"threads={threads!r} must be an int >= 1 and rerun={rerun!r} an int >= 0")
+    if temporal == "intact" and temporal_seed is not None:
+        raise ValueError("intact cells must not specify temporal_seed")
+    if locked_test and not val_speakers:
+        raise ValueError("locked_test requires non-empty val_speakers")
     parts = [wave, arm.replace("+", "-"), f"h{hidden}", f"e{epochs}", contract, geometry]
     if attn_dim is not None:
         parts.append(f"d{attn_dim}l{attn_layers}")
@@ -78,6 +83,8 @@ def cell(wave, arm, hidden, epochs, seed, *, contract=ANCHOR[0], geometry=ANCHOR
         parts.append(attn_readout.replace("+", "-"))
     if temporal != "intact":
         parts.append(temporal)
+        if temporal_seed is not None:
+            parts.append(f"ts{temporal_seed}")
     if tau_m is not None:
         parts.append(f"tau{tau_m}")
     if val_speakers:
@@ -92,6 +99,10 @@ def cell(wave, arm, hidden, epochs, seed, *, contract=ANCHOR[0], geometry=ANCHOR
     if threads is not None:
         parts.append(f"t{threads}")
         parts.append(f"r{rerun}")
+    resolved_temporal_seed = (
+        (5170001 if temporal_seed is None else int(temporal_seed))
+        if temporal != "intact" else None
+    )
     entry = {
         "id": "__".join(parts),
         "wave": wave,
@@ -104,7 +115,7 @@ def cell(wave, arm, hidden, epochs, seed, *, contract=ANCHOR[0], geometry=ANCHOR
         "attn_dim": attn_dim,
         "attn_layers": attn_layers,
         "temporal": temporal,
-        "temporal_seed": 5170001 if temporal != "intact" else None,
+        "temporal_seed": resolved_temporal_seed,
         "surrogate_scale": surrogate_scale,
         "clip_grad_norm": clip_grad_norm,
         "n_train": n_train,
@@ -127,6 +138,11 @@ def cell(wave, arm, hidden, epochs, seed, *, contract=ANCHOR[0], geometry=ANCHOR
     if threads is not None:
         entry["threads"] = threads
         entry["rerun"] = rerun
+    if locked_test:
+        entry["locked_test"] = True
+        entry["save_final_weights"] = True
+    elif save_final_weights:
+        entry["save_final_weights"] = True
     return entry
 
 
@@ -1467,6 +1483,102 @@ WAVES = {
 }
 
 
+# SHD v4 clean-room benchmark defaults: disjoint from v1-v3 (5170001..) and
+# wave 29 (5290001..5290012), fixed-length T = 124, centered zero-mean
+# positional encoding, speaker-held-out validation, and locked test holdout.
+V4_SEEDS = [5400001 + i for i in range(12)]
+V4_MASK_SEED_START = 6400001
+V4_VAL_SPEAKERS = (0, 1)
+V4_CONTRACT = "fixed-t124"
+V4_READOUT = "centered-position"
+
+
+def plan_v4_factorial(
+    wave: str = "v4cnf",
+    *,
+    conditions=("bin-shuffled", "hidden-shuffled", "spike-dropout-p90"),
+    n_seeds: int = 12,
+    m_masks: int = 4,
+    val_speakers=V4_VAL_SPEAKERS,
+    contract: str = V4_CONTRACT,
+    geometry: str = ANCHOR[1],
+    hidden: int = 128,
+    epochs: int = 400,
+    attn_dim: int = 32,
+    attn_layers: int = 4,
+    attn_readout: str = V4_READOUT,
+    locked_test: bool = True,
+    seed_start: int = 5400001,
+    mask_seed_start: int = V4_MASK_SEED_START,
+    n_train: int = 6516,
+):
+    """Generate a clean-room SHD v4 crossed `M_masks x N_seeds` factorial plan.
+
+    Every cell carries mandatory `val_speakers` and `locked_test` (with
+    `save_final_weights` for the single post-selection test pass), runs under
+    a fixed-length `fixed-tN` contract (default `fixed-t124`) with centered
+    zero-mean positional encoding, and assigns a distinct `temporal_seed`
+    stream to every mask replicate so no two mask replicates share a mask.
+    """
+    if not val_speakers:
+        raise ValueError("SHD v4 factorial plans require non-empty val_speakers")
+    if not contract.startswith("fixed-t"):
+        raise ValueError(f"SHD v4 requires a fixed-tN contract, got {contract!r}")
+    if n_seeds < 1:
+        raise ValueError(f"n_seeds must be >= 1, got {n_seeds}")
+    if m_masks < 2:
+        raise ValueError(f"m_masks must be >= 2 for multi-mask factorial design, got {m_masks}")
+    seeds = [seed_start + i for i in range(n_seeds)]
+    val_speakers = tuple(val_speakers)
+    cells = []
+    # Intact anchor arms (no perturbation mask, N_seeds replicates each).
+    for seed in seeds:
+        cells.append(cell(
+            wave, "ff+fixed", hidden, epochs, seed,
+            contract=contract, geometry=geometry, n_train=n_train,
+            val_speakers=val_speakers, locked_test=locked_test,
+        ))
+        cells.append(cell(
+            wave, "ff+fixed+attn", hidden, epochs, seed,
+            contract=contract, geometry=geometry,
+            attn_dim=attn_dim, attn_layers=attn_layers,
+            attn_readout=attn_readout, n_train=n_train,
+            val_speakers=val_speakers, locked_test=locked_test,
+        ))
+    # Manipulated contrasts: crossed M_masks x N_seeds with distinct temporal_seed per mask.
+    for cond_idx, condition in enumerate(conditions):
+        if condition == "intact":
+            raise ValueError("conditions must name manipulated operators, not 'intact'")
+        mask_seeds = [mask_seed_start + cond_idx * 1000 + m for m in range(m_masks)]
+        for t_seed in mask_seeds:
+            for seed in seeds:
+                cells.append(cell(
+                    wave, "ff+fixed", hidden, epochs, seed,
+                    contract=contract, geometry=geometry,
+                    temporal=condition, temporal_seed=t_seed, n_train=n_train,
+                    val_speakers=val_speakers, locked_test=locked_test,
+                ))
+                cells.append(cell(
+                    wave, "ff+fixed+attn", hidden, epochs, seed,
+                    contract=contract, geometry=geometry,
+                    attn_dim=attn_dim, attn_layers=attn_layers,
+                    attn_readout=attn_readout,
+                    temporal=condition, temporal_seed=t_seed, n_train=n_train,
+                    val_speakers=val_speakers, locked_test=locked_test,
+                ))
+    return cells
+
+
+def wave_v4_confirmatory():
+    """SHD v4 confirmatory campaign: flagship anchor, order-destruction, and Wave 29
+    deletion contrasts under fixed-t124, centered zero-mean positional encoding,
+    crossed 4-mask x 12-seed factorial design, and locked holdout test."""
+    return plan_v4_factorial()
+
+
+WAVES["v4"] = wave_v4_confirmatory
+
+
 def estimated_seconds(cell: dict) -> float:
     """Rough single-core cost, for scheduling only. Never used in analysis.
 
@@ -1475,7 +1587,7 @@ def estimated_seconds(cell: dict) -> float:
     Precision does not matter - only the ordering does.
     """
     timesteps = {"published-2ms": 358, "published-10ms": 72,
-                 "fixed-t100": 100, "fixed-t250": 250, "fixed-t500": 500}
+                 "fixed-t100": 100, "fixed-t124": 124, "fixed-t250": 250, "fixed-t500": 500}
     t = timesteps[cell["contract"]]
     base = 9.6 * (cell["hidden"] / 128)
     if cell["geometry"] == "channels-700":

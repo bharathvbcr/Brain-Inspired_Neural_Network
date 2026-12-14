@@ -155,35 +155,66 @@ def tau_cycles_formula(d_model: int = D_MODEL) -> np.ndarray:
     return out
 
 
-def positional_code(t_steps: int, d_model: int = D_MODEL) -> np.ndarray:
-    """`positional_code(t, t_steps, ..)` for every t: `[t_steps, d_model]` float32."""
+def positional_code(t_steps: int, d_model: int = D_MODEL, *, centered: bool = False) -> np.ndarray:
+    """`positional_code(t, t_steps, ..)` for every t: `[t_steps, d_model]` float32.
+
+    When `centered=True` (SHD v4), uses midpoint normalised time `u = (t + 0.5) / t_steps`
+    and subtracts each dimension's temporal mean across `t = 0..t_steps` so `mean_t pos(t, j) == 0`
+    (matching Rust's `positional_code_centered`), eliminating 1/T duration residuals in mean pooling.
+    """
     if t_steps < 1:
         raise ValueError("positional code needs at least one timestep")
     taus = tau_cycles(d_model)
     out = np.empty((t_steps, d_model), dtype=np.float32)
     for t in range(t_steps):
-        u = np.float32(t) / np.float32(t_steps - 1) if t_steps > 1 else np.float32(0.0)
+        if centered:
+            u = np.float32(np.float32(t) + np.float32(0.5)) / np.float32(t_steps)
+        else:
+            u = np.float32(t) / np.float32(t_steps - 1) if t_steps > 1 else np.float32(0.0)
         phase = (taus * u).astype(np.float32)
         # sin/cos of the float32 phase evaluated in float64 and rounded once: this equals Rust's
         # f32 sin/cos bit for bit on the fixture. numpy's vectorised float32 kernels and macOS
         # libm sinf each differ from it by one ulp at some entries (measured 2026-11-09).
         out[t, 0::2] = [np.float32(np.sin(np.float64(p))) for p in phase]
         out[t, 1::2] = [np.float32(np.cos(np.float64(p))) for p in phase]
+    if centered:
+        inv_t = np.float32(1.0) / np.float32(t_steps)
+        means = np.zeros(d_model, dtype=np.float32)
+        for t in range(t_steps):
+            means = (means + out[t]).astype(np.float32)
+        means = (means * inv_t).astype(np.float32)
+        out = (out - means).astype(np.float32)
     return out
+
+
+def mask_padded_steps(s: torch.Tensor, valid_lengths: torch.Tensor) -> torch.Tensor:
+    """Zero trailing padded timesteps on `s` of shape `[T, batch, ...]` so padded tails cannot fire."""
+    if s.dim() < 2:
+        raise ValueError(f"mask_padded_steps expects at least 2D [T, batch, ...], got {tuple(s.shape)}")
+    t_steps, batch = s.shape[0], s.shape[1]
+    if valid_lengths.shape != (batch,):
+        raise ValueError(f"valid_lengths must have shape ({batch},), got {tuple(valid_lengths.shape)}")
+    t_idx = torch.arange(t_steps, device=s.device).unsqueeze(1)
+    valid = t_idx < valid_lengths.to(device=s.device).unsqueeze(0)
+    while valid.dim() < s.dim():
+        valid = valid.unsqueeze(-1)
+    return s * valid.to(dtype=s.dtype)
 
 
 class AttentionReadout(nn.Module):
     """R1: `a = W_a mean_t z_L(t)`, batched over samples, looping only over the blocks."""
 
     def __init__(self, hidden: int, n_classes: int, seed: int,
-                 d_model: int = D_MODEL, layers: int = LAYERS) -> None:
+                 d_model: int = D_MODEL, layers: int = LAYERS,
+                 centered_position: bool = False) -> None:
         super().__init__()
         params = deterministic_params(hidden, n_classes, seed, d_model, layers)
         self.hidden, self.n_classes, self.d_model, self.layers = hidden, n_classes, d_model, layers
+        self.centered_position = bool(centered_position)
         for name, value in params.items():
             setattr(self, name, nn.Parameter(torch.from_numpy(value.copy())))
         self.score_scale = float(np.float32(1.0) / np.sqrt(np.float32(d_model), dtype=np.float32))
-        self._pos: dict[tuple[int, torch.device], torch.Tensor] = {}
+        self._pos: dict[tuple[int, torch.device, bool], torch.Tensor] = {}
 
     def load_numpy(self, params: dict[str, np.ndarray]) -> None:
         """Overwrite the weights in place (parity tests); shapes must match."""
@@ -195,17 +226,28 @@ class AttentionReadout(nn.Module):
                 target.copy_(torch.from_numpy(np.ascontiguousarray(value, dtype=np.float32)))
 
     def positions(self, t_steps: int, device: torch.device) -> torch.Tensor:
-        key = (t_steps, device)
+        key = (t_steps, device, self.centered_position)
         if key not in self._pos:
-            self._pos[key] = torch.from_numpy(positional_code(t_steps, self.d_model)).to(device)
+            self._pos[key] = torch.from_numpy(
+                positional_code(t_steps, self.d_model, centered=self.centered_position)
+            ).to(device)
         return self._pos[key]
 
-    def pooled(self, s: torch.Tensor, presentation: torch.Tensor | None = None) -> torch.Tensor:
+    def pooled(self, s: torch.Tensor, presentation: torch.Tensor | None = None,
+               valid_lengths: torch.Tensor | None = None) -> torch.Tensor:
         """`mean_t z_L(t)`, `[batch, d_model]`, from `s` of shape `[T_h, batch, hidden]`."""
         if s.dim() != 3 or s.shape[2] != self.hidden:
             raise ValueError(f"read-out expects [T, batch, {self.hidden}], got {tuple(s.shape)}")
         t_steps = s.shape[0]
+        if valid_lengths is not None:
+            s = mask_padded_steps(s, valid_lengths)
         stream = s.permute(1, 0, 2)  # [batch, T, hidden]
+        valid_mask = None
+        if valid_lengths is not None:
+            valid_mask = (
+                torch.arange(t_steps, device=s.device).unsqueeze(0)
+                < valid_lengths.to(device=s.device).unsqueeze(1)
+            )
         if presentation is not None:
             if presentation.shape != stream.shape[:2]:
                 raise ValueError(f"presentation must be [batch, T] = {tuple(stream.shape[:2])}")
@@ -213,16 +255,33 @@ class AttentionReadout(nn.Module):
             if not torch.equal(check, torch.arange(t_steps, device=check.device).expand_as(check)):
                 raise ValueError("presentation is not a permutation of 0..T per sample")
             stream = torch.gather(stream, 1, presentation.unsqueeze(2).expand(-1, -1, self.hidden))
+            if valid_mask is not None:
+                valid_mask = torch.gather(valid_mask, 1, presentation)
         z = stream @ self.w_e + self.positions(t_steps, s.device)
+        if valid_mask is not None:
+            z = z * valid_mask.unsqueeze(2).to(dtype=z.dtype)
         for layer in range(self.layers):
             q = z @ self.w_q[layer].T
             k = z @ self.w_k[layer].T
             v = z @ self.w_v[layer].T
-            weights = torch.softmax((q @ k.transpose(1, 2)) * self.score_scale, dim=2)
+            scores = (q @ k.transpose(1, 2)) * self.score_scale
+            if valid_mask is not None:
+                key_invalid = ~valid_mask.unsqueeze(1)
+                scores = scores.masked_fill(key_invalid, float("-inf"))
+            weights = torch.softmax(scores, dim=2)
+            if valid_mask is not None:
+                weights = torch.nan_to_num(weights, nan=0.0)
+                weights = weights * valid_mask.unsqueeze(2).to(dtype=weights.dtype)
             z = z + (weights @ v) @ self.w_o[layer].T
+            if valid_mask is not None:
+                z = z * valid_mask.unsqueeze(2).to(dtype=z.dtype)
+        if valid_mask is not None:
+            denom = valid_mask.sum(dim=1, keepdim=True).clamp(min=1).to(dtype=z.dtype)
+            return z.sum(dim=1) / denom
         inverse_t = float(np.float32(1.0) / np.float32(t_steps))
         return (z * inverse_t).sum(dim=1)
 
-    def forward(self, s: torch.Tensor, presentation: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(self, s: torch.Tensor, presentation: torch.Tensor | None = None,
+                valid_lengths: torch.Tensor | None = None) -> torch.Tensor:
         """`a = W_a pooled`, `[batch, n_classes]`."""
-        return self.pooled(s, presentation) @ self.w_a.T
+        return self.pooled(s, presentation, valid_lengths) @ self.w_a.T
