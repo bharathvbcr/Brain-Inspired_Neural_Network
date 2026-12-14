@@ -7,7 +7,8 @@ use binn_learn::{
     shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
     AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
     ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    ShdDfa, ShdExample, ShdMatchedWeights, ShdSuperSpikeCeiling, ShdTrainConfig, ThreeFactor,
+    MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -97,6 +98,17 @@ fn plasticity_update(c: &mut Criterion) {
         });
     });
 
+    // Matched-parameter recurrent ALIF (h=96 matched to h=128 feed-forward) vs SuperSpike BPTT.
+    let alif_rec96_cfg = ShdAlifConfig::feedforward_fixed(96, n_classes, 0.02, 1)
+        .with_recurrent(true)
+        .with_adaptive(true);
+    let mut alif_rec96 = ShdAlifArm::new(&shd_ex, &alif_rec96_cfg, ShdAlifRule::Dfa, 42);
+    alif_group.bench_function("alif_rec_adaptive_step_700x96_t100", |b| {
+        b.iter(|| {
+            black_box(alif_rec96.train_and_evaluate(1, std::slice::from_ref(&shd_ex), &shd_test));
+        });
+    });
+
     let eprop_cfg = ShdTrainConfig {
         hidden,
         n_classes,
@@ -108,6 +120,17 @@ fn plasticity_update(c: &mut Criterion) {
     alif_group.bench_function("eprop_dfa_step_700x128_t100", |b| {
         b.iter(|| {
             black_box(dfa_arm.train_and_evaluate(1, std::slice::from_ref(&shd_ex), &shd_test));
+        });
+    });
+
+    let mut superspike_arm = ShdSuperSpikeCeiling::new(&shd_ex, eprop_cfg, 42);
+    alif_group.bench_function("superspike_bptt_step_700x128_t100", |b| {
+        b.iter(|| {
+            black_box(superspike_arm.train_and_evaluate(
+                1,
+                std::slice::from_ref(&shd_ex),
+                &shd_test,
+            ));
         });
     });
 

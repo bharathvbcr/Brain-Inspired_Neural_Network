@@ -91,8 +91,9 @@ pub use shared_bptt::{
 };
 pub use shd_alif::{
     shuffle_labels, AlifEval, ShdAlifArch, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ACTIVITY_MAX,
-    ACTIVITY_MIN, DEFAULT_BETA_A, DEFAULT_TAU_A, MAJORITY_PRED_MAX, SHD_ALIF_BROADCAST_LABEL,
-    SHD_ALIF_DFA_LABEL, SHD_ALIF_EPROP_LABEL,
+    ACTIVITY_MIN, DEFAULT_BETA_A, DEFAULT_TAU_A, MAJORITY_PRED_MAX, MAX_RECURRENT_SPECTRAL_RADIUS,
+    SHD_ALIF_BROADCAST_LABEL, SHD_ALIF_DFA_LABEL, SHD_ALIF_EPROP_LABEL,
+    SHD_ALIF_RL_LEARNED_FB_LABEL, SHD_ALIF_RL_REINFORCE_FB_LABEL,
 };
 pub use shd_attention::{
     attention_forward, attention_gradient, attention_logits, AttentionBlock, AttentionCache,
@@ -104,6 +105,7 @@ pub use shd_eprop_baseline::{
     ShdRlLearnedFb, ShdRlReinforceFb, ShdSuperSpikeCeiling, ShdTrainConfig,
     MODULATOR_PARITY_TOLERANCE, SHD_BROADCAST_PM1_LABEL, SHD_DFA_LABEL, SHD_EPROP_CEILING_LABEL,
     SHD_RL_LEARNED_FB_LABEL, SHD_RL_REINFORCE_FB_LABEL, SHD_SUPERSPIKE_CEILING_LABEL,
+    SILENCE_FREE_INPUT_SCALE,
 };
 pub use shd_matched::{
     load_epoch_orders, loss_and_gradient as shd_matched_loss_and_gradient, one_cycle_lr,

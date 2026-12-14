@@ -20,11 +20,15 @@ pub const C1_SHD_CAL_PROTOCOL_VERSION: u64 = 27;
 pub const C1_SHD_CAL_PROTOCOL_VERSION_V26: u64 = 26;
 /// Full-corpus SHD + SuperSpike ceiling (distinct from p27 / proto-135).
 pub const C1_SHD_FULL_PROTOCOL_VERSION: u64 = 29;
+/// Factored ALIF e-prop + Traces Propagation SHD calibration protocol.
+pub const C1_SHD_ALIF_PROTOCOL_VERSION: u64 = 30;
 
 pub const C1_SHD_CAL_EXPERIMENT: &str = "c1-shd-cal";
 pub const C1_SHD_FULL_EXPERIMENT: &str = "c1-shd-full";
+pub const C1_SHD_ALIF_EXPERIMENT: &str = "c1-shd-alif";
 pub const C1_SHD_CAL_HASH_PREFIX: &str = "c1-shd-cal-";
 pub const C1_SHD_FULL_HASH_PREFIX: &str = "c1-shd-full-";
+pub const C1_SHD_ALIF_HASH_PREFIX: &str = "c1-shd-alif-";
 /// Frozen scientific hash for protocol-26 (broadcast / DFA / e-prop only).
 pub const C1_SHD_CAL_V26_SCIENTIFIC_HASH: &str = "c1-shd-cal-de44bb52bbd28fbc";
 /// Frozen protocol-27 scientific hash (`shd_hidden=128`). Do not remassage.
@@ -62,6 +66,18 @@ pub struct ShdCalConfig {
     pub include_rl_fb: bool,
     /// When true, ceiling is true SuperSpike BPTT (protocol 29); else e-prop.
     pub include_superspike: bool,
+    /// When true, route active calibration through `ShdAlifArm` (protocol 30).
+    pub use_alif: bool,
+    /// Enable recurrent `W_rec` with spectral radius `<= 0.35` (protocol 30).
+    pub recurrent: bool,
+    /// Enable ALIF adaptive threshold `theta_i(t)` (protocol 30).
+    pub adaptive: bool,
+    /// Run `ShdAlifRule::RlLearnedFb` arm (protocol 30).
+    pub include_rl_learned_fb: bool,
+    /// Run shuffled-label negative control via `shuffle_labels` (protocol 30).
+    pub run_shuffled_control: bool,
+    /// Optional frozen temporal attention readout `(d_model, n_layers)` (protocol 30).
+    pub frozen_attention: Option<(usize, usize)>,
 }
 
 impl ShdCalConfig {
@@ -85,6 +101,12 @@ impl ShdCalConfig {
             max_test: 500,
             include_rl_fb: true,
             include_superspike: false,
+            use_alif: false,
+            recurrent: false,
+            adaptive: false,
+            include_rl_learned_fb: false,
+            run_shuffled_control: false,
+            frozen_attention: None,
             base,
         }
     }
@@ -135,8 +157,80 @@ impl ShdCalConfig {
             max_test: 0,
             include_rl_fb: true,
             include_superspike: true,
+            use_alif: false,
+            recurrent: false,
+            adaptive: false,
+            include_rl_learned_fb: false,
+            run_shuffled_control: false,
+            frozen_attention: None,
             base,
         }
+    }
+
+    /// Protocol-30 scientific schedule: factored ALIF e-prop + Traces Propagation
+    /// at `h=96` recurrent (matched parameter count to `h=128` feed-forward).
+    pub fn scientific_alif() -> Self {
+        let mut base = Config::c1_default();
+        base.experiment = C1_SHD_ALIF_EXPERIMENT.into();
+        base.master_seed = 0xC154_A11F_0030;
+        base.n_seeds = 5;
+        base.quick = false;
+        Self {
+            protocol_version: C1_SHD_ALIF_PROTOCOL_VERSION,
+            chance_baseline: C1_SHD_CAL_CHANCE,
+            scientific_n_seeds: 5,
+            quick: false,
+            use_fixture: false,
+            shd_hidden: 96,
+            shd_epochs: 20,
+            shd_lr: 0.02,
+            max_train: 0,
+            max_test: 0,
+            include_rl_fb: true,
+            include_superspike: true,
+            use_alif: true,
+            recurrent: true,
+            adaptive: true,
+            include_rl_learned_fb: true,
+            run_shuffled_control: true,
+            frozen_attention: None,
+            base,
+        }
+    }
+
+    /// Protocol-30 scientific schedule at `h=128` matched width.
+    pub fn scientific_alif_h128() -> Self {
+        let mut c = Self::scientific_alif();
+        c.base.experiment = format!("{C1_SHD_ALIF_EXPERIMENT}-h128");
+        c.shd_hidden = 128;
+        c
+    }
+
+    /// Protocol-30 scientific schedule with frozen temporal attention readout
+    /// (`d_model=32, n_layers=1`, 0 bits of credit into the attention block).
+    pub fn scientific_alif_attention() -> Self {
+        let mut c = Self::scientific_alif();
+        c.base.experiment = format!("{C1_SHD_ALIF_EXPERIMENT}-attn");
+        c.frozen_attention = Some((32, 1));
+        c
+    }
+
+    /// Protocol-30 CI fixture smoke (exercises all ALIF arms + shuffled control + kill criteria).
+    pub fn quick_alif() -> Self {
+        let mut c = Self::scientific_alif();
+        c.base.experiment = format!("{C1_SHD_ALIF_EXPERIMENT}-quick");
+        c.base.master_seed = 0xC154_A11F_D3ED;
+        c.base.n_seeds = 2;
+        c.base.quick = true;
+        c.quick = true;
+        c.use_fixture = true;
+        c.scientific_n_seeds = 2;
+        c.shd_hidden = 32;
+        c.shd_epochs = 4;
+        c.shd_lr = 0.05;
+        c.max_train = 24;
+        c.max_test = 8;
+        c
     }
 
     /// Protocol-29 path-proof subset (not full-corpus; proves SuperSpike path).
@@ -200,11 +294,19 @@ impl ShdCalConfig {
             Self::scientific_full_smoke(),
             Self::quick(),
             Self::quick_full(),
+            Self::scientific_alif(),
+            Self::scientific_alif_h128(),
+            Self::scientific_alif_attention(),
+            Self::quick_alif(),
         ]
     }
 
     pub fn hash_prefix(&self) -> &'static str {
-        if self.protocol_version == C1_SHD_FULL_PROTOCOL_VERSION
+        if self.protocol_version == C1_SHD_ALIF_PROTOCOL_VERSION
+            || self.base.experiment.starts_with(C1_SHD_ALIF_EXPERIMENT)
+        {
+            C1_SHD_ALIF_HASH_PREFIX
+        } else if self.protocol_version == C1_SHD_FULL_PROTOCOL_VERSION
             || self.base.experiment.starts_with(C1_SHD_FULL_EXPERIMENT)
         {
             C1_SHD_FULL_HASH_PREFIX
@@ -245,6 +347,20 @@ impl ShdCalConfig {
         // when include_superspike=false.
         if self.include_superspike {
             mix(&mut h, 0x5055_B177_0000_0001);
+        }
+        // Factored ALIF e-prop + Traces Propagation markers (protocol 30);
+        // gated on `use_alif` so frozen p26/p27/p29 hashes remain bit-identical.
+        if self.use_alif {
+            mix(&mut h, 0xA11F_E940_0000_0030);
+            mix(&mut h, u64::from(self.recurrent));
+            mix(&mut h, u64::from(self.adaptive));
+            mix(&mut h, u64::from(self.include_rl_learned_fb));
+            mix(&mut h, u64::from(self.run_shuffled_control));
+            if let Some((d_model, n_layers)) = self.frozen_attention {
+                mix(&mut h, 0x4154_544E_0000_0001);
+                mix(&mut h, d_model as u64);
+                mix(&mut h, n_layers as u64);
+            }
         }
         h
     }
@@ -356,5 +472,31 @@ mod tests {
         assert_eq!(smoke.hash_string(), C1_SHD_FULL_SMOKE_HASH);
         assert!(ShdCalConfig::from_hash(&full.hash_string()).is_some());
         assert!(ShdCalConfig::from_hash(&smoke.hash_string()).is_some());
+    }
+
+    #[test]
+    fn protocol_30_alif_hashes_are_distinct_and_roundtrip() {
+        let alif96 = ShdCalConfig::scientific_alif();
+        let alif128 = ShdCalConfig::scientific_alif_h128();
+        let alif_attn = ShdCalConfig::scientific_alif_attention();
+        let quick = ShdCalConfig::quick_alif();
+
+        assert_eq!(alif96.protocol_version, C1_SHD_ALIF_PROTOCOL_VERSION);
+        assert_eq!(alif96.shd_hidden, 96);
+        assert_eq!(alif128.shd_hidden, 128);
+        assert_eq!(alif_attn.frozen_attention, Some((32, 1)));
+        assert!(alif96.use_alif && alif96.recurrent && alif96.adaptive);
+        assert!(alif96.include_rl_learned_fb && alif96.run_shuffled_control);
+
+        for cfg in [&alif96, &alif128, &alif_attn, &quick] {
+            let h = cfg.hash_string();
+            assert!(h.starts_with(C1_SHD_ALIF_HASH_PREFIX));
+            assert_ne!(h, C1_SHD_CAL_SCIENTIFIC_HASH);
+            assert_ne!(h, C1_SHD_FULL_SCIENTIFIC_HASH);
+            assert_eq!(ShdCalConfig::from_hash(&h), Some(cfg.clone()));
+        }
+        assert_ne!(alif96.hash_string(), alif128.hash_string());
+        assert_ne!(alif96.hash_string(), alif_attn.hash_string());
+        assert_ne!(alif128.hash_string(), alif_attn.hash_string());
     }
 }
