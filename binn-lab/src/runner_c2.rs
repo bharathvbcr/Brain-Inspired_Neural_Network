@@ -253,6 +253,47 @@ impl C2Runner {
         );
         md
     }
+
+    /// Render a paired control comparison table comparing baseline C2 continual
+    /// learning against every requested control / ablation arm on identical seeds.
+    pub fn render_control_table_markdown(
+        baseline: &C2Report,
+        controls: &[(crate::control::ControlSpec, C2Report)],
+    ) -> String {
+        if controls.is_empty() {
+            return String::new();
+        }
+        let mean_acc =
+            |rep: &C2Report| -> f32 { mean_f32(rep.seeds.iter().map(|s| s.final_accuracy_local)) };
+        let base_f = baseline.mean_forgetting_local;
+        let base_a = mean_acc(baseline);
+
+        let mut md = String::new();
+        md.push_str("\n## Paired control / ablation matrix\n\n");
+        md.push_str(
+            "| arm | category | config_hash | forget_local | delta_forget | acc_local | delta_acc |\n",
+        );
+        md.push_str("|---|---|---|---:|---:|---:|---:|\n");
+        md.push_str(&format!(
+            "| baseline (`none`) | baseline | `{}` | {:.4} | {:+.4} | {:.4} | {:+.4} |\n",
+            baseline.config_hash, base_f, 0.0f32, base_a, 0.0f32
+        ));
+        for (ctrl, rep) in controls {
+            let f = rep.mean_forgetting_local;
+            let a = mean_acc(rep);
+            md.push_str(&format!(
+                "| `{}` | {} | `{}` | {:.4} | {:+.4} | {:.4} | {:+.4} |\n",
+                ctrl.as_str(),
+                ctrl.category(),
+                rep.config_hash,
+                f,
+                f - base_f,
+                a,
+                a - base_a
+            ));
+        }
+        md
+    }
 }
 
 fn mean_f32(iter: impl Iterator<Item = f32>) -> f32 {
@@ -365,7 +406,8 @@ fn run_local_continual(
     let readout0 = (n_in + n_hidden) as CellId;
     let n_cells = n_in + n_hidden + n_classes;
 
-    let mut eng = Engine::with_cells(n_cells);
+    let effective_dendrite = config.control.effective_dendrite_mode(config.dendrite_mode);
+    let mut eng = Engine::with_cells_and_dendrite_mode(n_cells, effective_dendrite);
     let (conn, init_w) = build_multiclass_sparse(config, seed, n_in, n_hidden, n_classes);
     let nnz = conn.nnz();
     eng.set_connectivity(conn, vec![init_w; nnz]);
@@ -374,6 +416,29 @@ fn run_local_continual(
 
     let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, config.k_wta);
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
+    match config.control {
+        crate::control::ControlSpec::ReadoutOnly => {
+            learner = learner.with_post_range(readout0..(readout0 + n_classes as CellId));
+        }
+        crate::control::ControlSpec::NoEligibility => {
+            learner = learner.without_eligibility();
+        }
+        crate::control::ControlSpec::ZeroMemoryEligibility => {
+            learner = learner.with_zero_memory_eligibility();
+        }
+        crate::control::ControlSpec::NoModulator => {
+            learner = learner.without_modulator();
+        }
+        crate::control::ControlSpec::ConstantModulator => {
+            learner = learner.with_constant_modulator();
+        }
+        _ => {}
+    }
+    if effective_dendrite == binn_engine::DendriteMode::NonlinearPlateau {
+        learner = learner.with_plateau_gated_eligibility(binn_engine::PLATEAU_THRESHOLD);
+    }
+    let disable_kwta = config.control == crate::control::ControlSpec::NoKwta;
+    let freeze_weights = config.control == crate::control::ControlSpec::FrozenWeights;
     let enc = LatencyEncoder::new(n_in, (config.stream.sequence_len as Tick).max(1), 0);
 
     let mut class_assemblies: Vec<Vec<CellId>> = vec![Vec::new(); n_classes];
@@ -384,7 +449,10 @@ fn run_local_continual(
 
     while !stream.exhausted() {
         let class = stream.phase();
-        let batch = stream.drain_phase_train();
+        let mut batch = stream.drain_phase_train();
+        if config.control == crate::control::ControlSpec::ShuffledLabels {
+            shuffle_c2_train_batch(&mut batch, n_classes, seed, class);
+        }
         let mut assembly_hits: Vec<usize> = vec![0; n_hidden];
 
         for ex in &batch {
@@ -409,6 +477,8 @@ fn run_local_continual(
                 t_cursor,
                 true,
                 reserved.as_ref(),
+                disable_kwta,
+                freeze_weights,
             );
             for &cell in &active {
                 let idx = cell as usize - n_in;
@@ -444,6 +514,7 @@ fn run_local_continual(
             readout0,
             n_classes,
             &mut t_cursor,
+            disable_kwta,
         );
 
         for (earlier, &initial) in acc_after_learn.iter().enumerate().take(class) {
@@ -457,6 +528,7 @@ fn run_local_continual(
                 readout0,
                 n_classes,
                 &mut t_cursor,
+                disable_kwta,
             );
             forgettings.push(Metrics::forgetting(initial as f64, after as f64) as f32);
         }
@@ -478,6 +550,7 @@ fn run_local_continual(
             readout0,
             n_classes,
             &mut t_cursor,
+            disable_kwta,
         );
     }
     final_acc /= n_classes.max(1) as f32;
@@ -550,6 +623,27 @@ enum ReservedPolicy {
     Exclude(Vec<CellId>),
 }
 
+/// Deterministically randomize training labels across `0..n_classes` for a
+/// C2 phase batch while leaving features and held-out test probes untouched.
+fn shuffle_c2_train_batch(
+    batch: &mut [ClassIncExample],
+    n_classes: usize,
+    seed: u64,
+    phase: usize,
+) {
+    if n_classes <= 1 {
+        return;
+    }
+    let mut rng = Rng::new(seed ^ 0x5A1F_1AB3 ^ (phase as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    for ex in batch.iter_mut() {
+        let new_label = rng.gen_index(n_classes) as u32;
+        ex.label = new_label;
+        for s in &mut ex.sequence {
+            s.label = Some(new_label);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_local(
     eng: &mut Engine,
@@ -560,6 +654,7 @@ fn eval_local(
     readout0: CellId,
     n_classes: usize,
     t_cursor: &mut Tick,
+    disable_kwta: bool,
 ) -> f32 {
     if probe.is_empty() {
         return 0.0;
@@ -578,6 +673,8 @@ fn eval_local(
             *t_cursor,
             false,
             None,
+            disable_kwta,
+            false,
         );
         if correct {
             ok += 1;
@@ -600,6 +697,8 @@ fn run_multiclass_trial(
     t0: Tick,
     train: bool,
     reserved: Option<&ReservedPolicy>,
+    disable_kwta: bool,
+    freeze_weights: bool,
 ) -> (Vec<CellId>, bool) {
     let frame_stride = enc.max_delay().saturating_add(1);
     let hidden_cells: Vec<CellId> = area.cells.clone().collect();
@@ -656,7 +755,11 @@ fn run_multiclass_trial(
         }
     }
 
-    let active_cells = k_wta(&scores, area.effective_k());
+    let active_cells = if disable_kwta {
+        scores.iter().map(|&(cell, _)| cell).collect()
+    } else {
+        k_wta(&scores, area.effective_k())
+    };
     let active = active_cells.len();
     area.log_activity(active);
 
@@ -695,7 +798,7 @@ fn run_multiclass_trial(
     let action_at = readout_until.checked_add(1).expect("action time overflow");
     let delay = eng.max_synaptic_delay().max(1) + 4;
 
-    if train {
+    if train && !freeze_weights {
         let correct = pred == label;
         let reward = if correct { 1.0 } else { -1.0 };
         eng.force_spike(selected, action_at);

@@ -13,8 +13,10 @@ use std::time::Instant;
 
 use binn_core::Csr;
 use binn_data::{Metrics, WorkCosts};
-use binn_engine::{Engine, ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
-use binn_lab::{ConditionLabel, Config, Runner};
+use binn_engine::{
+    DendriteMode, Engine, ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD,
+};
+use binn_lab::{push_unique_control, ConditionLabel, Config, ControlSpec, ControlSuite, Runner};
 use binn_learn::forward_scan_training;
 
 fn main() -> ExitCode {
@@ -27,6 +29,73 @@ fn main() -> ExitCode {
             })
             .unwrap_or(false);
     let quick = args.iter().any(|arg| arg == "--quick");
+    let mut requested_controls: Vec<ControlSpec> = Vec::new();
+    let mut dendrite_mode: Option<DendriteMode> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--control" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!(
+                        "--control requires a value ({})",
+                        ControlSpec::valid_names_help()
+                    );
+                    return ExitCode::from(2);
+                };
+                match ControlSpec::parse(raw) {
+                    Some(ctrl) => push_unique_control(&mut requested_controls, ctrl),
+                    None => {
+                        eprintln!(
+                            "unknown --control `{raw}` (expected one of: {})",
+                            ControlSpec::valid_names_help()
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--control-suite" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("--control-suite requires all|negative|ablations");
+                    return ExitCode::from(2);
+                };
+                match ControlSuite::parse(raw) {
+                    Some(suite) => {
+                        for &ctrl in suite.controls() {
+                            push_unique_control(&mut requested_controls, ctrl);
+                        }
+                    }
+                    None => {
+                        eprintln!(
+                            "unknown --control-suite `{raw}` (expected: all, negative, ablations)"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--dendrite-mode" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!(
+                        "--dendrite-mode requires linear|nonlinear-plateau|single-compartment"
+                    );
+                    return ExitCode::from(2);
+                };
+                match DendriteMode::parse(raw) {
+                    Some(mode) => dendrite_mode = Some(mode),
+                    None => {
+                        eprintln!(
+                            "unknown --dendrite-mode `{raw}` (expected: linear, nonlinear-plateau, single-compartment)"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
     let out = args
         .windows(2)
         .find(|pair| pair[0] == "--out")
@@ -60,12 +129,16 @@ fn main() -> ExitCode {
     let scan_steps = if quick { 10_000 } else { 250_000 };
     let (scan_secs, scan_trace) = scan_benchmark(scan_steps);
 
-    let config = if quick {
+    let mut config = if quick {
         Config::c1_quick()
     } else {
         Config::c1_default()
     };
-    let report = Runner::new().run_c1(&config);
+    if let Some(mode) = dendrite_mode {
+        config.dendrite_mode = mode;
+    }
+    let mut runner = Runner::new();
+    let report = runner.run_c1(&config);
     let local = budget(&report.budgets, ConditionLabel::LocalAssembly);
     let dense = budget(&report.budgets, ConditionLabel::DenseLocal);
     let matched = report
@@ -121,7 +194,7 @@ fn main() -> ExitCode {
         0.0
     };
 
-    let markdown = format!(
+    let mut markdown = format!(
         "# U18-U20 / Gate G5 — throughput and efficiency\n\n\
          **Exploratory post-G2 override.** C1 Gate G2 FAIL remains unchanged.\n\n\
          - schedule: {}\n\
@@ -234,6 +307,53 @@ fn main() -> ExitCode {
             .map(|b| b.work.synaptic_deliveries.to_string())
             .unwrap_or_else(|| "not-run".into()),
     );
+    if !requested_controls.is_empty() {
+        markdown.push_str("\n## Paired control / ablation F5 matrix\n\n");
+        markdown.push_str(
+            "| arm | category | config_hash | local_acc | sparsity | work_per_acc | event_work | naive_activity_work | work_vs_activity_ratio |\n",
+        );
+        markdown.push_str("|---|---|---|---:|---:|---:|---:|---:|---:|\n");
+        markdown.push_str(&format!(
+            "| baseline (`none`) | baseline | `{}` | {:.4} | {:.4} | {:.4} | {:.1} | {:.1} | {:.2} |\n",
+            config.hash_string(),
+            report.summary.mean_local,
+            report.mean_activity_sparsity,
+            local.work_per_accuracy,
+            local_f5.event_work,
+            local_f5.naive_activity_work,
+            local_f5.work_vs_activity_ratio
+        ));
+        for &ctrl in &requested_controls {
+            let mut ctrl_cfg = config.clone();
+            ctrl_cfg.control = ctrl;
+            println!(
+                "efficiency control [{}] config hash: {}",
+                ctrl.as_str(),
+                ctrl_cfg.hash_string()
+            );
+            let ctrl_rep = runner.run_c1(&ctrl_cfg);
+            let ctrl_local = budget(&ctrl_rep.budgets, ConditionLabel::LocalAssembly);
+            let ctrl_f5 = Metrics::activity_compute_account(
+                ctrl_local.work,
+                WorkCosts::unit(),
+                ctrl_local.n_cells,
+                ctrl_rep.mean_activity_sparsity,
+            );
+            markdown.push_str(&format!(
+                "| `{}` | {} | `{}` | {:.4} | {:.4} | {:.4} | {:.1} | {:.1} | {:.2} |\n",
+                ctrl.as_str(),
+                ctrl.category(),
+                ctrl_cfg.hash_string(),
+                ctrl_rep.summary.mean_local,
+                ctrl_rep.mean_activity_sparsity,
+                ctrl_local.work_per_accuracy,
+                ctrl_f5.event_work,
+                ctrl_f5.naive_activity_work,
+                ctrl_f5.work_vs_activity_ratio
+            ));
+        }
+    }
+
     if let Some(parent) = out.parent() {
         let _ = fs::create_dir_all(parent);
     }

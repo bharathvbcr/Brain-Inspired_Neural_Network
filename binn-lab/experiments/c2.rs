@@ -20,7 +20,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use binn_lab::{C2Config, C2Runner};
+use binn_engine::DendriteMode;
+use binn_lab::{push_unique_control, C2Config, C2Runner, ControlSpec, ControlSuite};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -28,6 +29,8 @@ fn main() -> ExitCode {
     let mut hash: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut enable_c2 = false;
+    let mut requested_controls: Vec<ControlSpec> = Vec::new();
+    let mut dendrite_mode: Option<DendriteMode> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -64,6 +67,64 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
                 out = Some(PathBuf::from(&args[i]));
+            }
+            "--control" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!(
+                        "--control requires a value ({})",
+                        ControlSpec::valid_names_help()
+                    );
+                    return ExitCode::from(2);
+                };
+                match ControlSpec::parse(raw) {
+                    Some(ctrl) => push_unique_control(&mut requested_controls, ctrl),
+                    None => {
+                        eprintln!(
+                            "unknown --control `{raw}` (expected one of: {})",
+                            ControlSpec::valid_names_help()
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--control-suite" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("--control-suite requires all|negative|ablations");
+                    return ExitCode::from(2);
+                };
+                match ControlSuite::parse(raw) {
+                    Some(suite) => {
+                        for &ctrl in suite.controls() {
+                            push_unique_control(&mut requested_controls, ctrl);
+                        }
+                    }
+                    None => {
+                        eprintln!(
+                            "unknown --control-suite `{raw}` (expected: all, negative, ablations)"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--dendrite-mode" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!(
+                        "--dendrite-mode requires linear|nonlinear-plateau|single-compartment"
+                    );
+                    return ExitCode::from(2);
+                };
+                match DendriteMode::parse(raw) {
+                    Some(mode) => dendrite_mode = Some(mode),
+                    None => {
+                        eprintln!(
+                            "unknown --dendrite-mode `{raw}` (expected: linear, nonlinear-plateau, single-compartment)"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
             }
             "-h" | "--help" => {
                 print_help();
@@ -116,6 +177,9 @@ fn main() -> ExitCode {
         C2Config::c2_default()
     };
     config.kill_gate_override = true;
+    if let Some(mode) = dendrite_mode {
+        config.dendrite_mode = mode;
+    }
 
     println!("C2 config hash: {}", config.hash_string());
     println!("protocol version: {}", binn_lab::C2_PROTOCOL_VERSION);
@@ -124,7 +188,26 @@ fn main() -> ExitCode {
 
     let mut runner = C2Runner::new();
     let report = runner.run_c2(&config);
-    let md = C2Runner::render_results_markdown(&report, &config);
+    let mut md = C2Runner::render_results_markdown(&report, &config);
+
+    let mut control_reports: Vec<(ControlSpec, binn_lab::C2Report)> = Vec::new();
+    for &ctrl in &requested_controls {
+        let mut ctrl_cfg = config.clone();
+        ctrl_cfg.control = ctrl;
+        println!(
+            "C2 control [{}] config hash: {}",
+            ctrl.as_str(),
+            ctrl_cfg.hash_string()
+        );
+        let ctrl_rep = runner.run_c2(&ctrl_cfg);
+        control_reports.push((ctrl, ctrl_rep));
+    }
+    if !control_reports.is_empty() {
+        md.push_str(&C2Runner::render_control_table_markdown(
+            &report,
+            &control_reports,
+        ));
+    }
 
     let out_path = out.unwrap_or_else(|| {
         let default_name = if config.quick {
@@ -177,6 +260,8 @@ fn env_override_c2() -> bool {
 fn print_help() {
     eprintln!(
         "Usage: c2 --enable-c2 [--quick] [--config-hash HASH] [--out PATH]\n\
+          \x20      [--control NAME]... [--control-suite all|negative|ablations]\n\
+          \x20      [--dendrite-mode linear|nonlinear-plateau|single-compartment]\n\
          \n\
          Kill-gate override (required; pick one):\n\
            --enable-c2\n\

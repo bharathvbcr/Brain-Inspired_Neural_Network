@@ -251,7 +251,7 @@ impl Runner {
         label: ConditionLabel,
         match_nnz: Option<usize>,
     ) -> BudgetDisclosure {
-        let split = freeze_trials(config, seed);
+        let split = freeze_trials_for_config(config, seed);
         let outcome = run_labeled_condition(config, seed, label, &split, match_nnz);
         outcome.budget
     }
@@ -263,7 +263,7 @@ impl Runner {
         label: ConditionLabel,
         match_nnz: Option<usize>,
     ) -> String {
-        let split = freeze_trials(config, seed);
+        let split = freeze_trials_for_config(config, seed);
         let o = run_labeled_condition(config, seed, label, &split, match_nnz);
         let mut json = format!(
             "{{\"condition\":\"{}\",\"seed\":{},\"accuracy\":{:.8},\"activity_sparsity\":{:.8},\"n_cells\":{},\"n_params\":{},\"wall_secs\":{:.8},\"peak_rss_bytes\":{},\"source_spikes\":{},\"synaptic_deliveries\":{},\"cell_updates\":{},\"plasticity_updates\":{},\"work_per_accuracy\":{:.8}",
@@ -337,7 +337,7 @@ impl Runner {
         let mut cf_totals: Option<CounterfactualDiagnostics> = None;
 
         for seed in config.seeds() {
-            let split = freeze_trials(config, seed);
+            let split = freeze_trials_for_config(config, seed);
             let local = run_condition_prefer_isolated(
                 config,
                 seed,
@@ -896,6 +896,54 @@ impl Runner {
         md.push_str("```\n");
         md
     }
+
+    /// Render a paired control comparison table comparing the baseline arm
+    /// against every requested control / ablation arm on identical seeds.
+    pub fn render_control_table_markdown(
+        baseline: &C1Report,
+        controls: &[(crate::control::ControlSpec, C1Report)],
+    ) -> String {
+        if controls.is_empty() {
+            return String::new();
+        }
+        let local_work = |rep: &C1Report| -> f64 {
+            rep.budgets
+                .iter()
+                .find(|(cond, _)| *cond == ConditionLabel::LocalAssembly)
+                .map(|(_, b)| b.work_per_accuracy)
+                .unwrap_or(f64::NAN)
+        };
+        let base_acc = baseline.summary.mean_local;
+        let base_sp = baseline.mean_activity_sparsity;
+        let base_work = local_work(baseline);
+
+        let mut md = String::new();
+        md.push_str("\n## Paired control / ablation matrix\n\n");
+        md.push_str(
+            "| arm | category | config_hash | local_acc | delta_acc | dense_acc | sparsity | work_per_acc |\n",
+        );
+        md.push_str("|---|---|---|---:|---:|---:|---:|---:|\n");
+        md.push_str(&format!(
+            "| baseline (`none`) | baseline | `{}` | {:.4} | {:+.4} | {:.4} | {:.4} | {:.2} |\n",
+            baseline.config_hash, base_acc, 0.0f32, baseline.summary.mean_dense, base_sp, base_work
+        ));
+        for (ctrl, rep) in controls {
+            let acc = rep.summary.mean_local;
+            let delta = acc - base_acc;
+            md.push_str(&format!(
+                "| `{}` | {} | `{}` | {:.4} | {:+.4} | {:.4} | {:.4} | {:.2} |\n",
+                ctrl.as_str(),
+                ctrl.category(),
+                rep.config_hash,
+                acc,
+                delta,
+                rep.summary.mean_dense,
+                rep.mean_activity_sparsity,
+                local_work(rep)
+            ));
+        }
+        md
+    }
 }
 
 /// Geometry / integrity diagnostics for mac-probe isolate JSON.
@@ -938,11 +986,12 @@ pub fn freeze_trials(config: &Config, seed: u64) -> FrozenSplit {
     FrozenSplit { train, test }
 }
 
-#[cfg(test)]
-fn freeze_trials_shuffled(config: &Config, seed: u64) -> FrozenSplit {
+/// Freeze a C1 train/test split with deterministically shuffled training labels
+/// while leaving held-out test labels untouched (negative falsification control).
+pub fn freeze_trials_shuffled(config: &Config, seed: u64) -> FrozenSplit {
     let mut split = freeze_trials(config, seed);
     let mut rng = Rng::new(seed ^ 0x5A1F_1AB3);
-    // Fisher–Yates shuffle of train labels only (features unchanged).
+    // Fisher–Yates shuffle of train labels only (features and test labels unchanged).
     let n = split.train.len();
     for i in 0..n {
         let j = i + rng.gen_index(n - i);
@@ -958,6 +1007,14 @@ fn freeze_trials_shuffled(config: &Config, seed: u64) -> FrozenSplit {
         }
     }
     split
+}
+
+fn freeze_trials_for_config(config: &Config, seed: u64) -> FrozenSplit {
+    if config.control == crate::control::ControlSpec::ShuffledLabels {
+        freeze_trials_shuffled(config, seed)
+    } else {
+        freeze_trials(config, seed)
+    }
 }
 
 fn run_labeled_condition(
@@ -1005,6 +1062,11 @@ fn try_isolate_condition(
     label: ConditionLabel,
     match_nnz: Option<usize>,
 ) -> Option<CondOutcome> {
+    if config.control != crate::control::ControlSpec::None
+        || config.dendrite_mode != binn_engine::DendriteMode::Linear
+    {
+        return None;
+    }
     use std::process::Command;
     let exe = std::env::current_exe().ok()?;
     // Only isolate when running the c1 binary (not libtest harnesses).
@@ -1463,7 +1525,8 @@ fn run_spiking_condition(
     let wall = Instant::now();
     let rss0 = peak_rss_bytes();
 
-    let mut eng = Engine::with_cells(n_cells);
+    let effective_dendrite = config.control.effective_dendrite_mode(config.dendrite_mode);
+    let mut eng = Engine::with_cells_and_dendrite_mode(n_cells, effective_dendrite);
     let (conn, base_init_w) = if assembly {
         build_sparse_assembly(config, seed, n_in, n_hidden, readout_0, readout_1)
     } else {
@@ -1505,6 +1568,29 @@ fn run_spiking_condition(
 
     let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, config.k_wta);
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
+    match config.control {
+        crate::control::ControlSpec::ReadoutOnly => {
+            learner = learner.with_post_range(readout_0..(readout_1 + 1));
+        }
+        crate::control::ControlSpec::NoEligibility => {
+            learner = learner.without_eligibility();
+        }
+        crate::control::ControlSpec::ZeroMemoryEligibility => {
+            learner = learner.with_zero_memory_eligibility();
+        }
+        crate::control::ControlSpec::NoModulator => {
+            learner = learner.without_modulator();
+        }
+        crate::control::ControlSpec::ConstantModulator => {
+            learner = learner.with_constant_modulator();
+        }
+        _ => {}
+    }
+    if effective_dendrite == binn_engine::DendriteMode::NonlinearPlateau {
+        learner = learner.with_plateau_gated_eligibility(binn_engine::PLATEAU_THRESHOLD);
+    }
+    let disable_kwta = config.control == crate::control::ControlSpec::NoKwta;
+    let freeze_weights = config.control == crate::control::ControlSpec::FrozenWeights;
     // Spike / project protocols also isolate trial boundaries so new mechanisms
     // are not confounded by sticky last_spike / dendrite residue.
     let trial_isolation = config.is_isolation_protocol()
@@ -1702,6 +1788,8 @@ fn run_spiking_condition(
                 soft_wta_temp,
                 seed ^ (global_step as u64),
                 counterfactual,
+                disable_kwta,
+                freeze_weights,
                 trial_trace.as_mut(),
             );
             plasticity_updates = plasticity_updates.saturating_add(trial_work.plasticity_apps);
@@ -1782,6 +1870,8 @@ fn run_spiking_condition(
             soft_wta_temp,
             seed ^ 0x7E57_0000,
             counterfactual,
+            disable_kwta,
+            freeze_weights,
             trial_trace.as_mut(),
         );
         if pred_ok {
@@ -2076,6 +2166,8 @@ fn run_trial(
     soft_wta_temp: Option<f32>,
     soft_wta_seed: u64,
     counterfactual: Option<CounterfactualCredit>,
+    disable_kwta: bool,
+    freeze_weights: bool,
     mut trace: Option<&mut TraceTrialHook<'_>>,
 ) -> (bool, SparsitySample, TrialWork) {
     // True temporal input: encode every frame (no peak collapse).
@@ -2195,7 +2287,9 @@ fn run_trial(
                 })
                 .collect()
         };
-        let active_cells = if let Some(temp) = soft_wta_temp {
+        let active_cells = if disable_kwta {
+            scores.iter().map(|&(cell, _)| cell).collect()
+        } else if let Some(temp) = soft_wta_temp {
             soft_k_wta(&scores, area.effective_k(), temp, soft_wta_seed ^ t0)
         } else {
             k_wta(&scores, area.effective_k())
@@ -2307,7 +2401,7 @@ fn run_trial(
     let delay = eng.max_synaptic_delay().max(1) + 4;
 
     let mut plasticity_apps = 0u64;
-    if train {
+    if train && !freeze_weights {
         let policy = soft_readout_policy(charge_0, charge_1);
         let (selected, reward, elig_scalar) = if reinforce_fb.is_some() || b_learned_fb.is_some() {
             let rng = reinforce_rng
@@ -3968,6 +4062,8 @@ mod tests {
                 None,
                 0,
                 None,
+                false,
+                false,
                 None,
             );
             t_cursor = eng.time() + 20;

@@ -17,7 +17,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use binn_lab::{R2Config, R2CreditConfig, R2CreditRunner, R2Runner};
+use binn_lab::{
+    push_unique_control, ControlSpec, ControlSuite, R2Config, R2CreditConfig, R2CreditRunner,
+    R2Runner,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -26,6 +29,7 @@ fn main() -> ExitCode {
     let mut hash: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut enable_r2 = false;
+    let mut requested_controls: Vec<ControlSpec> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -64,6 +68,46 @@ fn main() -> ExitCode {
                 }
                 out = Some(PathBuf::from(&args[i]));
             }
+            "--control" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!(
+                        "--control requires a value ({})",
+                        ControlSpec::valid_names_help()
+                    );
+                    return ExitCode::from(2);
+                };
+                match ControlSpec::parse(raw) {
+                    Some(ctrl) => push_unique_control(&mut requested_controls, ctrl),
+                    None => {
+                        eprintln!(
+                            "unknown --control `{raw}` (expected one of: {})",
+                            ControlSpec::valid_names_help()
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--control-suite" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("--control-suite requires all|negative|ablations");
+                    return ExitCode::from(2);
+                };
+                match ControlSuite::parse(raw) {
+                    Some(suite) => {
+                        for &ctrl in suite.controls() {
+                            push_unique_control(&mut requested_controls, ctrl);
+                        }
+                    }
+                    None => {
+                        eprintln!(
+                            "unknown --control-suite `{raw}` (expected: all, negative, ablations)"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "-h" | "--help" => {
                 print_help();
                 return ExitCode::SUCCESS;
@@ -100,10 +144,15 @@ fn main() -> ExitCode {
     if credit {
         return run_credit(quick, hash, out);
     }
-    run_frozen_r2(quick, hash, out)
+    run_frozen_r2(quick, hash, out, &requested_controls)
 }
 
-fn run_frozen_r2(quick: bool, hash: Option<String>, out: Option<PathBuf>) -> ExitCode {
+fn run_frozen_r2(
+    quick: bool,
+    hash: Option<String>,
+    out: Option<PathBuf>,
+    requested_controls: &[ControlSpec],
+) -> ExitCode {
     let mut config = if let Some(h) = hash {
         if h.starts_with(binn_lab::R2_CREDIT_HASH_PREFIX) {
             eprintln!(
@@ -136,7 +185,26 @@ fn run_frozen_r2(quick: bool, hash: Option<String>, out: Option<PathBuf>) -> Exi
 
     let mut runner = R2Runner::new();
     let report = runner.run_r2(&config);
-    let md = R2Runner::render_results_markdown(&report, &config);
+    let mut md = R2Runner::render_results_markdown(&report, &config);
+
+    let mut control_reports: Vec<(ControlSpec, binn_lab::R2Report)> = Vec::new();
+    for &ctrl in requested_controls {
+        let mut ctrl_cfg = config.clone();
+        ctrl_cfg.control = ctrl;
+        println!(
+            "R2 control [{}] config hash: {}",
+            ctrl.as_str(),
+            ctrl_cfg.hash_string()
+        );
+        let ctrl_rep = runner.run_r2(&ctrl_cfg);
+        control_reports.push((ctrl, ctrl_rep));
+    }
+    if !control_reports.is_empty() {
+        md.push_str(&R2Runner::render_control_table_markdown(
+            &report,
+            &control_reports,
+        ));
+    }
 
     let out_path = out.unwrap_or_else(|| {
         let default_name = if config.quick {

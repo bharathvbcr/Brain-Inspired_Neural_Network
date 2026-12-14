@@ -339,6 +339,12 @@ pub struct Config {
     pub cf_sigma_frac: f32,
     /// Protocol 29 candidate budget as a multiple of `k_wta`.
     pub cf_candidate_multiple: usize,
+    /// Shared falsification control / mechanistic ablation (`ControlSpec::None`
+    /// is excluded from the FNV-1a hash stream so archived hashes stay intact).
+    pub control: crate::control::ControlSpec,
+    /// Dendritic integration mode (`DendriteMode::Linear` is excluded from the
+    /// FNV-1a hash stream so archived hashes stay intact).
+    pub dendrite_mode: binn_engine::DendriteMode,
 }
 
 impl Config {
@@ -381,6 +387,8 @@ impl Config {
             cf_lambda: 0.0,
             cf_sigma_frac: 0.0,
             cf_candidate_multiple: 0,
+            control: crate::control::ControlSpec::None,
+            dendrite_mode: binn_engine::DendriteMode::Linear,
         }
     }
 
@@ -1261,6 +1269,16 @@ impl Config {
             mix(&mut h, self.max_fan_out as u64);
             mix(&mut h, u64::from(self.init_w_rescale));
             mix(&mut h, u64::from(self.readout_gain_normalize));
+        }
+        // ControlSpec and DendriteMode: mix only when non-default so all
+        // archived protocol hashes (`c1-118207fbc3eaba53`, etc.) remain bit-identical.
+        if self.control != crate::control::ControlSpec::None {
+            mix(&mut h, 0xC712_A110_0000_0001);
+            mix(&mut h, self.control.hash_tag());
+        }
+        if self.dendrite_mode != binn_engine::DendriteMode::Linear {
+            mix(&mut h, 0xDE17_A110_0000_0001);
+            mix(&mut h, self.dendrite_mode.hash_tag());
         }
         h
     }

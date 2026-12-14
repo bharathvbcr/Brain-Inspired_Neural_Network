@@ -8,7 +8,7 @@ use binn_core::sparse::{Csc, Csr};
 use binn_core::time::Tick;
 use rayon::prelude::*;
 
-use crate::cell::{Cell, CellId, INJECT_WEIGHT, K};
+use crate::cell::{Cell, CellId, DendriteMode, INJECT_WEIGHT, K};
 use crate::parallel::{ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
 use crate::queue::{Event, TimingWheel};
 use crate::spikelog::SpikeLog;
@@ -119,15 +119,27 @@ impl Engine {
         }
     }
 
-    /// Engine with `n` default-parameter cells.
+    /// Engine with `n` default-parameter cells ([`DendriteMode::Linear`]).
     pub fn with_cells(n: usize) -> Self {
+        Self::with_cells_and_dendrite_mode(n, DendriteMode::Linear)
+    }
+
+    /// Engine with `n` cells configured with the specified [`DendriteMode`].
+    pub fn with_cells_and_dendrite_mode(n: usize, mode: DendriteMode) -> Self {
         let mut eng = Self::new();
-        eng.cells.resize_with(n, Cell::default_params);
+        eng.cells.resize_with(n, || Cell::with_dendrite_mode(mode));
         eng.last_step_charge.resize(n, 0.0);
         eng.conn = Csr::empty(n);
         eng.conn_rev = Csc::empty(n);
         eng.edge_w.clear();
         eng
+    }
+
+    /// Update the [`DendriteMode`] of every cell currently in the engine.
+    pub fn set_dendrite_mode(&mut self, mode: DendriteMode) {
+        for c in &mut self.cells {
+            c.dendrite_mode = mode;
+        }
     }
 
     /// Install directed connectivity and per-edge weights.
@@ -631,6 +643,22 @@ impl Engine {
     #[inline]
     pub fn spikes_and_topology_with_syn_mut(&mut self) -> (&SpikeLog, &Csr, &Csc, &mut Synapses) {
         (&self.spikes, &self.conn, &self.conn_rev, &mut self.syn)
+    }
+
+    /// Split-borrow spike log, cell table, connectivity matrices, and mutable
+    /// synapse storage so plateau-gated L5 plasticity can inspect dendritic
+    /// compartment voltages without cloning.
+    #[inline]
+    pub fn spikes_cells_and_topology_with_syn_mut(
+        &mut self,
+    ) -> (&SpikeLog, &[Cell], &Csr, &Csc, &mut Synapses) {
+        (
+            &self.spikes,
+            &self.cells,
+            &self.conn,
+            &self.conn_rev,
+            &mut self.syn,
+        )
     }
 
     /// Cumulative work counters (source spikes, deliveries, cell updates).
