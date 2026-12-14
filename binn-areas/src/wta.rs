@@ -47,6 +47,21 @@ pub fn k_wta_in_place(items: &mut Vec<(CellId, f32)>, k: usize) -> Vec<CellId> {
     k_wta_in_place_finite(items, k)
 }
 
+/// Select every cell with a finite strictly-positive score (F4 all-units mode).
+///
+/// Bypasses the `k`-winner cap so every active hidden unit receives credit.
+/// Returns cell ids sorted in ascending order (deduped) for deterministic
+/// emission order (GC3).
+pub fn all_units_select(scores: &[(CellId, f32)]) -> Vec<CellId> {
+    let mut winners: Vec<CellId> = scores
+        .iter()
+        .filter_map(|&(id, s)| (s.is_finite() && s > 0.0).then_some(id))
+        .collect();
+    winners.sort_unstable();
+    winners.dedup();
+    winners
+}
+
 /// Select up to `k` winners from `(cell, score)` pairs.
 ///
 /// Uses `select_nth_unstable_by` (average O(n)) then sorts winners by cell id
@@ -360,6 +375,23 @@ mod tests {
         let scores = [(3, 1.0), (1, 1.0), (2, 1.0)];
         let winners = k_wta(&scores, 2);
         assert_eq!(winners, vec![1, 2]);
+    }
+
+    #[test]
+    fn all_units_select_filters_non_positive_and_non_finite_deterministically() {
+        let scores = [
+            (5, 0.2),
+            (1, 0.0),
+            (3, -0.5),
+            (2, 1.5),
+            (4, f32::NAN),
+            (6, f32::INFINITY),
+            (2, 0.7),
+        ];
+        let a = all_units_select(&scores);
+        let b = all_units_select(&scores);
+        assert_eq!(a, vec![2, 5]);
+        assert_eq!(a, b);
     }
 
     #[test]

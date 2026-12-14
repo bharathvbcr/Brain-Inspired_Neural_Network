@@ -83,6 +83,16 @@ pub enum Phase {
     Sleep,
 }
 
+/// Winner selection mode for an [`Area`] (F4 switch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SelectionMode {
+    /// Canonical hard k-WTA: at most `k` highest-scoring units fire.
+    #[default]
+    HardKwta,
+    /// All-units selection (F4 dense pole): every unit with finite positive score fires.
+    AllUnits,
+}
+
 /// Neural area: a contiguous population with a shared k-WTA cap.
 #[derive(Clone, Debug)]
 pub struct Area {
@@ -94,6 +104,8 @@ pub struct Area {
     pub activity: ActivityLog,
     /// Operating phase for contrastive wake-sleep.
     pub phase: Phase,
+    /// Winner selection mode (defaults to [`SelectionMode::HardKwta`]).
+    pub selection_mode: SelectionMode,
 }
 
 impl Area {
@@ -110,6 +122,22 @@ impl Area {
             k,
             activity: ActivityLog::new(),
             phase: Phase::Wake,
+            selection_mode: SelectionMode::HardKwta,
+        }
+    }
+
+    /// Builder that sets the winner [`SelectionMode`] (F4 switch).
+    #[inline]
+    pub fn with_selection_mode(mut self, selection_mode: SelectionMode) -> Self {
+        self.selection_mode = selection_mode;
+        self
+    }
+
+    /// Select active cells according to [`Self::selection_mode`].
+    pub fn select_winners(&self, scores: &[(CellId, f32)]) -> Vec<CellId> {
+        match self.selection_mode {
+            SelectionMode::HardKwta => crate::wta::k_wta(scores, self.effective_k()),
+            SelectionMode::AllUnits => crate::wta::all_units_select(scores),
         }
     }
 
@@ -142,5 +170,47 @@ impl Area {
         let n = self.len();
         let capped = winners.min(n);
         self.activity.record(n, capped);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn area_defaults_to_hard_kwta() {
+        let area = Area::new(2..10, 2);
+        assert_eq!(area.selection_mode, SelectionMode::HardKwta);
+        let scores = [(2, 0.2), (3, 0.9), (4, 0.5), (5, 0.8), (6, 0.0), (7, -1.0)];
+        let winners = area.select_winners(&scores);
+        assert_eq!(winners, vec![3, 5]);
+    }
+
+    #[test]
+    fn selection_mode_all_units_activates_all_positive_and_logs_gc7() {
+        let mut area = Area::new(2..10, 2).with_selection_mode(SelectionMode::AllUnits);
+        assert_eq!(area.selection_mode, SelectionMode::AllUnits);
+        let scores = [
+            (2, 0.2),
+            (3, 0.9),
+            (4, 0.5),
+            (5, 0.8),
+            (6, 0.0),
+            (7, -1.0),
+            (8, f32::NAN),
+            (9, f32::INFINITY),
+        ];
+        let winners_a = area.select_winners(&scores);
+        let winners_b = area.select_winners(&scores);
+        assert_eq!(winners_a, vec![2, 3, 4, 5]);
+        assert_eq!(
+            winners_a, winners_b,
+            "AllUnits selection must be deterministic"
+        );
+        area.log_activity(winners_a.len());
+        assert_eq!(area.activity.len(), 1);
+        assert_eq!(area.activity.samples()[0].winners, 4);
+        assert_eq!(area.activity.samples()[0].n, 8);
+        assert!((area.activity.mean_activity_sparsity() - 0.5).abs() < 1e-6);
     }
 }

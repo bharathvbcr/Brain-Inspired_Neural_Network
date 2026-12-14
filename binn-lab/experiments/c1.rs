@@ -40,12 +40,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use binn_lab::{
-    scaled_k_wta, ConditionLabel, Config, DfaMatchConfig, DfaMatchRunner, EventPropMatchConfig,
-    EventPropMatchRunner, MacProbeConfig, MacProbeMode, MatchConfig, MatchRunner, MechConfig,
-    MechRunner, RlMatchConfig, RlMatchRunner, Runner, ShdCalConfig, ShdCalRunner,
-    DFA_LIVE_SIZE_ACC_FLOOR, DFA_LIVE_SIZE_GAP_LCB_CLEAR, FOUNDATION_MICRO_NNZ_HI,
-    FOUNDATION_MICRO_NNZ_LO, FOUNDATION_MICRO_TARGET_NNZ, FOUNDATION_MICRO_WALL_SECS_PER_SEED,
-    MAC_PROBE_FULL_C1_REFUSE_N, MAC_PROBE_K_WTA, MICRO_MAX_FAN_OUT,
+    scaled_k_wta, ConditionLabel, Config, DecompVerdict, DfaMatchConfig, DfaMatchRunner,
+    EventPropMatchConfig, EventPropMatchRunner, MacProbeConfig, MacProbeMode, MatchConfig,
+    MatchRunner, MechConfig, MechRunner, RlMatchConfig, RlMatchRunner, Runner, ShdCalConfig,
+    ShdCalRunner, TransferDecompRunner, DFA_LIVE_SIZE_ACC_FLOOR, DFA_LIVE_SIZE_GAP_LCB_CLEAR,
+    FOUNDATION_MICRO_NNZ_HI, FOUNDATION_MICRO_NNZ_LO, FOUNDATION_MICRO_TARGET_NNZ,
+    FOUNDATION_MICRO_WALL_SECS_PER_SEED, MAC_PROBE_FULL_C1_REFUSE_N, MAC_PROBE_K_WTA,
+    MICRO_MAX_FAN_OUT,
 };
 use binn_learn::MatchedForward;
 
@@ -113,6 +114,11 @@ fn main() -> ExitCode {
     let mut mac_mode = MacProbeMode::Pm1;
     let mut mac_mode_set = false;
     let mut shd_hidden: Option<usize> = None;
+    let mut transfer_decomp = false;
+    let mut td_n_features: Option<usize> = None;
+    let mut td_seq_len: Option<usize> = None;
+    let mut td_n_distractors: Option<usize> = None;
+    let mut td_n_seeds: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -148,6 +154,47 @@ fn main() -> ExitCode {
                 matched_eventprop = true
             }
             "--shd-cal" | "--shd" => shd_cal = true,
+            "--transfer-decomp" => transfer_decomp = true,
+            "--n-features" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(v) if v >= 2 => td_n_features = Some(v),
+                    other => {
+                        eprintln!("--n-features takes an integer >= 2, got {other:?}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--seq-len" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(v) if v >= 3 => td_seq_len = Some(v),
+                    other => {
+                        eprintln!("--seq-len takes an integer >= 3, got {other:?}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--n-distractors" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(v) => td_n_distractors = Some(v),
+                    other => {
+                        eprintln!("--n-distractors takes a non-negative integer, got {other:?}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--n-seeds" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(v) if v >= 1 => td_n_seeds = Some(v),
+                    other => {
+                        eprintln!("--n-seeds takes a positive integer, got {other:?}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--shd-full" | "--shd-corpus" => {
                 shd_cal = true;
                 shd_full = true;
@@ -414,9 +461,39 @@ fn main() -> ExitCode {
     }
     // A difficulty flag that silently does nothing is how a sweep comes back
     // flat and gets read as "difficulty does not move the pole".
-    if match_max_lag.is_some() && !(matched_arch || matched_dfa || matched_rl) {
-        eprintln!("--max-lag requires --matched-arch, --matched-dfa or --matched-rl");
+    if match_max_lag.is_some() && !(matched_arch || matched_dfa || matched_rl || transfer_decomp) {
+        eprintln!(
+            "--max-lag requires --matched-arch, --matched-dfa, --matched-rl, or --transfer-decomp"
+        );
         return ExitCode::from(2);
+    }
+
+    if transfer_decomp {
+        let mut cfg = if quick {
+            Config::c1_transfer_decomp_quick()
+        } else {
+            Config::c1_transfer_decomp()
+        };
+        let nf = td_n_features.unwrap_or(cfg.n_features);
+        let sl = td_seq_len.unwrap_or(cfg.sequence_len);
+        let ml = match_max_lag.unwrap_or(cfg.max_lag);
+        let nd = td_n_distractors.unwrap_or(cfg.n_distractors);
+        cfg = cfg.with_delayed_task(nf, sl, ml, nd);
+        if let Some(ns) = td_n_seeds {
+            cfg.n_seeds = ns;
+        }
+        let report = TransferDecompRunner::run(&cfg);
+        let md = report.to_markdown();
+        println!("{md}");
+        if let Some(path) = out {
+            if let Err(e) = fs::write(&path, &md) {
+                eprintln!("failed to write {}: {e}", path.display());
+                return ExitCode::from(1);
+            }
+        }
+        return match report.verdict {
+            DecompVerdict::Evaluated(_) | DecompVerdict::NotEvaluable { .. } => ExitCode::SUCCESS,
+        };
     }
 
     if matched_arch {
