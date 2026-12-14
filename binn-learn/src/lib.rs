@@ -10,6 +10,7 @@ pub mod contrastive;
 pub mod credit;
 pub mod eligibility;
 pub mod eprop_baseline;
+pub mod event_bptt_baseline;
 pub mod input_rate_control;
 pub mod matched_deep_gradient;
 pub mod matched_dfa_baseline;
@@ -56,6 +57,11 @@ pub use eligibility::{
     SurrogateEligibility,
 };
 pub use eprop_baseline::{EpropReference, DEFAULT_EPROP_BETA, EPROP_REFERENCE_LABEL};
+pub use event_bptt_baseline::{
+    verify_engine_raster_parity, BpttMode, CrossSubstrateParityReport, EventBpttConfig,
+    EventBpttGrads, EventBpttNet, EventBpttReport, EventRasterSample, DEFAULT_PARITY_TOLERANCE,
+    EVENT_FULL_BPTT_LABEL, EVENT_TRUNCATED_BPTT_LABEL,
+};
 pub use input_rate_control::{
     hierarchical_bootstrap, EquivalenceSummary, InputRateClassifier, InputRateConfig,
     InputRateReport, PairedPredictions, INPUT_RATE_CONTROL_LABEL,

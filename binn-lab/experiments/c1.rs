@@ -39,11 +39,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use binn_data::TemporalSuiteKind;
 use binn_lab::{
-    scaled_k_wta, ConditionLabel, Config, DfaMatchConfig, DfaMatchRunner, EventPropMatchConfig,
-    EventPropMatchRunner, MacProbeConfig, MacProbeMode, MatchConfig, MatchRunner, MechConfig,
-    MechRunner, RlMatchConfig, RlMatchRunner, Runner, ShdCalConfig, ShdCalRunner,
-    DFA_LIVE_SIZE_ACC_FLOOR, DFA_LIVE_SIZE_GAP_LCB_CLEAR, FOUNDATION_MICRO_NNZ_HI,
+    format_event_temporal_report, run_event_temporal_suite, scaled_k_wta, write_report,
+    ConditionLabel, Config, DfaMatchConfig, DfaMatchRunner, EventPropMatchConfig,
+    EventPropMatchRunner, EventTemporalConfig, MacProbeConfig, MacProbeMode, MatchConfig,
+    MatchRunner, MechConfig, MechRunner, RlMatchConfig, RlMatchRunner, Runner, ShdCalConfig,
+    ShdCalRunner, DFA_LIVE_SIZE_ACC_FLOOR, DFA_LIVE_SIZE_GAP_LCB_CLEAR, FOUNDATION_MICRO_NNZ_HI,
     FOUNDATION_MICRO_NNZ_LO, FOUNDATION_MICRO_TARGET_NNZ, FOUNDATION_MICRO_WALL_SECS_PER_SEED,
     MAC_PROBE_FULL_C1_REFUSE_N, MAC_PROBE_K_WTA, MICRO_MAX_FAN_OUT,
 };
@@ -113,9 +115,37 @@ fn main() -> ExitCode {
     let mut mac_mode = MacProbeMode::Pm1;
     let mut mac_mode_set = false;
     let mut shd_hidden: Option<usize> = None;
+    let mut temporal_suite: Option<TemporalSuiteKind> = None;
+    let mut delay_ms: Option<u32> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--temporal-suite" => {
+                i += 1;
+                match args.get(i).and_then(|v| TemporalSuiteKind::parse(v)) {
+                    Some(kind) => temporal_suite = Some(kind),
+                    None => {
+                        eprintln!(
+                            "--temporal-suite takes `dms`, `cue`, or `xor`, got {:?}",
+                            args.get(i).map(String::as_str)
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--delay-ms" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u32>().ok()) {
+                    Some(ms) if ms >= 1 => delay_ms = Some(ms),
+                    _ => {
+                        eprintln!(
+                            "--delay-ms takes a positive integer (ms), got {:?}",
+                            args.get(i).map(String::as_str)
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--quick" => quick = true,
             "--matched-arch" => matched_arch = true,
             "--matched-forward" => {
@@ -417,6 +447,31 @@ fn main() -> ExitCode {
     if match_max_lag.is_some() && !(matched_arch || matched_dfa || matched_rl) {
         eprintln!("--max-lag requires --matched-arch, --matched-dfa or --matched-rl");
         return ExitCode::from(2);
+    }
+
+    if delay_ms.is_some() && temporal_suite.is_none() {
+        eprintln!("--delay-ms requires --temporal-suite <dms|cue|xor>");
+        return ExitCode::from(2);
+    }
+    if let Some(suite) = temporal_suite {
+        let mut cfg = if quick {
+            EventTemporalConfig::quick(suite, delay_ms)
+        } else {
+            EventTemporalConfig::scientific(suite, delay_ms)
+        };
+        if let Some(seed) = isolate_seed {
+            cfg.seeds = vec![seed];
+        }
+        let report = run_event_temporal_suite(&cfg);
+        let markdown = format_event_temporal_report(&report);
+        print!("{markdown}");
+        if let Some(path) = out {
+            if let Err(err) = write_report(&path, &markdown) {
+                eprintln!("failed to write report to {}: {err}", path.display());
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
     }
 
     if matched_arch {
@@ -2201,6 +2256,10 @@ fn resolve_results_path(default_name: &str) -> PathBuf {
 fn print_help() {
     eprintln!(
         "Usage: c1 [--quick] [--config-hash HASH] [--sensitivity temporal-pc|capacity]\n\
+         \n\
+         Continuous-time event temporal suite (protocol v149; new c1-evt-v149-* hash):\n\
+           c1 --temporal-suite <dms|cue|xor> [--delay-ms <u32>] [--quick] [--seed <u64>] [--out <path>]\n\
+         Native SpikeEvent execution on binn-engine + binn-areas + ThreeFactor with STP probes and BPTT baselines.\n\
          \n\
          Matched-architecture control (protocol v4; new c1-match-* hash):\n\
            c1 --matched-arch [--quick] [--out results/c1_match.md]\n\

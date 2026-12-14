@@ -11,6 +11,7 @@ pub mod credit_depth_dense;
 pub mod dfa_match_config;
 pub mod dfa_spike_config;
 pub mod eprop_true_config;
+pub mod event_temporal_runner;
 pub mod eventprop_match_config;
 pub mod gradient_clip;
 pub mod guards;
@@ -96,6 +97,11 @@ pub use dfa_spike_config::{
 pub use eprop_true_config::{
     EpropTrueArm, EpropTrueConfig, EPROP_TRUE_EXPERIMENT, EPROP_TRUE_HASH_PREFIX,
     EPROP_TRUE_PROTOCOL_VERSION,
+};
+pub use event_temporal_runner::{
+    format_event_temporal_report, run_event_temporal_suite, EventTemporalConfig,
+    EventTemporalReport, EventTemporalSeedResult, NativeBinnSeedResult, CEILING_BAND_HI,
+    CEILING_BAND_LO, EVENT_TEMPORAL_HASH_PREFIX, EVENT_TEMPORAL_PROTOCOL_VERSION,
 };
 pub use eventprop_match_config::{
     EventPropMatchConfig, C1_EVENTPROP_CHANCE_BASELINE, C1_EVENTPROP_EXPERIMENT,
@@ -203,7 +209,7 @@ pub use shd_dense::{
 };
 pub use shd_sweep_runner::{ShdSweepReport, ShdSweepResult};
 pub use transfer_harness::{
-    MicroTrace, Selection, ThresholdReset, Timing, TraceMode, TransferEval, TransferModel,
-    TransferPole, MICRO_TOLERANCE, TRACE_TAU_E, TRANSFER_HASH_PREFIX, TRANSFER_K,
+    EventTransferModel, MicroTrace, Selection, ThresholdReset, Timing, TraceMode, TransferEval,
+    TransferModel, TransferPole, MICRO_TOLERANCE, TRACE_TAU_E, TRANSFER_HASH_PREFIX, TRANSFER_K,
     TRANSFER_PROTOCOL_VERSION,
 };

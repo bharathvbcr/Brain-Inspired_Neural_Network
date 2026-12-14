@@ -13,6 +13,8 @@ pub mod shd;
 pub mod shd_contract;
 pub mod synth;
 pub mod temporal_order;
+pub mod temporal_stream;
+pub mod temporal_stream_probe;
 pub mod transfer_bundle;
 
 pub use class_incremental::{ClassIncConfig, ClassIncExample, ClassIncrementalStream};
@@ -38,5 +40,16 @@ pub use temporal_order::{
     time_shuffle, RateAccessibility, TemporalDifficulty, TemporalOrderExample, TemporalOrderSplit,
     RATE_ACCESSIBLE_MARKER_EVENTS, TEMPORAL_DIFFICULTIES, TEMPORAL_ORDER_CHANCE,
     TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
+};
+pub use temporal_stream::{
+    build_temporal_stream, canonical_sort_events, rasterize_split, rasterize_trial,
+    CueAccumulationStream, DelayedXorStream, DmsStream, RasterizedSplit, RasterizedTrial,
+    TemporalBenchmarkStream, TemporalSpikeTrial, TemporalStreamSplit, TemporalSuiteKind,
+    DEFAULT_RASTER_DT_MS, DEFAULT_TEMPORAL_STREAM_CHANNELS, MAX_CUE_DELAY_MS, MAX_DMS_DELAY_MS,
+    MAX_XOR_DELAY_MS,
+};
+pub use temporal_stream_probe::{
+    notd_collapse_trial, notd_features, sdbp_extract_window, stbp_permute_trial,
+    stbp_permute_trials, validate_temporal_stream_stp, StpValidationReport, DEFAULT_STP_TOLERANCE,
 };
 pub use transfer_bundle::{TransferBundle, BINNTRF1_MAGIC, BINNTRF1_VERSION};
