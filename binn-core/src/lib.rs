@@ -2,6 +2,7 @@
 
 pub mod buffer;
 pub mod metal_backend;
+pub mod op_ledger;
 pub mod rng;
 pub mod scan;
 pub mod simd;
@@ -15,6 +16,7 @@ pub use metal_backend::{
     benchmarkable_backends, Backend, BackendUnavailable, SpmvBackend, SpmvBackendConfig,
     METAL_GPU_DISPATCH_IMPLEMENTED,
 };
+pub use op_ledger::{OpBucket, OpLedger, Phase};
 pub use rng::Rng;
 pub use scan::{assoc_scan, assoc_scan_chunked, assoc_scan_sequential, State, DEFAULT_CHUNK_SIZE};
 pub use simd::{scalar_leak_integrate, simd_leak_integrate, LANES};

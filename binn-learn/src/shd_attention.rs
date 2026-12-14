@@ -97,6 +97,8 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::numerics::{blas, Numerics};
+use binn_core::{OpLedger, Phase};
+
 use crate::shd_matched::PortableRng;
 
 /// Slowest positional frequency: one cycle across the whole utterance.
@@ -621,13 +623,26 @@ impl AttentionCache {
 
 /// `W_a pooled` — the attention read-out's contribution to the logits.
 pub fn attention_logits(params: &AttentionParams, pooled: &[f32]) -> Vec<f32> {
+    attention_logits_with_ledger(params, pooled, None)
+}
+
+/// [`attention_logits`] with optional in-loop [`OpLedger`] accounting.
+pub fn attention_logits_with_ledger(
+    params: &AttentionParams,
+    pooled: &[f32],
+    ledger: Option<(&mut OpLedger, Phase)>,
+) -> Vec<f32> {
     let d = params.config.d_model;
-    (0..params.n_classes)
+    let out = (0..params.n_classes)
         .map(|class| {
             let row = &params.w_a[class * d..(class + 1) * d];
             row.iter().zip(pooled).map(|(w, p)| w * p).sum()
         })
-        .collect()
+        .collect();
+    if let Some((l, phase)) = ledger {
+        l.record_mac(phase, (params.n_classes * d) as u64);
+    }
+    out
 }
 
 /// `out[j] = sum_i x[i] * columns[i * n + j]`, summed over `i` in order from
@@ -875,6 +890,19 @@ pub fn attention_forward_presented(
     t_steps: usize,
     presentation: Option<&[usize]>,
 ) -> Result<AttentionCache, String> {
+    attention_forward_presented_with_ledger(params, spikes, t_steps, presentation, None)
+}
+
+/// [`attention_forward_presented`] with optional in-loop [`OpLedger`] accounting.
+///
+/// Passing `None` or `Some(...)` executes the exact same floating-point sequence.
+pub fn attention_forward_presented_with_ledger(
+    params: &AttentionParams,
+    spikes: &[f32],
+    t_steps: usize,
+    presentation: Option<&[usize]>,
+    ledger: Option<(&mut OpLedger, Phase)>,
+) -> Result<AttentionCache, String> {
     let hidden = params.hidden;
     if spikes.len() != t_steps * hidden {
         return Err(format!(
@@ -943,6 +971,7 @@ pub fn attention_forward_presented(
     // so that the embedding is genuinely linear in `spikes` — which is what
     // `attention_gradient` claims and what the finite-difference test checks.
     let mut active: Vec<(usize, f32)> = Vec::with_capacity(hidden);
+    let mut embed_sparse_acs = 0u64;
     for t in 0..t_steps {
         // The position code is attached to the *presentation* index, not to the
         // source timestep. That is the whole content of the manipulation: the
@@ -983,6 +1012,7 @@ pub fn attention_forward_presented(
             let embedding = &params.w_e[h * d..(h + 1) * d];
             axpy_rowwise(stream, spike, embedding);
         }
+        embed_sparse_acs = embed_sparse_acs.saturating_add((active.len() * d) as u64);
     }
 
     let mut z = Vec::with_capacity(layers + 1);
@@ -1132,6 +1162,26 @@ pub fn attention_forward_presented(
         axpy_rowwise(&mut pooled, inverse_t, &final_stream[t * d..(t + 1) * d]);
     }
 
+    if let Some((l, phase)) = ledger {
+        let mut dense_macs = 0u64;
+        for _ in 0..layers {
+            // Q, K, V projections: 3 * T * d * d
+            dense_macs = dense_macs.saturating_add((3 * t_steps * d * d) as u64);
+            if variant.qk_norm {
+                // Row squared-norm dot products for Q and K
+                dense_macs = dense_macs.saturating_add((2 * t_steps * d) as u64);
+            }
+            // Scores Q K^T and context A V: 2 * T * T * d
+            dense_macs = dense_macs.saturating_add((2 * t_steps * t_steps * d) as u64);
+            // Output projection C W_o^T: T * d * d
+            dense_macs = dense_macs.saturating_add((t_steps * d * d) as u64);
+        }
+        // Mean pooling: T * d
+        dense_macs = dense_macs.saturating_add((t_steps * d) as u64);
+        l.record_ac(phase, embed_sparse_acs);
+        l.record_mac(phase, dense_macs);
+    }
+
     Ok(AttentionCache {
         t_steps,
         d_model: d,
@@ -1185,6 +1235,19 @@ pub fn attention_gradient(
     spikes: &[f32],
     d_logits: &[f32],
 ) -> Result<(AttentionGradient, Vec<f32>), String> {
+    attention_gradient_with_ledger(params, cache, spikes, d_logits, None)
+}
+
+/// [`attention_gradient`] with optional in-loop [`OpLedger`] accounting.
+///
+/// Passing `None` or `Some(...)` executes the exact same floating-point sequence.
+pub fn attention_gradient_with_ledger(
+    params: &AttentionParams,
+    cache: &AttentionCache,
+    spikes: &[f32],
+    d_logits: &[f32],
+    ledger: Option<(&mut OpLedger, Phase)>,
+) -> Result<(AttentionGradient, Vec<f32>), String> {
     params.numerics.require_available()?;
     let use_blas = params.numerics == Numerics::Blas;
     let hidden = params.hidden;
@@ -1217,6 +1280,7 @@ pub fn attention_gradient(
         1.0 / (d as f32).sqrt()
     };
     let mut gradient = AttentionGradient::zeros_like(params);
+    let mut bwd_dense_macs = 0u64;
 
     // --- read-out ------------------------------------------------------------
     let mut d_pooled = vec![0.0_f32; d];
@@ -1228,6 +1292,7 @@ pub fn attention_gradient(
         }
         axpy_rowwise(&mut d_pooled, error, &params.w_a[row..row + d]);
     }
+    bwd_dense_macs = bwd_dense_macs.saturating_add((2 * params.n_classes * d) as u64);
 
     // Mean pooling spreads the read-out gradient evenly over timesteps. Every
     // *later* term is what makes the total signal timestep-dependent.
@@ -1260,6 +1325,7 @@ pub fn attention_gradient(
         let mut d_input = d_stream.clone();
 
         d_context.iter_mut().for_each(|value| *value = 0.0);
+        let mut wo_nz_rows = 0u64;
         for t in 0..t_steps {
             let upstream = &d_stream[t * d..(t + 1) * d];
             let context = &c[t * d..(t + 1) * d];
@@ -1269,6 +1335,7 @@ pub fn attention_gradient(
                 if error == 0.0 {
                     continue;
                 }
+                wo_nz_rows += 1;
                 let row = out_index * d;
                 // Two zips over pre-split rows, not one indexed loop: the
                 // gradient row and `target` are different arrays, so each
@@ -1278,6 +1345,7 @@ pub fn attention_gradient(
                 axpy_rowwise(target, error, &block.w_o[row..row + d]);
             }
         }
+        bwd_dense_macs = bwd_dense_macs.saturating_add(wo_nz_rows.saturating_mul((2 * d) as u64));
 
         let value_columns = if use_blas {
             // d_attention = dC V^T
@@ -1421,6 +1489,7 @@ pub fn attention_gradient(
             }
         }
 
+        let mut qkv_nz_rows = 0u64;
         for t in 0..t_steps {
             let stream = &input[t * d..(t + 1) * d];
             let target = &mut d_input[t * d..(t + 1) * d];
@@ -1434,6 +1503,7 @@ pub fn attention_gradient(
                     if error == 0.0 {
                         continue;
                     }
+                    qkv_nz_rows += 1;
                     let row = out_index * d;
                     // Separate arrays, separate zips: same per-element ops and
                     // the same accumulation order into `target`.
@@ -1442,6 +1512,15 @@ pub fn attention_gradient(
                 }
             }
         }
+        // dC V^T (T^2 d) + softmax shift (T^2) + d_v, d_q, d_k (3 T^2 d) + optional qk_norm (4 T d) + QKV proj bwd
+        bwd_dense_macs = bwd_dense_macs
+            .saturating_add((4 * t_steps * t_steps * d + t_steps * t_steps) as u64)
+            .saturating_add(if variant.qk_norm {
+                (4 * t_steps * d) as u64
+            } else {
+                0
+            })
+            .saturating_add(qkv_nz_rows.saturating_mul((2 * d) as u64));
 
         d_stream = d_input;
     }
@@ -1475,6 +1554,7 @@ pub fn attention_gradient(
     } else {
         Vec::new()
     };
+    let mut embed_bwd_active = 0u64;
     for t in 0..t_steps {
         let upstream = &d_stream[t * d..(t + 1) * d];
         // Scatter back to the timestep the state actually came from, through
@@ -1497,9 +1577,18 @@ pub fn attention_gradient(
         for h in 0..hidden {
             let spike = spikes[source * hidden + h];
             if spike != 0.0 {
+                embed_bwd_active += 1;
                 axpy_rowwise(&mut gradient.w_e[h * d..(h + 1) * d], spike, upstream);
             }
         }
+    }
+
+    if let Some((l, phase)) = ledger {
+        // d_stream W_e^T (T * hidden * d) + active w_e updates (embed_bwd_active * d)
+        bwd_dense_macs = bwd_dense_macs
+            .saturating_add((t_steps * hidden * d) as u64)
+            .saturating_add(embed_bwd_active.saturating_mul(d as u64));
+        l.record_mac(phase, bwd_dense_macs);
     }
 
     Ok((gradient, ds_attn))
@@ -4070,5 +4159,60 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(first, run());
         }
+    }
+
+    #[test]
+    fn attention_op_ledger_is_bit_identical_and_counts_ops() {
+        let (t_steps, hidden, n_classes, d, layers) = (6_usize, 5_usize, 3_usize, 8_usize, 1_usize);
+        let p = params(hidden, n_classes, d, layers);
+        let spikes = spike_train(t_steps, hidden);
+        let active_spikes = spikes.iter().filter(|&&s| s != 0.0).count() as u64;
+        let d_logits = vec![0.3_f32, -0.2, 0.1];
+
+        let cache_plain = attention_forward(&p, &spikes, t_steps).unwrap();
+        let logits_plain = attention_logits(&p, cache_plain.pooled());
+        let (grad_plain, ds_plain) =
+            attention_gradient(&p, &cache_plain, &spikes, &d_logits).unwrap();
+
+        let mut ledger = OpLedger::new();
+        let cache_led = attention_forward_presented_with_ledger(
+            &p,
+            &spikes,
+            t_steps,
+            None,
+            Some((&mut ledger, Phase::Inference)),
+        )
+        .unwrap();
+        let logits_led = attention_logits_with_ledger(
+            &p,
+            cache_led.pooled(),
+            Some((&mut ledger, Phase::Inference)),
+        );
+        let (grad_led, ds_led) = attention_gradient_with_ledger(
+            &p,
+            &cache_led,
+            &spikes,
+            &d_logits,
+            Some((&mut ledger, Phase::Train)),
+        )
+        .unwrap();
+
+        assert_eq!(bits(&cache_plain.pooled), bits(&cache_led.pooled));
+        assert_eq!(bits(&logits_plain), bits(&logits_led));
+        assert_eq!(bits(&ds_plain), bits(&ds_led));
+        assert_eq!(
+            grad_plain
+                .iter_all()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            grad_led.iter_all().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        let expected_fwd_dense =
+            (4 * t_steps * d * d + 2 * t_steps * t_steps * d + t_steps * d + n_classes * d) as u64;
+        assert_eq!(ledger.inference.ac_ops, active_spikes * d as u64);
+        assert_eq!(ledger.inference.mac_ops, expected_fwd_dense);
+        assert!(ledger.train.mac_ops > 0);
+        assert_eq!(ledger.train.ac_ops, 0);
     }
 }

@@ -23,7 +23,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
-use binn_core::Rng;
+use binn_core::{OpLedger, Phase, Rng};
 use binn_engine::DEFAULT_TAU_M;
 
 pub use crate::bptt_baseline::{GradientExample, GradientReferenceReport, REFERENCE_SEQUENCE_LEN};
@@ -47,6 +47,7 @@ pub struct EpropReference {
     win: Vec<f32>,  // hidden × N_IN
     wout: Vec<f32>, // hidden
     by: f32,
+    ledger: OpLedger,
 }
 
 impl EpropReference {
@@ -71,7 +72,20 @@ impl EpropReference {
             win,
             wout,
             by: 0.0,
+            ledger: OpLedger::new(),
         }
+    }
+
+    /// Cumulative phase-separated operation ledger recorded in-loop.
+    #[inline]
+    pub fn op_ledger(&self) -> OpLedger {
+        self.ledger
+    }
+
+    /// Reset the operation ledger.
+    #[inline]
+    pub fn reset_op_ledger(&mut self) {
+        self.ledger.reset();
     }
 
     /// Convenience constructor with [`DEFAULT_EPROP_BETA`].
@@ -120,23 +134,34 @@ impl EpropReference {
 
         for t in 0..T {
             let x = [x1[t], x2[t]];
+            let mut active = 0u64;
             for i in 0..h {
                 let cur = self.win[i * N_IN] * x[0] + self.win[i * N_IN + 1] * x[1];
                 u[i] = self.alpha * u[i] + cur;
                 let surr = surrogate(u[i], self.beta);
                 let soft = soft_spike(u[i], self.beta);
+                if soft >= 0.5 {
+                    active += 1;
+                }
                 rates[i] += soft;
                 for j in 0..N_IN {
                     let idx = i * N_IN + j;
                     e[idx] = self.alpha * e[idx] + surr * x[j];
                 }
             }
+            // Input MACs (h*N_IN) + leak (h) + eligibility (h*N_IN*2).
+            self.ledger
+                .record_mac(Phase::Train, (h * (N_IN + 1 + 2 * N_IN)) as u64);
+            self.ledger.record_ac(Phase::Train, h as u64);
+            self.ledger.record_cell_update(Phase::Train, h as u64);
+            self.ledger.record_routing(Phase::Train, active);
         }
 
         let mut logit = self.by;
         for i in 0..h {
             logit += self.wout[i] * rates[i];
         }
+        self.ledger.record_mac(Phase::Train, h as u64);
         let p = sigmoid(logit);
         let delta = p - y; // learning uses −η δ e  (δ here is ˆy − y)
 
@@ -149,24 +174,40 @@ impl EpropReference {
             }
         }
         self.by -= self.lr * delta;
+        let n_params = (h * N_IN + h + 1) as u64;
+        self.ledger.record_plasticity(Phase::Train, n_params);
+        self.ledger
+            .record_mac(Phase::Train, (h * (2 * N_IN + 1) + 1) as u64);
     }
 
-    fn forward_rates(&self, x1: &[f32; T], x2: &[f32; T]) -> (f32, Vec<f32>) {
+    fn forward_rates(&mut self, x1: &[f32; T], x2: &[f32; T]) -> (f32, Vec<f32>) {
         let h = self.hidden;
         let mut u = vec![0.0f32; h];
         let mut rates = vec![0.0f32; h];
         for t in 0..T {
             let x = [x1[t], x2[t]];
+            let mut active = 0u64;
             for i in 0..h {
                 let cur = self.win[i * N_IN] * x[0] + self.win[i * N_IN + 1] * x[1];
                 u[i] = self.alpha * u[i] + cur;
-                rates[i] += soft_spike(u[i], self.beta);
+                let soft = soft_spike(u[i], self.beta);
+                if soft >= 0.5 {
+                    active += 1;
+                }
+                rates[i] += soft;
             }
+            // Input MACs (h*N_IN) + leak (h).
+            self.ledger
+                .record_mac(Phase::Inference, (h * (N_IN + 1)) as u64);
+            self.ledger.record_ac(Phase::Inference, h as u64);
+            self.ledger.record_cell_update(Phase::Inference, h as u64);
+            self.ledger.record_routing(Phase::Inference, active);
         }
         let mut logit = self.by;
         for i in 0..h {
             logit += self.wout[i] * rates[i];
         }
+        self.ledger.record_mac(Phase::Inference, h as u64);
         (logit, rates)
     }
 }
@@ -264,5 +305,39 @@ mod tests {
         let ra = a.train_and_evaluate(40, &train, &test);
         let rb = b.train_and_evaluate(40, &train, &test);
         assert_eq!(ra, rb);
+        assert_eq!(a.op_ledger(), b.op_ledger());
+    }
+
+    #[test]
+    fn op_ledger_matches_manual_operation_counts() {
+        let h = 6usize;
+        let mut model = EpropReference::with_defaults(h, 0.05, 0x1234);
+        let mut x1 = [0.0f32; T];
+        let mut x2 = [0.0f32; T];
+        x1[0] = 1.0;
+        x2[3] = 1.0;
+        let train = vec![(x1, x2, 1.0), (x1, x2, 0.0)];
+        let test = vec![(x1, x2, 1.0), (x1, x2, 0.0), (x1, x2, 1.0)];
+        let epochs = 3usize;
+
+        let _ = model.train_and_evaluate(epochs, &train, &test);
+        let ledger = model.op_ledger();
+
+        let train_samples = (epochs * train.len()) as u64;
+        let test_samples = test.len() as u64;
+        let n_params = (h * N_IN + h + 1) as u64;
+        let expected_train_macs =
+            train_samples * ((T * h * (N_IN + 1 + 2 * N_IN) + h + h * (2 * N_IN + 1) + 1) as u64);
+        let expected_inf_macs = test_samples * ((T * h * (N_IN + 1) + h) as u64);
+
+        assert_eq!(ledger.train.mac_ops, expected_train_macs);
+        assert_eq!(ledger.train.ac_ops, train_samples * (T * h) as u64);
+        assert_eq!(ledger.train.cell_updates, train_samples * (T * h) as u64);
+        assert_eq!(ledger.train.plasticity_updates, train_samples * n_params);
+
+        assert_eq!(ledger.inference.mac_ops, expected_inf_macs);
+        assert_eq!(ledger.inference.ac_ops, test_samples * (T * h) as u64);
+        assert_eq!(ledger.inference.cell_updates, test_samples * (T * h) as u64);
+        assert_eq!(ledger.inference.plasticity_updates, 0);
     }
 }

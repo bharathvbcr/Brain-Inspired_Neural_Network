@@ -13,7 +13,7 @@ use std::time::Instant;
 use binn_areas::{
     boundary_below, k_wta, project, soft_k_wta, wire, Area, AreaRole, Assembly, Pos, WiringPrior,
 };
-use binn_core::{Csr, Rng, Tick};
+use binn_core::{Csr, OpLedger, Phase, Rng, Tick};
 use binn_data::{
     CoincidenceTask, Encoder, LatencyEncoder, Metrics, Sample, TemporalOrderExample, WorkCosts,
     WorkCounters, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
@@ -193,6 +193,8 @@ pub struct BudgetDisclosure {
     pub n_cells: usize,
     pub n_params: usize,
     pub work: WorkCounters,
+    /// Exact phase-separated operation ledger recorded in-loop.
+    pub op_ledger: OpLedger,
     pub wall_secs: f64,
     pub peak_rss_bytes: u64,
     pub work_per_accuracy: f64,
@@ -266,7 +268,7 @@ impl Runner {
         let split = freeze_trials(config, seed);
         let o = run_labeled_condition(config, seed, label, &split, match_nnz);
         let mut json = format!(
-            "{{\"condition\":\"{}\",\"seed\":{},\"accuracy\":{:.8},\"activity_sparsity\":{:.8},\"n_cells\":{},\"n_params\":{},\"wall_secs\":{:.8},\"peak_rss_bytes\":{},\"source_spikes\":{},\"synaptic_deliveries\":{},\"cell_updates\":{},\"plasticity_updates\":{},\"work_per_accuracy\":{:.8}",
+            "{{\"condition\":\"{}\",\"seed\":{},\"accuracy\":{:.8},\"activity_sparsity\":{:.8},\"n_cells\":{},\"n_params\":{},\"wall_secs\":{:.8},\"peak_rss_bytes\":{},\"source_spikes\":{},\"synaptic_deliveries\":{},\"cell_updates\":{},\"plasticity_updates\":{},\"work_per_accuracy\":{:.8},\"train_ac_ops\":{},\"train_mac_ops\":{},\"train_routing_events\":{},\"train_cell_updates\":{},\"train_plasticity_updates\":{},\"infer_ac_ops\":{},\"infer_mac_ops\":{},\"infer_routing_events\":{},\"infer_cell_updates\":{},\"infer_plasticity_updates\":{}",
             label.as_str(),
             seed,
             o.accuracy,
@@ -279,7 +281,17 @@ impl Runner {
             o.budget.work.synaptic_deliveries,
             o.budget.work.cell_updates,
             o.budget.work.plasticity_updates,
-            o.budget.work_per_accuracy
+            o.budget.work_per_accuracy,
+            o.budget.op_ledger.train.ac_ops,
+            o.budget.op_ledger.train.mac_ops,
+            o.budget.op_ledger.train.routing_events,
+            o.budget.op_ledger.train.cell_updates,
+            o.budget.op_ledger.train.plasticity_updates,
+            o.budget.op_ledger.inference.ac_ops,
+            o.budget.op_ledger.inference.mac_ops,
+            o.budget.op_ledger.inference.routing_events,
+            o.budget.op_ledger.inference.cell_updates,
+            o.budget.op_ledger.inference.plasticity_updates,
         );
         if let Some(d) = &o.mac_probe {
             json.push_str(&format!(
@@ -1069,6 +1081,46 @@ fn parse_condition_json(line: &str) -> Option<CondOutcome> {
         }),
         _ => None,
     };
+    let mut op_ledger = OpLedger::new();
+    if let (
+        Some(train_ac),
+        Some(train_mac),
+        Some(train_routing),
+        Some(train_cells),
+        Some(train_plast),
+        Some(infer_ac),
+        Some(infer_mac),
+        Some(infer_routing),
+        Some(infer_cells),
+        Some(infer_plast),
+    ) = (
+        field(line, "train_ac_ops").and_then(|v| v.parse::<u64>().ok()),
+        field(line, "train_mac_ops").and_then(|v| v.parse::<u64>().ok()),
+        field(line, "train_routing_events").and_then(|v| v.parse::<u64>().ok()),
+        field(line, "train_cell_updates").and_then(|v| v.parse::<u64>().ok()),
+        field(line, "train_plasticity_updates").and_then(|v| v.parse::<u64>().ok()),
+        field(line, "infer_ac_ops").and_then(|v| v.parse::<u64>().ok()),
+        field(line, "infer_mac_ops").and_then(|v| v.parse::<u64>().ok()),
+        field(line, "infer_routing_events").and_then(|v| v.parse::<u64>().ok()),
+        field(line, "infer_cell_updates").and_then(|v| v.parse::<u64>().ok()),
+        field(line, "infer_plasticity_updates").and_then(|v| v.parse::<u64>().ok()),
+    ) {
+        op_ledger.train.ac_ops = train_ac;
+        op_ledger.train.mac_ops = train_mac;
+        op_ledger.train.routing_events = train_routing;
+        op_ledger.train.cell_updates = train_cells;
+        op_ledger.train.plasticity_updates = train_plast;
+        op_ledger.inference.ac_ops = infer_ac;
+        op_ledger.inference.mac_ops = infer_mac;
+        op_ledger.inference.routing_events = infer_routing;
+        op_ledger.inference.cell_updates = infer_cells;
+        op_ledger.inference.plasticity_updates = infer_plast;
+    } else {
+        op_ledger.train.ac_ops = synaptic_deliveries;
+        op_ledger.train.routing_events = source_spikes;
+        op_ledger.train.cell_updates = cell_updates;
+        op_ledger.train.plasticity_updates = plasticity_updates;
+    }
     Some(CondOutcome {
         counterfactual,
         accuracy,
@@ -1083,6 +1135,7 @@ fn parse_condition_json(line: &str) -> Option<CondOutcome> {
                 cell_updates,
                 plasticity_updates,
             },
+            op_ledger,
             wall_secs,
             peak_rss_bytes,
             work_per_accuracy,
@@ -1198,17 +1251,19 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
     let test = samples_to_gradient_examples(&split.test);
     let wall = Instant::now();
     let rss0 = peak_rss_bytes();
-    let report = if config.use_surrogate_lif_reference {
+    let (report, op_ledger) = if config.use_surrogate_lif_reference {
         let mut r = SurrogateLifReference::new(
             config.n_hidden,
             config.bptt_lr,
             config.surrogate_beta,
             seed,
         );
-        r.train_and_evaluate(config.bptt_epochs, &train, &test)
+        let rep = r.train_and_evaluate(config.bptt_epochs, &train, &test);
+        (rep, r.op_ledger())
     } else {
         let mut r = BpttBaseline::new(config.bptt_lr, seed);
-        r.train_and_evaluate(config.bptt_epochs, &train, &test)
+        let rep = r.train_and_evaluate(config.bptt_epochs, &train, &test);
+        (rep, r.op_ledger())
     };
     let wall_secs = wall.elapsed().as_secs_f64();
     let peak_rss = peak_rss_bytes().max(rss0);
@@ -1219,13 +1274,7 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
         // tanh RNN: hard-coded H=4 in BpttBaseline
         4 * 2 + 4 * 4 + 4 + 1
     };
-    let work = WorkCounters {
-        source_spikes: 0,
-        synaptic_deliveries: (config.bptt_epochs * train.len() * config.sequence_len) as u64,
-        cell_updates: (config.bptt_epochs * train.len() * config.n_hidden * config.sequence_len)
-            as u64,
-        plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
-    };
+    let work = WorkCounters::from_op_ledger(&op_ledger);
     let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy.max(1e-6) as f64);
     CondOutcome {
         // Eligibility reference: same — no competition to be near-missed.
@@ -1237,6 +1286,7 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
             n_cells: config.n_hidden + 2,
             n_params,
             work,
+            op_ledger,
             wall_secs,
             peak_rss_bytes: peak_rss,
             work_per_accuracy: wpa,
@@ -1265,16 +1315,11 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
         seed ^ 0xE700_4EF1,
     );
     let report = r.train_and_evaluate(config.bptt_epochs, &train, &test);
+    let op_ledger = r.op_ledger();
     let wall_secs = wall.elapsed().as_secs_f64();
     let peak_rss = peak_rss_bytes().max(rss0);
     let n_params = config.n_hidden * 2 + config.n_hidden + 1;
-    let work = WorkCounters {
-        source_spikes: 0,
-        synaptic_deliveries: (config.bptt_epochs * train.len() * config.sequence_len) as u64,
-        cell_updates: (config.bptt_epochs * train.len() * config.n_hidden * config.sequence_len)
-            as u64,
-        plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
-    };
+    let work = WorkCounters::from_op_ledger(&op_ledger);
     let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy.max(1e-6) as f64);
     CondOutcome {
         // Gradient reference: dense BPTT, no k-WTA competition, so there is
@@ -1287,6 +1332,7 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
             n_cells: config.n_hidden + 2,
             n_params,
             work,
+            op_ledger,
             wall_secs,
             peak_rss_bytes: peak_rss,
             work_per_accuracy: wpa,
@@ -1653,6 +1699,7 @@ fn run_spiking_condition(
         tr.recorder.emit_weight_frame(0, "before", &edges);
     }
 
+    eng.set_phase(Phase::Train);
     let local_epochs = config.local_train_epochs();
     let mut global_step = 0usize;
     for _epoch in 0..local_epochs {
@@ -1745,6 +1792,7 @@ fn run_spiking_condition(
     let mut raster_t = Vec::new();
     let mut raster_cell = Vec::new();
 
+    eng.set_phase(Phase::Inference);
     for (trial_i, (seq, label)) in split.test.iter().enumerate() {
         let trial_t0 = t_cursor;
         let trial_idx = (config.n_train + trial_i) as u32;
@@ -1839,13 +1887,10 @@ fn run_spiking_condition(
         Metrics::sparsity(active_total.min(pop_total), pop_total)
     };
 
-    let ew = eng.work();
-    let mut work = WorkCounters {
-        source_spikes: ew.source_spikes,
-        synaptic_deliveries: ew.synaptic_deliveries,
-        cell_updates: ew.cell_updates,
-        plasticity_updates,
-    };
+    eng.op_ledger_mut()
+        .record_plasticity(Phase::Train, plasticity_updates);
+    let op_ledger = eng.op_ledger();
+    let mut work = WorkCounters::from_op_ledger(&op_ledger);
     // Ensure disclosure is non-empty even if a path produced zero events.
     if work.source_spikes == 0 && work.synaptic_deliveries == 0 {
         work.cell_updates = work.cell_updates.max(1);
@@ -1896,6 +1941,7 @@ fn run_spiking_condition(
             n_cells,
             n_params: nnz,
             work,
+            op_ledger,
             wall_secs,
             peak_rss_bytes: peak_rss,
             work_per_accuracy: wpa,
@@ -3166,7 +3212,7 @@ fn decide_g2_verdict(
 }
 
 /// Best-effort peak resident set size in bytes (0 if unavailable).
-fn peak_rss_bytes() -> u64 {
+pub fn peak_rss_bytes() -> u64 {
     #[cfg(target_os = "linux")]
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {

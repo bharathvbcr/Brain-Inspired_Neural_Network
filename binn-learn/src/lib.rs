@@ -95,8 +95,9 @@ pub use shd_alif::{
     SHD_ALIF_DFA_LABEL, SHD_ALIF_EPROP_LABEL,
 };
 pub use shd_attention::{
-    attention_forward, attention_gradient, attention_logits, AttentionBlock, AttentionCache,
-    AttentionConfig, AttentionGradient, AttentionParams, ATTENTION_MAX_CYCLES,
+    attention_forward, attention_forward_presented_with_ledger, attention_gradient,
+    attention_gradient_with_ledger, attention_logits, attention_logits_with_ledger, AttentionBlock,
+    AttentionCache, AttentionConfig, AttentionGradient, AttentionParams, ATTENTION_MAX_CYCLES,
     ATTENTION_MIN_CYCLES, DEFAULT_ATTENTION_DIM, DEFAULT_ATTENTION_LAYERS,
 };
 pub use shd_eprop_baseline::{
@@ -115,11 +116,13 @@ pub use shd_matched::{
 };
 pub use shd_matched_arms::{
     forward_arm_tau as shd_matched_forward_arm_tau,
+    forward_arm_tau_with_ledger as shd_matched_forward_arm_tau_with_ledger,
     loss_and_gradient_arm as shd_matched_loss_and_gradient_arm,
     loss_and_gradient_arm_scaled as shd_matched_loss_and_gradient_arm_scaled,
     loss_and_gradient_arm_scaled_prepared as shd_matched_loss_and_gradient_arm_scaled_prepared,
     loss_and_gradient_arm_tau as shd_matched_loss_and_gradient_arm_tau,
     loss_only_and_gradient_arm_tau_with_workspace as shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
+    loss_only_and_gradient_arm_tau_with_workspace_and_ledger as shd_matched_loss_only_and_gradient_arm_tau_with_workspace_and_ledger,
     ArmAdam as ShdArmAdam, ArmGradient as ShdArmGradient, ArmWeightLayout as ShdArmWeightLayout,
     ArmWeights as ShdArmWeights, ArmWorkspace as ShdArmWorkspace, MatchedArm,
     MATCHED_DEFAULT_BETA_A, MATCHED_DEFAULT_TAU_A, MATCHED_WEIGHTS_MAGIC_V2,
