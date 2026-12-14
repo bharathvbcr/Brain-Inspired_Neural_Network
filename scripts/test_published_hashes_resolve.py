@@ -506,21 +506,63 @@ class PaperSideCitationsTest(unittest.TestCase):
         self.assertGreater(hits, 0, "no retired hash appears in any paper-side "
                                     "document; the check below is vacuous")
 
+    @staticmethod
+    def _sentence_offences(text: str, retired: set[str], label: str) -> list[str]:
+        """Return retired-hash citations not discharged in their own sentence (or table row+header)."""
+        offences: list[str] = []
+        line_no = 1
+        for para in text.split("\n\n"):
+            lines = para.splitlines()
+            if lines and all(ln.lstrip().startswith("|") for ln in lines if ln.strip()):
+                header_lower = lines[0].lower()
+                for offset, row in enumerate(lines):
+                    row_lower = row.lower()
+                    for hash_ in sorted(retired):
+                        if hash_ in row and not any(
+                            w in row_lower or w in header_lower for w in DISCHARGED
+                        ):
+                            offences.append(f"{label}:{line_no + offset}: {hash_}")
+            else:
+                collapsed = re.sub(r"\s+", " ", para).strip()
+                sentences = re.split(r"(?<=[.!?])\s+", collapsed)
+                for sentence in sentences:
+                    lowered = sentence.lower()
+                    for hash_ in sorted(retired):
+                        if hash_ in sentence and not any(w in lowered for w in DISCHARGED):
+                            offences.append(f"{label}:{line_no}: {hash_}")
+            line_no += para.count("\n") + 2
+        return offences
+
+    def test_neighboring_sentence_does_not_discharge_retired_hash(self):
+        """Regression test for PAPER_DRAFT.md:L283: 'withdrawn' in sentence 1
+        must not discharge an unmarked retired hash in sentence 2."""
+        sample = (
+            "Protocol v130 was withdrawn under v131 due to ceiling-inversion defects. "
+            "Protocol v28 (`c1-eventprop-5bb083d5e88d0ad2`) is a discrete EventProp H2H."
+        )
+        offences = self._sentence_offences(sample, self.retired, "fixture.md")
+        self.assertEqual(offences, ["fixture.md:1: c1-eventprop-5bb083d5e88d0ad2"])
+
+        discharged = (
+            "Protocol v130 was withdrawn under v131 due to ceiling-inversion defects. "
+            "Protocol v28 (`c1-eventprop-f1e841c29755b1c8`, replacing retired "
+            "`c1-eventprop-5bb083d5e88d0ad2`) is a discrete EventProp H2H."
+        )
+        self.assertEqual(self._sentence_offences(discharged, self.retired, "fixture.md"), [])
+
     def test_every_retired_hash_is_marked_where_a_paper_cites_it(self):
         offences = []
         for doc in record_documents():
             if doc.name not in PAPER_SIDE or doc.name in RETIREMENT_RECORDS:
                 continue
-            line_no = 1
-            for para in doc.read_text().split("\n\n"):
-                lowered = para.lower()
-                for hash_ in sorted(self.retired):
-                    if hash_ in para and not any(w in lowered for w in DISCHARGED):
-                        offences.append(f"{doc.relative_to(ROOT)}:{line_no}: {hash_}")
-                line_no += para.count("\n") + 2
+            offences.extend(
+                self._sentence_offences(
+                    doc.read_text(), self.retired, str(doc.relative_to(ROOT))
+                )
+            )
         self.assertEqual(offences, [], "\n".join(
             ["a paper-side document cites a retired config hash without saying "
-             "it is retired:"] + offences))
+             "it is retired in the same sentence:"] + offences))
 
 
 if __name__ == "__main__":

@@ -6,6 +6,10 @@ on:
       - "**/*.rs"
       - "**/Cargo.toml"
       - "Cargo.lock"
+      - "results/**"
+      - "hybrid-results/**"
+      - "docs/**"
+      - "README.md"
       - "scripts/**"
       - ".github/workflows/ci.yml"
   pull_request:
@@ -13,6 +17,10 @@ on:
       - "**/*.rs"
       - "**/Cargo.toml"
       - "Cargo.lock"
+      - "results/**"
+      - "hybrid-results/**"
+      - "docs/**"
+      - "README.md"
       - "scripts/**"
       - ".github/workflows/ci.yml"
 
@@ -105,3 +113,9 @@ jobs:
           python3 scripts/test_gate_f_timeout.py
           python3 scripts/test_gate_f_discharge.py
           python3 scripts/test_campaign_tooling.py
+
+      - name: Manifest and published-hash consistency
+        run: |
+          python3 scripts/build_published_artifacts.py --check
+          python3 scripts/test_build_published_artifacts.py
+          python3 scripts/test_published_hashes_resolve.py

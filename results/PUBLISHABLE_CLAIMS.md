@@ -36,8 +36,9 @@
 > 130→131 bump is precisely the clamp-and-separation-gate fix for the defect the
 > row exhibits. Under current code the arm **cannot be reported as PASS**. Do not
 > cite it until `track-b-rescue` has been re-run. The DFA
-> (`c1-dfa-c8c4fe0899908b84`) and RL (`c1-rl-42eddc9c801308e9`) matched PASSes are
-> **not** affected by this defect; they ran through the clamped `runner.rs` path.
+> (`c1-dfa-c8c4fe0899908b84`) and RL (`c1-rl-42eddc9c801308e9`) matched PASSes
+> (both later retired 2026-08-25) are **not** affected by this defect; they ran
+> through the clamped `runner.rs` path.
 > See `AUDIT_2026-08-07_JULY_CAMPAIGN_SCORING_PATH.md` and
 > `TODO_2026-08-07_OPEN_WORK.md` §1.
 > **RESOLVED 2026-08-19.** The re-run landed. At v131 the arm reports
