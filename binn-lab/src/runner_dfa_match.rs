@@ -263,16 +263,19 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
         config.base.lambda,
         beta,
         seed,
-    );
+    )
+    .with_batch_size(config.batch_size);
     let dfa_report = dfa.train_and_evaluate(epochs, &train, &test);
 
-    let mut broadcast = MatchedBroadcastErr::new(
+    let mut broadcast = MatchedBroadcastErr::on(
+        config.forward,
         config.base.n_hidden,
         config.base.eta,
         config.base.lambda,
         beta,
         seed,
-    );
+    )
+    .with_batch_size(config.batch_size);
     let broadcast_report = broadcast.train_and_evaluate(epochs, &train, &test);
 
     let gap = gap_closed_matched(
@@ -355,9 +358,9 @@ mod tests {
     }
 
     #[test]
-    fn protocol_is_v5() {
-        assert_eq!(C1_DFA_PROTOCOL_VERSION, 5);
-        assert_eq!(DfaMatchConfig::scientific().protocol_version, 5);
+    fn protocol_is_v6() {
+        assert_eq!(C1_DFA_PROTOCOL_VERSION, 6);
+        assert_eq!(DfaMatchConfig::scientific().protocol_version, 6);
     }
 
     #[test]

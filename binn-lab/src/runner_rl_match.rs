@@ -287,7 +287,8 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
         config.base.lambda,
         beta,
         seed,
-    );
+    )
+    .with_batch_size(config.batch_size);
     let graded_report = graded.train_and_evaluate(epochs, &train, &test);
 
     let mut fb = MatchedRlReinforceFb::on(
@@ -297,7 +298,8 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
         config.base.lambda,
         beta,
         seed,
-    );
+    )
+    .with_batch_size(config.batch_size);
     let fb_report = fb.train_and_evaluate(epochs, &train, &test);
 
     let mut flat = MatchedRlFlat::on(
@@ -307,7 +309,8 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
         config.base.lambda,
         beta,
         seed,
-    );
+    )
+    .with_batch_size(config.batch_size);
     let flat_report = flat.train_and_evaluate(epochs, &train, &test);
 
     // Primary gap uses reinforce_fb (v12), not graded (v11).
@@ -390,9 +393,9 @@ mod tests {
     use crate::rl_match_config::C1_RL_PROTOCOL_VERSION;
 
     #[test]
-    fn protocol_is_v12() {
-        assert_eq!(C1_RL_PROTOCOL_VERSION, 12);
-        assert_eq!(RlMatchConfig::scientific().protocol_version, 12);
+    fn protocol_is_v13() {
+        assert_eq!(C1_RL_PROTOCOL_VERSION, 13);
+        assert_eq!(RlMatchConfig::scientific().protocol_version, 13);
         assert_eq!(RlMatchConfig::scientific().primary_arm, "rl_reinforce_fb");
     }
 

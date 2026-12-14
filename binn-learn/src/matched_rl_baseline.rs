@@ -31,8 +31,10 @@
 use crate::credit::{
     reinforce_term, CreditSignal, LearnedReinforceFeedback, LearnedRpeCritic, ReinforceFeedback,
 };
+use crate::matched_deep_gradient::{DEEP_HIDDEN_SCALE, DEEP_INPUT_SCALE};
 use crate::matched_local_baseline::{
-    ForwardCache, GradientExample, GradientReferenceReport, MatchedArch, MatchedForward,
+    per_example_batch_decay, ForwardCache, GradientExample, GradientReferenceReport, MatchedArch,
+    MatchedForward,
 };
 use crate::REFERENCE_SEQUENCE_LEN;
 use binn_core::Rng;
@@ -71,6 +73,7 @@ pub struct MatchedRlFlat {
     pub(crate) arch: MatchedArch,
     eta: f32,
     lambda: f32,
+    batch_size: usize,
     rng: Rng,
 }
 
@@ -95,8 +98,21 @@ impl MatchedRlFlat {
             arch: MatchedArch::on(forward, hidden, beta, seed),
             eta,
             lambda,
+            batch_size: DEFAULT_BATCH,
             rng: Rng::new(seed ^ 0xF1A7_7012_0000_00F1),
         }
+    }
+
+    /// Configure minibatch size (default `20`).
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        assert!(batch_size >= 1, "batch_size must be >= 1");
+        self.batch_size = batch_size;
+        self
+    }
+
+    /// Configured minibatch size.
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
     }
 
     /// Train with ±1 broadcast reward and evaluate.
@@ -115,6 +131,7 @@ impl MatchedRlFlat {
             train,
             self.eta,
             self.lambda,
+            self.batch_size,
             RlHiddenRule::Flat,
             None,
         );
@@ -133,6 +150,7 @@ pub struct MatchedRlGraded {
     pub(crate) arch: MatchedArch,
     eta: f32,
     lambda: f32,
+    batch_size: usize,
     rng: Rng,
 }
 
@@ -157,8 +175,21 @@ impl MatchedRlGraded {
             arch: MatchedArch::on(forward, hidden, beta, seed),
             eta,
             lambda,
+            batch_size: DEFAULT_BATCH,
             rng: Rng::new(seed ^ 0x61AD_7012_0000_00F1),
         }
+    }
+
+    /// Configure minibatch size (default `20`).
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        assert!(batch_size >= 1, "batch_size must be >= 1");
+        self.batch_size = batch_size;
+        self
+    }
+
+    /// Configured minibatch size.
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
     }
 
     /// Train with graded broadcast reward and evaluate.
@@ -177,6 +208,7 @@ impl MatchedRlGraded {
             train,
             self.eta,
             self.lambda,
+            self.batch_size,
             RlHiddenRule::Graded,
             None,
         );
@@ -196,6 +228,7 @@ pub struct MatchedRlReinforceFb {
     feedback: Vec<f32>,
     eta: f32,
     lambda: f32,
+    batch_size: usize,
     rng: Rng,
 }
 
@@ -222,8 +255,21 @@ impl MatchedRlReinforceFb {
             feedback: fb.weights().to_vec(),
             eta,
             lambda,
+            batch_size: DEFAULT_BATCH,
             rng: Rng::new(seed ^ 0x00FB_A0C1_ED17_u64),
         }
+    }
+
+    /// Configure minibatch size (default `20`).
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        assert!(batch_size >= 1, "batch_size must be >= 1");
+        self.batch_size = batch_size;
+        self
+    }
+
+    /// Configured minibatch size.
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
     }
 
     /// Train with REINFORCE × frozen feedback matrix and evaluate.
@@ -246,6 +292,7 @@ impl MatchedRlReinforceFb {
             train,
             self.eta,
             self.lambda,
+            self.batch_size,
             RlHiddenRule::ReinforceFb,
             Some(fb.as_slice()),
         );
@@ -270,18 +317,53 @@ pub struct MatchedRlRpe {
     critic: LearnedRpeCritic,
     eta: f32,
     lambda: f32,
+    batch_size: usize,
     rng: Rng,
 }
 
 impl MatchedRlRpe {
     pub fn new(hidden: usize, eta: f32, lambda: f32, eta_v: f32, beta: f32, seed: u64) -> Self {
+        Self::on(
+            MatchedForward::FeedForward,
+            hidden,
+            eta,
+            lambda,
+            eta_v,
+            beta,
+            seed,
+        )
+    }
+
+    /// This arm on an explicitly named graph. See [`MatchedForward`].
+    pub fn on(
+        forward: MatchedForward,
+        hidden: usize,
+        eta: f32,
+        lambda: f32,
+        eta_v: f32,
+        beta: f32,
+        seed: u64,
+    ) -> Self {
         Self {
-            arch: MatchedArch::feedforward(hidden, beta, seed),
+            arch: MatchedArch::on(forward, hidden, beta, seed),
             critic: LearnedRpeCritic::new(hidden, eta_v),
             eta,
             lambda,
+            batch_size: DEFAULT_BATCH,
             rng: Rng::new(seed ^ 0x0012_E0C1_ED17_u64),
         }
+    }
+
+    /// Configure minibatch size (default `20`).
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        assert!(batch_size >= 1, "batch_size must be >= 1");
+        self.batch_size = batch_size;
+        self
+    }
+
+    /// Configured minibatch size.
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
     }
 
     pub fn train_and_evaluate(
@@ -300,6 +382,7 @@ impl MatchedRlRpe {
             train,
             self.eta,
             self.lambda,
+            self.batch_size,
         );
         let (accuracy, loss) = self.arch.evaluate(test);
         GradientReferenceReport {
@@ -317,6 +400,7 @@ pub struct MatchedRlLearnedFb {
     feedback: LearnedReinforceFeedback,
     eta: f32,
     lambda: f32,
+    batch_size: usize,
     rng: Rng,
 }
 
@@ -350,8 +434,21 @@ impl MatchedRlLearnedFb {
             feedback: LearnedReinforceFeedback::new(hidden, seed, eta_b),
             eta,
             lambda,
+            batch_size: DEFAULT_BATCH,
             rng: Rng::new(seed ^ 0x0034_B0C1_ED17_u64),
         }
+    }
+
+    /// Configure minibatch size (default `20`).
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        assert!(batch_size >= 1, "batch_size must be >= 1");
+        self.batch_size = batch_size;
+        self
+    }
+
+    /// Configured minibatch size.
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
     }
 
     pub fn train_and_evaluate(
@@ -373,6 +470,7 @@ impl MatchedRlLearnedFb {
             train,
             self.eta,
             self.lambda,
+            self.batch_size,
         );
         let (accuracy, loss) = self.arch.evaluate(test);
         GradientReferenceReport {
@@ -402,6 +500,7 @@ pub struct MatchedRlDeepLearnedFb {
     pub w_in: Vec<f32>,    // hidden1 × N_IN
     pub w_h1_h2: Vec<f32>, // hidden2 × hidden1
     pub w_out: Vec<f32>,   // hidden2
+    pub by: f32,
     pub b1: LearnedReinforceFeedback,
     pub b2: LearnedReinforceFeedback,
     pub rng: Rng,
@@ -418,8 +517,8 @@ impl MatchedRlDeepLearnedFb {
         seed: u64,
     ) -> Self {
         let mut rng = Rng::new(seed ^ 0x007C_D001_00F3_u64);
-        let in_scale = 0.5f32;
-        let h_scale = 0.3f32 / (hidden1 as f32).sqrt();
+        let in_scale = DEEP_INPUT_SCALE;
+        let h_scale = DEEP_HIDDEN_SCALE / (hidden1 as f32).sqrt();
         let out_scale = 0.2f32;
 
         let w_in: Vec<f32> = (0..hidden1 * N_IN)
@@ -444,6 +543,7 @@ impl MatchedRlDeepLearnedFb {
             w_in,
             w_h1_h2,
             w_out,
+            by: 0.0,
             b1,
             b2,
             rng,
@@ -477,13 +577,14 @@ impl MatchedRlDeepLearnedFb {
                             drive += self.w_in[i * N_IN + c] * in_val[c];
                         }
                         u1[i] = alpha * u1[i] + drive;
-                        let sp = if u1[i] >= THETA_REST { 1.0 } else { 0.0 };
+                        let u_pre = u1[i];
+                        let sp = if u_pre >= THETA_REST { 1.0 } else { 0.0 };
                         if sp > 0.0 {
                             u1[i] = V_RESET;
                         }
                         s1[i] += sp;
 
-                        let surr = 1.0 / (1.0 + self.beta * (u1[i] - THETA_REST).abs()).powi(2);
+                        let surr = surrogate(u_pre - THETA_REST, self.beta);
                         for c in 0..N_IN {
                             let idx = i * N_IN + c;
                             e_in[idx] = alpha * e_in[idx] + surr * in_val[c];
@@ -497,13 +598,14 @@ impl MatchedRlDeepLearnedFb {
                             drive += self.w_h1_h2[j * self.hidden1 + i] * (s1[i] / T as f32);
                         }
                         u2[j] = alpha * u2[j] + drive;
-                        let sp = if u2[j] >= THETA_REST { 1.0 } else { 0.0 };
+                        let u_pre = u2[j];
+                        let sp = if u_pre >= THETA_REST { 1.0 } else { 0.0 };
                         if sp > 0.0 {
                             u2[j] = V_RESET;
                         }
                         s2[j] += sp;
 
-                        let surr = 1.0 / (1.0 + self.beta * (u2[j] - THETA_REST).abs()).powi(2);
+                        let surr = surrogate(u_pre - THETA_REST, self.beta);
                         for i in 0..self.hidden1 {
                             let idx = j * self.hidden1 + i;
                             e_h[idx] = alpha * e_h[idx] + surr * (s1[i] / T as f32);
@@ -512,7 +614,7 @@ impl MatchedRlDeepLearnedFb {
                 }
 
                 // Readout policy
-                let mut logit = 0.0f32;
+                let mut logit = self.by;
                 for j in 0..self.hidden2 {
                     let rate = s2[j] / T as f32;
                     logit += self.w_out[j] * rate;
@@ -529,9 +631,10 @@ impl MatchedRlDeepLearnedFb {
                 self.b2.update(re, &s2);
 
                 // Update weights
+                self.by += self.eta * re;
                 for j in 0..self.hidden2 {
                     let g2 = fb2_sig.for_post(j as u32);
-                    self.w_out[j] += self.eta * (a - p) * e_out[j];
+                    self.w_out[j] += self.eta * re * e_out[j];
                     for i in 0..self.hidden1 {
                         let idx = j * self.hidden1 + i;
                         self.w_h1_h2[idx] +=
@@ -581,7 +684,7 @@ impl MatchedRlDeepLearnedFb {
                     }
                 }
             }
-            let mut logit = 0.0f32;
+            let mut logit = self.by;
             for j in 0..self.hidden2 {
                 logit += self.w_out[j] * (s2[j] / T as f32);
             }
@@ -613,6 +716,7 @@ pub struct MatchedRl3LayerLearnedFb {
     pub w_h1_h2: Vec<f32>,
     pub w_h2_h3: Vec<f32>,
     pub w_out: Vec<f32>,
+    pub by: f32,
     pub b1: LearnedReinforceFeedback,
     pub b2: LearnedReinforceFeedback,
     pub b3: LearnedReinforceFeedback,
@@ -632,9 +736,9 @@ impl MatchedRl3LayerLearnedFb {
         seed: u64,
     ) -> Self {
         let mut rng = Rng::new(seed ^ 0x007C_D003_00F3_u64);
-        let in_scale = 0.5f32;
-        let h1_scale = 0.3f32 / (hidden1 as f32).sqrt();
-        let h2_scale = 0.3f32 / (hidden2 as f32).sqrt();
+        let in_scale = DEEP_INPUT_SCALE;
+        let h1_scale = DEEP_HIDDEN_SCALE / (hidden1 as f32).sqrt();
+        let h2_scale = DEEP_HIDDEN_SCALE / (hidden2 as f32).sqrt();
         let out_scale = 0.2f32;
 
         let w_in: Vec<f32> = (0..hidden1 * N_IN)
@@ -665,6 +769,7 @@ impl MatchedRl3LayerLearnedFb {
             w_h1_h2,
             w_h2_h3,
             w_out,
+            by: 0.0,
             b1,
             b2,
             b3,
@@ -702,12 +807,13 @@ impl MatchedRl3LayerLearnedFb {
                             drive += self.w_in[i * N_IN + c] * in_val[c];
                         }
                         u1[i] = alpha * u1[i] + drive;
-                        let sp = if u1[i] >= THETA_REST { 1.0 } else { 0.0 };
+                        let u_pre = u1[i];
+                        let sp = if u_pre >= THETA_REST { 1.0 } else { 0.0 };
                         if sp > 0.0 {
                             u1[i] = V_RESET;
                         }
                         s1[i] += sp;
-                        let surr = 1.0 / (1.0 + self.beta * (u1[i] - THETA_REST).abs()).powi(2);
+                        let surr = surrogate(u_pre - THETA_REST, self.beta);
                         for c in 0..N_IN {
                             let idx = i * N_IN + c;
                             e_in[idx] = alpha * e_in[idx] + surr * in_val[c];
@@ -721,12 +827,13 @@ impl MatchedRl3LayerLearnedFb {
                             drive += self.w_h1_h2[j * self.hidden1 + i] * (s1[i] / T as f32);
                         }
                         u2[j] = alpha * u2[j] + drive;
-                        let sp = if u2[j] >= THETA_REST { 1.0 } else { 0.0 };
+                        let u_pre = u2[j];
+                        let sp = if u_pre >= THETA_REST { 1.0 } else { 0.0 };
                         if sp > 0.0 {
                             u2[j] = V_RESET;
                         }
                         s2[j] += sp;
-                        let surr = 1.0 / (1.0 + self.beta * (u2[j] - THETA_REST).abs()).powi(2);
+                        let surr = surrogate(u_pre - THETA_REST, self.beta);
                         for i in 0..self.hidden1 {
                             let idx = j * self.hidden1 + i;
                             e_h1[idx] = alpha * e_h1[idx] + surr * (s1[i] / T as f32);
@@ -740,12 +847,13 @@ impl MatchedRl3LayerLearnedFb {
                             drive += self.w_h2_h3[k * self.hidden2 + j] * (s2[j] / T as f32);
                         }
                         u3[k] = alpha * u3[k] + drive;
-                        let sp = if u3[k] >= THETA_REST { 1.0 } else { 0.0 };
+                        let u_pre = u3[k];
+                        let sp = if u_pre >= THETA_REST { 1.0 } else { 0.0 };
                         if sp > 0.0 {
                             u3[k] = V_RESET;
                         }
                         s3[k] += sp;
-                        let surr = 1.0 / (1.0 + self.beta * (u3[k] - THETA_REST).abs()).powi(2);
+                        let surr = surrogate(u_pre - THETA_REST, self.beta);
                         for j in 0..self.hidden2 {
                             let idx = k * self.hidden2 + j;
                             e_h2[idx] = alpha * e_h2[idx] + surr * (s2[j] / T as f32);
@@ -754,7 +862,7 @@ impl MatchedRl3LayerLearnedFb {
                 }
 
                 // Readout
-                let mut logit = 0.0f32;
+                let mut logit = self.by;
                 for k in 0..self.hidden3 {
                     let rate = s3[k] / T as f32;
                     logit += self.w_out[k] * rate;
@@ -773,9 +881,10 @@ impl MatchedRl3LayerLearnedFb {
                 self.b3.update(re, &s3);
 
                 // Update weights
+                self.by += self.eta * re;
                 for k in 0..self.hidden3 {
                     let g3 = fb3_sig.for_post(k as u32);
-                    self.w_out[k] += self.eta * (a - p) * e_out[k];
+                    self.w_out[k] += self.eta * re * e_out[k];
                     for j in 0..self.hidden2 {
                         let idx = k * self.hidden2 + j;
                         self.w_h2_h3[idx] +=
@@ -846,7 +955,7 @@ impl MatchedRl3LayerLearnedFb {
                     }
                 }
             }
-            let mut logit = 0.0f32;
+            let mut logit = self.by;
             for k in 0..self.hidden3 {
                 logit += self.w_out[k] * (s3[k] / T as f32);
             }
@@ -880,6 +989,7 @@ pub struct MatchedRl4LayerLearnedFb {
     pub w_h2_h3: Vec<f32>,
     pub w_h3_h4: Vec<f32>,
     pub w_out: Vec<f32>,
+    pub by: f32,
     pub b1: LearnedReinforceFeedback,
     pub b2: LearnedReinforceFeedback,
     pub b3: LearnedReinforceFeedback,
@@ -901,10 +1011,10 @@ impl MatchedRl4LayerLearnedFb {
         seed: u64,
     ) -> Self {
         let mut rng = Rng::new(seed ^ 0x007C_D004_00F3_u64);
-        let in_scale = 0.5f32;
-        let h1_scale = 0.3f32 / (hidden1 as f32).sqrt();
-        let h2_scale = 0.3f32 / (hidden2 as f32).sqrt();
-        let h3_scale = 0.3f32 / (hidden3 as f32).sqrt();
+        let in_scale = DEEP_INPUT_SCALE;
+        let h1_scale = DEEP_HIDDEN_SCALE / (hidden1 as f32).sqrt();
+        let h2_scale = DEEP_HIDDEN_SCALE / (hidden2 as f32).sqrt();
+        let h3_scale = DEEP_HIDDEN_SCALE / (hidden3 as f32).sqrt();
         let out_scale = 0.2f32;
 
         let w_in: Vec<f32> = (0..hidden1 * N_IN)
@@ -941,6 +1051,7 @@ impl MatchedRl4LayerLearnedFb {
             w_h2_h3,
             w_h3_h4,
             w_out,
+            by: 0.0,
             b1,
             b2,
             b3,
@@ -982,12 +1093,13 @@ impl MatchedRl4LayerLearnedFb {
                             drive += self.w_in[i * N_IN + c] * in_val[c];
                         }
                         u1[i] = alpha * u1[i] + drive;
-                        let sp = if u1[i] >= THETA_REST { 1.0 } else { 0.0 };
+                        let u_pre = u1[i];
+                        let sp = if u_pre >= THETA_REST { 1.0 } else { 0.0 };
                         if sp > 0.0 {
                             u1[i] = V_RESET;
                         }
                         s1[i] += sp;
-                        let surr = 1.0 / (1.0 + self.beta * (u1[i] - THETA_REST).abs()).powi(2);
+                        let surr = surrogate(u_pre - THETA_REST, self.beta);
                         for c in 0..N_IN {
                             let idx = i * N_IN + c;
                             e_in[idx] = alpha * e_in[idx] + surr * in_val[c];
@@ -1001,12 +1113,13 @@ impl MatchedRl4LayerLearnedFb {
                             drive += self.w_h1_h2[j * self.hidden1 + i] * (s1[i] / T as f32);
                         }
                         u2[j] = alpha * u2[j] + drive;
-                        let sp = if u2[j] >= THETA_REST { 1.0 } else { 0.0 };
+                        let u_pre = u2[j];
+                        let sp = if u_pre >= THETA_REST { 1.0 } else { 0.0 };
                         if sp > 0.0 {
                             u2[j] = V_RESET;
                         }
                         s2[j] += sp;
-                        let surr = 1.0 / (1.0 + self.beta * (u2[j] - THETA_REST).abs()).powi(2);
+                        let surr = surrogate(u_pre - THETA_REST, self.beta);
                         for i in 0..self.hidden1 {
                             let idx = j * self.hidden1 + i;
                             e_h1[idx] = alpha * e_h1[idx] + surr * (s1[i] / T as f32);
@@ -1020,12 +1133,13 @@ impl MatchedRl4LayerLearnedFb {
                             drive += self.w_h2_h3[k * self.hidden2 + j] * (s2[j] / T as f32);
                         }
                         u3[k] = alpha * u3[k] + drive;
-                        let sp = if u3[k] >= THETA_REST { 1.0 } else { 0.0 };
+                        let u_pre = u3[k];
+                        let sp = if u_pre >= THETA_REST { 1.0 } else { 0.0 };
                         if sp > 0.0 {
                             u3[k] = V_RESET;
                         }
                         s3[k] += sp;
-                        let surr = 1.0 / (1.0 + self.beta * (u3[k] - THETA_REST).abs()).powi(2);
+                        let surr = surrogate(u_pre - THETA_REST, self.beta);
                         for j in 0..self.hidden2 {
                             let idx = k * self.hidden2 + j;
                             e_h2[idx] = alpha * e_h2[idx] + surr * (s2[j] / T as f32);
@@ -1039,12 +1153,13 @@ impl MatchedRl4LayerLearnedFb {
                             drive += self.w_h3_h4[l * self.hidden3 + k] * (s3[k] / T as f32);
                         }
                         u4[l] = alpha * u4[l] + drive;
-                        let sp = if u4[l] >= THETA_REST { 1.0 } else { 0.0 };
+                        let u_pre = u4[l];
+                        let sp = if u_pre >= THETA_REST { 1.0 } else { 0.0 };
                         if sp > 0.0 {
                             u4[l] = V_RESET;
                         }
                         s4[l] += sp;
-                        let surr = 1.0 / (1.0 + self.beta * (u4[l] - THETA_REST).abs()).powi(2);
+                        let surr = surrogate(u_pre - THETA_REST, self.beta);
                         for k in 0..self.hidden3 {
                             let idx = l * self.hidden3 + k;
                             e_h3[idx] = alpha * e_h3[idx] + surr * (s3[k] / T as f32);
@@ -1053,7 +1168,7 @@ impl MatchedRl4LayerLearnedFb {
                 }
 
                 // Readout
-                let mut logit = 0.0f32;
+                let mut logit = self.by;
                 for l in 0..self.hidden4 {
                     let rate = s4[l] / T as f32;
                     logit += self.w_out[l] * rate;
@@ -1074,9 +1189,10 @@ impl MatchedRl4LayerLearnedFb {
                 self.b4.update(re, &s4);
 
                 // Update weights
+                self.by += self.eta * re;
                 for l in 0..self.hidden4 {
                     let g4 = fb4_sig.for_post(l as u32);
-                    self.w_out[l] += self.eta * (a - p) * e_out[l];
+                    self.w_out[l] += self.eta * re * e_out[l];
                     for k in 0..self.hidden3 {
                         let idx = l * self.hidden3 + k;
                         self.w_h3_h4[idx] +=
@@ -1168,7 +1284,7 @@ impl MatchedRl4LayerLearnedFb {
                     }
                 }
             }
-            let mut logit = 0.0f32;
+            let mut logit = self.by;
             for l in 0..self.hidden4 {
                 logit += self.w_out[l] * (s4[l] / T as f32);
             }
@@ -1195,10 +1311,12 @@ fn train_minibatches(
     train: &[GradientExample],
     eta: f32,
     lambda: f32,
+    batch_size: usize,
     rule: RlHiddenRule,
     feedback: Option<&[f32]>,
 ) {
     let n = train.len();
+    let step = batch_size.max(1);
     let mut order: Vec<usize> = (0..n).collect();
     let mut graded_base = 0.0f32;
     for _ in 0..epochs {
@@ -1208,7 +1326,7 @@ fn train_minibatches(
         }
         let mut start = 0;
         while start < n {
-            let end = (start + DEFAULT_BATCH).min(n);
+            let end = (start + step).min(n);
             apply_rl_batch(
                 arch,
                 rng,
@@ -1238,9 +1356,15 @@ fn apply_rl_batch(
     graded_base: &mut f32,
 ) {
     let h = arch.hidden;
+    let recurrent = arch.recurrent;
     let nb = indices.len().max(1) as f32;
 
     let mut dwin = vec![0.0f32; h * N_IN];
+    let mut dwrec = if recurrent {
+        vec![0.0f32; h * h]
+    } else {
+        Vec::new()
+    };
     let mut dwout = vec![0.0f32; h];
     let mut dby = 0.0f32;
     let mut pcorr_sum = 0.0f32;
@@ -1262,6 +1386,11 @@ fn apply_rl_batch(
         dby += reinforce;
 
         let e_in = eligibility_in(arch, &cache);
+        let e_rec = if recurrent {
+            Some(eligibility_rec(arch, &cache))
+        } else {
+            None
+        };
         let mod_vec: Vec<f32> = match rule {
             RlHiddenRule::Flat => vec![r; h],
             RlHiddenRule::Graded => {
@@ -1280,6 +1409,12 @@ fn apply_rl_batch(
                 let wi = i * N_IN + j;
                 dwin[wi] += m * e_in[wi];
             }
+            if let Some(ref er) = e_rec {
+                for k in 0..h {
+                    let ri = i * h + k;
+                    dwrec[ri] += m * er[ri];
+                }
+            }
         }
     }
 
@@ -1290,14 +1425,21 @@ fn apply_rl_batch(
             (1.0 - GRADED_BASELINE_EMA) * *graded_base + GRADED_BASELINE_EMA * mean_pcorr;
     }
 
+    let decay = per_example_batch_decay(lambda, indices.len());
     for i in 0..h {
         let w = &mut arch.wout[i];
-        *w += eta * (dwout[i] / nb) - lambda * *w;
+        *w += eta * (dwout[i] / nb) - decay * *w;
     }
     arch.by += eta * (dby / nb);
     for i in 0..h * N_IN {
         let w = &mut arch.win[i];
-        *w += eta * (dwin[i] / nb) - lambda * *w;
+        *w += eta * (dwin[i] / nb) - decay * *w;
+    }
+    if recurrent {
+        for i in 0..h * h {
+            let w = &mut arch.wrec[i];
+            *w += eta * (dwrec[i] / nb) - decay * *w;
+        }
     }
 }
 
@@ -1321,6 +1463,34 @@ fn eligibility_in(arch: &MatchedArch, cache: &ForwardCache) -> Vec<f32> {
     e_in
 }
 
+fn eligibility_rec(arch: &MatchedArch, cache: &ForwardCache) -> Vec<f32> {
+    let h = arch.hidden;
+    let alpha = arch.alpha;
+    let beta = arch.beta;
+    let theta = THETA_REST;
+    let mut e_rec = vec![0.0f32; h * h];
+    for i in 0..h {
+        let mut erow = vec![0.0f32; h];
+        for t in 0..T {
+            let surr = surrogate(cache.u[i][t] - theta, beta);
+            if t > 0 {
+                for k in 0..h {
+                    erow[k] = alpha * erow[k] + surr * cache.s[k][t - 1];
+                }
+            } else {
+                for k in 0..h {
+                    erow[k] *= alpha;
+                }
+            }
+        }
+        for k in 0..h {
+            e_rec[i * h + k] = erow[k];
+        }
+    }
+    e_rec
+}
+
+#[allow(clippy::too_many_arguments)]
 fn train_minibatches_rpe(
     arch: &mut MatchedArch,
     critic: &mut LearnedRpeCritic,
@@ -1329,8 +1499,10 @@ fn train_minibatches_rpe(
     train: &[GradientExample],
     eta: f32,
     lambda: f32,
+    batch_size: usize,
 ) {
     let n = train.len();
+    let step = batch_size.max(1);
     let mut order: Vec<usize> = (0..n).collect();
     for _ in 0..epochs {
         for i in (1..n).rev() {
@@ -1339,7 +1511,7 @@ fn train_minibatches_rpe(
         }
         let mut start = 0;
         while start < n {
-            let end = (start + DEFAULT_BATCH).min(n);
+            let end = (start + step).min(n);
             apply_rl_batch_rpe(arch, critic, rng, train, &order[start..end], eta, lambda);
             start = end;
         }
@@ -1356,9 +1528,15 @@ fn apply_rl_batch_rpe(
     lambda: f32,
 ) {
     let h = arch.hidden;
+    let recurrent = arch.recurrent;
     let nb = indices.len().max(1) as f32;
 
     let mut dwin = vec![0.0f32; h * N_IN];
+    let mut dwrec = if recurrent {
+        vec![0.0f32; h * h]
+    } else {
+        Vec::new()
+    };
     let mut dwout = vec![0.0f32; h];
     let mut dby = 0.0f32;
 
@@ -1377,25 +1555,44 @@ fn apply_rl_batch_rpe(
 
         let rpe = critic.rpe_and_update(r, &cache.rates);
         let e_in = eligibility_in(arch, &cache);
+        let e_rec = if recurrent {
+            Some(eligibility_rec(arch, &cache))
+        } else {
+            None
+        };
         for i in 0..h {
             for j in 0..N_IN {
                 let wi = i * N_IN + j;
                 dwin[wi] += rpe * e_in[wi];
             }
+            if let Some(ref er) = e_rec {
+                for k in 0..h {
+                    let ri = i * h + k;
+                    dwrec[ri] += rpe * er[ri];
+                }
+            }
         }
     }
 
+    let decay = per_example_batch_decay(lambda, indices.len());
     for i in 0..h {
         let w = &mut arch.wout[i];
-        *w += eta * (dwout[i] / nb) - lambda * *w;
+        *w += eta * (dwout[i] / nb) - decay * *w;
     }
     arch.by += eta * (dby / nb);
     for i in 0..h * N_IN {
         let w = &mut arch.win[i];
-        *w += eta * (dwin[i] / nb) - lambda * *w;
+        *w += eta * (dwin[i] / nb) - decay * *w;
+    }
+    if recurrent {
+        for i in 0..h * h {
+            let w = &mut arch.wrec[i];
+            *w += eta * (dwrec[i] / nb) - decay * *w;
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn train_minibatches_learned_fb(
     arch: &mut MatchedArch,
     feedback: &mut LearnedReinforceFeedback,
@@ -1404,8 +1601,10 @@ fn train_minibatches_learned_fb(
     train: &[GradientExample],
     eta: f32,
     lambda: f32,
+    batch_size: usize,
 ) {
     let n = train.len();
+    let step = batch_size.max(1);
     let mut order: Vec<usize> = (0..n).collect();
     for _ in 0..epochs {
         for i in (1..n).rev() {
@@ -1414,7 +1613,7 @@ fn train_minibatches_learned_fb(
         }
         let mut start = 0;
         while start < n {
-            let end = (start + DEFAULT_BATCH).min(n);
+            let end = (start + step).min(n);
             apply_rl_batch_learned_fb(arch, feedback, rng, train, &order[start..end], eta, lambda);
             start = end;
         }
@@ -1431,9 +1630,15 @@ fn apply_rl_batch_learned_fb(
     lambda: f32,
 ) {
     let h = arch.hidden;
+    let recurrent = arch.recurrent;
     let nb = indices.len().max(1) as f32;
 
     let mut dwin = vec![0.0f32; h * N_IN];
+    let mut dwrec = if recurrent {
+        vec![0.0f32; h * h]
+    } else {
+        Vec::new()
+    };
     let mut dwout = vec![0.0f32; h];
     let mut dby = 0.0f32;
 
@@ -1453,23 +1658,41 @@ fn apply_rl_batch_learned_fb(
         let credit = feedback.credit(reinforce);
         feedback.update(reinforce, &cache.rates);
         let e_in = eligibility_in(arch, &cache);
+        let e_rec = if recurrent {
+            Some(eligibility_rec(arch, &cache))
+        } else {
+            None
+        };
         for i in 0..h {
             let m = credit.for_post(i as u32);
             for j in 0..N_IN {
                 let wi = i * N_IN + j;
                 dwin[wi] += m * e_in[wi];
             }
+            if let Some(ref er) = e_rec {
+                for k in 0..h {
+                    let ri = i * h + k;
+                    dwrec[ri] += m * er[ri];
+                }
+            }
         }
     }
 
+    let decay = per_example_batch_decay(lambda, indices.len());
     for i in 0..h {
         let w = &mut arch.wout[i];
-        *w += eta * (dwout[i] / nb) - lambda * *w;
+        *w += eta * (dwout[i] / nb) - decay * *w;
     }
     arch.by += eta * (dby / nb);
     for i in 0..h * N_IN {
         let w = &mut arch.win[i];
-        *w += eta * (dwin[i] / nb) - lambda * *w;
+        *w += eta * (dwin[i] / nb) - decay * *w;
+    }
+    if recurrent {
+        for i in 0..h * h {
+            let w = &mut arch.wrec[i];
+            *w += eta * (dwrec[i] / nb) - decay * *w;
+        }
     }
 }
 
@@ -1648,5 +1871,266 @@ mod tests {
         let report = arm.train_and_evaluate(40, &train, &test);
         assert!(report.accuracy >= 0.50);
         assert_eq!(report.label, "MATCHED_RL_DEEP_LEARNED_FB");
+    }
+
+    #[test]
+    fn deep_rl_reward_sign_flips_w_out_step_direction() {
+        // Construct an identical single example with label=1.0 vs label=0.0.
+        // Because the RNG state and forward pass are identical, the sampled
+        // action `a` and policy `p` are identical, so flipping the label flips
+        // ONLY the reward sign `r` (+1 <-> -1). A valid REINFORCE readout update
+        // `eta * r * (a - p) * e_out` must produce exact opposite `w_out` deltas.
+        let mut x1 = [0.0f32; T];
+        let mut x2 = [0.0f32; T];
+        x1[1] = 1.0;
+        x2[1] = 1.0;
+        let test = vec![(x1, x2, 1.0)];
+
+        // 2-layer
+        let mut a2 =
+            MatchedRlDeepLearnedFb::new(32, 32, 0.05, 0.0, 0.01, DEFAULT_MATCHED_BETA, 0xD2);
+        let mut b2 = a2.clone();
+        let w0_2 = a2.w_out.clone();
+        a2.train_and_evaluate(1, &[(x1, x2, 1.0)], &test);
+        b2.train_and_evaluate(1, &[(x1, x2, 0.0)], &test);
+        let mut any_moved_2 = false;
+        for j in 0..w0_2.len() {
+            let da = a2.w_out[j] - w0_2[j];
+            let db = b2.w_out[j] - w0_2[j];
+            if da.abs() > 1e-6 {
+                any_moved_2 = true;
+                assert!(
+                    (da + db).abs() < 1e-5,
+                    "2-layer w_out[{j}] must flip sign with reward: da={da}, db={db}"
+                );
+            }
+        }
+        assert!(
+            any_moved_2,
+            "2-layer deep RL readout must move on active spikes"
+        );
+
+        // 3-layer
+        let mut a3 =
+            MatchedRl3LayerLearnedFb::new(32, 32, 32, 0.05, 0.0, 0.01, DEFAULT_MATCHED_BETA, 0xD3);
+        let mut b3 = a3.clone();
+        let w0_3 = a3.w_out.clone();
+        a3.train_and_evaluate(1, &[(x1, x2, 1.0)], &test);
+        b3.train_and_evaluate(1, &[(x1, x2, 0.0)], &test);
+        let mut any_moved_3 = false;
+        for j in 0..w0_3.len() {
+            let da = a3.w_out[j] - w0_3[j];
+            let db = b3.w_out[j] - w0_3[j];
+            if da.abs() > 1e-6 {
+                any_moved_3 = true;
+                assert!(
+                    (da + db).abs() < 1e-5,
+                    "3-layer w_out[{j}] must flip sign with reward: da={da}, db={db}"
+                );
+            }
+        }
+        assert!(
+            any_moved_3,
+            "3-layer deep RL readout must move on active spikes"
+        );
+
+        // 4-layer
+        let mut a4 = MatchedRl4LayerLearnedFb::new(
+            32,
+            32,
+            32,
+            32,
+            0.05,
+            0.0,
+            0.01,
+            DEFAULT_MATCHED_BETA,
+            0xD4,
+        );
+        let mut b4 = a4.clone();
+        let w0_4 = a4.w_out.clone();
+        a4.train_and_evaluate(1, &[(x1, x2, 1.0)], &test);
+        b4.train_and_evaluate(1, &[(x1, x2, 0.0)], &test);
+        let mut any_moved_4 = false;
+        for j in 0..w0_4.len() {
+            let da = a4.w_out[j] - w0_4[j];
+            let db = b4.w_out[j] - w0_4[j];
+            if da.abs() > 1e-6 {
+                any_moved_4 = true;
+                assert!(
+                    (da + db).abs() < 1e-5,
+                    "4-layer w_out[{j}] must flip sign with reward: da={da}, db={db}"
+                );
+            }
+        }
+        assert!(
+            any_moved_4,
+            "4-layer deep RL readout must move on active spikes"
+        );
+    }
+
+    #[test]
+    fn spiking_neuron_surrogate_is_one_at_threshold_pre_reset() {
+        // At exact threshold u_pre == THETA_REST, a spiking neuron resets u to
+        // V_RESET = 0.0. Pre-reset surrogate evaluation gives 1.0, whereas
+        // post-reset evaluation collapsed to 1/(1 + beta)^2 = 0.0278 at beta=5.
+        let u_pre = THETA_REST;
+        let surr_pre = surrogate(u_pre - THETA_REST, DEFAULT_MATCHED_BETA);
+        let surr_post = surrogate(V_RESET - THETA_REST, DEFAULT_MATCHED_BETA);
+        assert!((surr_pre - 1.0).abs() < 1e-6);
+        assert!(surr_post < 0.05);
+
+        // Verify end-to-end on a 1-unit 2-layer deep RL model hitting threshold
+        // exactly at t = T - 1: eligibility e_in[0] must equal surr_pre * 1.0 = 1.0.
+        let mut arm =
+            MatchedRlDeepLearnedFb::new(1, 1, 0.1, 0.0, 0.0, DEFAULT_MATCHED_BETA, 0x5055);
+        arm.w_in = vec![THETA_REST, 0.0];
+        arm.w_h1_h2 = vec![0.0];
+        arm.w_out = vec![0.0];
+        let mut x1 = [0.0f32; T];
+        let x2 = [0.0f32; T];
+        x1[T - 1] = 1.0;
+        let b1_0 = arm.b1.weights()[0];
+        let w_before = arm.w_in[0];
+        arm.train_and_evaluate(1, &[(x1, x2, 1.0)], &[(x1, x2, 1.0)]);
+        let delta = (arm.w_in[0] - w_before).abs();
+        // With logit=0, p=0.5, |re| = 0.5, |g1| = 0.5 * |b1_0|, so |dw| = eta * 1.0 * |g1|.
+        let expected_pre = 0.1 * 1.0 * 0.5 * b1_0.abs();
+        let expected_post = 0.1 * surr_post * 0.5 * b1_0.abs();
+        assert!(
+            (delta - expected_pre).abs() < 1e-5,
+            "expected pre-reset dw={expected_pre}, got {delta} (post-reset would be {expected_post})"
+        );
+    }
+
+    #[test]
+    fn matched_rl_updates_wrec_only_on_recurrent_graph() {
+        let train = gen_examples(40, 0xA1_C01C);
+        let test = gen_examples(20, 0xA1_7E57);
+
+        // ReinforceFb
+        let mut rec_fb = MatchedRlReinforceFb::on(
+            MatchedForward::Recurrent,
+            16,
+            0.05,
+            0.0,
+            DEFAULT_MATCHED_BETA,
+            101,
+        );
+        let wrec0 = rec_fb.arch.wrec.clone();
+        rec_fb.train_and_evaluate(5, &train, &test);
+        assert_ne!(
+            rec_fb.arch.wrec, wrec0,
+            "MatchedRlReinforceFb must update wrec on Recurrent"
+        );
+
+        let mut ff_fb = MatchedRlReinforceFb::on(
+            MatchedForward::FeedForward,
+            16,
+            0.05,
+            0.0,
+            DEFAULT_MATCHED_BETA,
+            101,
+        );
+        ff_fb.train_and_evaluate(5, &train, &test);
+        assert!(
+            ff_fb.arch.wrec.iter().all(|&w| w == 0.0),
+            "MatchedRlReinforceFb must keep wrec == 0 on FeedForward"
+        );
+
+        // RPE
+        let mut rec_rpe = MatchedRlRpe::on(
+            MatchedForward::Recurrent,
+            16,
+            0.05,
+            0.0,
+            0.01,
+            DEFAULT_MATCHED_BETA,
+            102,
+        );
+        let wrec0_rpe = rec_rpe.arch.wrec.clone();
+        rec_rpe.train_and_evaluate(5, &train, &test);
+        assert_ne!(
+            rec_rpe.arch.wrec, wrec0_rpe,
+            "MatchedRlRpe must update wrec on Recurrent"
+        );
+
+        let mut ff_rpe = MatchedRlRpe::on(
+            MatchedForward::FeedForward,
+            16,
+            0.05,
+            0.0,
+            0.01,
+            DEFAULT_MATCHED_BETA,
+            102,
+        );
+        ff_rpe.train_and_evaluate(5, &train, &test);
+        assert!(
+            ff_rpe.arch.wrec.iter().all(|&w| w == 0.0),
+            "MatchedRlRpe must keep wrec == 0 on FeedForward"
+        );
+
+        // LearnedFb
+        let mut rec_lfb = MatchedRlLearnedFb::on(
+            MatchedForward::Recurrent,
+            16,
+            0.05,
+            0.0,
+            0.01,
+            DEFAULT_MATCHED_BETA,
+            103,
+        );
+        let wrec0_lfb = rec_lfb.arch.wrec.clone();
+        rec_lfb.train_and_evaluate(5, &train, &test);
+        assert_ne!(
+            rec_lfb.arch.wrec, wrec0_lfb,
+            "MatchedRlLearnedFb must update wrec on Recurrent"
+        );
+
+        let mut ff_lfb = MatchedRlLearnedFb::on(
+            MatchedForward::FeedForward,
+            16,
+            0.05,
+            0.0,
+            0.01,
+            DEFAULT_MATCHED_BETA,
+            103,
+        );
+        ff_lfb.train_and_evaluate(5, &train, &test);
+        assert!(
+            ff_lfb.arch.wrec.iter().all(|&w| w == 0.0),
+            "MatchedRlLearnedFb must keep wrec == 0 on FeedForward"
+        );
+    }
+
+    #[test]
+    fn batch_size_one_decay_matches_matched_local_without_double_decay() {
+        // With eta = 0 and lambda = 0.1 over 1 example (batch_size = 1),
+        // every weight must shrink by exactly (1 - lambda) = 0.9, not (1 - lambda)^2.
+        let train = gen_examples(1, 0xDEC4_0001);
+        let test = gen_examples(1, 0xDEC4_0002);
+        let lambda = 0.1f32;
+        let mut arm = MatchedRlReinforceFb::on(
+            MatchedForward::Recurrent,
+            8,
+            0.0,
+            lambda,
+            DEFAULT_MATCHED_BETA,
+            55,
+        )
+        .with_batch_size(1);
+        assert_eq!(arm.batch_size(), 1);
+        let w_in0 = arm.arch.win.clone();
+        let w_rec0 = arm.arch.wrec.clone();
+        let w_out0 = arm.arch.wout.clone();
+        arm.train_and_evaluate(1, &train, &test);
+        for (a, b) in w_in0.iter().zip(&arm.arch.win) {
+            assert!((b - a * (1.0 - lambda)).abs() < 1e-6);
+        }
+        for (a, b) in w_rec0.iter().zip(&arm.arch.wrec) {
+            assert!((b - a * (1.0 - lambda)).abs() < 1e-6);
+        }
+        for (a, b) in w_out0.iter().zip(&arm.arch.wout) {
+            assert!((b - a * (1.0 - lambda)).abs() < 1e-6);
+        }
     }
 }

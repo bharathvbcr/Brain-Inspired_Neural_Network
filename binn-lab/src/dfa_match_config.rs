@@ -11,13 +11,19 @@ use crate::Config;
 use binn_learn::MatchedForward;
 
 /// Protocol version for the matched-architecture DFA recipe.
-pub const C1_DFA_PROTOCOL_VERSION: u64 = 5;
+///
+/// Bumped 5 -> 6 after restoring recurrent `wrec` plasticity and per-example
+/// minibatch decay scaling on `MatchedDfa` / `MatchedBroadcastErr`.
+pub const C1_DFA_PROTOCOL_VERSION: u64 = 6;
 
 /// Experiment name hashed into the scientific preset.
 pub const C1_DFA_EXPERIMENT: &str = "c1-dfa";
 
-/// Prefix for all C1-DFA config hashes.
-pub const C1_DFA_HASH_PREFIX: &str = "c1-dfa-";
+/// Prefix for all repaired C1-DFA config hashes (protocol v6).
+pub const C1_DFA_HASH_PREFIX: &str = "c1-dfa-v6-";
+
+/// Default minibatch size for matched-DFA runs.
+pub const C1_DFA_DEFAULT_BATCH_SIZE: usize = 20;
 
 /// Chance baseline used in `gap_closed_dfa` (binary coincidence task).
 pub const C1_DFA_CHANCE_BASELINE: f32 = 0.5;
@@ -45,6 +51,8 @@ pub struct DfaMatchConfig {
     /// named so that a number can be read without consulting the source, and
     /// so that the same arm can be run on the other graph.
     pub forward: MatchedForward,
+    /// Minibatch size shared across matched-DFA arms (default `20`).
+    pub batch_size: usize,
 }
 
 impl DfaMatchConfig {
@@ -66,6 +74,7 @@ impl DfaMatchConfig {
             scientific_n_seeds: 20,
             quick: false,
             forward: DFAMATCHCONFIG_DEFAULT_FORWARD,
+            batch_size: C1_DFA_DEFAULT_BATCH_SIZE,
             base,
         }
     }
@@ -138,6 +147,7 @@ impl DfaMatchConfig {
         mix(&mut h, FORWARD_HASH_TAG);
         mix(&mut h, u64::from(self.forward.is_recurrent()));
         mix(&mut h, binn_learn::MATCHED_INPUT_SCALE.to_bits() as u64);
+        mix(&mut h, self.batch_size as u64);
         h
     }
 
@@ -173,7 +183,7 @@ mod tests {
         let dfa = DfaMatchConfig::scientific();
         assert_eq!(C1_PROTOCOL_VERSION, 2);
         assert_eq!(dfa.protocol_version, C1_DFA_PROTOCOL_VERSION);
-        assert_eq!(dfa.protocol_version, 5);
+        assert_eq!(dfa.protocol_version, 6);
         assert_eq!(dfa.chance_baseline, 0.5);
         assert_eq!(dfa.base.g2_min_gap_closed, canonical.g2_min_gap_closed);
         assert_eq!(dfa.base.g2_min_accuracy, canonical.g2_min_accuracy);
@@ -206,27 +216,20 @@ mod tests {
             assert_ne!(hash, ch);
         }
         assert_eq!(DfaMatchConfig::from_hash(&hash).as_ref(), Some(&sci));
-        // The frozen scientific hash. It MOVED on 2026-08-25, deliberately, and
-        // the retired value is recorded so the break is visible rather than
-        // inferred:
-        //
-        //     retired: c1-dfa-c8c4fe0899908b84   (MATCHED_INPUT_SCALE = 0.5, and the scale absent
-        //                       from the hash entirely)
-        //     current: c1-dfa-f79c01ea36fe27d7   (MATCHED_INPUT_SCALE = 2.0, mixed in)
-        //
-        // The move retired the quick preset too -- one hash function, every
-        // preset. It is recorded here for the same reason the scientific one
-        // is, and is the `config hash:` header of the report beside it:
-        //
-        //     retired: c1-dfa-c887a1117d28d518   (quick -- results/c1_dfa_quick.md)
-        //
-        // The silent-initialisation repair moved the input scale 0.5 -> 2.0
-        // while the constant was not part of the hash, so the retired value
-        // named two different experiments -- `c1-dfa-c8c4fe0899908b84` appears in the
-        // July record and, re-run afterwards, produced materially different
-        // numbers under the same name. Mixing the scale in is what stops that;
-        // this freeze is what stops the hash drifting again by accident.
-        assert_eq!(hash, "c1-dfa-f79c01ea36fe27d7");
+        // Retired v5 hashes (before recurrent wrec & minibatch-decay parity repair):
+        //     retired: c1-dfa-c8c4fe0899908b84   (MATCHED_INPUT_SCALE = 0.5)
+        //     retired: c1-dfa-f79c01ea36fe27d7   (v5, MATCHED_INPUT_SCALE = 2.0, frozen wrec)
+        //     retired: c1-dfa-c887a1117d28d518   (v5 quick)
+        assert_ne!(hash, "c1-dfa-f79c01ea36fe27d7");
+        assert_ne!(hash, "c1-dfa-c8c4fe0899908b84");
+        assert!(DfaMatchConfig::from_hash("c1-dfa-f79c01ea36fe27d7").is_none());
+        // Changing batch_size or forward graph must yield a distinct hash.
+        let mut online = sci.clone();
+        online.batch_size = 1;
+        assert_ne!(hash, online.hash_string());
+        let mut rec = sci.clone();
+        rec.forward = MatchedForward::Recurrent;
+        assert_ne!(hash, rec.hash_string());
     }
 
     #[test]

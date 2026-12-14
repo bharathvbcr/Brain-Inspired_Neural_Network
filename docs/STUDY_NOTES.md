@@ -242,6 +242,31 @@ That two-class task has a 50% chance baseline; SHD has twenty classes and a 5% u
 
 Some earlier local-learning results were withdrawn after discovering an input scale that left the matched forward pass without spikes. That is analogous to interpreting a perturbation in a preparation that was not responding in the first place. The repaired results, and the limits of the now-easy task, are explained in the [rerun report](../results/RESULT_2026-08-25_MATCHED_ARCH_RERUN.md). Failure of one tested rule does not establish impossibility of biological local learning.
 
+### Repaired REINFORCE and recurrent matched-architecture baselines
+
+**Superseded broken findings (do not cite):**
+
+- **Deep REINFORCE arms (`MatchedRlDeepLearnedFb`, `MatchedRl3LayerLearnedFb`, `MatchedRl4LayerLearnedFb`)** prior to protocol `c1-rl-v13-*` omitted reward `r` from `w_out` updates (`eta * (a - p) * e_out`), evaluated spike surrogates after resetting `u` to `V_RESET` (dropping threshold surrogate from `1.0` to `0.0278`), retained silent `in_scale = 0.5` / `h_scale = 0.3 / sqrt(fan_in)`, and omitted readout bias `by`.
+- **20-class SHD REINFORCE arms (`ShdRlReinforceFb`, `ShdRlLearnedFb`)** prior to protocols `c1-shd-cal-v30-*` / `c1-shd-full-v31-*` multiplied `reward * (1 - probs[a])` by a 1D vector `B_i`, stripping class directionality on 20-class SHD.
+- **Recurrent `MatchedDfa` and `MatchedRl*` comparisons** prior to `c1-dfa-v6-*` / `c1-rl-v13-*` left `wrec` frozen on `MatchedForward::Recurrent` and applied per-minibatch rather than per-example-scaled weight decay, unlike `MatchedLocal`.
+
+**Verified multi-seed results after repair (frozen hashes `c1-118207fbc3eaba53`, `c1-shd-cal-eb3cb5d93417a638`, and `c1-shd-full-2c93117075740ed0` remain unchanged; repaired runs emit fresh `c1-rl-v13-*`, `c1-dfa-v6-*`, `c1-shd-cal-v30-*`, and `c1-shd-full-v31-*` hashes):**
+
+| Assay (shared grid) | Arm | Seeds | Mean accuracy | SD | SE | Kill criterion |
+|---|---|---:|---:|---:|---:|---|
+| Deep RL vs `MatchedDeepGradient` (width 64, `η=0.05`, `η_b=0.01`, 40 epochs) | `MatchedRlDeepLearnedFb` (2L) | 20 | 0.9712 | 0.0508 | 0.0114 | **PASS** (`> 0.50 + 2 SE`) |
+| Deep RL vs `MatchedDeepGradient` (width 64, `η=0.05`, `η_b=0.01`, 40 epochs) | `MatchedRl3LayerLearnedFb` (3L) | 20 | 1.0000 | 0.0000 | 0.0000 | **PASS** (`> 0.50 + 2 SE`) |
+| Deep RL vs `MatchedDeepGradient` (width 64, `η=0.05`, `η_b=0.01`, 40 epochs) | `MatchedRl4LayerLearnedFb` (4L) | 20 | 0.9913 | 0.0186 | 0.0042 | **PASS** (`> 0.50 + 2 SE`) |
+| Deep RL vs `MatchedDeepGradient` (width 64, `η=0.05`, 40 epochs) | `MatchedDeepGradient` (2L/3L/4L) | 20 | 0.5500 | 0.0000 | 0.0000 | Historical SGD reference |
+| 20-class SHD synthetic benchmark (`h=64`, `lr=0.003`, 60 epochs) | `ShdBroadcastPm1` | 5 | 0.0500 | 0.0000 | 0.0000 | Chance baseline (1/20) |
+| 20-class SHD synthetic benchmark (`h=64`, `lr=0.003`, 60 epochs) | `ShdRlReinforceFb` (2D `B`) | 5 | 0.3433 | 0.1372 | 0.0614 | **PASS** (`+4.78 SE` vs `Pm1`) |
+| 20-class SHD synthetic benchmark (`h=64`, `lr=0.003`, 60 epochs) | `ShdRlLearnedFb` (2D `B`) | 5 | 0.3300 | 0.0415 | 0.0186 | **PASS** (`+15.05 SE` vs `Pm1`) |
+| 20-class SHD synthetic benchmark (`h=64`, `lr=0.003`, 60 epochs) | `ShdDfa` / `ShdSuperSpikeCeiling` | 5 | 0.8333 / 0.8967 | 0.0456 / 0.0342 | 0.0204 / 0.0153 | Reference ceilings |
+| Matched parity (`h=64`, `η=0.05`, `λ=1e-4`, `batch=20`, 40 epochs) — FeedForward | `MatchedLocal` / `MatchedDfa` / `MatchedRlReinforceFb` / `MatchedRlLearnedFb` / `MatchedGradient` | 20 | 0.6375 / 0.7475 / 0.7300 / 0.8475 / 1.0000 | 0.1034 / 0.1734 / 0.1784 / 0.1946 / 0.0000 | 0.0231 / 0.0388 / 0.0399 / 0.0435 / 0.0000 | **PASS** (`wrec = 0` preserved) |
+| Matched parity (`h=64`, `η=0.05`, `λ=1e-4`, `batch=20`, 40 epochs) — Recurrent | `MatchedLocal` / `MatchedDfa` / `MatchedRlReinforceFb` / `MatchedRlLearnedFb` / `MatchedGradient` | 20 | 0.5450 / 0.9625 / 0.9675 / 0.9875 / 1.0000 | 0.0359 / 0.0547 / 0.0474 / 0.0329 / 0.0000 | 0.0080 / 0.0122 / 0.0106 / 0.0074 / 0.0000 | **PASS** (`wrec` active on all arms) |
+
+Note: on the 20-class SHD synthetic benchmark, `ModulatorScale` RMS was `0.00557` (`ShdDfa`), `0.00899` (`ShdRlReinforceFb`, `1.61×` vs `ShdDfa`), and `0.03604` (`ShdRlLearnedFb`, `6.47×` vs `ShdDfa`). Full-corpus SHD reruns on the 8,156/2,264 binary corpus should be executed under `c1-shd-full-v31-*` once the corpus is present on the host.
+
 ## 10. Reading the filenames and status labels
 
 | Label | Translation |

@@ -104,6 +104,8 @@ pub struct MatchedArch {
     pub(crate) beta: f32,
     /// Membrane leak `α = exp(−1/τ_m)`, τ_m shared with the engine.
     pub(crate) alpha: f32,
+    /// Whether this graph carries a live `hidden × hidden` recurrent matrix.
+    pub(crate) recurrent: bool,
     pub(crate) win: Vec<f32>,
     pub(crate) wrec: Vec<f32>,
     pub(crate) wout: Vec<f32>,
@@ -217,6 +219,7 @@ impl MatchedArch {
             hidden,
             beta,
             alpha: (-1.0f32 / DEFAULT_TAU_M).exp(),
+            recurrent,
             win,
             wrec,
             wout,
@@ -399,6 +402,7 @@ pub struct MatchedLocal {
     arch: MatchedArch,
     eta: f32,
     lambda: f32,
+    batch_size: usize,
     rng: Rng,
 }
 
@@ -427,8 +431,21 @@ impl MatchedLocal {
             arch: MatchedArch::on(forward, hidden, beta, seed),
             eta,
             lambda,
+            batch_size: 1,
             rng: Rng::new(seed ^ 0x3FAC_7012_0000_00F1),
         }
+    }
+
+    /// Configure minibatch size (default `1`, matching online protocol v4).
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        assert!(batch_size >= 1, "batch_size must be >= 1");
+        self.batch_size = batch_size;
+        self
+    }
+
+    /// Configured minibatch size.
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
     }
 
     /// Train with the local rule and evaluate. Same contract as the references.
@@ -441,8 +458,17 @@ impl MatchedLocal {
         assert!(!train.is_empty(), "matched local needs training data");
         assert!(!test.is_empty(), "matched local needs test data");
         for _ in 0..epochs {
-            for (x1, x2, y) in train {
-                self.local_step(x1, x2, *y);
+            if self.batch_size == 1 {
+                for (x1, x2, y) in train {
+                    self.local_step(x1, x2, *y);
+                }
+            } else {
+                let mut start = 0;
+                while start < train.len() {
+                    let end = (start + self.batch_size).min(train.len());
+                    self.local_batch(&train[start..end]);
+                    start = end;
+                }
             }
         }
         let (accuracy, loss) = self.arch.evaluate(test);
@@ -453,11 +479,95 @@ impl MatchedLocal {
         }
     }
 
+    /// One minibatch three-factor update with per-example scaled weight decay.
+    fn local_batch(&mut self, batch: &[GradientExample]) {
+        let h = self.arch.hidden;
+        let alpha = self.arch.alpha;
+        let beta = self.arch.beta;
+        let recurrent = self.arch.recurrent;
+        let theta = THETA_REST;
+        let nb = batch.len().max(1) as f32;
+
+        let mut dwin = vec![0.0f32; h * N_IN];
+        let mut dwrec = if recurrent {
+            vec![0.0f32; h * h]
+        } else {
+            Vec::new()
+        };
+        let mut dwout = vec![0.0f32; h];
+        let mut dby = 0.0f32;
+
+        for (x1, x2, y) in batch {
+            let cache = self.arch.forward(x1, x2);
+            let p = sigmoid(cache.logit);
+            let a = if self.rng.next_f32() < p { 1.0f32 } else { 0.0 };
+            let reward = if (a - *y).abs() < 0.5 { 1.0f32 } else { -1.0 };
+            let m = reward;
+            let e_out_scale = a - p;
+
+            for i in 0..h {
+                dwout[i] += m * e_out_scale * cache.rates[i];
+            }
+            dby += m * e_out_scale;
+
+            for i in 0..h {
+                let mut ei0 = 0.0f32;
+                let mut ei1 = 0.0f32;
+                let mut erow = if recurrent {
+                    vec![0.0f32; h]
+                } else {
+                    Vec::new()
+                };
+                for t in 0..T {
+                    let surr = surrogate(cache.u[i][t] - theta, beta);
+                    ei0 = alpha * ei0 + surr * cache.x[t][0];
+                    ei1 = alpha * ei1 + surr * cache.x[t][1];
+                    if recurrent {
+                        if t > 0 {
+                            for k in 0..h {
+                                erow[k] = alpha * erow[k] + surr * cache.s[k][t - 1];
+                            }
+                        } else {
+                            for k in 0..h {
+                                erow[k] *= alpha;
+                            }
+                        }
+                    }
+                }
+                dwin[i * N_IN] += m * ei0;
+                dwin[i * N_IN + 1] += m * ei1;
+                if recurrent {
+                    for k in 0..h {
+                        dwrec[i * h + k] += m * erow[k];
+                    }
+                }
+            }
+        }
+
+        let decay = per_example_batch_decay(self.lambda, batch.len());
+        for i in 0..h {
+            let w = &mut self.arch.wout[i];
+            *w += self.eta * (dwout[i] / nb) - decay * *w;
+        }
+        self.arch.by += self.eta * (dby / nb);
+        for i in 0..h * N_IN {
+            let w = &mut self.arch.win[i];
+            *w += self.eta * (dwin[i] / nb) - decay * *w;
+        }
+        if recurrent {
+            for i in 0..h * h {
+                let w = &mut self.arch.wrec[i];
+                *w += self.eta * (dwrec[i] / nb) - decay * *w;
+            }
+        }
+    }
+
     /// One online three-factor update on a single example.
     fn local_step(&mut self, x1: &[f32; T], x2: &[f32; T], y: f32) {
         let h = self.arch.hidden;
         let alpha = self.arch.alpha;
         let beta = self.arch.beta;
+        let recurrent = self.arch.recurrent;
         let cache = self.arch.forward(x1, x2);
 
         // Readout as a Bernoulli policy; reward is the single broadcast scalar.
@@ -469,30 +579,42 @@ impl MatchedLocal {
         // Per-synapse hidden eligibility: e_ij = Σ_t α·e + σ'(u_i[t]) · pre_j[t].
         // Input eligibility (pre = x_j) and recurrent eligibility (pre = s_k[t-1]).
         let mut e_in = vec![0.0f32; h * N_IN];
-        let mut e_rec = vec![0.0f32; h * h];
+        let mut e_rec = if recurrent {
+            vec![0.0f32; h * h]
+        } else {
+            Vec::new()
+        };
         let theta = THETA_REST;
         for i in 0..h {
             let mut ei0 = 0.0f32;
             let mut ei1 = 0.0f32;
-            let mut erow = vec![0.0f32; h];
+            let mut erow = if recurrent {
+                vec![0.0f32; h]
+            } else {
+                Vec::new()
+            };
             for t in 0..T {
                 let surr = surrogate(cache.u[i][t] - theta, beta);
                 ei0 = alpha * ei0 + surr * cache.x[t][0];
                 ei1 = alpha * ei1 + surr * cache.x[t][1];
-                if t > 0 {
-                    for k in 0..h {
-                        erow[k] = alpha * erow[k] + surr * cache.s[k][t - 1];
-                    }
-                } else {
-                    for k in 0..h {
-                        erow[k] *= alpha;
+                if recurrent {
+                    if t > 0 {
+                        for k in 0..h {
+                            erow[k] = alpha * erow[k] + surr * cache.s[k][t - 1];
+                        }
+                    } else {
+                        for k in 0..h {
+                            erow[k] *= alpha;
+                        }
                     }
                 }
             }
             e_in[i * N_IN] = ei0;
             e_in[i * N_IN + 1] = ei1;
-            for k in 0..h {
-                e_rec[i * h + k] = erow[k];
+            if recurrent {
+                for k in 0..h {
+                    e_rec[i * h + k] = erow[k];
+                }
             }
         }
 
@@ -513,12 +635,27 @@ impl MatchedLocal {
                 let w = &mut self.arch.win[idx];
                 *w += self.eta * m * e_in[idx] - self.lambda * *w;
             }
-            for k in 0..h {
-                let idx = i * h + k;
-                let w = &mut self.arch.wrec[idx];
-                *w += self.eta * m * e_rec[idx] - self.lambda * *w;
+            if recurrent {
+                for k in 0..h {
+                    let idx = i * h + k;
+                    let w = &mut self.arch.wrec[idx];
+                    *w += self.eta * m * e_rec[idx] - self.lambda * *w;
+                }
             }
         }
+    }
+}
+
+/// Compound per-example weight decay across a minibatch of `batch_len` examples.
+///
+/// When `batch_len == 1`, returns `lambda` directly so online updates match
+/// `MatchedLocal` bit-for-bit without double decay.
+#[inline]
+pub(crate) fn per_example_batch_decay(lambda: f32, batch_len: usize) -> f32 {
+    if batch_len <= 1 || lambda == 0.0 {
+        lambda
+    } else {
+        1.0 - (1.0 - lambda).powi(batch_len as i32)
     }
 }
 

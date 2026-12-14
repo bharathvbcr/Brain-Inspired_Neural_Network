@@ -19,7 +19,6 @@
 use binn_core::Rng;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 
-use crate::credit::{CreditSignal, LearnedReinforceFeedback, ReinforceFeedback};
 use crate::matched_deep_gradient::{rescale_rms_to, ModulatorScale};
 
 /// Init scale for the readout matrix, shared by every arm.
@@ -382,30 +381,42 @@ impl ShdDfa {
     }
 }
 
-/// REINFORCE × frozen per-hidden feedback `B_i` (matched-mech RL×B parity).
+/// REINFORCE × frozen 2D class-indexed feedback `B[i, a]` (multiclass RL×B parity).
 ///
 /// Readout uses the same categorical REINFORCE term as [`ShdBroadcastPm1`].
-/// Hidden plasticity is `B_i · r · (1 − p_a)` × eligibility — directional
-/// REINFORCE projected through frozen Uniform[-1,1] `B` (production
-/// [`ReinforceFeedback`] lineage), not flat reward broadcast.
+/// Hidden plasticity is `B[i * n_classes + a] · r · (1 − p_a)` × eligibility —
+/// class-addressed directional REINFORCE projected through frozen 2D `B`
+/// (layout and scale matched to [`ShdDfa`]), restoring class directionality on
+/// 20-class SHD.
 #[derive(Clone, Debug)]
 pub struct ShdRlReinforceFb {
     arch: ShdArch,
     lr: f32,
-    /// Frozen per-hidden `B_i ∈ [-1, 1]`.
+    /// Frozen 2D class-indexed feedback `B[i * n_classes + k]` (scale-matched to `wout`).
     feedback: Vec<f32>,
     rng: Rng,
+    modulator: ModulatorScale,
 }
 
 impl ShdRlReinforceFb {
     pub fn new(ex: &ShdExample, cfg: ShdTrainConfig, seed: u64) -> Self {
-        let feedback = ReinforceFeedback::new(cfg.hidden, seed).weights().to_vec();
+        let mut frng = Rng::new(seed ^ 0xF1B0_54D0_0000_00F1);
+        let fb_scale = shd_out_scale(cfg.hidden);
+        let feedback: Vec<f32> = (0..cfg.hidden * cfg.n_classes)
+            .map(|_| (frng.next_f32() * 2.0 - 1.0) * fb_scale)
+            .collect();
         Self {
             arch: ShdArch::new(ex.n_in, ex.t, cfg.n_classes, cfg.hidden, cfg.beta, seed),
             lr: cfg.lr,
             feedback,
             rng: Rng::new(seed ^ 0xFB54_D0A1_0000_00F1),
+            modulator: ModulatorScale::new(),
         }
+    }
+
+    /// Realised RMS of the hidden-layer modulator for cross-arm scale parity.
+    pub fn modulator_scale(&self) -> ModulatorScale {
+        self.modulator
     }
 
     pub fn train_and_evaluate(
@@ -427,6 +438,7 @@ impl ShdRlReinforceFb {
         }
     }
 
+    /// Flattened 2D `hidden × n_classes` feedback matrix (`i * n_classes + k`).
     pub fn feedback_weights(&self) -> &[f32] {
         &self.feedback
     }
@@ -449,32 +461,50 @@ impl ShdRlReinforceFb {
             }
             self.arch.bout[k] += self.lr * reward * adv;
         }
+        let mut mods = vec![0.0f32; h];
         for i in 0..h {
-            let m = self.feedback[i] * directional;
+            let m = self.feedback[i * c + a] * directional;
+            mods[i] = m;
             for j in 0..n_in {
                 self.arch.win[i * n_in + j] += self.lr * m * e_in[i * n_in + j];
             }
         }
+        self.modulator.observe(&mods);
     }
 }
 
-/// Online Learned Feedback Alignment on SHD audio benchmark.
+/// Online Learned Feedback Alignment on SHD audio benchmark with 2D class-indexed `B[i, a]`.
 #[derive(Clone, Debug)]
 pub struct ShdRlLearnedFb {
     arch: ShdArch,
     lr: f32,
-    feedback: LearnedReinforceFeedback,
+    lr_b: f32,
+    /// Learned 2D class-indexed feedback `B[i * n_classes + k]`, clamped to `[-1.0, 1.0]`.
+    feedback: Vec<f32>,
     rng: Rng,
+    modulator: ModulatorScale,
 }
 
 impl ShdRlLearnedFb {
     pub fn new(ex: &ShdExample, cfg: ShdTrainConfig, seed: u64) -> Self {
+        let mut frng = Rng::new(seed ^ 0xF1B0_54D0_0000_00F1);
+        let fb_scale = shd_out_scale(cfg.hidden);
+        let feedback: Vec<f32> = (0..cfg.hidden * cfg.n_classes)
+            .map(|_| (frng.next_f32() * 2.0 - 1.0) * fb_scale)
+            .collect();
         Self {
             arch: ShdArch::new(ex.n_in, ex.t, cfg.n_classes, cfg.hidden, cfg.beta, seed),
             lr: cfg.lr,
-            feedback: LearnedReinforceFeedback::new(cfg.hidden, seed, 0.01),
+            lr_b: 0.01 * fb_scale,
+            feedback,
             rng: Rng::new(seed ^ 0xFB54_D0A1_0000_00F2),
+            modulator: ModulatorScale::new(),
         }
+    }
+
+    /// Realised RMS of the hidden-layer modulator for cross-arm scale parity.
+    pub fn modulator_scale(&self) -> ModulatorScale {
+        self.modulator
     }
 
     pub fn train_and_evaluate(
@@ -496,17 +526,14 @@ impl ShdRlLearnedFb {
         }
     }
 
-    /// The current feedback vector `B`.
+    /// The current flattened 2D `hidden × n_classes` feedback matrix `B`.
     ///
     /// Mirrors [`ShdRlReinforceFb::feedback_weights`], and exists for the same
     /// reason it does: `B` is the **only** thing distinguishing these two arms.
     /// Both sample an action, both reward `±1`, both update `wout` identically;
-    /// this one learns `B` and the other holds it frozen. Without an accessor
-    /// that difference is unobservable from outside, and an arm that silently
-    /// stopped updating `B` would keep reporting a finite accuracy under a name
-    /// that says it learns its feedback.
+    /// this one learns `B` and the other holds it frozen.
     pub fn feedback_weights(&self) -> &[f32] {
-        self.feedback.weights()
+        &self.feedback
     }
 
     fn step(&mut self, ex: &ShdExample) {
@@ -520,9 +547,6 @@ impl ShdRlLearnedFb {
         let n_in = self.arch.n_in;
         let c = self.arch.n_classes;
 
-        let fb_sig = self.feedback.credit(directional);
-        self.feedback.update(directional, &rates);
-
         for k in 0..c {
             let adv = if k == a { 1.0 } else { 0.0 } - probs[k];
             for i in 0..h {
@@ -530,12 +554,19 @@ impl ShdRlLearnedFb {
             }
             self.arch.bout[k] += self.lr * reward * adv;
         }
+        let mut mods = vec![0.0f32; h];
         for i in 0..h {
-            let m = fb_sig.for_post(i as u32);
+            let fb_idx = i * c + a;
+            let m = self.feedback[fb_idx] * directional;
+            mods[i] = m;
             for j in 0..n_in {
                 self.arch.win[i * n_in + j] += self.lr * m * e_in[i * n_in + j];
             }
+            // Update only the sampled-class column B[i * c + a], clamped to [-1.0, 1.0].
+            self.feedback[fb_idx] =
+                (self.feedback[fb_idx] + self.lr_b * directional * rates[i]).clamp(-1.0, 1.0);
         }
+        self.modulator.observe(&mods);
     }
 }
 
@@ -1285,9 +1316,15 @@ mod tests {
             epochs: 1,
         };
         let seed = 0x54D0_F1B0_0001;
-        let arm = ShdRlReinforceFb::new(ex, cfg, seed);
-        let product = ReinforceFeedback::new(cfg.hidden, seed);
-        assert_eq!(arm.feedback_weights(), product.weights());
+        let arm_a = ShdRlReinforceFb::new(ex, cfg, seed);
+        let arm_b = ShdRlReinforceFb::new(ex, cfg, seed);
+        assert_eq!(arm_a.feedback_weights().len(), cfg.hidden * cfg.n_classes);
+        assert_eq!(arm_a.feedback_weights(), arm_b.feedback_weights());
+        let scale = shd_out_scale(cfg.hidden);
+        assert!(arm_a
+            .feedback_weights()
+            .iter()
+            .all(|&w| w.is_finite() && w.abs() <= scale + 1e-6));
     }
 
     #[test]
@@ -1306,17 +1343,8 @@ mod tests {
         assert_eq!(r.label, SHD_RL_REINFORCE_FB_LABEL);
         assert!(r.accuracy.is_finite());
         assert!(r.loss.is_finite());
+        assert!(arm.modulator_scale().rms() > 0.0);
     }
-
-    // ---- ShdRlLearnedFb, 2026-09-07 ----------------------------------------
-    //
-    // This arm had **no test at all**. The two `rl_fb_*` tests above read as its
-    // coverage and are not: they construct `ShdRlReinforceFb`, the frozen-`B`
-    // sibling one line away in the source and one word away in the name. The
-    // only site in the workspace that built `ShdRlLearnedFb` was
-    // `synthetic-arm-smoke`, whose own header states that no accuracy it prints
-    // is evidence about anything -- so the arm was exercised exclusively by a
-    // binary that disclaims its own numbers.
 
     #[test]
     fn rl_learned_fb_starts_from_the_reinforce_lineage() {
@@ -1329,12 +1357,17 @@ mod tests {
             epochs: 1,
         };
         let seed = 0x54D0_F1B0_0002;
-        let arm = ShdRlLearnedFb::new(ex, cfg, seed);
-        let product = LearnedReinforceFeedback::new(cfg.hidden, seed, 0.01);
+        let learned = ShdRlLearnedFb::new(ex, cfg, seed);
+        let frozen = ShdRlReinforceFb::new(ex, cfg, seed);
         assert_eq!(
-            arm.feedback_weights(),
-            product.weights(),
-            "the learned arm must start from the same B the frozen arm holds, or \
+            learned.feedback_weights().len(),
+            cfg.hidden * cfg.n_classes,
+            "learned feedback must be a flattened 2D hidden * n_classes matrix"
+        );
+        assert_eq!(
+            learned.feedback_weights(),
+            frozen.feedback_weights(),
+            "the learned arm must start from the same 2D B the frozen arm holds, or \
              a difference between the two is a difference in initialisation \
              rather than in learning"
         );
@@ -1342,10 +1375,6 @@ mod tests {
 
     #[test]
     fn rl_learned_fb_actually_learns_its_feedback() {
-        // The load-bearing test. Deleting `self.feedback.update(..)` in `step`
-        // leaves an arm that trains, evaluates, reports a finite accuracy and a
-        // finite loss, and is `ShdRlReinforceFb` wearing the learned arm's
-        // label. Nothing else in this file would notice.
         let train = toy_data(40, 16, 8, 4, 3);
         let cfg = ShdTrainConfig {
             hidden: 32,
@@ -1356,6 +1385,7 @@ mod tests {
         };
         let mut arm = ShdRlLearnedFb::new(&train[0], cfg, 0xF1B0_54D0_0002);
         let before = arm.feedback_weights().to_vec();
+        assert_eq!(before.len(), cfg.hidden * cfg.n_classes);
         let test = toy_data(20, 16, 8, 4, 4);
         arm.train_and_evaluate(cfg.epochs, &train, &test);
         let after = arm.feedback_weights();
@@ -1364,25 +1394,88 @@ mod tests {
         assert_ne!(
             before.as_slice(),
             after,
-            "B is unchanged after training: this arm is the frozen-feedback one \
+            "2D B is unchanged after training: this arm is the frozen-feedback one \
              under a different name"
         );
         let moved = before.iter().zip(after).filter(|(a, b)| a != b).count();
         assert!(
             moved * 4 >= before.len(),
             "only {moved} of {} feedback weights moved; a learned-feedback arm \
-             that updates a handful of units is not learning its feedback",
+             that updates a handful of entries is not learning its 2D feedback",
             before.len()
         );
         for (i, b) in after.iter().enumerate() {
-            assert!(b.is_finite(), "feedback weight {i} is not finite: {b}");
+            assert!(
+                b.is_finite() && (-1.0..=1.0).contains(b),
+                "feedback weight {i} out of [-1, 1] or non-finite: {b}"
+            );
         }
-        // The `[-1, 1]` clamp is NOT asserted here. At `lr_b = 0.01` over four
-        // epochs of a toy task `B` never approaches the bound, so the assertion
-        // would pass whether or not the clamp existed -- verified by deleting
-        // the clamp and watching this test stay green. It is tested where it
-        // can fail, at its owner: `credit.rs`,
-        // `learned_reinforce_feedback_is_clamped_to_the_unit_interval`.
+        assert!(arm.modulator_scale().rms() > 0.0);
+    }
+
+    #[test]
+    fn rl_fb_2d_modulation_changes_sign_across_classes() {
+        // With 2D class-indexed feedback B[i * c + a], different sampled classes
+        // produce opposite-sign modulators for the same hidden unit i when
+        // B[i, c1] and B[i, c2] have opposite signs, restoring class directionality.
+        let ex = &toy_data(1, 16, 8, 20, 11)[0];
+        let cfg = ShdTrainConfig {
+            hidden: 32,
+            n_classes: 20,
+            lr: 0.05,
+            beta: 5.0,
+            epochs: 1,
+        };
+        let arm = ShdRlReinforceFb::new(ex, cfg, 0xC1A5_5D1A);
+        let fb = arm.feedback_weights();
+        assert_eq!(fb.len(), cfg.hidden * cfg.n_classes);
+        let directional = 1.0f32 * (1.0 - 0.05); // positive reward * (1 - p_a) > 0
+        let mut units_with_both_signs = 0usize;
+        for i in 0..cfg.hidden {
+            let row = &fb[i * cfg.n_classes..(i + 1) * cfg.n_classes];
+            let has_pos = row.iter().any(|&b| b * directional > 0.0);
+            let has_neg = row.iter().any(|&b| b * directional < 0.0);
+            if has_pos && has_neg {
+                units_with_both_signs += 1;
+            }
+        }
+        assert!(
+            units_with_both_signs >= cfg.hidden / 2,
+            "2D class-indexed feedback should yield both positive and negative \
+             modulations across the 20 classes for most hidden units; got {units_with_both_signs}/{}",
+            cfg.hidden
+        );
+    }
+
+    #[test]
+    fn rl_learned_fb_single_step_updates_only_sampled_class_column() {
+        let train = toy_data(4, 16, 8, 5, 7);
+        let cfg = ShdTrainConfig {
+            hidden: 16,
+            n_classes: 5,
+            lr: 0.05,
+            beta: 5.0,
+            epochs: 1,
+        };
+        let mut arm = ShdRlLearnedFb::new(&train[0], cfg, 0x5106_0001);
+        let before = arm.feedback_weights().to_vec();
+        arm.step(&train[0]);
+        let after = arm.feedback_weights();
+
+        let mut changed_classes = std::collections::BTreeSet::new();
+        for i in 0..cfg.hidden {
+            for k in 0..cfg.n_classes {
+                let idx = i * cfg.n_classes + k;
+                if (before[idx] - after[idx]).abs() > 0.0 {
+                    changed_classes.insert(k);
+                }
+            }
+        }
+        assert_eq!(
+            changed_classes.len(),
+            1,
+            "a single step must update only the sampled-class column; changed classes: {changed_classes:?}"
+        );
     }
 
     #[test]

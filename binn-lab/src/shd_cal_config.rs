@@ -20,11 +20,19 @@ pub const C1_SHD_CAL_PROTOCOL_VERSION: u64 = 27;
 pub const C1_SHD_CAL_PROTOCOL_VERSION_V26: u64 = 26;
 /// Full-corpus SHD + SuperSpike ceiling (distinct from p27 / proto-135).
 pub const C1_SHD_FULL_PROTOCOL_VERSION: u64 = 29;
+/// Repaired SHD calibration protocol (30 = 2D class-indexed RL×B feedback).
+pub const C1_SHD_CAL_REPAIRED_PROTOCOL_VERSION: u64 = 30;
+/// Repaired full-corpus SHD + SuperSpike ceiling (31 = 2D class-indexed RL×B feedback).
+pub const C1_SHD_FULL_REPAIRED_PROTOCOL_VERSION: u64 = 31;
 
 pub const C1_SHD_CAL_EXPERIMENT: &str = "c1-shd-cal";
 pub const C1_SHD_FULL_EXPERIMENT: &str = "c1-shd-full";
 pub const C1_SHD_CAL_HASH_PREFIX: &str = "c1-shd-cal-";
 pub const C1_SHD_FULL_HASH_PREFIX: &str = "c1-shd-full-";
+/// Fresh hash prefix for repaired 2D-feedback SHD calibration (protocol 30).
+pub const C1_SHD_CAL_REPAIRED_HASH_PREFIX: &str = "c1-shd-cal-v30-";
+/// Fresh hash prefix for repaired 2D-feedback full-corpus SHD (protocol 31).
+pub const C1_SHD_FULL_REPAIRED_HASH_PREFIX: &str = "c1-shd-full-v31-";
 /// Frozen scientific hash for protocol-26 (broadcast / DFA / e-prop only).
 pub const C1_SHD_CAL_V26_SCIENTIFIC_HASH: &str = "c1-shd-cal-de44bb52bbd28fbc";
 /// Frozen protocol-27 scientific hash (`shd_hidden=128`). Do not remassage.
@@ -190,6 +198,40 @@ impl ShdCalConfig {
         c
     }
 
+    /// Protocol-30 repaired SHD calibration (2D class-indexed RL×B feedback).
+    ///
+    /// Emits a fresh `c1-shd-cal-v30-*` hash without altering frozen p27
+    /// (`c1-shd-cal-eb3cb5d93417a638`).
+    pub fn scientific_repaired() -> Self {
+        let mut c = Self::scientific();
+        c.protocol_version = C1_SHD_CAL_REPAIRED_PROTOCOL_VERSION;
+        c
+    }
+
+    /// Protocol-31 repaired full-corpus SHD + SuperSpike ceiling (2D class-indexed RL×B).
+    ///
+    /// Emits a fresh `c1-shd-full-v31-*` hash without altering frozen p29
+    /// (`c1-shd-full-2c93117075740ed0`).
+    pub fn scientific_full_repaired() -> Self {
+        let mut c = Self::scientific_full();
+        c.protocol_version = C1_SHD_FULL_REPAIRED_PROTOCOL_VERSION;
+        c
+    }
+
+    /// Quick CI fixture preset for protocol-30 repaired SHD calibration.
+    pub fn quick_repaired() -> Self {
+        let mut c = Self::quick();
+        c.protocol_version = C1_SHD_CAL_REPAIRED_PROTOCOL_VERSION;
+        c
+    }
+
+    /// Quick CI fixture preset for protocol-31 repaired full-corpus SHD.
+    pub fn quick_full_repaired() -> Self {
+        let mut c = Self::quick_full();
+        c.protocol_version = C1_SHD_FULL_REPAIRED_PROTOCOL_VERSION;
+        c
+    }
+
     pub fn known_presets() -> Vec<Self> {
         vec![
             Self::scientific(),
@@ -198,13 +240,21 @@ impl ShdCalConfig {
             Self::scientific_v26(),
             Self::scientific_full(),
             Self::scientific_full_smoke(),
+            Self::scientific_repaired(),
+            Self::scientific_full_repaired(),
             Self::quick(),
             Self::quick_full(),
+            Self::quick_repaired(),
+            Self::quick_full_repaired(),
         ]
     }
 
     pub fn hash_prefix(&self) -> &'static str {
-        if self.protocol_version == C1_SHD_FULL_PROTOCOL_VERSION
+        if self.protocol_version == C1_SHD_FULL_REPAIRED_PROTOCOL_VERSION {
+            C1_SHD_FULL_REPAIRED_HASH_PREFIX
+        } else if self.protocol_version == C1_SHD_CAL_REPAIRED_PROTOCOL_VERSION {
+            C1_SHD_CAL_REPAIRED_HASH_PREFIX
+        } else if self.protocol_version == C1_SHD_FULL_PROTOCOL_VERSION
             || self.base.experiment.starts_with(C1_SHD_FULL_EXPERIMENT)
         {
             C1_SHD_FULL_HASH_PREFIX
@@ -356,5 +406,30 @@ mod tests {
         assert_eq!(smoke.hash_string(), C1_SHD_FULL_SMOKE_HASH);
         assert!(ShdCalConfig::from_hash(&full.hash_string()).is_some());
         assert!(ShdCalConfig::from_hash(&smoke.hash_string()).is_some());
+    }
+
+    #[test]
+    fn repaired_shd_hashes_diverge_from_frozen_p27_and_p29() {
+        let cal_v30 = ShdCalConfig::scientific_repaired();
+        let full_v31 = ShdCalConfig::scientific_full_repaired();
+        let h_cal = cal_v30.hash_string();
+        let h_full = full_v31.hash_string();
+
+        assert!(h_cal.starts_with(C1_SHD_CAL_REPAIRED_HASH_PREFIX));
+        assert!(h_full.starts_with(C1_SHD_FULL_REPAIRED_HASH_PREFIX));
+        assert_ne!(h_cal, C1_SHD_CAL_SCIENTIFIC_HASH);
+        assert_ne!(h_full, C1_SHD_FULL_SCIENTIFIC_HASH);
+        assert_ne!(h_cal, h_full);
+        assert_eq!(ShdCalConfig::from_hash(&h_cal).as_ref(), Some(&cal_v30));
+        assert_eq!(ShdCalConfig::from_hash(&h_full).as_ref(), Some(&full_v31));
+        // Frozen hashes remain intact and resolvable.
+        assert_eq!(
+            ShdCalConfig::scientific().hash_string(),
+            "c1-shd-cal-eb3cb5d93417a638"
+        );
+        assert_eq!(
+            ShdCalConfig::scientific_full().hash_string(),
+            "c1-shd-full-2c93117075740ed0"
+        );
     }
 }
