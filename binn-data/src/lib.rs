@@ -20,7 +20,7 @@ pub use credit_depth::{
     compose_target, draw_example, true_transition, CreditDepthConfig, CreditDepthExample,
     CreditDepthTask,
 };
-pub use datasets::{CoincidenceTask, TemporalClassification};
+pub use datasets::{CoincidenceTask, DelayedCoincidenceTask, TemporalClassification};
 pub use decoder::{Decoder, LatencyDecoder, PopulationDecoder, Prediction, SpikeLog};
 pub use encoder::{CellId, Encoder, LatencyEncoder, PopulationEncoder, Sample, SpikeEvent};
 pub use metrics::{ActivityComputeAccount, Metrics, WorkCosts, WorkCounters};

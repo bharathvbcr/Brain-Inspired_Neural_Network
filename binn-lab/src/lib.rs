@@ -46,6 +46,7 @@ pub mod runner_r2;
 pub mod runner_r2_credit;
 pub mod runner_rl_match;
 pub mod runner_shd_cal;
+pub mod runner_transfer_decomp;
 pub mod shd_cal_config;
 pub mod shd_dense;
 pub mod shd_sweep_runner;
@@ -73,7 +74,8 @@ pub use config::{
     C1_STRUCTURED_FB_FINTH_EXPERIMENT_PREFIX, C1_STRUCTURED_FB_FINTH_PROTOCOL_VERSION,
     C1_STRUCTURED_FB_PROTOCOL_VERSION, C1_STRUCTURED_FB_SOFT_EXPERIMENT_PREFIX,
     C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION, C1_STRUCTURED_FB_TEACH_EXPERIMENT_PREFIX,
-    C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION,
+    C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION, C1_TRANSFER_DECOMP_EXPERIMENT_PREFIX,
+    C1_TRANSFER_DECOMP_PROTOCOL_VERSION,
 };
 pub use credit_config::{
     CreditArm, CreditConfig, CREDIT_DFA_PROTOCOL_VERSION, CREDIT_EPROP_PROTOCOL_VERSION,
@@ -190,6 +192,12 @@ pub use runner_r2_credit::{
 };
 pub use runner_rl_match::{RlMatchReport, RlMatchRunner, RlMatchSeedResult};
 pub use runner_shd_cal::{ShdCalReport, ShdCalRunner, ShdCalSeedResult};
+pub use runner_transfer_decomp::{
+    compute_shapley, evaluate_clauses, split_to_dynamic_examples, BaselineSummary, ClauseVerdicts,
+    DecompVerdict, FactorRung, RungSummary, ShapleyAttribution, TransferDecompReport,
+    TransferDecompRunner, FACTOR_NAMES, T1_KNOCKOUT_DELTA, T2_ADDITIVITY_TOL, T4_HEADROOM_MAX,
+    T4_HEADROOM_MIN,
+};
 pub use shd_cal_config::{
     ShdCalConfig, C1_SHD_CAL_CHANCE, C1_SHD_CAL_EXPERIMENT, C1_SHD_CAL_HASH_PREFIX,
     C1_SHD_CAL_HIDDEN256_SCIENTIFIC_HASH, C1_SHD_CAL_PROTOCOL_VERSION,

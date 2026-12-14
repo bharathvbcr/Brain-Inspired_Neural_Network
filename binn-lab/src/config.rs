@@ -238,6 +238,17 @@ pub const C1_K_ANNEAL_EXPERIMENT_PREFIX: &str = "c1-k-anneal";
 /// Experiment-name prefix that marks counterfactual eligibility × margin (v29).
 pub const C1_COUNTERFACTUAL_EXPERIMENT_PREFIX: &str = "c1-sfb-cf";
 
+/// Opt-in 16-rung matched-to-live transfer-gap decomposition protocol (v30).
+///
+/// Decouples F1 (`reset_pairing_state`), F2 (`full_membrane_reset`),
+/// F3 (`natural_spiking`), and F4 (`all_units_selection`) on the live engine
+/// over [`binn_data::DelayedCoincidenceTask`]. Mixed into config hashes only
+/// for `c1-tdecomp*` presets so `c1-118207fbc3eaba53` stays bit-identical.
+pub const C1_TRANSFER_DECOMP_PROTOCOL_VERSION: u64 = 30;
+
+/// Experiment-name prefix that marks the 16-rung transfer-gap decomposition (v30).
+pub const C1_TRANSFER_DECOMP_EXPERIMENT_PREFIX: &str = "c1-tdecomp";
+
 /// Resolved protocol-29 counterfactual-credit parameters.
 ///
 /// Produced by [`Config::counterfactual_credit`], which returns `None` whenever
@@ -339,6 +350,33 @@ pub struct Config {
     pub cf_sigma_frac: f32,
     /// Protocol 29 candidate budget as a multiple of `k_wta`.
     pub cf_candidate_multiple: usize,
+    /// Opt-in F1 switch: clear `ThreeFactor.last_spike` pairing state at trial boundary.
+    ///
+    /// Defaults to `false` (retains pairing state unless a legacy isolation protocol
+    /// is active). Hashed only under [`C1_TRANSFER_DECOMP_PROTOCOL_VERSION`].
+    pub reset_pairing_state: bool,
+    /// Opt-in F2 switch: run C3-style full dynamic membrane reset at trial boundary.
+    ///
+    /// Defaults to `false` (canonical v2 soma `v` + `theta` only unless a legacy
+    /// isolation protocol is active). Hashed only under [`C1_TRANSFER_DECOMP_PROTOCOL_VERSION`].
+    pub full_membrane_reset: bool,
+    /// Opt-in F3 switch: keep finite hidden thresholds during integrate (no `theta = inf` mute).
+    ///
+    /// Defaults to `false`. Hashed only under [`C1_TRANSFER_DECOMP_PROTOCOL_VERSION`].
+    pub natural_spiking: bool,
+    /// Opt-in F4 switch: use [`binn_areas::SelectionMode::AllUnits`] instead of hard k-WTA.
+    ///
+    /// Defaults to `false` (`SelectionMode::HardKwta`). Hashed only under
+    /// [`C1_TRANSFER_DECOMP_PROTOCOL_VERSION`].
+    pub all_units_selection: bool,
+    /// Input feature channels for parameterized temporal tasks (default `2` for legacy C1).
+    ///
+    /// Hashed only under [`C1_TRANSFER_DECOMP_PROTOCOL_VERSION`].
+    pub n_features: usize,
+    /// Distractor pulse count for [`binn_data::DelayedCoincidenceTask`] (default `0`).
+    ///
+    /// Hashed only under [`C1_TRANSFER_DECOMP_PROTOCOL_VERSION`].
+    pub n_distractors: usize,
 }
 
 impl Config {
@@ -381,6 +419,12 @@ impl Config {
             cf_lambda: 0.0,
             cf_sigma_frac: 0.0,
             cf_candidate_multiple: 0,
+            reset_pairing_state: false,
+            full_membrane_reset: false,
+            natural_spiking: false,
+            all_units_selection: false,
+            n_features: 2,
+            n_distractors: 0,
         }
     }
 
@@ -1062,11 +1106,19 @@ impl Config {
 
     /// Local-assembly / dense-local train epochs over the frozen split.
     ///
-    /// Protocols 14 and 16 use a disclosed multi-epoch loop; all other C1
-    /// families stay single-pass (`1`). Not a Config field — keeps v2 hashes frozen.
+    /// Protocols 14 and 16 use a disclosed multi-epoch loop; protocol 30 uses
+    /// a disclosed multi-epoch schedule for the parameterized delayed temporal
+    /// task; all other C1 families stay single-pass (`1`). Not a Config field —
+    /// keeps v2 hashes frozen.
     #[inline]
     pub fn local_train_epochs(&self) -> usize {
-        if self.is_reinforce_fb_epoch_protocol() || self.is_structured_fb_epoch_protocol() {
+        if self.is_transfer_decomp_protocol() {
+            if self.quick {
+                6
+            } else {
+                20
+            }
+        } else if self.is_reinforce_fb_epoch_protocol() || self.is_structured_fb_epoch_protocol() {
             if self.quick {
                 C1_RFB_EPOCH_LOCAL_EPOCHS_QUICK
             } else {
@@ -1077,10 +1129,88 @@ impl Config {
         }
     }
 
+    /// True when this config selects the opt-in 16-rung transfer-gap decomposition (v30).
+    #[inline]
+    pub fn is_transfer_decomp_protocol(&self) -> bool {
+        self.experiment
+            .starts_with(C1_TRANSFER_DECOMP_EXPERIMENT_PREFIX)
+    }
+
+    /// Opt-in 16-rung transfer-gap decomposition preset (scientific, `n >= 10` seeds).
+    pub fn c1_transfer_decomp() -> Self {
+        let mut c = Self::c1_default();
+        c.experiment = C1_TRANSFER_DECOMP_EXPERIMENT_PREFIX.into();
+        c.master_seed = 0xC17D_EC00_0001;
+        c.n_seeds = 10;
+        c.scientific_n_seeds = 10;
+        c.n_features = 4;
+        c.sequence_len = 12;
+        c.max_lag = 1;
+        c.n_distractors = 1;
+        c.n_hidden = 64;
+        c.k_wta = 2;
+        c.p_sparse = 0.02;
+        c.init_w = 0.56;
+        c.eta = 0.005;
+        c.lambda = 0.001;
+        c.tau_e = 60.0;
+        c.n_train = 120;
+        c.n_test = 40;
+        c.bptt_epochs = 20;
+        c.bptt_lr = 0.02;
+        c.matched_budget_repeat = false;
+        c
+    }
+
+    /// Quick smoke preset for the 16-rung transfer-gap decomposition (unit tests / CI).
+    pub fn c1_transfer_decomp_quick() -> Self {
+        let mut c = Self::c1_transfer_decomp();
+        c.experiment = format!("{C1_TRANSFER_DECOMP_EXPERIMENT_PREFIX}-quick");
+        c.quick = true;
+        c.n_seeds = 2;
+        c.n_hidden = 32;
+        c.n_train = 24;
+        c.n_test = 16;
+        c.bptt_epochs = 6;
+        c
+    }
+
+    /// Configure the four decoupled transfer-decomposition factors (F1, F2, F3, F4).
+    pub fn with_factors(
+        mut self,
+        reset_pairing_state: bool,
+        full_membrane_reset: bool,
+        natural_spiking: bool,
+        all_units_selection: bool,
+    ) -> Self {
+        self.reset_pairing_state = reset_pairing_state;
+        self.full_membrane_reset = full_membrane_reset;
+        self.natural_spiking = natural_spiking;
+        self.all_units_selection = all_units_selection;
+        self
+    }
+
+    /// Configure [`binn_data::DelayedCoincidenceTask`] parameters on a decomposition preset.
+    pub fn with_delayed_task(
+        mut self,
+        n_features: usize,
+        sequence_len: usize,
+        max_lag: usize,
+        n_distractors: usize,
+    ) -> Self {
+        self.n_features = n_features.max(2);
+        self.max_lag = max_lag.max(1);
+        self.sequence_len = sequence_len.max(self.max_lag + 2);
+        self.n_distractors = n_distractors;
+        self
+    }
+
     /// Protocol version mixed into [`Self::hash`].
     #[inline]
     pub fn protocol_version(&self) -> u64 {
-        if self.is_k_anneal_protocol() {
+        if self.is_transfer_decomp_protocol() {
+            C1_TRANSFER_DECOMP_PROTOCOL_VERSION
+        } else if self.is_k_anneal_protocol() {
             C1_K_ANNEAL_PROTOCOL_VERSION
         } else if self.is_reinforce_fb_learned_protocol() {
             C1_RFB_LEARNED_PROTOCOL_VERSION
@@ -1261,6 +1391,16 @@ impl Config {
             mix(&mut h, self.max_fan_out as u64);
             mix(&mut h, u64::from(self.init_w_rescale));
             mix(&mut h, u64::from(self.readout_gain_normalize));
+        }
+        // Transfer-gap decomposition switches and task knobs: mix only under v30
+        // so c1-118207fbc3eaba53 and every archived v2-v29 hash stay byte-identical.
+        if self.is_transfer_decomp_protocol() {
+            mix(&mut h, u64::from(self.reset_pairing_state));
+            mix(&mut h, u64::from(self.full_membrane_reset));
+            mix(&mut h, u64::from(self.natural_spiking));
+            mix(&mut h, u64::from(self.all_units_selection));
+            mix(&mut h, self.n_features as u64);
+            mix(&mut h, self.n_distractors as u64);
         }
         h
     }
@@ -1841,6 +1981,42 @@ mod tests {
         assert_ne!(v21.hash_string(), v23.hash_string());
         assert_ne!(v23.hash_string(), v24.hash_string());
         assert!((v21.soft_k_wta_temperature().unwrap() - C1_SFB_SOFT_TEMPERATURE).abs() < 1e-6);
+    }
+
+    #[test]
+    fn transfer_decomp_protocol_v30_hashes_are_distinct_and_preserve_canonical_c1() {
+        assert_eq!(Config::c1_default().hash_string(), "c1-118207fbc3eaba53");
+        assert!(!Config::c1_default().reset_pairing_state);
+        assert!(!Config::c1_default().full_membrane_reset);
+        assert!(!Config::c1_default().natural_spiking);
+        assert!(!Config::c1_default().all_units_selection);
+        assert_eq!(Config::c1_default().n_features, 2);
+        assert_eq!(Config::c1_default().n_distractors, 0);
+
+        let base = Config::c1_transfer_decomp();
+        assert!(base.is_transfer_decomp_protocol());
+        assert_eq!(base.protocol_version(), C1_TRANSFER_DECOMP_PROTOCOL_VERSION);
+        assert_ne!(base.hash_string(), "c1-118207fbc3eaba53");
+
+        // All 16 factor combinations must produce 16 distinct hashes.
+        let mut hashes = std::collections::HashSet::new();
+        for mask in 0..16u8 {
+            let rung = base.clone().with_factors(
+                (mask & 1) != 0,
+                (mask & 2) != 0,
+                (mask & 4) != 0,
+                (mask & 8) != 0,
+            );
+            assert!(
+                hashes.insert(rung.hash_string()),
+                "duplicate hash for rung mask {mask}"
+            );
+        }
+        assert_eq!(hashes.len(), 16);
+
+        // Changing task parameters under v30 must change the hash.
+        let alt_task = base.clone().with_delayed_task(12, 20, 3, 8);
+        assert_ne!(alt_task.hash_string(), base.hash_string());
     }
 
     #[test]

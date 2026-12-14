@@ -8,6 +8,7 @@ pub mod c2_replay_baseline;
 pub mod consolidation;
 pub mod contrastive;
 pub mod credit;
+pub mod dynamic_matched_baseline;
 pub mod eligibility;
 pub mod eprop_baseline;
 pub mod input_rate_control;
@@ -50,6 +51,12 @@ pub use credit::{
     margin_weight, reinforce_term, CreditSignal, FixedRandomFeedback, LearnedReinforceFeedback,
     LearnedRpeCritic, MarginScaledCredit, MultiChannelComponents, MultiChannelNeuromodulator,
     PostSynapticCredit, ReinforceFeedback, RunningMeanBaseline,
+};
+pub use dynamic_matched_baseline::{
+    hidden_for_target_nnz, summarize_seeds, DynamicBaselineReport, DynamicForwardCache,
+    DynamicMatchedArch, DynamicMatchedGradient, DynamicMatchedLocal, DynamicTemporalExample,
+    MultiSeedSummary, DEFAULT_TUNING_LR_GRID, DYNAMIC_MATCHED_GRADIENT_LABEL,
+    DYNAMIC_MATCHED_LOCAL_LABEL,
 };
 pub use eligibility::{
     decay, stdp, stdp_surrogate, DualEligibility, Eligibility, PlateauGatedEligibility,
