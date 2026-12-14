@@ -1718,7 +1718,7 @@ fn run_spiking_condition(
                 });
             }
             t_cursor = eng.time() + 20;
-            if let Some(w) = mean_readout_weight_indexed(&eng.edge_w, &readout_edges) {
+            if let Some(w) = mean_readout_weight_indexed(eng.edge_weights(), &readout_edges) {
                 weight_steps.push(global_step as f64);
                 weight_trace.push(w as f64);
             }
@@ -2340,7 +2340,7 @@ fn run_trial(
             .expect("selected horizon overflow");
         let _ = eng.step_until(until_sel);
         let w_before = if trace.as_ref().is_some_and(|h| h.record_elig) {
-            Some(eng.edge_w.clone())
+            Some(eng.edge_weights().to_vec())
         } else {
             None
         };
@@ -2390,7 +2390,7 @@ fn run_trial(
                     if structured_target_teach {
                         // Protocol 19: restore secondary +1 teach through structured B.
                         let w_before = if trace.as_ref().is_some_and(|h| h.record_elig) {
-                            Some(eng.edge_w.clone())
+                            Some(eng.edge_weights().to_vec())
                         } else {
                             None
                         };
@@ -2412,7 +2412,7 @@ fn run_trial(
                 }
             } else {
                 let w_before = if trace.as_ref().is_some_and(|h| h.record_elig) {
-                    Some(eng.edge_w.clone())
+                    Some(eng.edge_weights().to_vec())
                 } else {
                     None
                 };
@@ -2792,13 +2792,13 @@ fn collect_weight_frame_edges(
             edges.push(TraceWeightEdge {
                 pre,
                 post,
-                w: eng.edge_w[i],
+                w: eng.edge_weights()[i],
             });
         } else if hidden_edge && hidden_sample < TRACE_WEIGHT_HIDDEN_SAMPLE {
             edges.push(TraceWeightEdge {
                 pre,
                 post,
-                w: eng.edge_w[i],
+                w: eng.edge_weights()[i],
             });
             hidden_sample += 1;
         }
@@ -2808,10 +2808,11 @@ fn collect_weight_frame_edges(
 
 fn collect_elig_edges(eng: &Engine, w_before: &[f32], cap: usize) -> Vec<TraceEligEdge> {
     let mut edges = Vec::new();
-    let syns = eng.syn.as_slice();
+    let weights = eng.edge_weights();
+    let elig = eng.syn.eligibility();
     for (i, (pre, post)) in eng.conn.edges().enumerate() {
-        let w = eng.edge_w[i];
-        let e = syns[i].eligibility;
+        let w = weights[i];
+        let e = elig[i];
         let dw = w - w_before.get(i).copied().unwrap_or(w);
         if e.abs() > 1e-8 || dw.abs() > 1e-8 {
             edges.push(TraceEligEdge {
@@ -2999,10 +3000,10 @@ fn structured_reinforce_feedback(
     for h in 0..n_hidden {
         let cell = (n_in + h) as CellId;
         let w0 = edge_index(&eng.conn, cell, readout_0)
-            .map(|i| eng.edge_w[i])
+            .map(|i| eng.edge_weights()[i])
             .unwrap_or(0.0);
         let w1 = edge_index(&eng.conn, cell, readout_1)
-            .map(|i| eng.edge_w[i])
+            .map(|i| eng.edge_weights()[i])
             .unwrap_or(0.0);
         deltas.push((cell, w1 - w0));
     }
@@ -3036,8 +3037,8 @@ pub(crate) fn boost_readout_incoming(
     }
     for (idx, &post) in eng.conn.col.iter().enumerate() {
         if post == readout_0 || post == readout_1 {
-            eng.edge_w[idx] *= boost;
-            eng.syn.set_weight_keeping_delay(idx, eng.edge_w[idx]);
+            let next = eng.edge_weights()[idx] * boost;
+            eng.syn.set_weight(idx, next);
         }
     }
 }
@@ -4159,7 +4160,7 @@ mod tests {
                 continue;
             }
             if let Some(e) = edge_index(&eng.conn, pre, p) {
-                sum += eng.edge_w[e];
+                sum += eng.edge_weights()[e];
                 n += 1;
             }
         }
@@ -4683,10 +4684,10 @@ mod tests {
         for h in 0..n_hidden {
             let cell = (n_in + h) as CellId;
             let w0 = edge_index(&eng.conn, cell, readout_0)
-                .map(|i| eng.edge_w[i])
+                .map(|i| eng.edge_weights()[i])
                 .unwrap_or(0.0);
             let w1 = edge_index(&eng.conn, cell, readout_1)
-                .map(|i| eng.edge_w[i])
+                .map(|i| eng.edge_weights()[i])
                 .unwrap_or(0.0);
             let d = w1 - w0;
             let b = fb.weights()[cell as usize];

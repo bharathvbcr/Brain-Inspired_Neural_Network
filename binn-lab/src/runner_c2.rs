@@ -742,8 +742,8 @@ fn boost_readouts(eng: &mut Engine, readout0: CellId, n_classes: usize, boost: f
     let readout_end = readout0 + n_classes as CellId;
     for (idx, &post) in eng.conn.col.iter().enumerate() {
         if (readout0..readout_end).contains(&post) {
-            eng.edge_w[idx] *= boost;
-            eng.syn.set_weight_keeping_delay(idx, eng.edge_w[idx]);
+            let next = eng.edge_weights()[idx] * boost;
+            eng.syn.set_weight(idx, next);
         }
     }
 }

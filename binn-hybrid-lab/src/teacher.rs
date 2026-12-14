@@ -59,7 +59,7 @@ impl TerminalTeacher for TerminalTraceTeacher {
                     .clone()
                     .map(|edge| {
                         let post = model.engine.conn.col[edge] as usize;
-                        model.engine.edge_w[edge] * cell_credit[post]
+                        model.engine.edge_weights()[edge] * cell_credit[post]
                     })
                     .sum::<f32>();
                 let activation = trace.activations[pre];
@@ -67,7 +67,7 @@ impl TerminalTeacher for TerminalTraceTeacher {
             }
         }
 
-        let mut edge_deltas = vec![0.0f32; model.engine.edge_w.len()];
+        let mut edge_deltas = vec![0.0f32; model.engine.edge_weights().len()];
         for pre in 0..model.n_cells() {
             for edge in edge_range(&model.engine.conn, pre) {
                 let post = model.engine.conn.col[edge] as usize;
@@ -101,7 +101,10 @@ pub struct SparseTerminalModel {
 impl Clone for SparseTerminalModel {
     fn clone(&self) -> Self {
         let mut engine = Engine::with_cells(self.n_cells());
-        engine.set_connectivity(self.engine.conn.clone(), self.engine.edge_w.clone());
+        engine.set_connectivity(
+            self.engine.conn.clone(),
+            self.engine.edge_weights().to_vec(),
+        );
         Self {
             engine,
             layer_sizes: self.layer_sizes.clone(),
@@ -167,7 +170,7 @@ impl SparseTerminalModel {
                 let mut sum = 0.0f32;
                 for (pre, &activation) in activations.iter().enumerate().take(start) {
                     if let Some(edge) = edge_index(&self.engine.conn, pre, post) {
-                        sum += self.engine.edge_w[edge] * activation;
+                        sum += self.engine.edge_weights()[edge] * activation;
                     }
                 }
                 pre_activations[post] = sum;
@@ -199,7 +202,7 @@ impl SparseTerminalModel {
         trace: &TerminalTrace,
         broadcast_reward: Option<f32>,
     ) -> Vec<CreditFeatures> {
-        let mut features = Vec::with_capacity(self.engine.edge_w.len());
+        let mut features = Vec::with_capacity(self.engine.edge_weights().len());
         for pre in 0..self.n_cells() {
             for edge in edge_range(&self.engine.conn, pre) {
                 let post = self.engine.conn.col[edge] as usize;
@@ -207,7 +210,7 @@ impl SparseTerminalModel {
                     pre_trace: trace.activations[pre],
                     post_trace: trace.activations[post],
                     eligibility: trace.activations[pre] * trace.activations[post],
-                    weight: self.engine.edge_w[edge],
+                    weight: self.engine.edge_weights()[edge],
                     pre_membrane: trace.pre_activations[pre],
                     post_membrane: trace.pre_activations[post],
                     pre_threshold: 0.0,
@@ -223,11 +226,10 @@ impl SparseTerminalModel {
     }
 
     pub fn apply_deltas(&mut self, deltas: &[f32]) {
-        assert_eq!(deltas.len(), self.engine.edge_w.len());
+        assert_eq!(deltas.len(), self.engine.edge_weights().len());
         for (edge, &delta) in deltas.iter().enumerate() {
-            let updated = (self.engine.edge_w[edge] + delta).clamp(-8.0, 8.0);
-            self.engine.edge_w[edge] = updated;
-            self.engine.syn.set_weight_keeping_delay(edge, updated);
+            let updated = (self.engine.edge_weights()[edge] + delta).clamp(-8.0, 8.0);
+            self.engine.syn.set_weight(edge, updated);
         }
     }
 }
@@ -290,16 +292,14 @@ mod tests {
         let trace = model.forward(&input);
         let targets = TerminalTraceTeacher.targets(&model, &trace, 1, 1.0);
         let epsilon = 1e-3f32;
-        for edge in 0..model.engine.edge_w.len() {
+        for edge in 0..model.engine.edge_weights().len() {
             let mut plus = model.clone();
-            plus.engine.edge_w[edge] += epsilon;
-            plus.engine.syn.as_mut_slice()[edge].weight = plus.engine.edge_w[edge];
+            plus.engine.edge_weights_mut()[edge] += epsilon;
             let plus_loss = TerminalTraceTeacher
                 .targets(&plus, &plus.forward(&input), 1, 1.0)
                 .loss;
             let mut minus = model.clone();
-            minus.engine.edge_w[edge] -= epsilon;
-            minus.engine.syn.as_mut_slice()[edge].weight = minus.engine.edge_w[edge];
+            minus.engine.edge_weights_mut()[edge] -= epsilon;
             let minus_loss = TerminalTraceTeacher
                 .targets(&minus, &minus.forward(&input), 1, 1.0)
                 .loss;

@@ -618,7 +618,7 @@ fn apply_privileged_intermediate(
     learning_rate: f32,
 ) {
     let mut state = example.initial_state;
-    let mut deltas = vec![0.0f32; model.engine.edge_w.len()];
+    let mut deltas = vec![0.0f32; model.engine.edge_weights().len()];
     for &operation in &example.operations {
         let next = true_transition(state, operation);
         let local = C3Example {
@@ -681,7 +681,7 @@ fn tempered_forward(
         let mut scores = state;
         for (post, score) in scores.iter_mut().enumerate() {
             for (pre, &pre_value) in state.iter().enumerate() {
-                *score += model.engine.edge_w[model.edge(operation, pre, post)] * pre_value;
+                *score += model.engine.edge_weights()[model.edge(operation, pre, post)] * pre_value;
             }
         }
         state = match temperature {
@@ -777,17 +777,17 @@ fn run_mechanisms(
 
 fn clone_model(model: &C3CompositionModel) -> C3CompositionModel {
     let mut clone = C3CompositionModel::new(1);
-    clone.engine.edge_w.clone_from(&model.engine.edge_w);
     clone
         .engine
         .syn
-        .rebuild_from_weights(&clone.engine.edge_w, 1);
+        .rebuild_from_weights(model.engine.edge_weights(), 1);
     clone
 }
 
 fn weight_fingerprint(model: &C3CompositionModel) -> u64 {
-    let mut bytes = Vec::with_capacity(model.engine.edge_w.len() * 4);
-    for weight in &model.engine.edge_w {
+    let weights = model.engine.edge_weights();
+    let mut bytes = Vec::with_capacity(weights.len() * 4);
+    for weight in weights {
         bytes.extend_from_slice(&weight.to_bits().to_le_bytes());
     }
     fnv1a64(&bytes)
@@ -958,7 +958,7 @@ mod tests {
             let mut scores = [0.0f32; C3_STATES];
             scores[state] = 1.0;
             for (post, score) in scores.iter_mut().enumerate() {
-                *score += model.engine.edge_w[model.edge(operation, state, post)];
+                *score += model.engine.edge_weights()[model.edge(operation, state, post)];
             }
             state = argmax(&scores);
         }

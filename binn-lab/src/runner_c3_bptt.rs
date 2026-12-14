@@ -406,13 +406,13 @@ impl C3BpttGraph {
                         self.output(layer_idx + 1, next),
                     ) {
                         layer_signal[layer_idx][state] +=
-                            self.engine.edge_w[edge] * layer_signal[layer_idx + 1][next];
+                            self.engine.edge_weights()[edge] * layer_signal[layer_idx + 1][next];
                     }
                 }
             }
         }
 
-        let mut updates = vec![0.0f32; self.engine.edge_w.len()];
+        let mut updates = vec![0.0f32; self.engine.edge_weights().len()];
         let lr = self.eta;
         for (layer_idx, layer_trace) in trace.layers.iter().enumerate() {
             let cutoff = layer_trace.scores.iter().copied().fold(0.0f32, f32::max);
@@ -435,9 +435,8 @@ impl C3BpttGraph {
             if delta.abs() <= f32::EPSILON {
                 continue;
             }
-            let weight = (self.engine.edge_w[edge] + delta).clamp(-8.0, 8.0);
-            self.engine.edge_w[edge] = weight;
-            self.engine.syn.set_weight_keeping_delay(edge, weight);
+            let weight = (self.engine.edge_weights()[edge] + delta).clamp(-8.0, 8.0);
+            self.engine.syn.set_weight(edge, weight);
             changed = changed.saturating_add(1);
         }
         changed

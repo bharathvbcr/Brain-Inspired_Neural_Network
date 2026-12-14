@@ -587,13 +587,13 @@ fn run_cell(
     for example in &split.train {
         graph.train(example, arm, learning_rate);
     }
-    let before_test = fingerprint_weights(&graph.engine.edge_w);
+    let before_test = fingerprint_weights(graph.engine.edge_weights());
     let correct = split
         .test
         .iter()
         .filter(|example| graph.predict(example) == example.target)
         .count();
-    let after_test = fingerprint_weights(&graph.engine.edge_w);
+    let after_test = fingerprint_weights(graph.engine.edge_weights());
     ProductionSweepRow {
         seed,
         depth,
@@ -719,14 +719,9 @@ impl ProductionGraph {
     fn capture_production_eligibility(&mut self) -> Vec<f32> {
         self.learner.observe_spikes(&mut self.engine);
         let now = self.engine.time();
-        Eligibility::new(self.eligibility_tau)
-            .decay_all_to(self.engine.syn.as_mut_slice_keeping_delays(), now);
-        self.engine
-            .syn
-            .as_slice()
-            .iter()
-            .map(|synapse| synapse.eligibility)
-            .collect()
+        let (elig, last_upd) = self.engine.syn.elig_parts_mut();
+        Eligibility::new(self.eligibility_tau).decay_all_parts_to(elig, last_upd, now);
+        self.engine.syn.eligibility().to_vec()
     }
 
     fn terminal_teacher(
@@ -744,8 +739,8 @@ impl ProductionGraph {
             let mut next = state.clone();
             for (pre, &pre_probability) in state.iter().enumerate() {
                 for (post, next_value) in next.iter_mut().enumerate() {
-                    *next_value +=
-                        self.engine.edge_w[self.edge(pre, operation, post)] * pre_probability;
+                    *next_value += self.engine.edge_weights()[self.edge(pre, operation, post)]
+                        * pre_probability;
                 }
             }
             state = next;
@@ -753,7 +748,7 @@ impl ProductionGraph {
         }
         let terminal_probabilities = softmax(&state);
         let loss = -terminal_probabilities[terminal_label].max(1e-12).ln();
-        let mut edge_deltas = vec![0.0f32; self.engine.edge_w.len()];
+        let mut edge_deltas = vec![0.0f32; self.engine.edge_weights().len()];
         let mut post_credits = vec![0.0f32; self.engine.num_cells()];
         let mut delta = terminal_probabilities
             .iter()
@@ -776,7 +771,8 @@ impl ProductionGraph {
                 let mut previous_credit = delta.clone();
                 for (pre, credit) in previous_credit.iter_mut().enumerate() {
                     for (post, &post_delta) in delta.iter().enumerate() {
-                        *credit += self.engine.edge_w[self.edge(pre, operation, post)] * post_delta;
+                        *credit += self.engine.edge_weights()[self.edge(pre, operation, post)]
+                            * post_delta;
                     }
                 }
                 delta = previous_credit;
@@ -790,7 +786,7 @@ impl ProductionGraph {
     }
 
     fn privileged_deltas(&self, trace: &EventTrace, learning_rate: f32) -> Vec<f32> {
-        let mut deltas = vec![0.0f32; self.engine.edge_w.len()];
+        let mut deltas = vec![0.0f32; self.engine.edge_weights().len()];
         for layer in &trace.layers {
             let probabilities = softmax(&layer.scores);
             for (post, probability) in probabilities.into_iter().enumerate() {
@@ -811,21 +807,20 @@ impl ProductionGraph {
     }
 
     fn apply_deltas(&mut self, deltas: &[f32]) {
-        assert_eq!(deltas.len(), self.engine.edge_w.len());
+        assert_eq!(deltas.len(), self.engine.edge_weights().len());
         for (edge, &delta) in deltas.iter().enumerate() {
             if delta == 0.0 {
                 continue;
             }
-            let weight = (self.engine.edge_w[edge] + delta).clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT);
-            self.engine.edge_w[edge] = weight;
-            self.engine.syn.set_weight_keeping_delay(edge, weight);
+            let weight =
+                (self.engine.edge_weights()[edge] + delta).clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT);
+            self.engine.syn.set_weight(edge, weight);
         }
     }
 
     fn clamp_weights(&mut self) {
-        for (edge, weight) in self.engine.edge_w.iter_mut().enumerate() {
+        for weight in self.engine.edge_weights_mut() {
             *weight = weight.clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT);
-            self.engine.syn.set_weight_keeping_delay(edge, *weight);
         }
     }
 
@@ -1168,8 +1163,8 @@ fn verify_forward_contract(config: &ProductionDiagnosticConfig, diagnostic_seeds
             altered.target = (altered.target + 1) % N_STATES;
             let mut first = ProductionGraph::new(config, seed, depth);
             let mut second = ProductionGraph::new(config, seed, depth);
-            if fingerprint_weights(&first.engine.edge_w)
-                != fingerprint_weights(&second.engine.edge_w)
+            if fingerprint_weights(first.engine.edge_weights())
+                != fingerprint_weights(second.engine.edge_weights())
             {
                 return false;
             }
@@ -1254,12 +1249,13 @@ fn edge_index(conn: &Csr, pre: CellId, post: CellId) -> Option<usize> {
 
 fn clear_eligibility(engine: &mut Engine) {
     let now = engine.time();
-    for synapse in engine.syn.as_mut_slice_keeping_delays() {
-        if synapse.eligibility.to_bits() != 0 {
-            synapse.eligibility = 0.0;
+    let (elig, last_upd) = engine.syn.elig_parts_mut();
+    for (e, last) in elig.iter_mut().zip(last_upd.iter_mut()) {
+        if e.to_bits() != 0 {
+            *e = 0.0;
         }
-        if synapse.last_elig_update != now {
-            synapse.last_elig_update = now;
+        if *last != now {
+            *last = now;
         }
     }
 }
@@ -1395,7 +1391,7 @@ mod tests {
         let layer = &trace.layers[0];
         for post in 0..N_STATES {
             let expected = f32::from(post == example.start)
-                + graph.engine.edge_w[graph.edge(example.start, 1, post)];
+                + graph.engine.edge_weights()[graph.edge(example.start, 1, post)];
             assert!(
                 (layer.scores[post] - expected).abs() < 1e-6,
                 "post={post} event={} expected={expected}",
@@ -1422,8 +1418,8 @@ mod tests {
                 .count()
                 < eligibility.len() / 2
         );
-        for (captured, synapse) in eligibility.iter().zip(graph.engine.syn.as_slice()) {
-            assert_eq!(captured.to_bits(), synapse.eligibility.to_bits());
+        for (captured, &elig) in eligibility.iter().zip(graph.engine.syn.eligibility()) {
+            assert_eq!(captured.to_bits(), elig.to_bits());
         }
         graph.finish_trial(&trace);
     }
@@ -1437,12 +1433,12 @@ mod tests {
         let trace = graph.forward(&example);
         let eligibility = graph.capture_production_eligibility();
         let targets = graph.terminal_teacher(&example, example.target, 0.001);
-        let before = graph.engine.edge_w.clone();
+        let before = graph.engine.edge_weights().to_vec();
         graph.apply_post_credit(&targets.post_credits);
         for edge in 0..before.len() {
             let post = graph.engine.conn.col[edge] as usize;
             let expected = eligibility[edge] * targets.post_credits[post];
-            let actual = graph.engine.edge_w[edge] - before[edge];
+            let actual = graph.engine.edge_weights()[edge] - before[edge];
             assert!(
                 (actual - expected).abs() < 1e-6,
                 "edge={edge} actual={actual} expected={expected}"
@@ -1459,16 +1455,19 @@ mod tests {
         let graph = ProductionGraph::new(&config, seed, 3);
         let analytic = graph.terminal_teacher(&example, example.target, 1.0);
         let epsilon = 1e-3;
-        for edge in 0..graph.engine.edge_w.len() {
+        for edge in 0..graph.engine.edge_weights().len() {
             let mut plus = ProductionGraph::new(&config, seed, 3);
-            plus.engine.edge_w.clone_from(&graph.engine.edge_w);
-            plus.engine.syn.as_mut_slice()[edge].weight += epsilon;
-            plus.engine.edge_w[edge] += epsilon;
+            plus.engine
+                .syn
+                .rebuild_from_weights(graph.engine.edge_weights(), 1);
+            plus.engine.edge_weights_mut()[edge] += epsilon;
             let plus_loss = plus.terminal_teacher(&example, example.target, 1.0).loss;
             let mut minus = ProductionGraph::new(&config, seed, 3);
-            minus.engine.edge_w.clone_from(&graph.engine.edge_w);
-            minus.engine.syn.as_mut_slice()[edge].weight -= epsilon;
-            minus.engine.edge_w[edge] -= epsilon;
+            minus
+                .engine
+                .syn
+                .rebuild_from_weights(graph.engine.edge_weights(), 1);
+            minus.engine.edge_weights_mut()[edge] -= epsilon;
             let minus_loss = minus.terminal_teacher(&example, example.target, 1.0).loss;
             let numerical_update = (minus_loss - plus_loss) / (2.0 * epsilon);
             assert!(

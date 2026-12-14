@@ -526,7 +526,7 @@ fn apply_privileged_intermediate(
     learning_rate: f32,
 ) {
     let mut state = example.initial_state;
-    let mut deltas = vec![0.0f32; model.engine.edge_w.len()];
+    let mut deltas = vec![0.0f32; model.engine.edge_weights().len()];
     for &operation in &example.operations {
         let next = true_transition(state, operation);
         let local = C3Example {
@@ -616,17 +616,17 @@ fn run_mechanisms(config: &DiagnosticConfig, diagnostic_seeds: &[u64]) -> Vec<Me
 
 fn clone_model(model: &C3CompositionModel) -> C3CompositionModel {
     let mut clone = C3CompositionModel::new(1);
-    clone.engine.edge_w.clone_from(&model.engine.edge_w);
     clone
         .engine
         .syn
-        .rebuild_from_weights(&clone.engine.edge_w, 1);
+        .rebuild_from_weights(model.engine.edge_weights(), 1);
     clone
 }
 
 fn weight_fingerprint(model: &C3CompositionModel) -> u64 {
-    let mut bytes = Vec::with_capacity(model.engine.edge_w.len() * 4);
-    for weight in &model.engine.edge_w {
+    let weights = model.engine.edge_weights();
+    let mut bytes = Vec::with_capacity(weights.len() * 4);
+    for weight in weights {
         bytes.extend_from_slice(&weight.to_bits().to_le_bytes());
     }
     fnv1a64(&bytes)

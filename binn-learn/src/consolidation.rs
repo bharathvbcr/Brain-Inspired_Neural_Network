@@ -753,7 +753,7 @@ pub struct SpikingEpisodicTrace {
 /// Spiking 3-factor / e-prop sleep consolidator operating directly on [`Engine`] CSR/CSC synapses.
 ///
 /// Couples [`ThreeFactor`] spike-timing eligibility traces with [`DecoupledConsolidationGate`],
-/// [`HomeostaticRenewal`], and [`ProvenanceTable`] surgical revocation on `engine.syn` and `engine.edge_w`.
+/// [`HomeostaticRenewal`], and [`ProvenanceTable`] surgical revocation on `engine.syn`.
 #[derive(Clone, Debug)]
 pub struct SpikingSleepConsolidator {
     pub gate: DecoupledConsolidationGate,
@@ -802,14 +802,14 @@ impl SpikingSleepConsolidator {
 
         let elig_decay = Eligibility::new(learner.tau_e);
         let posts = &engine.conn.col;
-        let syns = engine.syn.as_mut_slice_keeping_delays();
-        let num_syns = syns.len();
+        let (weights, elig, last_upd) = engine.syn.weights_and_elig_mut();
+        let num_syns = weights.len();
         let assembly_hash = (task_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ now;
         let mut active_synapses = Vec::new();
 
-        for (syn_idx, syn) in syns.iter_mut().enumerate() {
-            elig_decay.decay_to(syn, now);
-            let e = syn.eligibility;
+        for syn_idx in 0..num_syns {
+            elig_decay.decay_parts_to(&mut elig[syn_idx], &mut last_upd[syn_idx], now);
+            let e = elig[syn_idx];
             if e.abs() <= 1e-8 {
                 continue;
             }
@@ -824,15 +824,14 @@ impl SpikingSleepConsolidator {
             if gate.abs() <= 1e-8 {
                 continue;
             }
-            let w_cur = syn.weight;
+            let w_cur = weights[syn_idx];
             let delta = self
                 .gate
                 .delta_weight(w_cur, e, 1.0, gate.clamp(-1.0, 1.0), self.eta_wake);
             let w_next = (w_cur + delta).clamp(-4.0, 4.0);
             let applied_delta = w_next - w_cur;
             if applied_delta.abs() > 1e-7 {
-                syn.weight = w_next;
-                engine.edge_w[syn_idx] = w_next;
+                weights[syn_idx] = w_next;
                 self.provenance.record_update(ProvenanceRecord {
                     episode_id: ep_id,
                     task_id,
@@ -845,8 +844,6 @@ impl SpikingSleepConsolidator {
                 });
             }
         }
-        let _ = num_syns;
-        engine.syn.mark_edge_w_synced();
         SpikingEpisodicTrace {
             episode_id: ep_id,
             task_id,
@@ -864,8 +861,8 @@ impl SpikingSleepConsolidator {
         traces: &[SpikingEpisodicTrace],
     ) -> usize {
         let mut updates = 0usize;
-        let syns = engine.syn.as_mut_slice_keeping_delays();
-        let num_syns = syns.len();
+        let weights = engine.edge_weights_mut();
+        let num_syns = weights.len();
         for trace in traces {
             let sleep_ep_id = self.next_episode_id;
             self.next_episode_id = self.next_episode_id.wrapping_add(1);
@@ -880,7 +877,7 @@ impl SpikingSleepConsolidator {
                 if ev.syn_idx >= num_syns || ev.modulator_gate.abs() <= 1e-8 {
                     continue;
                 }
-                let w_cur = syns[ev.syn_idx].weight;
+                let w_cur = weights[ev.syn_idx];
                 let delta = self.gate.delta_weight(
                     w_cur,
                     ev.eligibility,
@@ -891,8 +888,7 @@ impl SpikingSleepConsolidator {
                 let w_next = (w_cur + delta).clamp(-4.0, 4.0);
                 let applied_delta = w_next - w_cur;
                 if applied_delta.abs() > 1e-7 {
-                    syns[ev.syn_idx].weight = w_next;
-                    engine.edge_w[ev.syn_idx] = w_next;
+                    weights[ev.syn_idx] = w_next;
                     self.provenance.record_update(ProvenanceRecord {
                         episode_id: sleep_ep_id,
                         task_id: trace.task_id,
@@ -907,52 +903,30 @@ impl SpikingSleepConsolidator {
                 }
             }
         }
-        engine.syn.mark_edge_w_synced();
         updates
     }
 
-    /// Surgically revokes an episode from `engine.edge_w` and `engine.syn`.
+    /// Surgically revokes an episode from `engine`'s canonical synaptic weights.
     pub fn revoke_episode_on_engine(
         &mut self,
         episode_id: u64,
         engine: &mut Engine,
     ) -> RevocationSummary {
-        let num_syns = engine.edge_w.len();
-        let summary = self
-            .provenance
-            .revoke_episode(episode_id, &mut engine.edge_w, num_syns);
-        for (syn, &w) in engine
-            .syn
-            .as_mut_slice_keeping_delays()
-            .iter_mut()
-            .zip(&engine.edge_w)
-        {
-            syn.weight = w;
-        }
-        engine.syn.mark_edge_w_synced();
-        summary
+        let weights = engine.edge_weights_mut();
+        let num_syns = weights.len();
+        self.provenance
+            .revoke_episode(episode_id, weights, num_syns)
     }
 
-    /// Surgically revokes an entire task from `engine.edge_w` and `engine.syn`.
+    /// Surgically revokes an entire task from `engine`'s canonical synaptic weights.
     pub fn revoke_task_on_engine(
         &mut self,
         task_id: usize,
         engine: &mut Engine,
     ) -> RevocationSummary {
-        let num_syns = engine.edge_w.len();
-        let summary = self
-            .provenance
-            .revoke_task(task_id, &mut engine.edge_w, num_syns);
-        for (syn, &w) in engine
-            .syn
-            .as_mut_slice_keeping_delays()
-            .iter_mut()
-            .zip(&engine.edge_w)
-        {
-            syn.weight = w;
-        }
-        engine.syn.mark_edge_w_synced();
-        summary
+        let weights = engine.edge_weights_mut();
+        let num_syns = weights.len();
+        self.provenance.revoke_task(task_id, weights, num_syns)
     }
 }
 
@@ -1161,7 +1135,7 @@ mod tests {
         credit_t0.set(2, 1.0);
         let trace_t0 = consolidator.capture_wake_episode(&mut eng, &mut tf, &credit_t0, 0);
         assert!(!trace_t0.active_synapses.is_empty());
-        let w_0_2_after_t0 = eng.edge_w[0];
+        let w_0_2_after_t0 = eng.edge_weights()[0];
         assert!(
             w_0_2_after_t0 > initial_w[0],
             "Task 0 edge 0->2 should potentiate"
@@ -1169,9 +1143,7 @@ mod tests {
 
         // Task 1 wake trial: pre (0, 1) fire at t=40,41; post cell 3 fires at t=48
         tf.reset_pairing_state();
-        for syn in eng.syn.as_mut_slice() {
-            syn.eligibility = 0.0;
-        }
+        eng.syn.zero_eligibilities();
         eng.force_spike(0, 40);
         eng.force_spike(1, 41);
         let _ = eng.step_until(47);
@@ -1183,12 +1155,12 @@ mod tests {
         let trace_t1 = consolidator.capture_wake_episode(&mut eng, &mut tf, &credit_t1, 1);
         assert!(!trace_t1.active_synapses.is_empty());
         assert_eq!(
-            eng.edge_w[0].to_bits(),
+            eng.edge_weights()[0].to_bits(),
             w_0_2_after_t0.to_bits(),
             "Task 1 wake must not overwrite Task 0 synapse 0->2"
         );
         assert!(
-            eng.edge_w[1] > initial_w[1],
+            eng.edge_weights()[1] > initial_w[1],
             "Task 1 edge 0->3 should potentiate"
         );
 
@@ -1196,20 +1168,17 @@ mod tests {
         let sleep_updates =
             consolidator.consolidate_sleep_on_engine(&mut eng, &[trace_t0, trace_t1]);
         assert!(sleep_updates >= 4);
-        assert!(eng.edge_w[0] > w_0_2_after_t0);
-        let w_0_3_after_sleep = eng.edge_w[1];
+        assert!(eng.edge_weights()[0] > w_0_2_after_t0);
+        let w_0_3_after_sleep = eng.edge_weights()[1];
         assert!(w_0_3_after_sleep > initial_w[1]);
 
         // Surgically revoke Task 0 on the spiking Engine: edges 0->2 and 1->2 revert to initial_w,
         // while Task 1 edges 0->3 and 1->3 remain completely intact!
         let rev = consolidator.revoke_task_on_engine(0, &mut eng);
         assert_eq!(rev.episodes_revoked, 2); // 1 wake + 1 sleep episode for Task 0
-        assert!((eng.edge_w[0] - initial_w[0]).abs() < 1e-6);
-        assert!((eng.edge_w[2] - initial_w[2]).abs() < 1e-6);
-        assert_eq!(eng.edge_w[1].to_bits(), w_0_3_after_sleep.to_bits());
-        assert_eq!(
-            eng.syn.as_slice()[0].weight.to_bits(),
-            eng.edge_w[0].to_bits()
-        );
+        assert!((eng.edge_weights()[0] - initial_w[0]).abs() < 1e-6);
+        assert!((eng.edge_weights()[2] - initial_w[2]).abs() < 1e-6);
+        assert_eq!(eng.edge_weights()[1].to_bits(), w_0_3_after_sleep.to_bits());
+        assert_eq!(eng.syn.weight(0).to_bits(), eng.edge_weights()[0].to_bits());
     }
 }

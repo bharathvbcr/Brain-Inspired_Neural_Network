@@ -11,12 +11,12 @@ fn weight_fingerprint(seed: u64) -> u64 {
         run_coincidence_trial(&mut eng, &mut learner, Modulators::reward(1.0), 10 + i * 20);
     }
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &w in &eng.edge_w {
+    for &w in eng.edge_weights() {
         hash ^= w.to_bits() as u64;
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
-    for syn in eng.syn.as_slice() {
-        hash ^= syn.eligibility.to_bits() as u64;
+    for &e in eng.syn.eligibility() {
+        hash ^= e.to_bits() as u64;
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
     hash

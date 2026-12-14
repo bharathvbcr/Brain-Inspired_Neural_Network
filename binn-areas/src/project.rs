@@ -69,7 +69,7 @@ pub fn project_reference(engine: &mut Engine, src: &Assembly, dst: &mut Area) ->
         for edge in start..end {
             let post = engine.conn.col[edge];
             if dst.contains(post) {
-                scores[(post - base) as usize] += engine.edge_w[edge];
+                scores[(post - base) as usize] += engine.edge_weights()[edge];
             }
         }
     }
@@ -95,7 +95,6 @@ fn validate(engine: &Engine, dst: &Area) {
     let n = engine.num_cells();
     assert!((dst.cells.end as usize) <= n, "area exceeds engine cells");
     assert_eq!(engine.conn.nrows(), n, "connectivity must cover all cells");
-    assert_eq!(engine.edge_w.len(), engine.conn.nnz());
     assert_eq!(engine.syn.len(), engine.conn.nnz());
 }
 

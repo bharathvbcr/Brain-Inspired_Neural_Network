@@ -346,9 +346,11 @@ fn classification_engine(seed: u64) -> Engine {
     }
     let mut engine = Engine::with_cells(n_cells);
     engine.set_connectivity(conn, weights);
-    for (i, synapse) in engine.syn.as_mut_slice().iter_mut().enumerate() {
-        synapse.eligibility = engine.edge_w[i];
-        synapse.last_elig_update = i as u64;
+    let weights_copy: Vec<f32> = engine.edge_weights().to_vec();
+    let (elig, last_upd) = engine.syn.elig_parts_mut();
+    for i in 0..elig.len() {
+        elig[i] = weights_copy[i];
+        last_upd[i] = i as u64;
     }
     engine
 }
@@ -367,7 +369,7 @@ fn predict_engine(engine: &Engine, features: &[f32]) -> usize {
         .max_by(|&a, &b| {
             let score = |class: usize| {
                 (0..16)
-                    .map(|feature| engine.edge_w[feature * 4 + class] * features[feature])
+                    .map(|feature| engine.edge_weights()[feature * 4 + class] * features[feature])
                     .sum::<f32>()
             };
             score(a)
@@ -401,12 +403,12 @@ fn recover_classifier(engine: &mut Engine, n: usize, seed: u64) {
         for (feature, &value) in features.iter().enumerate() {
             let reward = 0.04 * value;
             let correct_edge = feature * 4 + label;
-            engine.edge_w[correct_edge] += reward;
-            engine.syn.get_mut(correct_edge).expect("edge").weight = engine.edge_w[correct_edge];
+            let next_correct = engine.edge_weights()[correct_edge] + reward;
+            engine.syn.set_weight(correct_edge, next_correct);
             if prediction != label {
                 let wrong_edge = feature * 4 + prediction;
-                engine.edge_w[wrong_edge] -= reward;
-                engine.syn.get_mut(wrong_edge).expect("edge").weight = engine.edge_w[wrong_edge];
+                let next_wrong = engine.edge_weights()[wrong_edge] - reward;
+                engine.syn.set_weight(wrong_edge, next_wrong);
             }
         }
     }
