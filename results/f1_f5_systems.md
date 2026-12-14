@@ -4,7 +4,7 @@
 
 - schedule: scientific
 - companion U18–U20 note: `results/u20_efficiency.md`
-- C1 config hash: `c1-118207fbc3eaba53` (unchanged kill-gate family)
+- C1 config hash: `c1-880e206aacc5aec9` (unchanged kill-gate family)
 
 ## F1 — reset-barrier / parallelism headroom
 
@@ -12,11 +12,11 @@
 
 | metric | value |
 |---|---:|
-| sequential wall (s) | 0.001892 |
-| adaptive partitioned wall (s) | 0.004334 |
-| always-rayon partitioned wall (s) | 0.004424 |
-| adaptive / sequential speedup | 0.437 |
-| always-rayon / sequential speedup | 0.428 |
+| sequential wall (s) | 0.000596 |
+| adaptive partitioned wall (s) | 0.004185 |
+| always-rayon partitioned wall (s) | 0.001989 |
+| adaptive / sequential speedup | 0.142 |
+| always-rayon / sequential speedup | 0.300 |
 | parity with sequential | true |
 | ticks with events | 1824 |
 | parallel ticks (≥ threshold) | 32 |
@@ -40,14 +40,14 @@
 | parallelizable steps (len > chunk) | 250000 |
 | barrier fraction | 0.001000 |
 | scan headroom (1 − barrier fraction) | 0.999000 |
-| wall seconds | 0.014498 |
+| wall seconds | 0.004998 |
 
 ## F5 — activity ≠ compute
 
 | condition | activity | event_work | naive N×a | ratio |
 |---|---:|---:|---:|---:|
-| local | 0.0156 | 801758.0 | 2.1 | 388731.15 |
-| dense-local | 0.0156 | 2489246.0 | 2.1 | 1206907.15 |
+| local | 0.0156 | 746832.0 | 2.1 | 362100.36 |
+| dense-local | 0.0156 | 2499646.0 | 2.1 | 1211949.58 |
 
 Ratio ≫ 1: counting active cells understates queue/delivery/update work.
 

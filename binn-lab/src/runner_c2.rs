@@ -18,6 +18,10 @@ use binn_engine::{CellId, Engine};
 use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL};
 
 use crate::c2_config::C2Config;
+use crate::guards::{
+    GateCheck, GateVerdict, NegativeControlCheck, ReadoutAudit, StatisticalGate,
+    StatisticalGateReport, StimulusProbe, StudentTInterval, CEILING_ABOVE_CHANCE_MARGIN,
+};
 use crate::runner::clear_eligibility;
 
 /// Preregistered overlap interventions (U14): mechanistic, not correlation alone.
@@ -50,10 +54,15 @@ pub enum GateG3Verdict {
     /// PILOT / quick schedule — not a scientific decision.
     Pilot,
     /// Local forgetting below replay baseline **and** overlap intervention
-    /// moves forgetting in the predicted direction (high > low).
+    /// moves forgetting in the predicted direction (high > low) with 95%
+    /// Student-t CIs and above-chance accuracy floor.
     Pass,
-    /// Missed one or both preregistered criteria.
+    /// Missed one or more preregistered criteria.
     Fail,
+    /// Fatal readout degeneracy (constant predictor, dead readout, etc.).
+    Degenerate,
+    /// Invalid harness (zero initial accuracy forgetting denominator or dead baseline).
+    InvalidHarness,
 }
 
 impl GateG3Verdict {
@@ -62,6 +71,20 @@ impl GateG3Verdict {
             Self::Pilot => "PILOT",
             Self::Pass => "PASS",
             Self::Fail => "FAIL",
+            Self::Degenerate => "DEGENERATE",
+            Self::InvalidHarness => "INVALID_HARNESS",
+        }
+    }
+}
+
+impl From<GateVerdict> for GateG3Verdict {
+    fn from(v: GateVerdict) -> Self {
+        match v {
+            GateVerdict::Pass => Self::Pass,
+            GateVerdict::Fail => Self::Fail,
+            GateVerdict::Pilot => Self::Pilot,
+            GateVerdict::Degenerate => Self::Degenerate,
+            GateVerdict::InvalidHarness => Self::InvalidHarness,
         }
     }
 }
@@ -80,6 +103,16 @@ pub struct C2SeedResult {
     pub forgetting_force_low: f32,
     /// Forgetting under shuffle-overlap intervention.
     pub forgetting_shuffle: f32,
+    /// Number of earlier-class forgetting terms with `acc_initial <= 0.0` (local).
+    pub invalid_forgetting_local: usize,
+    /// Number of earlier-class forgetting terms with `acc_initial <= 0.0` (baseline).
+    pub invalid_forgetting_baseline: usize,
+    /// Number of earlier-class forgetting terms with `acc_initial <= 0.0` (force-high).
+    pub invalid_forgetting_high: usize,
+    /// Number of earlier-class forgetting terms with `acc_initial <= 0.0` (force-low).
+    pub invalid_forgetting_low: usize,
+    /// Number of earlier-class forgetting terms with `acc_initial <= 0.0` (shuffle).
+    pub invalid_forgetting_shuffle: usize,
     /// Natural inter-class assembly overlap (mean Jaccard across class pairs).
     pub mean_assembly_overlap: f32,
     /// Local path parameter count (nnz).
@@ -90,6 +123,10 @@ pub struct C2SeedResult {
     pub final_accuracy_local: f32,
     /// Final mean accuracy on all classes (baseline).
     pub final_accuracy_baseline: f32,
+    /// Multiclass readout audit on the final all-class probe (local).
+    pub readout_audit_local: ReadoutAudit,
+    /// Multiclass readout audit on the final all-class probe (baseline).
+    pub readout_audit_baseline: ReadoutAudit,
 }
 
 /// Aggregated C2 report.
@@ -108,11 +145,142 @@ pub struct C2Report {
     pub intervention_direction_ok: bool,
     pub below_baseline: bool,
     pub verdict: GateG3Verdict,
+    pub gate_report: StatisticalGateReport,
 }
 
 /// C2 experiment runner.
 #[derive(Default)]
 pub struct C2Runner;
+
+/// Evaluate Gate G3 from per-seed results through the shared [`StatisticalGate`]
+/// engine. Exposed for unit and regression testing.
+pub fn evaluate_g3_gate(
+    seeds: &[C2SeedResult],
+    n_classes: usize,
+    is_pilot: bool,
+) -> (StatisticalGateReport, bool, bool) {
+    let chance = 1.0 / n_classes.max(1) as f64;
+    let acc_floor = chance + CEILING_ABOVE_CHANCE_MARGIN as f64;
+
+    let local_f: Vec<f64> = seeds
+        .iter()
+        .map(|s| s.mean_forgetting_local as f64)
+        .collect();
+    let base_f: Vec<f64> = seeds
+        .iter()
+        .map(|s| s.mean_forgetting_baseline as f64)
+        .collect();
+    let high_f: Vec<f64> = seeds
+        .iter()
+        .map(|s| s.forgetting_force_high as f64)
+        .collect();
+    let low_f: Vec<f64> = seeds
+        .iter()
+        .map(|s| s.forgetting_force_low as f64)
+        .collect();
+    let shuffle_f: Vec<f64> = seeds.iter().map(|s| s.forgetting_shuffle as f64).collect();
+    let acc_local: Vec<f64> = seeds
+        .iter()
+        .map(|s| s.final_accuracy_local as f64)
+        .collect();
+    let acc_base: Vec<f64> = seeds
+        .iter()
+        .map(|s| s.final_accuracy_baseline as f64)
+        .collect();
+
+    let local_audits: Vec<ReadoutAudit> = seeds
+        .iter()
+        .map(|s| s.readout_audit_local.clone())
+        .collect();
+    let base_audits: Vec<ReadoutAudit> = seeds
+        .iter()
+        .map(|s| s.readout_audit_baseline.clone())
+        .collect();
+    let pooled_local = ReadoutAudit::pool(&local_audits);
+    let pooled_base = ReadoutAudit::pool(&base_audits);
+
+    let invalid_local: usize = seeds.iter().map(|s| s.invalid_forgetting_local).sum();
+    let invalid_base: usize = seeds.iter().map(|s| s.invalid_forgetting_baseline).sum();
+    let invalid_high: usize = seeds.iter().map(|s| s.invalid_forgetting_high).sum();
+    let invalid_low: usize = seeds.iter().map(|s| s.invalid_forgetting_low).sum();
+
+    let mut gate = StatisticalGate::new("G3", is_pilot);
+    gate.add_readout_audit("local-continual", pooled_local);
+    gate.add_readout_audit("replay-baseline", pooled_base);
+
+    gate.add_harness_check(GateCheck {
+        name: "valid_forgetting_denominators (local & baseline)".into(),
+        interval: None,
+        threshold: "invalid_count == 0".into(),
+        passed: invalid_local == 0 && invalid_base == 0,
+        detail: format!("invalid local={invalid_local}, baseline={invalid_base}"),
+    });
+    gate.add_harness_check(GateCheck {
+        name: "valid_forgetting_denominators (interventions)".into(),
+        interval: None,
+        threshold: "invalid_count == 0".into(),
+        passed: invalid_high == 0 && invalid_low == 0,
+        detail: format!("invalid high={invalid_high}, low={invalid_low}"),
+    });
+    let base_acc_iv = StudentTInterval::from_samples(&acc_base);
+    gate.add_harness_check(GateCheck {
+        name: "replay_baseline_above_chance".into(),
+        interval: Some(base_acc_iv.clone()),
+        threshold: format!("CI95_low > {acc_floor:.4}"),
+        passed: base_acc_iv.is_superior_gt(acc_floor),
+        detail: format!("chance={chance:.4}"),
+    });
+
+    // Primary criteria (all evaluated via 95% Student-t CIs).
+    let local_acc_iv = StudentTInterval::from_samples(&acc_local);
+    gate.add_primary_check(GateCheck {
+        name: "local_final_accuracy_floor".into(),
+        interval: Some(local_acc_iv.clone()),
+        threshold: format!("CI95_low > {acc_floor:.4}"),
+        passed: local_acc_iv.is_superior_gt(acc_floor),
+        detail: format!("above-chance floor (chance {chance:.4} + 0.05)"),
+    });
+
+    let below_base_iv = gate.add_paired_superiority(
+        "forgetting_below_baseline (baseline - local)",
+        &base_f,
+        &local_f,
+        0.0,
+    );
+    let below_baseline = below_base_iv.is_superior_gt(0.0);
+
+    let dir_iv = gate.add_paired_superiority(
+        "overlap_intervention (force_high - force_low)",
+        &high_f,
+        &low_f,
+        0.0,
+    );
+    let intervention_direction_ok = dir_iv.is_superior_gt(0.0);
+
+    // Negative controls.
+    let shuffle_iv = StudentTInterval::from_paired(&high_f, &shuffle_f);
+    gate.add_negative_control(NegativeControlCheck {
+        name: "shuffle_control (force_high - shuffle)".into(),
+        interval: shuffle_iv.clone(),
+        threshold: "CI95_low > 0.0000 (diagnostic)".into(),
+        passed: shuffle_iv.is_superior_gt(0.0),
+        gating: false,
+        detail: "shuffle-overlap control holds activity cardinality fixed".into(),
+    });
+    let acc_vs_chance: Vec<f64> = acc_local.iter().map(|&a| a - chance).collect();
+    let acc_chance_iv = StudentTInterval::from_samples(&acc_vs_chance);
+    gate.add_negative_control(NegativeControlCheck {
+        name: "local_accuracy_minus_chance".into(),
+        interval: acc_chance_iv.clone(),
+        threshold: "CI95_low > 0.0000".into(),
+        passed: acc_chance_iv.is_superior_gt(0.0),
+        gating: true,
+        detail: format!("chance={chance:.4}"),
+    });
+
+    let report = gate.evaluate();
+    (report, below_baseline, intervention_direction_ok)
+}
 
 impl C2Runner {
     pub fn new() -> Self {
@@ -140,17 +308,10 @@ impl C2Runner {
         let mean_forgetting_low = mean_f32(seeds.iter().map(|s| s.forgetting_force_low));
         let mean_forgetting_shuffle = mean_f32(seeds.iter().map(|s| s.forgetting_shuffle));
 
-        // Predicted direction: higher forced overlap → more forgetting.
-        let intervention_direction_ok = mean_forgetting_high > mean_forgetting_low + 1e-6;
-        let below_baseline = mean_forgetting_local < mean_forgetting_baseline - 1e-6;
-
-        let verdict = if config.quick || config.n_seeds < config.scientific_n_seeds {
-            GateG3Verdict::Pilot
-        } else if below_baseline && intervention_direction_ok {
-            GateG3Verdict::Pass
-        } else {
-            GateG3Verdict::Fail
-        };
+        let is_pilot = config.quick || config.n_seeds < config.scientific_n_seeds;
+        let (gate_report, below_baseline, intervention_direction_ok) =
+            evaluate_g3_gate(&seeds, config.stream.n_classes, is_pilot);
+        let verdict = GateG3Verdict::from(gate_report.verdict);
 
         C2Report {
             config_hash: config.hash_string(),
@@ -166,6 +327,7 @@ impl C2Runner {
             intervention_direction_ok,
             below_baseline,
             verdict,
+            gate_report,
         }
     }
 
@@ -175,12 +337,14 @@ impl C2Runner {
         md.push_str("# C2 / Gate G3 — class-incremental continual learning\n\n");
         md.push_str(
             "**Kill-gate override:** this run is an **exploratory post-G2 branch**. \
-             Gate G2 FAIL under `c1-118207fbc3eaba53` still stands. C2 does **not** \
-             reopen the v8 kill-gate; it requires `--enable-c2` / `--override-g2-for c2`.\n\n",
+             Historical Gate G2 FAIL under protocol-v2 `c1-118207fbc3eaba53` (and \
+             legacy C2 protocol-v1 `c2-c45f08841f2f9df9`) remains preserved as a \
+             separate protocol version. C2 does **not** reopen the v8 kill-gate; \
+             it requires `--enable-c2` / `--override-g2-for c2`.\n\n",
         );
         md.push_str(&format!("- config hash: `{}`\n", report.config_hash));
         md.push_str(&format!(
-            "- protocol version: {}\n",
+            "- protocol version: {} (legacy v1 hash: `c2-c45f08841f2f9df9`)\n",
             report.protocol_version
         ));
         md.push_str(&format!("- quick/PILOT: {}\n", config.quick));
@@ -198,16 +362,18 @@ impl C2Runner {
             report.verdict.as_str()
         ));
 
+        md.push_str(&report.gate_report.render_markdown_summary());
+
         md.push_str("## Summary\n\n");
         md.push_str(&format!(
             "| metric | value |\n|---|---:|\n\
              | mean forgetting (local) | {:.4} |\n\
              | mean forgetting (replay baseline) | {:.4} |\n\
-             | local below baseline | {} |\n\
+             | local below baseline (95% Student-t CI) | {} |\n\
              | forgetting force-high | {:.4} |\n\
              | forgetting force-low | {:.4} |\n\
              | forgetting shuffle | {:.4} |\n\
-             | intervention direction (high > low) | {} |\n\n",
+             | intervention direction (high > low, 95% Student-t CI) | {} |\n\n",
             report.mean_forgetting_local,
             report.mean_forgetting_baseline,
             report.below_baseline,
@@ -219,12 +385,16 @@ impl C2Runner {
 
         md.push_str("## Per-seed\n\n");
         md.push_str(
-            "| seed | forget_local | forget_baseline | high | low | shuffle | overlap | acc_local | acc_base |\n",
+            "| seed | forget_local | forget_baseline | high | low | shuffle | overlap | acc_local | acc_base | invalid_f |\n",
         );
-        md.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        md.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         for s in &report.seeds {
+            let invalid_total = s.invalid_forgetting_local
+                + s.invalid_forgetting_baseline
+                + s.invalid_forgetting_high
+                + s.invalid_forgetting_low;
             md.push_str(&format!(
-                "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
+                "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {} |\n",
                 s.seed,
                 s.mean_forgetting_local,
                 s.mean_forgetting_baseline,
@@ -233,7 +403,8 @@ impl C2Runner {
                 s.forgetting_shuffle,
                 s.mean_assembly_overlap,
                 s.final_accuracy_local,
-                s.final_accuracy_baseline
+                s.final_accuracy_baseline,
+                invalid_total
             ));
         }
         md.push('\n');
@@ -242,7 +413,7 @@ impl C2Runner {
              - `force-high` / `force-low`: bias k-WTA toward / away from earlier class assemblies \
              while holding activity `k` fixed.\n\
              - `shuffle-overlap`: randomly reassign the reserved set at the same cardinality.\n\
-             Predicted direction: **force-high forgetting > force-low forgetting**.\n\n",
+             Predicted direction: **force-high forgetting > force-low forgetting** (95% paired Student-t CI).\n\n",
         );
         md.push_str(
             "## Full scientific schedule\n\n\
@@ -278,19 +449,28 @@ fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
         forgetting_force_high: high.mean_forgetting,
         forgetting_force_low: low.mean_forgetting,
         forgetting_shuffle: shuffle.mean_forgetting,
+        invalid_forgetting_local: natural.invalid_forgetting,
+        invalid_forgetting_baseline: baseline.invalid_forgetting,
+        invalid_forgetting_high: high.invalid_forgetting,
+        invalid_forgetting_low: low.invalid_forgetting,
+        invalid_forgetting_shuffle: shuffle.invalid_forgetting,
         mean_assembly_overlap: natural.mean_overlap,
         n_params_local: natural.n_params,
         n_params_baseline: baseline.n_params,
         final_accuracy_local: natural.final_accuracy,
         final_accuracy_baseline: baseline.final_accuracy,
+        readout_audit_local: natural.readout_audit,
+        readout_audit_baseline: baseline.readout_audit,
     }
 }
 
 struct ContinualOutcome {
     mean_forgetting: f32,
+    invalid_forgetting: usize,
     mean_overlap: f32,
     final_accuracy: f32,
     n_params: usize,
+    readout_audit: ReadoutAudit,
 }
 
 fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
@@ -309,6 +489,7 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
 
     let mut acc_after_learn = vec![0.0f32; n_classes];
     let mut forgettings = Vec::new();
+    let mut invalid_forgetting = 0usize;
 
     while !stream.exhausted() {
         let class = stream.phase();
@@ -326,7 +507,10 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
             let p = stream.probe_class(earlier as u32);
             let pairs: Vec<_> = p.iter().map(|e| (e.flat_features(), e.label)).collect();
             let after = baseline.accuracy(&pairs);
-            forgettings.push(Metrics::forgetting(initial as f64, after as f64) as f32);
+            match Metrics::forgetting(initial as f64, after as f64) {
+                Some(f) => forgettings.push(f as f32),
+                None => invalid_forgetting += 1,
+            }
         }
 
         if !stream.advance_phase() {
@@ -335,18 +519,29 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
     }
 
     let mut final_acc = 0.0f32;
+    let mut preds = Vec::new();
+    let mut truths = Vec::new();
+    let mut stim_probe = StimulusProbe::new();
     for c in 0..n_classes {
         let p = stream.probe_class(c as u32);
         let pairs: Vec<_> = p.iter().map(|e| (e.flat_features(), e.label)).collect();
+        for (feats, label) in &pairs {
+            stim_probe.observe_f32(feats);
+            preds.push(baseline.predict(feats));
+            truths.push(*label);
+        }
         final_acc += baseline.accuracy(&pairs);
     }
     final_acc /= n_classes.max(1) as f32;
+    let readout_audit = ReadoutAudit::new_multiclass(&preds, &truths, n_classes, Some(&stim_probe));
 
     ContinualOutcome {
         mean_forgetting: mean_f32(forgettings.into_iter()),
+        invalid_forgetting,
         mean_overlap: 0.0,
         final_accuracy: final_acc,
         n_params: baseline.n_params(),
+        readout_audit,
     }
 }
 
@@ -379,6 +574,7 @@ fn run_local_continual(
     let mut class_assemblies: Vec<Vec<CellId>> = vec![Vec::new(); n_classes];
     let mut acc_after_learn = vec![0.0f32; n_classes];
     let mut forgettings = Vec::new();
+    let mut invalid_forgetting = 0usize;
     let mut t_cursor: Tick = 0;
     let mut intervention_rng = Rng::new(seed ^ 0x0FE8_1AF0);
 
@@ -397,7 +593,7 @@ fn run_local_continual(
                 config.k_wta,
                 &mut intervention_rng,
             );
-            let (active, _) = run_multiclass_trial(
+            let (active, _, _) = run_multiclass_trial(
                 &mut eng,
                 &mut learner,
                 &mut area,
@@ -444,6 +640,7 @@ fn run_local_continual(
             readout0,
             n_classes,
             &mut t_cursor,
+            None,
         );
 
         for (earlier, &initial) in acc_after_learn.iter().enumerate().take(class) {
@@ -457,8 +654,12 @@ fn run_local_continual(
                 readout0,
                 n_classes,
                 &mut t_cursor,
+                None,
             );
-            forgettings.push(Metrics::forgetting(initial as f64, after as f64) as f32);
+            match Metrics::forgetting(initial as f64, after as f64) {
+                Some(f) => forgettings.push(f as f32),
+                None => invalid_forgetting += 1,
+            }
         }
 
         if !stream.advance_phase() {
@@ -467,6 +668,7 @@ fn run_local_continual(
     }
 
     let mut final_acc = 0.0f32;
+    let mut audit_sink = (Vec::new(), Vec::new(), StimulusProbe::new());
     for c in 0..n_classes {
         let p = stream.probe_class(c as u32);
         final_acc += eval_local(
@@ -478,9 +680,12 @@ fn run_local_continual(
             readout0,
             n_classes,
             &mut t_cursor,
+            Some(&mut audit_sink),
         );
     }
     final_acc /= n_classes.max(1) as f32;
+    let readout_audit =
+        ReadoutAudit::new_multiclass(&audit_sink.0, &audit_sink.1, n_classes, Some(&audit_sink.2));
 
     let mut overlaps = Vec::new();
     for i in 0..n_classes {
@@ -493,9 +698,11 @@ fn run_local_continual(
 
     ContinualOutcome {
         mean_forgetting: mean_f32(forgettings.into_iter()),
+        invalid_forgetting,
         mean_overlap: mean_f32(overlaps.into_iter()),
         final_accuracy: final_acc,
         n_params: nnz,
+        readout_audit,
     }
 }
 
@@ -560,13 +767,14 @@ fn eval_local(
     readout0: CellId,
     n_classes: usize,
     t_cursor: &mut Tick,
+    mut audit_sink: Option<&mut (Vec<u32>, Vec<u32>, StimulusProbe)>,
 ) -> f32 {
     if probe.is_empty() {
         return 0.0;
     }
     let mut ok = 0usize;
     for ex in probe {
-        let (_active, correct) = run_multiclass_trial(
+        let (_active, pred, charges) = run_multiclass_trial(
             eng,
             learner,
             area,
@@ -579,7 +787,12 @@ fn eval_local(
             false,
             None,
         );
-        if correct {
+        if let Some(sink) = audit_sink.as_deref_mut() {
+            sink.0.push(pred);
+            sink.1.push(ex.label);
+            sink.2.observe_f32(&charges);
+        }
+        if pred == ex.label {
             ok += 1;
         }
         *t_cursor = eng.time() + 20;
@@ -600,7 +813,7 @@ fn run_multiclass_trial(
     t0: Tick,
     train: bool,
     reserved: Option<&ReservedPolicy>,
-) -> (Vec<CellId>, bool) {
+) -> (Vec<CellId>, u32, Vec<f32>) {
     let frame_stride = enc.max_delay().saturating_add(1);
     let hidden_cells: Vec<CellId> = area.cells.clone().collect();
     let saved_thresholds: Vec<f32> = hidden_cells
@@ -683,12 +896,30 @@ fn run_multiclass_trial(
             *ch += 1.0;
         }
     }
-    let pred = charges
+    let max_charge = charges
+        .iter()
+        .copied()
+        .filter(|c| c.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    let tied: Vec<u32> = charges
         .iter()
         .enumerate()
-        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .filter(|(_, &c)| c.is_finite() && (c - max_charge).abs() <= 1e-6)
         .map(|(i, _)| i as u32)
-        .unwrap_or(0);
+        .collect();
+    // Unbiased deterministic tie-breaking so zero-charge / tied readouts do not
+    // collapse onto the last class (as `Iterator::max_by` does on equal ties).
+    let pred = if tied.len() == 1 {
+        tied[0]
+    } else if !tied.is_empty() {
+        let mut z = t0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        tied[(z as usize) % tied.len()]
+    } else {
+        0
+    };
 
     let selected = readout0 + pred;
     let target = readout0 + label;
@@ -732,7 +963,7 @@ fn run_multiclass_trial(
     }
     eng.close_inhibited_cycle();
 
-    (active_cells, pred == label)
+    (active_cells, pred, charges)
 }
 
 fn boost_readouts(eng: &mut Engine, readout0: CellId, n_classes: usize, boost: f32) {
@@ -869,7 +1100,10 @@ mod tests {
         cfg.baseline_replay_capacity = 8;
         let mut runner = C2Runner::new();
         let report = runner.run_c2(&cfg);
-        assert_eq!(report.verdict, GateG3Verdict::Pilot);
+        assert!(matches!(
+            report.verdict,
+            GateG3Verdict::Pilot | GateG3Verdict::Degenerate
+        ));
         assert!(report.kill_gate_override);
         assert!(report.config_hash.starts_with("c2-"));
         assert_eq!(report.seeds.len(), 1);
@@ -922,5 +1156,102 @@ mod tests {
             OverlapIntervention::ShuffleOverlap.as_str(),
             "shuffle-overlap"
         );
+    }
+
+    fn make_c2_audit(n_classes: usize, constant: bool, dead: bool) -> ReadoutAudit {
+        let labels: Vec<u32> = (0..60).map(|i| (i % n_classes) as u32).collect();
+        let preds: Vec<u32> = if constant {
+            vec![0u32; 60]
+        } else {
+            labels.clone()
+        };
+        let mut probe = StimulusProbe::new();
+        for i in 0..60 {
+            if dead {
+                probe.observe_f32(&[0.0; 4]);
+            } else {
+                probe.observe_f32(&[i as f32, 0.0, 1.0, 2.0]);
+            }
+        }
+        ReadoutAudit::new_multiclass(&preds, &labels, n_classes, Some(&probe))
+    }
+
+    fn make_c2_seeds(
+        n: usize,
+        f_local: f32,
+        f_base: f32,
+        acc_local: f32,
+        invalid_local: usize,
+        audit_local: ReadoutAudit,
+        audit_base: ReadoutAudit,
+    ) -> Vec<C2SeedResult> {
+        (0..n)
+            .map(|i| C2SeedResult {
+                seed: i as u64 + 1,
+                mean_forgetting_local: f_local,
+                mean_forgetting_baseline: f_base,
+                forgetting_force_high: 0.5,
+                forgetting_force_low: 0.1,
+                forgetting_shuffle: 0.3,
+                invalid_forgetting_local: invalid_local,
+                invalid_forgetting_baseline: 0,
+                invalid_forgetting_high: 0,
+                invalid_forgetting_low: 0,
+                invalid_forgetting_shuffle: 0,
+                mean_assembly_overlap: 0.1,
+                n_params_local: 100,
+                n_params_baseline: 100,
+                final_accuracy_local: acc_local,
+                final_accuracy_baseline: 0.75,
+                readout_audit_local: audit_local.clone(),
+                readout_audit_baseline: audit_base.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn g3_statistical_gate_rejects_constant_dead_zero_initial_and_chance_ties() {
+        let mut cfg = C2Config::c2_default();
+        cfg.kill_gate_override = true;
+        let n = cfg.n_seeds;
+        let n_classes = cfg.stream.n_classes;
+        let ok = make_c2_audit(n_classes, false, false);
+        let constant = make_c2_audit(n_classes, true, false);
+        let dead = make_c2_audit(n_classes, false, true);
+
+        // 1. Healthy low-forgetting above-chance -> Pass.
+        let good = make_c2_seeds(n, 0.05, 0.40, 0.85, 0, ok.clone(), ok.clone());
+        let (rep, _, _) = evaluate_g3_gate(&good, n_classes, false);
+        assert_eq!(GateG3Verdict::from(rep.verdict), GateG3Verdict::Pass);
+
+        // 2. Constant predictor -> Degenerate (never Pass).
+        let const_seeds = make_c2_seeds(n, 0.05, 0.40, 0.85, 0, constant, ok.clone());
+        let (rep_const, _, _) = evaluate_g3_gate(&const_seeds, n_classes, false);
+        assert_eq!(
+            GateG3Verdict::from(rep_const.verdict),
+            GateG3Verdict::Degenerate
+        );
+
+        // 3. Dead readout -> Degenerate (never Pass).
+        let dead_seeds = make_c2_seeds(n, 0.05, 0.40, 0.85, 0, dead, ok.clone());
+        let (rep_dead, _, _) = evaluate_g3_gate(&dead_seeds, n_classes, false);
+        assert_eq!(
+            GateG3Verdict::from(rep_dead.verdict),
+            GateG3Verdict::Degenerate
+        );
+
+        // 4. Zero initial accuracy (invalid forgetting) -> InvalidHarness (never Pass).
+        let zero_init = make_c2_seeds(n, 0.0, 0.40, 0.85, 1, ok.clone(), ok.clone());
+        let (rep_zero, _, _) = evaluate_g3_gate(&zero_init, n_classes, false);
+        assert_eq!(
+            GateG3Verdict::from(rep_zero.verdict),
+            GateG3Verdict::InvalidHarness
+        );
+
+        // 5. Chance-level tie (0% forgetting at chance 1/n_classes) -> Fail (never Pass).
+        let chance = 1.0 / n_classes as f32;
+        let chance_seeds = make_c2_seeds(n, 0.0, 0.40, chance, 0, ok.clone(), ok);
+        let (rep_chance, _, _) = evaluate_g3_gate(&chance_seeds, n_classes, false);
+        assert_eq!(GateG3Verdict::from(rep_chance.verdict), GateG3Verdict::Fail);
     }
 }

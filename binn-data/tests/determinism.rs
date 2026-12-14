@@ -83,6 +83,6 @@ fn class_incremental_no_task_ids_and_no_raw_buffer() {
 
 #[test]
 fn forgetting_metric_smoke() {
-    assert!((Metrics::forgetting(0.8, 0.4) - 0.5).abs() < 1e-12);
-    assert_eq!(Metrics::forgetting(0.0, 0.1), 0.0);
+    assert!((Metrics::forgetting(0.8, 0.4).unwrap() - 0.5).abs() < 1e-12);
+    assert_eq!(Metrics::forgetting(0.0, 0.1), None);
 }

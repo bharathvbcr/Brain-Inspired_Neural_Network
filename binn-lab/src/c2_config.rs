@@ -10,7 +10,12 @@ use binn_data::ClassIncConfig;
 pub const C2_HASH_PREFIX: &str = "c2-";
 
 /// Scientific protocol version mixed into every C2 config hash.
-pub const C2_PROTOCOL_VERSION: u64 = 1;
+///
+/// Protocol v2 migrates Gate G3 onto the unified [`crate::guards::StatisticalGate`]
+/// engine (Student-t 95% CIs, checked forgetting denominator, unbiased zero-charge
+/// tie-breaking, above-chance accuracy floor, and multiclass `ReadoutAudit`).
+/// Historical protocol-v1 hash `c2-c45f08841f2f9df9` remains distinct.
+pub const C2_PROTOCOL_VERSION: u64 = 2;
 
 /// Experiment name for the default C2 preset.
 pub const C2_EXPERIMENT: &str = "c2";
@@ -175,7 +180,7 @@ mod tests {
         let c1 = Config::c1_default();
         assert_ne!(c2.hash_string(), c1.hash_string());
         assert!(c2.hash_string().starts_with("c2-"));
-        assert_eq!(c1.hash_string(), "c1-118207fbc3eaba53");
+        assert_eq!(c1.hash_string(), "c1-880e206aacc5aec9");
     }
 
     #[test]
@@ -204,8 +209,9 @@ mod tests {
 
     #[test]
     fn pinned_c2_hashes() {
-        assert_eq!(C2Config::c2_default().hash_string(), "c2-c45f08841f2f9df9");
-        assert_eq!(C2Config::c2_quick().hash_string(), "c2-ddc6176952829d90");
+        assert_eq!(C2Config::c2_default().hash_string(), "c2-d3e4e6a3cbd207c0");
+        assert_ne!(C2Config::c2_default().hash_string(), "c2-c45f08841f2f9df9");
+        assert_eq!(C2Config::c2_quick().hash_string(), "c2-125c90da4cc32881");
     }
 
     #[test]

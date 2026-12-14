@@ -169,8 +169,8 @@ mod tests {
         assert_ne!(c3.hash_string(), c1.hash_string());
         assert_ne!(c3.hash_string(), c2.hash_string());
         assert!(c3.hash_string().starts_with("c3-"));
-        assert_eq!(c1.hash_string(), "c1-118207fbc3eaba53");
-        assert_eq!(c2.hash_string(), "c2-c45f08841f2f9df9");
+        assert_eq!(c1.hash_string(), "c1-880e206aacc5aec9");
+        assert_eq!(c2.hash_string(), "c2-d3e4e6a3cbd207c0");
     }
 
     #[test]

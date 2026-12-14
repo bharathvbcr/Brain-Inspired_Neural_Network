@@ -34,7 +34,8 @@ fn c2_hash_does_not_alias_c1_kill_gate() {
     let c1 = Config::c1_default();
     let c2 = C2Config::c2_default();
     let c2q = C2Config::c2_quick();
-    assert_eq!(c1.hash_string(), "c1-118207fbc3eaba53");
+    assert_eq!(c1.hash_string(), "c1-880e206aacc5aec9");
+    assert_ne!(c1.hash_string(), "c1-118207fbc3eaba53");
     assert!(c2.hash_string().starts_with("c2-"));
     assert!(c2q.hash_string().starts_with("c2-"));
     assert_ne!(c2.hash_string(), c1.hash_string());

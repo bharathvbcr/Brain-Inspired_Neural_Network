@@ -36,6 +36,10 @@ use crate::config::{
     C1_STRUCTURED_FB_PROTOCOL_VERSION, C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION,
     C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION,
 };
+use crate::guards::{
+    CeilingHealth, GateCheck, GateVerdict, NegativeControlCheck, ReadoutAudit, StatisticalGate,
+    StatisticalGateReport, StimulusProbe, StudentTInterval,
+};
 use crate::logging::{
     trace_export_seed, trace_out_path, RunLog, StructuredLogger, TraceArea, TraceEligEdge,
     TraceProjection, TraceRecorder, TraceScore, TraceWeightEdge,
@@ -132,6 +136,8 @@ pub struct SeedResult {
     pub dense_activity_sparsity: f32,
     /// Optional dense-local accuracy under a parameter-matched edge budget.
     pub dense_matched: Option<f32>,
+    /// Optional activity sparsity of the parameter-matched dense-local condition.
+    pub dense_matched_activity_sparsity: Option<f32>,
 }
 
 /// One emitted structured row (after GC7 gate).
@@ -163,7 +169,7 @@ pub struct PairedSummary {
     pub n: usize,
 }
 
-/// Gate G2 kill-gate verdict (four-state).
+/// Gate G2 kill-gate verdict (five-state, unified with [`GateVerdict`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateG2Verdict {
     /// Full run cleared both the normalized-gap confidence gate and accuracy floor.
@@ -172,7 +178,9 @@ pub enum GateG2Verdict {
     Fail,
     /// Quick / insufficient seeds; never a scientific gate decision.
     Pilot,
-    /// Positive control or activity sparsity outside band — no scientific PASS/FAIL.
+    /// Fatal readout degeneracy (constant predictor, dead readout, single-class split).
+    Degenerate,
+    /// Positive control, ceiling health, or activity sparsity outside band — no scientific PASS/FAIL.
     InvalidHarness,
 }
 
@@ -182,7 +190,20 @@ impl GateG2Verdict {
             GateG2Verdict::Pass => "PASS",
             GateG2Verdict::Fail => "FAIL",
             GateG2Verdict::Pilot => "PILOT",
+            GateG2Verdict::Degenerate => "DEGENERATE",
             GateG2Verdict::InvalidHarness => "INVALID_HARNESS",
+        }
+    }
+}
+
+impl From<GateVerdict> for GateG2Verdict {
+    fn from(v: GateVerdict) -> Self {
+        match v {
+            GateVerdict::Pass => Self::Pass,
+            GateVerdict::Fail => Self::Fail,
+            GateVerdict::Pilot => Self::Pilot,
+            GateVerdict::Degenerate => Self::Degenerate,
+            GateVerdict::InvalidHarness => Self::InvalidHarness,
         }
     }
 }
@@ -221,6 +242,10 @@ pub struct C1Report {
     pub budgets: Vec<(ConditionLabel, BudgetDisclosure)>,
     pub emitted: Vec<RunRecord>,
     pub plot_notes: Vec<String>,
+    /// Pooled readout audits per evaluated spiking condition.
+    pub readout_audits: Vec<(String, ReadoutAudit)>,
+    /// Unified statistical gate report for Gate G2.
+    pub gate_report: StatisticalGateReport,
 }
 
 /// Frozen train/test identities shared by every condition for one seed.
@@ -316,6 +341,30 @@ impl Runner {
                 d.considered, d.deposited, d.trials
             ));
         }
+        if let Some(a) = &o.readout_audit {
+            let n_truth_classes = if a
+                .defects
+                .contains(&crate::guards::Degeneracy::SingleClassEvalSet)
+            {
+                1usize
+            } else if a.n == 0 {
+                0usize
+            } else {
+                2usize
+            };
+            json.push_str(&format!(
+                ",\"audit_n\":{},\"audit_n_correct\":{},\"audit_maj_rate\":{:.8},\"audit_n_truth_classes\":{},\"audit_n_pred_true\":{},\"audit_n_distinct_preds\":{}",
+                a.n,
+                a.n_correct,
+                a.majority_class_rate,
+                n_truth_classes,
+                a.n_predicted_true,
+                a.n_distinct_predictions
+            ));
+            if let Some(states) = a.n_distinct_states {
+                json.push_str(&format!(",\"audit_n_distinct_states\":{states}"));
+            }
+        }
         json.push('}');
         json
     }
@@ -335,6 +384,9 @@ impl Runner {
         let mut positive_control_acc = Vec::new();
         let mut budget_acc: Vec<(ConditionLabel, BudgetDisclosure)> = Vec::new();
         let mut cf_totals: Option<CounterfactualDiagnostics> = None;
+        let mut local_audits: Vec<ReadoutAudit> = Vec::new();
+        let mut dense_audits: Vec<ReadoutAudit> = Vec::new();
+        let mut matched_audits: Vec<ReadoutAudit> = Vec::new();
 
         for seed in config.seeds() {
             let split = freeze_trials(config, seed);
@@ -430,6 +482,18 @@ impl Runner {
                 acc.trials = acc.trials.saturating_add(d.trials);
             }
 
+            if let Some(a) = local.readout_audit.clone() {
+                local_audits.push(a);
+            }
+            if let Some(a) = dense.readout_audit.clone() {
+                dense_audits.push(a);
+            }
+            if let Some(ref dm) = dense_matched {
+                if let Some(a) = dm.readout_audit.clone() {
+                    matched_audits.push(a);
+                }
+            }
+
             seeds_out.push(SeedResult {
                 seed,
                 local_assembly: local.accuracy,
@@ -438,7 +502,10 @@ impl Runner {
                 eligibility_reference: eprop.accuracy,
                 activity_sparsity: local.activity_sparsity,
                 dense_activity_sparsity: dense.activity_sparsity,
-                dense_matched: dense_matched.map(|o| o.accuracy),
+                dense_matched: dense_matched.as_ref().map(|o| o.accuracy),
+                dense_matched_activity_sparsity: dense_matched
+                    .as_ref()
+                    .map(|o| o.activity_sparsity),
             });
 
             let raster_note = self.plots.raster(
@@ -457,6 +524,26 @@ impl Runner {
             plot_notes.push(format!("weights: {w_note:?}"));
         }
 
+        let mut readout_audits = Vec::new();
+        if !local_audits.is_empty() {
+            readout_audits.push((
+                ConditionLabel::LocalAssembly.as_str().to_string(),
+                ReadoutAudit::pool(&local_audits),
+            ));
+        }
+        if !dense_audits.is_empty() {
+            readout_audits.push((
+                ConditionLabel::DenseLocal.as_str().to_string(),
+                ReadoutAudit::pool(&dense_audits),
+            ));
+        }
+        if !matched_audits.is_empty() {
+            readout_audits.push((
+                ConditionLabel::DenseMatched.as_str().to_string(),
+                ReadoutAudit::pool(&matched_audits),
+            ));
+        }
+
         let summary = summarize_paired(
             &seeds_out,
             config.g2_confidence_z,
@@ -465,13 +552,14 @@ impl Runner {
         let (positive_control_mean, _) = mean_var(&positive_control_acc);
         let sparsities: Vec<f32> = seeds_out.iter().map(|s| s.activity_sparsity).collect();
         let (mean_activity_sparsity, _) = mean_var(&sparsities);
-        let verdict = decide_g2_verdict(
+        let gate_report = evaluate_g2_gate(
             config,
-            &summary,
-            positive_control_mean,
-            mean_activity_sparsity,
+            &seeds_out,
+            &positive_control_acc,
+            readout_audits.clone(),
             required_n,
         );
+        let verdict = GateG2Verdict::from(gate_report.verdict);
 
         C1Report {
             config_hash,
@@ -485,6 +573,8 @@ impl Runner {
             budgets: budget_acc,
             emitted,
             plot_notes,
+            readout_audits,
+            gate_report,
         }
     }
 
@@ -494,7 +584,7 @@ impl Runner {
         md.push_str("# C1 / Gate G2 results note\n\n");
         md.push_str(&format!("**Config hash:** `{}`\n\n", report.config_hash));
         md.push_str(&format!(
-            "**Scientific protocol version:** `{}`\n\n",
+            "**Scientific protocol version:** `{}` (legacy protocol-v2 hash: `c1-118207fbc3eaba53`)\n\n",
             config.protocol_version()
         ));
         if config.is_counterfactual_protocol() {
@@ -610,17 +700,19 @@ impl Runner {
             report.verdict.as_str()
         ));
         md.push_str(&format!(
-            "PASS = lower confidence bound on normalized gradient gap closed > {:.3} and mean local accuracy >= {:.3}.\n",
+            "PASS = 95% Student-t LCB on unclamped normalized gradient gap closed > {:.3} and 95% Student-t LCB on local accuracy >= {:.3}.\n",
             config.g2_min_gap_closed, config.g2_min_accuracy
         ));
         md.push_str("FAIL = a full run missed at least one preregistered threshold.\n");
-        md.push_str("PILOT = quick schedule or fewer seeds than the power-analysis requirement; not a scientific G2 decision.\n");
+        md.push_str("PILOT = quick schedule, underpowered eval split, or fewer seeds than the power-analysis requirement; not a scientific G2 decision.\n");
+        md.push_str("DEGENERATE = fatal readout defect (constant predictor, undelivered stimulus, or single-class eval split).\n");
         md.push_str(&format!(
-            "INVALID_HARNESS = positive_control_mean < {:.3} or mean activity sparsity outside [{:.4}, {:.4}]; prohibits PASS/FAIL and U-NEG language.\n\n",
+            "INVALID_HARNESS = positive control 95% Student-t LCB < {:.3}, unusable ceiling health, or mean activity sparsity outside [{:.4}, {:.4}]; prohibits PASS/FAIL and U-NEG language.\n\n",
             config.g2_min_positive_control,
             config.activity_sparsity_min,
             config.activity_sparsity_max
         ));
+        md.push_str(&report.gate_report.render_markdown_summary());
         md.push_str("## Conditions\n\n");
         md.push_str("| Label | Meaning |\n|---|---|\n");
         if config.uses_live_reinforce_feedback() {
@@ -641,10 +733,10 @@ impl Runner {
         md.push_str("| `eligibility-reference` | E-prop-compatible eligibility local reference (rate-model approximation; feedforward-only) |\n\n");
         if config.uses_live_reinforce_feedback() {
             md.push_str(
-                "Plasticity uses directional REINFORCE × frozen per-neuron feedback (`ReinforceFeedback`) by design; broadcast ±1 remains the default C1 path. Gap-closed is clamped to `[0, 1]` and seeds with `(reference − dense) < ",
+                "Plasticity uses directional REINFORCE × frozen per-neuron feedback (`ReinforceFeedback`) by design; broadcast ±1 remains the default C1 path. Per-seed gap-closed is kept unclamped for variance and 95% Student-t CI estimation; seeds with `(reference − dense) < ",
             );
         } else {
-            md.push_str("Plasticity uses hard ±1 reward by design (soft RPE deferred). Gap-closed is clamped to `[0, 1]` and seeds with `(reference − dense) < ");
+            md.push_str("Plasticity uses hard ±1 reward by design (soft RPE deferred). Per-seed gap-closed is kept unclamped for variance and 95% Student-t CI estimation; seeds with `(reference − dense) < ");
         }
         md.push_str(&format!(
             "{:.3}` contribute `closed = 0`.\n\n",
@@ -701,8 +793,10 @@ impl Runner {
             sum.mean_gap_closed, sum.var_gap_closed
         ));
         md.push_str(&format!(
-            "- lower confidence bound (z={:.3}, n={}): {:.4}\n",
-            config.g2_confidence_z, sum.n, sum.gap_closed_lower_95
+            "- lower confidence bound (Student-t 95%, df={}, n={}): {:.4}\n",
+            sum.n.saturating_sub(1),
+            sum.n,
+            sum.gap_closed_lower_95
         ));
         md.push_str(&format!(
             "- mean |local − dense| (descriptive): {:.4}\n",
@@ -794,6 +888,13 @@ impl Runner {
                 md.push_str("## Pilot limitation\n\n");
                 md.push_str("This run uses a quick schedule or fewer seeds than the power-analysis requirement. It validates the harness only and is not evidence for passing or failing G2.\n\n");
             }
+            GateG2Verdict::Degenerate => {
+                md.push_str("## Degenerate readout\n\n");
+                md.push_str("A fatal readout defect (constant predictor, undelivered stimulus, or single-class eval split) was detected. ");
+                md.push_str(
+                    "No scientific PASS/FAIL or U-NEG claim is permitted from this run.\n\n",
+                );
+            }
             GateG2Verdict::InvalidHarness => {
                 md.push_str("## Invalid harness\n\n");
                 md.push_str("Positive control and/or activity sparsity failed the preregistered validity gates. ");
@@ -847,6 +948,18 @@ impl Runner {
                         .map(|s| s.dense_activity_sparsity)
                         .sum::<f32>()
                         / report.seeds.len().max(1) as f32
+                }
+                ConditionLabel::DenseMatched => {
+                    let vals: Vec<f32> = report
+                        .seeds
+                        .iter()
+                        .filter_map(|s| s.dense_matched_activity_sparsity)
+                        .collect();
+                    if vals.is_empty() {
+                        report.mean_activity_sparsity
+                    } else {
+                        vals.iter().sum::<f32>() / vals.len() as f32
+                    }
                 }
                 _ => report.mean_activity_sparsity,
             };
@@ -928,6 +1041,7 @@ struct CondOutcome {
     weight_trace: Vec<f64>,
     mac_probe: Option<MacProbeDiagnostics>,
     counterfactual: Option<CounterfactualDiagnostics>,
+    readout_audit: Option<ReadoutAudit>,
 }
 
 pub fn freeze_trials(config: &Config, seed: u64) -> FrozenSplit {
@@ -1069,8 +1183,39 @@ fn parse_condition_json(line: &str) -> Option<CondOutcome> {
         }),
         _ => None,
     };
+    let readout_audit = match (
+        field(line, "audit_n").and_then(|v| v.parse::<usize>().ok()),
+        field(line, "audit_n_correct").and_then(|v| v.parse::<usize>().ok()),
+        field(line, "audit_maj_rate").and_then(|v| v.parse::<f32>().ok()),
+        field(line, "audit_n_truth_classes").and_then(|v| v.parse::<usize>().ok()),
+        field(line, "audit_n_pred_true").and_then(|v| v.parse::<usize>().ok()),
+        field(line, "audit_n_distinct_preds").and_then(|v| v.parse::<usize>().ok()),
+    ) {
+        (
+            Some(n),
+            Some(n_correct),
+            Some(maj_rate),
+            Some(n_truth_classes),
+            Some(n_pred_true),
+            Some(n_distinct_preds),
+        ) => {
+            let n_distinct_states =
+                field(line, "audit_n_distinct_states").and_then(|v| v.parse::<usize>().ok());
+            Some(ReadoutAudit::from_counts(
+                n,
+                n_correct,
+                maj_rate,
+                n_truth_classes,
+                n_pred_true,
+                n_distinct_preds,
+                n_distinct_states,
+            ))
+        }
+        _ => None,
+    };
     Some(CondOutcome {
         counterfactual,
+        readout_audit,
         accuracy,
         activity_sparsity,
         n_params,
@@ -1230,6 +1375,7 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
     CondOutcome {
         // Eligibility reference: same — no competition to be near-missed.
         counterfactual: None,
+        readout_audit: None,
         accuracy: report.accuracy,
         activity_sparsity: 1.0,
         n_params,
@@ -1280,6 +1426,7 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
         // Gradient reference: dense BPTT, no k-WTA competition, so there is
         // no boundary and no near-miss. Not recorded rather than recorded zero.
         counterfactual: None,
+        readout_audit: None,
         accuracy: report.accuracy,
         activity_sparsity: 1.0,
         n_params,
@@ -1744,6 +1891,9 @@ fn run_spiking_condition(
     let mut sparsity_trials = 0usize;
     let mut raster_t = Vec::new();
     let mut raster_cell = Vec::new();
+    let mut audit_preds: Vec<bool> = Vec::with_capacity(split.test.len());
+    let mut audit_truths: Vec<bool> = Vec::with_capacity(split.test.len());
+    let mut audit_probe = StimulusProbe::new();
 
     for (trial_i, (seq, label)) in split.test.iter().enumerate() {
         let trial_t0 = t_cursor;
@@ -1758,7 +1908,7 @@ fn run_spiking_condition(
             assembly_hits: Some(&mut tr.assembly_hits),
             n_in,
         });
-        let (pred_ok, sample, _) = run_trial(
+        let (pred_ok, sample, trial_work) = run_trial(
             &mut eng,
             &mut learner,
             &mut area,
@@ -1784,6 +1934,9 @@ fn run_spiking_condition(
             counterfactual,
             trial_trace.as_mut(),
         );
+        audit_preds.push(trial_work.pred != 0);
+        audit_truths.push(*label != 0);
+        audit_probe.observe_f32(&[trial_work.charge_0, trial_work.charge_1]);
         if pred_ok {
             correct += 1;
         }
@@ -1888,6 +2041,12 @@ fn run_spiking_condition(
         }
     }
 
+    let readout_audit = Some(ReadoutAudit::new(
+        &audit_preds,
+        &audit_truths,
+        Some(&audit_probe),
+    ));
+
     CondOutcome {
         accuracy,
         activity_sparsity,
@@ -1904,6 +2063,7 @@ fn run_spiking_condition(
         raster_cell,
         weight_steps,
         weight_trace,
+        readout_audit,
         counterfactual: counterfactual.map(|_| CounterfactualDiagnostics {
             considered: cf_considered,
             deposited: cf_deposited,
@@ -1983,6 +2143,9 @@ struct TrialWork {
     plasticity_apps: u64,
     cf_considered: u64,
     cf_deposited: u64,
+    pred: u32,
+    charge_0: f32,
+    charge_1: f32,
 }
 
 /// Near-miss candidates for one k-WTA selection, and how many cells lost.
@@ -2473,6 +2636,9 @@ fn run_trial(
 
     let correct = pred == label;
     work.plasticity_apps = plasticity_apps;
+    work.pred = pred;
+    work.charge_0 = charge_0;
+    work.charge_1 = charge_1;
     (
         correct,
         SparsitySample {
@@ -3061,29 +3227,32 @@ fn summarize_paired(
     let (mean_gradient_reference, var_gradient_reference) = mean_var(&gradient);
     let (mean_eligibility_reference, var_eligibility_reference) = mean_var(&eprop);
 
-    let mut gap_closed = Vec::with_capacity(seeds.len());
+    let mut gap_closed: Vec<f64> = Vec::with_capacity(seeds.len());
     let mut dist_dense = Vec::new();
     for s in seeds {
         let dd = (s.local_assembly - s.dense_local).abs();
         dist_dense.push(dd);
         let reference_gap = s.gradient_reference - s.dense_local;
-        // Clamp to [0, 1] and require a preregistered minimum reference gap so a
-        // weak denominator cannot manufacture a false PASS (BUILD_AUDIT_v10 B).
+        // Require a preregistered minimum reference gap so a weak denominator
+        // cannot manufacture a false PASS, but do NOT clamp per-seed gap values
+        // to [0, 1] before computing mean & variance (pre-variance clamping
+        // artificially shrinks variance and hides ceiling inversions).
         let closed = if reference_gap >= min_reference_gap {
-            let raw = (s.local_assembly - s.dense_local) / reference_gap;
-            raw.clamp(0.0, 1.0)
+            ((s.local_assembly - s.dense_local) / reference_gap) as f64
         } else {
             0.0
         };
         gap_closed.push(closed);
     }
     let (mean_dist_to_dense, _) = mean_var(&dist_dense);
-    let (mean_gap_closed, var_gap_closed) = mean_var(&gap_closed);
     let n = seeds.len();
-    let gap_closed_lower_95 = if n > 1 {
-        mean_gap_closed - confidence_z * (var_gap_closed / n as f32).sqrt()
+    let (mean_gap_closed, var_gap_closed, gap_closed_lower_95) = if n == 0 {
+        (0.0, 0.0, 0.0)
+    } else if n == 1 {
+        (gap_closed[0] as f32, 0.0, gap_closed[0] as f32)
     } else {
-        mean_gap_closed
+        let iv = StudentTInterval::from_samples(&gap_closed);
+        (iv.mean as f32, iv.variance as f32, iv.ci95_low as f32)
     };
 
     PairedSummary {
@@ -3101,6 +3270,132 @@ fn summarize_paired(
         mean_dist_to_dense,
         n,
     }
+}
+
+/// Evaluate Gate G2 exclusively through the shared [`StatisticalGate`] engine.
+///
+/// Uses paired/one-sample 95% Student-t CIs on unclamped per-seed gap values,
+/// applies lower confidence bounds to both the accuracy floor and positive
+/// control, verifies [`CeilingHealth`], and audits all spiking readouts.
+pub fn evaluate_g2_gate(
+    config: &Config,
+    seeds: &[SeedResult],
+    positive_controls: &[f32],
+    readout_audits: Vec<(String, ReadoutAudit)>,
+    required_n: usize,
+) -> StatisticalGateReport {
+    let summary = summarize_paired(seeds, config.g2_confidence_z, config.g2_min_reference_gap);
+    let is_pilot = config.quick || seeds.len() < required_n;
+
+    let local_accs: Vec<f64> = seeds.iter().map(|s| s.local_assembly as f64).collect();
+    let dense_accs: Vec<f64> = seeds.iter().map(|s| s.dense_local as f64).collect();
+    let gaps: Vec<f64> = seeds
+        .iter()
+        .map(|s| {
+            let reference_gap = s.gradient_reference - s.dense_local;
+            if reference_gap >= config.g2_min_reference_gap {
+                ((s.local_assembly - s.dense_local) / reference_gap) as f64
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let pc_vals: Vec<f64> = positive_controls.iter().map(|&v| v as f64).collect();
+    let sparsities: Vec<f32> = seeds.iter().map(|s| s.activity_sparsity).collect();
+    let (mean_activity_sparsity, _) = mean_var(&sparsities);
+
+    let mut gate = StatisticalGate::new("G2", is_pilot);
+    for (arm, audit) in readout_audits {
+        gate.add_readout_audit(arm, audit);
+    }
+
+    // Harness validity checks.
+    let ceiling_health = CeilingHealth::evaluate(
+        summary.mean_gradient_reference,
+        summary.mean_local,
+        summary.mean_dense,
+    );
+    let ceiling_ok =
+        ceiling_health.is_usable() && summary.mean_gradient_reference >= config.g2_min_accuracy;
+    gate.add_harness_check(GateCheck {
+        name: "ceiling_health".into(),
+        interval: None,
+        threshold: format!("ok & ref >= {:.3}", config.g2_min_accuracy),
+        passed: ceiling_ok,
+        detail: format!(
+            "{} (ref={:.4}, local={:.4}, dense={:.4})",
+            ceiling_health.label(),
+            summary.mean_gradient_reference,
+            summary.mean_local,
+            summary.mean_dense
+        ),
+    });
+
+    let pc_iv = StudentTInterval::from_samples(&pc_vals);
+    let pc_ok = pc_iv.clears_floor(config.g2_min_positive_control as f64);
+    gate.add_harness_check(GateCheck {
+        name: "positive_control_lcb95".into(),
+        interval: Some(pc_iv),
+        threshold: format!("CI95_low >= {:.3}", config.g2_min_positive_control),
+        passed: pc_ok,
+        detail: "positive control 95% Student-t LCB".into(),
+    });
+
+    let sparsity_ok = (config.activity_sparsity_min..=config.activity_sparsity_max)
+        .contains(&mean_activity_sparsity);
+    gate.add_harness_check(GateCheck {
+        name: "activity_sparsity_band".into(),
+        interval: None,
+        threshold: format!(
+            "[{:.4}, {:.4}]",
+            config.activity_sparsity_min, config.activity_sparsity_max
+        ),
+        passed: sparsity_ok,
+        detail: format!("mean={mean_activity_sparsity:.4}"),
+    });
+
+    // Primary criteria (95% Student-t CIs).
+    let gap_iv = StudentTInterval::from_samples(&gaps);
+    gate.add_primary_check(GateCheck {
+        name: "normalized_gap_closed_lcb95".into(),
+        interval: Some(gap_iv.clone()),
+        threshold: format!("CI95_low > {:.3}", config.g2_min_gap_closed),
+        passed: gap_iv.is_superior_gt(config.g2_min_gap_closed as f64),
+        detail: "unclamped per-seed gap closed".into(),
+    });
+
+    let local_iv = StudentTInterval::from_samples(&local_accs);
+    gate.add_primary_check(GateCheck {
+        name: "local_accuracy_floor_lcb95".into(),
+        interval: Some(local_iv.clone()),
+        threshold: format!("CI95_low >= {:.3}", config.g2_min_accuracy),
+        passed: local_iv.clears_floor(config.g2_min_accuracy as f64),
+        detail: "local accuracy 95% Student-t LCB".into(),
+    });
+
+    // Negative controls.
+    let local_vs_dense = StudentTInterval::from_paired(&local_accs, &dense_accs);
+    gate.add_negative_control(NegativeControlCheck {
+        name: "local_minus_dense_local".into(),
+        interval: local_vs_dense.clone(),
+        threshold: "CI95_low > 0.0000 (diagnostic)".into(),
+        passed: local_vs_dense.is_superior_gt(0.0),
+        gating: false,
+        detail: "paired contrast against dense-local plateau control".into(),
+    });
+
+    let local_minus_chance: Vec<f64> = local_accs.iter().map(|&a| a - 0.5).collect();
+    let chance_iv = StudentTInterval::from_samples(&local_minus_chance);
+    gate.add_negative_control(NegativeControlCheck {
+        name: "local_accuracy_minus_chance".into(),
+        interval: chance_iv.clone(),
+        threshold: "CI95_low > 0.0000".into(),
+        passed: chance_iv.is_superior_gt(0.0),
+        gating: true,
+        detail: "binary task chance=0.5000".into(),
+    });
+
+    gate.evaluate()
 }
 
 /// Descriptive chance-normalized gap (reporting only; does **not** change G2).
@@ -3134,6 +3429,7 @@ fn chance_normalized_gap_stats(seeds: &[SeedResult], confidence_z: f32) -> (f32,
 /// `mean_dense` is this suite's floor and plays the role chance plays
 /// elsewhere: it is what "the reference did not learn" means here, and it is
 /// already the denominator's origin.
+#[cfg(test)]
 fn gate_g2(summary: &PairedSummary, min_gap_closed: f32, min_accuracy: f32) -> GateG2Verdict {
     crate::guards::decide_matched_verdict(
         summary.mean_gradient_reference,
@@ -3146,6 +3442,7 @@ fn gate_g2(summary: &PairedSummary, min_gap_closed: f32, min_accuracy: f32) -> G
     )
 }
 
+#[cfg(test)]
 fn decide_g2_verdict(
     config: &Config,
     summary: &PairedSummary,
@@ -3441,7 +3738,7 @@ mod tests {
         }
         assert!(matches!(
             report.verdict,
-            GateG2Verdict::Pilot | GateG2Verdict::InvalidHarness
+            GateG2Verdict::Pilot | GateG2Verdict::Degenerate | GateG2Verdict::InvalidHarness
         ));
         for s in &report.seeds {
             assert!((0.0..=1.0).contains(&s.local_assembly));
@@ -3595,6 +3892,7 @@ mod tests {
                 activity_sparsity: 0.015,
                 dense_activity_sparsity: 0.015,
                 dense_matched: None,
+                dense_matched_activity_sparsity: None,
             },
             SeedResult {
                 seed: 2,
@@ -3605,12 +3903,14 @@ mod tests {
                 activity_sparsity: 0.015,
                 dense_activity_sparsity: 0.015,
                 dense_matched: None,
+                dense_matched_activity_sparsity: None,
             },
         ];
         let summary = summarize_paired(&seeds, 0.0, 0.15);
         // seed1: (0.75-0.50)/(1.00-0.50) = 0.5; seed2: ref gap 0 → closed 0 → mean 0.25
         assert!((summary.mean_gap_closed - 0.25).abs() < 1e-6);
-        assert_eq!(summary.gap_closed_lower_95, summary.mean_gap_closed);
+        // Student-t 95% LCB with n=2 (df=1, t_crit=12.7062) is strictly below the mean.
+        assert!(summary.gap_closed_lower_95 < summary.mean_gap_closed);
     }
 
     #[test]
@@ -3624,12 +3924,13 @@ mod tests {
             activity_sparsity: 0.015,
             dense_activity_sparsity: 0.015,
             dense_matched: None,
+            dense_matched_activity_sparsity: None,
         };
         let seeds = vec![seed; 20];
         let summary = summarize_paired(&seeds, 1.96, 0.15);
         assert!(
             summary.mean_gap_closed <= 1.0 + 1e-6,
-            "gap_closed must be clamped to [0, 1]"
+            "weak reference gap must not inflate gap_closed"
         );
         assert_eq!(
             summary.mean_gap_closed, 0.0,
@@ -3663,6 +3964,7 @@ mod tests {
             activity_sparsity: 0.015,
             dense_activity_sparsity: 0.015,
             dense_matched: None,
+            dense_matched_activity_sparsity: None,
         };
         let seeds = vec![seed; 20];
         let summary = summarize_paired(&seeds, 1.96, 0.15);
@@ -3670,19 +3972,39 @@ mod tests {
     }
 
     #[test]
-    fn gap_closed_clamps_above_one() {
-        let seeds = vec![SeedResult {
-            seed: 1,
-            local_assembly: 0.90,
-            dense_local: 0.50,
-            gradient_reference: 0.70, // gap = 0.20 ≥ 0.15; raw closed = 2.0
-            eligibility_reference: 0.70,
-            activity_sparsity: 0.015,
-            dense_activity_sparsity: 0.015,
-            dense_matched: None,
-        }];
+    fn gap_closed_preserves_unclamped_values_for_variance() {
+        let seeds = vec![
+            SeedResult {
+                seed: 1,
+                local_assembly: 0.90,
+                dense_local: 0.50,
+                gradient_reference: 0.70, // gap = 0.20 ≥ 0.15; raw closed = 2.0
+                eligibility_reference: 0.70,
+                activity_sparsity: 0.015,
+                dense_activity_sparsity: 0.015,
+                dense_matched: None,
+                dense_matched_activity_sparsity: None,
+            },
+            SeedResult {
+                seed: 2,
+                local_assembly: 0.30,
+                dense_local: 0.50,
+                gradient_reference: 0.70, // gap = 0.20 ≥ 0.15; raw closed = -1.0
+                eligibility_reference: 0.70,
+                activity_sparsity: 0.015,
+                dense_activity_sparsity: 0.015,
+                dense_matched: None,
+                dense_matched_activity_sparsity: None,
+            },
+        ];
         let summary = summarize_paired(&seeds, 0.0, 0.15);
-        assert!((summary.mean_gap_closed - 1.0).abs() < 1e-6);
+        // Unclamped mean = (2.0 + -1.0) / 2 = 0.5; variance = 4.5 (not shrunk by [0, 1] clamping).
+        assert!((summary.mean_gap_closed - 0.5).abs() < 1e-6);
+        assert!(
+            summary.var_gap_closed > 4.0,
+            "unclamped variance must not be artificially compressed, got {}",
+            summary.var_gap_closed
+        );
     }
 
     #[test]
@@ -4209,6 +4531,8 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            readout_audits: Vec::new(),
+            gate_report: StatisticalGate::new("G2", true).evaluate(),
         };
         let md = Runner::render_results_markdown(&report, &cfg);
         assert!(md.contains("INVALID_HARNESS"));
@@ -4304,6 +4628,8 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            readout_audits: Vec::new(),
+            gate_report: StatisticalGate::new("G2", true).evaluate(),
         };
         let md = Runner::render_results_markdown(&report, &iso);
         assert!(md.contains("Trial-isolation protocol"));
@@ -4403,6 +4729,8 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            readout_audits: Vec::new(),
+            gate_report: StatisticalGate::new("G2", true).evaluate(),
         };
         let md = Runner::render_results_markdown(&report, &spike);
         assert!(md.contains("Natural-hidden-spiking protocol"));
@@ -4445,6 +4773,8 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            readout_audits: Vec::new(),
+            gate_report: StatisticalGate::new("G2", false).evaluate(),
         };
         let md = Runner::render_results_markdown(&report, &spike_s);
         assert!(md.contains("Calibrated natural-spiking protocol"));
@@ -4496,6 +4826,8 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            readout_audits: Vec::new(),
+            gate_report: StatisticalGate::new("G2", true).evaluate(),
         };
         let md = Runner::render_results_markdown(&report, &cfg);
         assert!(md.contains("Assembly-Calculus `project` protocol") || md.contains("project"));
@@ -4537,6 +4869,8 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            readout_audits: Vec::new(),
+            gate_report: StatisticalGate::new("G2", true).evaluate(),
         };
         let md = Runner::render_results_markdown(&report, &rfb);
         assert!(md.contains("Live `ReinforceFeedback` protocol"));
@@ -4627,6 +4961,8 @@ mod tests {
                 budgets: Vec::new(),
                 emitted: Vec::new(),
                 plot_notes: Vec::new(),
+                readout_audits: Vec::new(),
+                gate_report: StatisticalGate::new("G2", true).evaluate(),
             };
             let md = Runner::render_results_markdown(&report, &cfg);
             assert!(
@@ -4712,5 +5048,109 @@ mod tests {
         assert!((soft_readout_policy(0.0, 0.0) - 0.5).abs() < 1e-6);
         assert!(soft_readout_policy(0.0, 5.0) > 0.9);
         assert!(soft_readout_policy(5.0, 0.0) < 0.1);
+    }
+
+    fn make_g2_audit(constant: bool, dead: bool) -> ReadoutAudit {
+        let labels: Vec<bool> = (0..60).map(|i| i % 2 == 0).collect();
+        let preds: Vec<bool> = if constant {
+            vec![false; 60]
+        } else {
+            labels.clone()
+        };
+        let mut probe = StimulusProbe::new();
+        for i in 0..60 {
+            if dead {
+                probe.observe_f32(&[0.0, 0.0]);
+            } else {
+                probe.observe_f32(&[i as f32, (60 - i) as f32]);
+            }
+        }
+        ReadoutAudit::new(&labels, &preds, Some(&probe))
+    }
+
+    fn make_g2_seeds(local: f32, dense: f32, grad: f32, n: usize) -> Vec<SeedResult> {
+        (0..n)
+            .map(|i| SeedResult {
+                seed: i as u64 + 1,
+                local_assembly: local,
+                dense_local: dense,
+                gradient_reference: grad,
+                eligibility_reference: 0.70,
+                activity_sparsity: 0.015,
+                dense_activity_sparsity: 0.015,
+                dense_matched: None,
+                dense_matched_activity_sparsity: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn g2_statistical_gate_rejects_constant_dead_chance_and_noisy_floor() {
+        let cfg = Config::c1_default();
+        let n = cfg.required_scientific_n_seeds();
+        let good_seeds = make_g2_seeds(0.85, 0.50, 0.95, n);
+        let good_pc = vec![0.98f32; n];
+
+        // Healthy signal -> Pass.
+        let pass_rep = evaluate_g2_gate(
+            &cfg,
+            &good_seeds,
+            &good_pc,
+            vec![("local-assembly".into(), make_g2_audit(false, false))],
+            n,
+        );
+        assert_eq!(GateG2Verdict::from(pass_rep.verdict), GateG2Verdict::Pass);
+
+        // Constant predictor -> Degenerate (never Pass).
+        let const_rep = evaluate_g2_gate(
+            &cfg,
+            &good_seeds,
+            &good_pc,
+            vec![("local-assembly".into(), make_g2_audit(true, false))],
+            n,
+        );
+        assert_eq!(
+            GateG2Verdict::from(const_rep.verdict),
+            GateG2Verdict::Degenerate
+        );
+
+        // Dead readout -> Degenerate (never Pass).
+        let dead_rep = evaluate_g2_gate(
+            &cfg,
+            &good_seeds,
+            &good_pc,
+            vec![("local-assembly".into(), make_g2_audit(false, true))],
+            n,
+        );
+        assert_eq!(
+            GateG2Verdict::from(dead_rep.verdict),
+            GateG2Verdict::Degenerate
+        );
+
+        // Chance-level tie -> never Pass.
+        let chance_seeds = make_g2_seeds(0.50, 0.50, 0.95, n);
+        let chance_rep = evaluate_g2_gate(
+            &cfg,
+            &chance_seeds,
+            &good_pc,
+            vec![("local-assembly".into(), make_g2_audit(false, false))],
+            n,
+        );
+        assert_eq!(GateG2Verdict::from(chance_rep.verdict), GateG2Verdict::Fail);
+
+        // High-variance positive control: mean = 0.90 >= 0.85, but 95% Student-t LCB < 0.85 -> InvalidHarness.
+        let mut noisy_pc = vec![1.0f32; n / 2];
+        noisy_pc.extend(vec![0.80f32; n - n / 2]);
+        let noisy_pc_rep = evaluate_g2_gate(
+            &cfg,
+            &good_seeds,
+            &noisy_pc,
+            vec![("local-assembly".into(), make_g2_audit(false, false))],
+            n,
+        );
+        assert_eq!(
+            GateG2Verdict::from(noisy_pc_rep.verdict),
+            GateG2Verdict::InvalidHarness
+        );
     }
 }

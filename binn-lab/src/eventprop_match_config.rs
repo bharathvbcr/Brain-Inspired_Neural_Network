@@ -50,7 +50,7 @@ pub struct EventPropMatchConfig {
 impl EventPropMatchConfig {
     /// Full n=20 scientific schedule. Distinct seed lineage from v2/v4/v5/v12.
     pub fn scientific() -> Self {
-        let mut base = Config::c1_default();
+        let mut base = Config::c1_legacy_v2_base();
         base.experiment = C1_EVENTPROP_EXPERIMENT.into();
         base.master_seed = 0xC1E7_E700_0001;
         base.n_seeds = 20;
@@ -166,7 +166,7 @@ mod tests {
     fn gate_thresholds_match_canonical_g2() {
         let canonical = Config::c1_default();
         let ep = EventPropMatchConfig::scientific();
-        assert_eq!(C1_PROTOCOL_VERSION, 2);
+        assert_eq!(C1_PROTOCOL_VERSION, 30);
         assert_eq!(ep.protocol_version, C1_EVENTPROP_PROTOCOL_VERSION);
         assert_eq!(ep.protocol_version, 28);
         assert_eq!(ep.chance_baseline, 0.5);
@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(ep.base.g2_min_accuracy, canonical.g2_min_accuracy);
         assert_eq!(ep.base.g2_confidence_z, canonical.g2_confidence_z);
         assert_eq!(ep.base.g2_min_reference_gap, canonical.g2_min_reference_gap);
-        assert_eq!(canonical.hash_string(), "c1-118207fbc3eaba53");
+        assert_eq!(canonical.hash_string(), "c1-880e206aacc5aec9");
     }
 
     #[test]

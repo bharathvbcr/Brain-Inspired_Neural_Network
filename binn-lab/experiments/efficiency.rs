@@ -12,10 +12,17 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use binn_core::Csr;
-use binn_data::{Metrics, WorkCosts};
+use binn_data::{Metrics, WorkCosts, WorkCounters};
 use binn_engine::{Engine, ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
-use binn_lab::{ConditionLabel, Config, Runner};
+use binn_lab::{
+    BudgetDisclosure, C1Report, ConditionLabel, Config, GateCheck, GateG2Verdict, GateVerdict,
+    NegativeControlCheck, ReadoutAudit, Runner, StatisticalGate, StatisticalGateReport,
+    StudentTInterval,
+};
 use binn_learn::forward_scan_training;
+
+/// Preregistered accuracy non-inferiority margin for Gate G5 (`local - matched >= -margin`).
+const G5_NON_INFERIORITY_MARGIN: f64 = 0.02;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -66,13 +73,12 @@ fn main() -> ExitCode {
         Config::c1_default()
     };
     let report = Runner::new().run_c1(&config);
-    let local = budget(&report.budgets, ConditionLabel::LocalAssembly);
-    let dense = budget(&report.budgets, ConditionLabel::DenseLocal);
-    let matched = report
-        .budgets
-        .iter()
-        .find(|(label, _)| *label == ConditionLabel::DenseMatched)
-        .map(|(_, budget)| budget);
+    let local_budgets = budgets_for(&report.budgets, ConditionLabel::LocalAssembly);
+    let dense_budgets = budgets_for(&report.budgets, ConditionLabel::DenseLocal);
+    let matched_budgets = budgets_for(&report.budgets, ConditionLabel::DenseMatched);
+    let local = aggregate_budgets(&local_budgets).expect("local-assembly budgets");
+    let dense = aggregate_budgets(&dense_budgets).expect("dense-local budgets");
+    let matched = aggregate_budgets(&matched_budgets);
     let matched_values: Vec<f32> = report
         .seeds
         .iter()
@@ -80,13 +86,9 @@ fn main() -> ExitCode {
         .collect();
     let matched_accuracy = (!matched_values.is_empty())
         .then(|| matched_values.iter().sum::<f32>() / matched_values.len() as f32);
-    let accuracy_matched = matched_accuracy
-        .map(|accuracy| report.summary.mean_local + 1e-6 >= accuracy)
-        .unwrap_or(false);
-    let work_better = matched
-        .map(|budget| local.work_per_accuracy < budget.work_per_accuracy)
-        .unwrap_or_else(|| local.work_per_accuracy < dense.work_per_accuracy);
-    let g5_pass = !quick && accuracy_matched && work_better;
+
+    let gate_report = evaluate_g5_gate(&report, quick);
+    let g5_verdict = gate_report.verdict;
 
     let local_f5 = Metrics::activity_compute_account(
         local.work,
@@ -106,8 +108,20 @@ fn main() -> ExitCode {
         dense.n_cells,
         dense_sparsity,
     );
-    let matched_f5 = matched.map(|b| {
-        Metrics::activity_compute_account(b.work, WorkCosts::unit(), b.n_cells, dense_sparsity)
+    let matched_sparsity_vals: Vec<f32> = report
+        .seeds
+        .iter()
+        .filter_map(|s| s.dense_matched_activity_sparsity)
+        .collect();
+    let matched_sparsity = (!matched_sparsity_vals.is_empty())
+        .then(|| matched_sparsity_vals.iter().sum::<f32>() / matched_sparsity_vals.len() as f32);
+    let matched_f5 = matched.as_ref().map(|b| {
+        Metrics::activity_compute_account(
+            b.work,
+            WorkCosts::unit(),
+            b.n_cells,
+            matched_sparsity.unwrap_or(dense_sparsity),
+        )
     });
 
     let speedup = if partitioned_secs > 0.0 {
@@ -121,15 +135,20 @@ fn main() -> ExitCode {
         0.0
     };
 
+    let gate_summary_md = gate_report.render_markdown_summary();
     let markdown = format!(
         "# U18-U20 / Gate G5 — throughput and efficiency\n\n\
-         **Exploratory post-G2 override.** C1 Gate G2 FAIL remains unchanged.\n\n\
+         **Exploratory post-G2 override.** Historical protocol-v2 Gate G2 FAIL (`c1-118207fbc3eaba53`) \
+         remains preserved; this run uses C1 protocol v{}.\n\n\
          - schedule: {}\n\
          - C1 config hash: `{}`\n\
-         - verdict: **{}**\n\
-         - activity sparsity: {:.4}\n\
+         - upstream G2 verdict: **{}**\n\
+         - G5 verdict: **{}**\n\
+         - seeds aggregated: {}\n\
+         - activity sparsity (local): {:.4}\n\
          - local accuracy: {:.4}\n\
          - parameter-matched dense accuracy: {}\n\n\
+         {}\
          ## U18 partitioned delta engine (F1 adaptive)\n\n\
          | parity with sequential | graph cut edges | sequential seconds | adaptive partitioned seconds | always-rayon seconds |\n\
          |---|---:|---:|---:|---:|\n\
@@ -139,13 +158,13 @@ fn main() -> ExitCode {
          | scanned steps | reset-free segments | sequential reset barriers | mean seg len | max seg len | barrier fraction | scan headroom | wall seconds |\n\
          |---:|---:|---:|---:|---:|---:|---:|---:|\n\
          | {} | {} | {} | {:.2} | {} | {:.6} | {:.6} | {:.6} |\n\n\
-         ## U20 measured work disclosure\n\n\
-         | condition | accuracy | modeled work/accuracy | wall seconds | peak RSS bytes |\n\
+         ## U20 measured work disclosure (aggregated across all {} seeds)\n\n\
+         | condition | accuracy | mean modeled work/accuracy | mean wall seconds | max peak RSS bytes |\n\
          |---|---:|---:|---:|---:|\n\
          | local assembly | {:.4} | {:.4} | {:.6} | {} |\n\
          | dense local | {:.4} | {:.4} | {:.6} | {} |\n\
          | dense parameter-matched | {} | {} | {} | {} |\n\n\
-         ## F5 activity≠compute accounting\n\n\
+         ## F5 activity≠compute accounting (mean per-seed counters)\n\n\
          | condition | activity sparsity | event_work | naive_activity_work (N×a) | work_vs_activity_ratio | source_spikes | synaptic_deliveries |\n\
          |---|---:|---:|---:|---:|---:|---:|\n\
          | local assembly | {:.4} | {:.1} | {:.1} | {:.2} | {} | {} |\n\
@@ -153,22 +172,22 @@ fn main() -> ExitCode {
          | dense parameter-matched | {} | {} | {} | {} | {} | {} |\n\n\
          Modeled work uses disjoint source-spike, delivery, cell-update, and \
          plasticity-update counters. It is a work proxy, **not hardware energy**. \
-         Gate G5 requires lower work/accuracy at matched accuracy and disclosed sparsity. \
+         Gate G5 requires upstream Gate G2 PASS, paired 95% Student-t accuracy \
+         non-inferiority (margin {:.2}), paired 95% Student-t work/accuracy \
+         superiority, and non-degenerate readout audits. \
          F5 ratio ≫ 1 means sparse activity understates event/queue work.\n",
+        config.protocol_version(),
         if quick { "PILOT" } else { "scientific" },
         config.hash_string(),
-        if quick {
-            "PILOT"
-        } else if g5_pass {
-            "PASS"
-        } else {
-            "FAIL"
-        },
+        report.verdict.as_str(),
+        g5_verdict.as_str(),
+        report.seeds.len(),
         report.mean_activity_sparsity,
         report.summary.mean_local,
         matched_accuracy
             .map(|accuracy| format!("{accuracy:.4}"))
             .unwrap_or_else(|| "not-run".into()),
+        gate_summary_md,
         parallel_parity,
         cut_edges,
         sequential_secs,
@@ -183,6 +202,7 @@ fn main() -> ExitCode {
         scan_trace.barrier_fraction,
         scan_trace.scan_headroom,
         scan_secs,
+        report.seeds.len(),
         report.summary.mean_local,
         local.work_per_accuracy,
         local.wall_secs,
@@ -195,12 +215,15 @@ fn main() -> ExitCode {
             .map(|accuracy| format!("{accuracy:.4}"))
             .unwrap_or_else(|| "not-run".into()),
         matched
+            .as_ref()
             .map(|b| format!("{:.4}", b.work_per_accuracy))
             .unwrap_or_else(|| "not-run".into()),
         matched
+            .as_ref()
             .map(|b| format!("{:.6}", b.wall_secs))
             .unwrap_or_else(|| "not-run".into()),
         matched
+            .as_ref()
             .map(|b| b.peak_rss_bytes.to_string())
             .unwrap_or_else(|| "not-run".into()),
         report.mean_activity_sparsity,
@@ -215,24 +238,30 @@ fn main() -> ExitCode {
         dense_f5.work_vs_activity_ratio,
         dense.work.source_spikes,
         dense.work.synaptic_deliveries,
-        matched_accuracy
-            .map(|_| format!("{dense_sparsity:.4}"))
+        matched_sparsity
+            .map(|s| format!("{s:.4}"))
             .unwrap_or_else(|| "not-run".into()),
         matched_f5
+            .as_ref()
             .map(|a| format!("{:.1}", a.event_work))
             .unwrap_or_else(|| "not-run".into()),
         matched_f5
+            .as_ref()
             .map(|a| format!("{:.1}", a.naive_activity_work))
             .unwrap_or_else(|| "not-run".into()),
         matched_f5
+            .as_ref()
             .map(|a| format!("{:.2}", a.work_vs_activity_ratio))
             .unwrap_or_else(|| "not-run".into()),
         matched
+            .as_ref()
             .map(|b| b.work.source_spikes.to_string())
             .unwrap_or_else(|| "not-run".into()),
         matched
+            .as_ref()
             .map(|b| b.work.synaptic_deliveries.to_string())
             .unwrap_or_else(|| "not-run".into()),
+        G5_NON_INFERIORITY_MARGIN,
     );
     if let Some(parent) = out.parent() {
         let _ = fs::create_dir_all(parent);
@@ -374,30 +403,209 @@ fn main() -> ExitCode {
         "F5 local work_vs_activity: {:.2}",
         local_f5.work_vs_activity_ratio
     );
-    println!(
-        "G5 verdict: {}",
-        if quick {
-            "PILOT"
-        } else if g5_pass {
-            "PASS"
-        } else {
-            "FAIL"
-        }
-    );
+    println!("G5 verdict: {}", g5_verdict.as_str());
     println!("results note: {}", out.display());
     println!("F1/F5 systems note: {}", f1f5_out.display());
     ExitCode::SUCCESS
 }
 
-fn budget(
-    budgets: &[(ConditionLabel, binn_lab::BudgetDisclosure)],
+/// Collect all per-seed budgets for `label` (never just seed 0).
+fn budgets_for(
+    budgets: &[(ConditionLabel, BudgetDisclosure)],
     label: ConditionLabel,
-) -> &binn_lab::BudgetDisclosure {
+) -> Vec<&BudgetDisclosure> {
     budgets
         .iter()
-        .find(|(candidate, _)| *candidate == label)
+        .filter(|(candidate, _)| *candidate == label)
         .map(|(_, budget)| budget)
-        .expect("condition budget")
+        .collect()
+}
+
+/// Aggregate per-seed budgets into a multi-seed summary disclosure.
+fn aggregate_budgets(budgets: &[&BudgetDisclosure]) -> Option<BudgetDisclosure> {
+    if budgets.is_empty() {
+        return None;
+    }
+    let n = budgets.len() as u64;
+    let n_f = budgets.len() as f64;
+    let n_cells = budgets[0].n_cells;
+    let n_params = (budgets.iter().map(|b| b.n_params as u64).sum::<u64>() / n) as usize;
+    let work = WorkCounters {
+        source_spikes: budgets.iter().map(|b| b.work.source_spikes).sum::<u64>() / n,
+        synaptic_deliveries: budgets
+            .iter()
+            .map(|b| b.work.synaptic_deliveries)
+            .sum::<u64>()
+            / n,
+        cell_updates: budgets.iter().map(|b| b.work.cell_updates).sum::<u64>() / n,
+        plasticity_updates: budgets
+            .iter()
+            .map(|b| b.work.plasticity_updates)
+            .sum::<u64>()
+            / n,
+    };
+    let wall_secs = budgets.iter().map(|b| b.wall_secs).sum::<f64>() / n_f;
+    let peak_rss_bytes = budgets.iter().map(|b| b.peak_rss_bytes).max().unwrap_or(0);
+    let work_per_accuracy = budgets.iter().map(|b| b.work_per_accuracy).sum::<f64>() / n_f;
+    Some(BudgetDisclosure {
+        n_cells,
+        n_params,
+        work,
+        wall_secs,
+        peak_rss_bytes,
+        work_per_accuracy,
+    })
+}
+
+/// Evaluate Gate G5 exclusively through [`StatisticalGate`].
+fn evaluate_g5_gate(report: &C1Report, quick: bool) -> StatisticalGateReport {
+    let is_pilot = quick || report.seeds.len() < report.required_scientific_n_seeds;
+    let mut gate = StatisticalGate::new("G5", is_pilot);
+
+    for (arm, audit) in &report.readout_audits {
+        let audit_ref: &ReadoutAudit = audit;
+        gate.add_readout_audit(arm.clone(), audit_ref.clone());
+    }
+
+    let local_budgets = budgets_for(&report.budgets, ConditionLabel::LocalAssembly);
+    let matched_budgets = budgets_for(&report.budgets, ConditionLabel::DenseMatched);
+    let dense_budgets = budgets_for(&report.budgets, ConditionLabel::DenseLocal);
+
+    let local_accs: Vec<f64> = report
+        .seeds
+        .iter()
+        .map(|s| s.local_assembly as f64)
+        .collect();
+    let matched_accs: Vec<f64> = report
+        .seeds
+        .iter()
+        .filter_map(|s| s.dense_matched.map(|v| v as f64))
+        .collect();
+
+    let has_complete_matched = !matched_accs.is_empty()
+        && matched_accs.len() == report.seeds.len()
+        && matched_budgets.len() == local_budgets.len();
+
+    // Harness checks.
+    gate.add_harness_check(GateCheck {
+        name: "upstream_g2_harness_valid".into(),
+        interval: None,
+        threshold: "G2 verdict != INVALID_HARNESS".into(),
+        passed: report.verdict != GateG2Verdict::InvalidHarness,
+        detail: format!("G2 verdict={}", report.verdict.as_str()),
+    });
+    gate.add_harness_check(GateCheck {
+        name: "complete_multiseed_budgets".into(),
+        interval: None,
+        threshold: "all seeds have local & comparator budgets".into(),
+        passed: local_budgets.len() == report.seeds.len() && (is_pilot || has_complete_matched),
+        detail: format!(
+            "seeds={}, local_budgets={}, matched_budgets={}",
+            report.seeds.len(),
+            local_budgets.len(),
+            matched_budgets.len()
+        ),
+    });
+
+    // Primary check 1: upstream Gate G2 must PASS.
+    gate.add_primary_check(GateCheck {
+        name: "upstream_gate_g2_pass".into(),
+        interval: None,
+        threshold: "GateG2Verdict::Pass".into(),
+        passed: report.verdict == GateG2Verdict::Pass,
+        detail: format!("upstream G2={}", report.verdict.as_str()),
+    });
+
+    // Primary check 2: paired accuracy non-inferiority (local - matched >= -margin).
+    if has_complete_matched {
+        gate.add_paired_non_inferiority(
+            "accuracy_non_inferiority (local - dense_matched)",
+            &local_accs,
+            &matched_accs,
+            G5_NON_INFERIORITY_MARGIN,
+        );
+    } else {
+        let dense_accs: Vec<f64> = report.seeds.iter().map(|s| s.dense_local as f64).collect();
+        let iv = StudentTInterval::from_paired(&local_accs, &dense_accs);
+        gate.add_primary_check(GateCheck {
+            name: "accuracy_non_inferiority (dense_matched missing)".into(),
+            interval: Some(iv),
+            threshold: format!("CI95_low >= -{G5_NON_INFERIORITY_MARGIN:.4}"),
+            passed: false,
+            detail: "parameter-matched dense arm not run".into(),
+        });
+    }
+
+    // Primary check 3: paired work_per_accuracy superiority (comparator_wpa - local_wpa > 0).
+    let local_wpa: Vec<f64> = local_budgets.iter().map(|b| b.work_per_accuracy).collect();
+    let (comp_label, comp_wpa): (&str, Vec<f64>) = if has_complete_matched {
+        (
+            "dense_matched",
+            matched_budgets
+                .iter()
+                .map(|b| b.work_per_accuracy)
+                .collect(),
+        )
+    } else {
+        (
+            "dense_local",
+            dense_budgets.iter().map(|b| b.work_per_accuracy).collect(),
+        )
+    };
+    if local_wpa.len() == comp_wpa.len() && !local_wpa.is_empty() {
+        gate.add_paired_superiority(
+            format!("work_per_accuracy_superiority ({comp_label} - local)"),
+            &comp_wpa,
+            &local_wpa,
+            0.0,
+        );
+    } else {
+        gate.add_primary_check(GateCheck {
+            name: "work_per_accuracy_superiority".into(),
+            interval: None,
+            threshold: "CI95_low > 0.0000".into(),
+            passed: false,
+            detail: "mismatched budget counts".into(),
+        });
+    }
+
+    // Negative controls.
+    let acc_minus_chance: Vec<f64> = local_accs.iter().map(|&a| a - 0.5).collect();
+    let chance_iv = StudentTInterval::from_samples(&acc_minus_chance);
+    gate.add_negative_control(NegativeControlCheck {
+        name: "local_accuracy_minus_chance".into(),
+        interval: chance_iv.clone(),
+        threshold: "CI95_low > 0.0000".into(),
+        passed: chance_iv.is_superior_gt(0.0),
+        gating: true,
+        detail: "blocks chance-level accuracy ties from passing G5".into(),
+    });
+
+    let f5_ratios: Vec<f64> = local_budgets
+        .iter()
+        .zip(report.seeds.iter())
+        .map(|(b, s)| {
+            Metrics::activity_compute_account(
+                b.work,
+                WorkCosts::unit(),
+                b.n_cells,
+                s.activity_sparsity,
+            )
+            .work_vs_activity_ratio
+        })
+        .collect();
+    let f5_iv = StudentTInterval::from_samples(&f5_ratios);
+    gate.add_negative_control(NegativeControlCheck {
+        name: "f5_work_vs_activity_ratio".into(),
+        interval: f5_iv.clone(),
+        threshold: "diagnostic (> 1.0 confirms event overhead)".into(),
+        passed: f5_iv.mean > 1.0,
+        gating: false,
+        detail: "activity != compute disclosure".into(),
+    });
+
+    let _ = GateVerdict::Pass;
+    gate.evaluate()
 }
 
 fn build_connected_engines(n_cells: usize) -> (Csr, Engine, Engine, Engine) {
@@ -519,4 +727,220 @@ fn write_polars_summary(
     ])
     .map_err(|e| e.to_string())?;
     write_csv(&mut df, path).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use binn_data::WorkCounters;
+    use binn_lab::{PairedSummary, SeedResult, StimulusProbe};
+
+    fn make_budget(work_per_accuracy: f64, wall_secs: f64) -> BudgetDisclosure {
+        BudgetDisclosure {
+            n_cells: 132,
+            n_params: 1000,
+            work: WorkCounters {
+                source_spikes: 100,
+                synaptic_deliveries: 500,
+                cell_updates: 100,
+                plasticity_updates: 50,
+            },
+            wall_secs,
+            peak_rss_bytes: 1024,
+            work_per_accuracy,
+        }
+    }
+
+    fn make_g5_audit(constant: bool, dead: bool) -> ReadoutAudit {
+        let labels: Vec<bool> = (0..60).map(|i| i % 2 == 0).collect();
+        let preds: Vec<bool> = if constant {
+            vec![false; 60]
+        } else {
+            labels.clone()
+        };
+        let mut probe = StimulusProbe::new();
+        for i in 0..60 {
+            if dead {
+                probe.observe_f32(&[0.0, 0.0]);
+            } else {
+                probe.observe_f32(&[i as f32, (60 - i) as f32]);
+            }
+        }
+        ReadoutAudit::new(&labels, &preds, Some(&probe))
+    }
+
+    fn make_g5_report(
+        g2_verdict: GateG2Verdict,
+        local_accs: &[f32],
+        matched_accs: &[f32],
+        local_budgets: &[BudgetDisclosure],
+        matched_budgets: &[BudgetDisclosure],
+        audits: Vec<(String, ReadoutAudit)>,
+    ) -> C1Report {
+        let n = local_accs.len();
+        let seeds: Vec<SeedResult> = (0..n)
+            .map(|i| SeedResult {
+                seed: i as u64 + 1,
+                local_assembly: local_accs[i],
+                dense_local: 0.50,
+                gradient_reference: 0.95,
+                eligibility_reference: 0.70,
+                activity_sparsity: 0.015,
+                dense_activity_sparsity: 0.015,
+                dense_matched: Some(matched_accs[i]),
+                dense_matched_activity_sparsity: Some(0.015),
+            })
+            .collect();
+        let mut budgets = Vec::new();
+        for b in local_budgets {
+            budgets.push((ConditionLabel::LocalAssembly, b.clone()));
+        }
+        for b in matched_budgets {
+            budgets.push((ConditionLabel::DenseMatched, b.clone()));
+        }
+        C1Report {
+            config_hash: "c1-test".into(),
+            seeds,
+            summary: PairedSummary {
+                mean_local: 0.85,
+                mean_dense: 0.50,
+                mean_gradient_reference: 0.95,
+                mean_eligibility_reference: 0.70,
+                var_local: 0.0,
+                var_dense: 0.0,
+                var_gradient_reference: 0.0,
+                var_eligibility_reference: 0.0,
+                mean_gap_closed: 0.78,
+                var_gap_closed: 0.0,
+                gap_closed_lower_95: 0.70,
+                mean_dist_to_dense: 0.35,
+                n,
+            },
+            verdict: g2_verdict,
+            positive_control_mean: 0.98,
+            mean_activity_sparsity: 0.015,
+            required_scientific_n_seeds: n,
+            budgets,
+            emitted: Vec::new(),
+            plot_notes: Vec::new(),
+            counterfactual: None,
+            readout_audits: audits,
+            gate_report: StatisticalGate::new("G2", false).evaluate(),
+        }
+    }
+
+    #[test]
+    fn g5_rejects_seed0_only_work_advantage() {
+        let n = 10;
+        let local_accs = vec![0.85f32; n];
+        let matched_accs = vec![0.85f32; n];
+        // Seed 0 has a huge work advantage (10 vs 1000), but seeds 1..9 are worse (1200 vs 1000).
+        let mut local_budgets = vec![make_budget(10.0, 0.01)];
+        local_budgets.extend((1..n).map(|_| make_budget(1200.0, 0.12)));
+        let matched_budgets: Vec<BudgetDisclosure> =
+            (0..n).map(|_| make_budget(1000.0, 0.10)).collect();
+        let report = make_g5_report(
+            GateG2Verdict::Pass,
+            &local_accs,
+            &matched_accs,
+            &local_budgets,
+            &matched_budgets,
+            vec![("local-assembly".into(), make_g5_audit(false, false))],
+        );
+
+        let rep = evaluate_g5_gate(&report, false);
+        assert_eq!(rep.verdict, GateVerdict::Fail);
+    }
+
+    #[test]
+    fn g5_rejects_constant_dead_chance_and_non_pass_g2() {
+        let n = 10;
+        let local_accs = vec![0.85f32; n];
+        let matched_accs = vec![0.85f32; n];
+        let local_budgets: Vec<BudgetDisclosure> =
+            (0..n).map(|_| make_budget(500.0, 0.05)).collect();
+        let matched_budgets: Vec<BudgetDisclosure> =
+            (0..n).map(|_| make_budget(1000.0, 0.10)).collect();
+        let ok_audits = vec![("local-assembly".into(), make_g5_audit(false, false))];
+
+        // 1. Healthy all-seed work advantage + accuracy non-inferiority + G2 Pass -> Pass.
+        let r_pass = make_g5_report(
+            GateG2Verdict::Pass,
+            &local_accs,
+            &matched_accs,
+            &local_budgets,
+            &matched_budgets,
+            ok_audits.clone(),
+        );
+        assert_eq!(evaluate_g5_gate(&r_pass, false).verdict, GateVerdict::Pass);
+
+        // 2. Non-Pass G2 (Fail) -> Fail (never Pass); InvalidHarness -> InvalidHarness.
+        let r_g2_fail = make_g5_report(
+            GateG2Verdict::Fail,
+            &local_accs,
+            &matched_accs,
+            &local_budgets,
+            &matched_budgets,
+            ok_audits.clone(),
+        );
+        assert_eq!(
+            evaluate_g5_gate(&r_g2_fail, false).verdict,
+            GateVerdict::Fail
+        );
+        let r_g2_inv = make_g5_report(
+            GateG2Verdict::InvalidHarness,
+            &local_accs,
+            &matched_accs,
+            &local_budgets,
+            &matched_budgets,
+            ok_audits.clone(),
+        );
+        assert_eq!(
+            evaluate_g5_gate(&r_g2_inv, false).verdict,
+            GateVerdict::InvalidHarness
+        );
+
+        // 3. Constant predictor -> Degenerate (never Pass).
+        let r_const = make_g5_report(
+            GateG2Verdict::Pass,
+            &local_accs,
+            &matched_accs,
+            &local_budgets,
+            &matched_budgets,
+            vec![("local-assembly".into(), make_g5_audit(true, false))],
+        );
+        assert_eq!(
+            evaluate_g5_gate(&r_const, false).verdict,
+            GateVerdict::Degenerate
+        );
+
+        // 4. Dead readout -> Degenerate (never Pass).
+        let r_dead = make_g5_report(
+            GateG2Verdict::Pass,
+            &local_accs,
+            &matched_accs,
+            &local_budgets,
+            &matched_budgets,
+            vec![("local-assembly".into(), make_g5_audit(false, true))],
+        );
+        assert_eq!(
+            evaluate_g5_gate(&r_dead, false).verdict,
+            GateVerdict::Degenerate
+        );
+
+        // 5. Chance-level tie -> Fail (never Pass).
+        let chance_accs = vec![0.50f32; n];
+        let r_chance = make_g5_report(
+            GateG2Verdict::Pass,
+            &chance_accs,
+            &chance_accs,
+            &local_budgets,
+            &matched_budgets,
+            ok_audits,
+        );
+        assert_eq!(
+            evaluate_g5_gate(&r_chance, false).verdict,
+            GateVerdict::Fail
+        );
+    }
 }
