@@ -44,6 +44,7 @@ pub mod runner_mech;
 pub mod runner_r1;
 pub mod runner_r2;
 pub mod runner_r2_credit;
+pub mod runner_recurrent_local;
 pub mod runner_rl_match;
 pub mod runner_shd_cal;
 pub mod shd_cal_config;
@@ -187,6 +188,11 @@ pub use runner_r1::{AreaSweepPoint, R1Report, R1Runner, R1Verdict};
 pub use runner_r2::{CurveShape, GateG4Decision, LogLinearFit, R2Report, R2Runner, ScalingPoint};
 pub use runner_r2_credit::{
     R2CreditArmCurve, R2CreditReport, R2CreditRunner, FROZEN_G2_HASH, FROZEN_R2_G4_HASH,
+};
+pub use runner_recurrent_local::{
+    ArmSummary, GridPoint, KillGateReport, RecurrentLocalArmKind, RecurrentLocalConfig,
+    RecurrentLocalReport, RecurrentLocalRunner, SeedOutcome, RECURRENT_LOCAL_EXPERIMENT,
+    RECURRENT_LOCAL_PROTOCOL_VERSION, REQUIRED_FINAL_SEEDS,
 };
 pub use runner_rl_match::{RlMatchReport, RlMatchRunner, RlMatchSeedResult};
 pub use runner_shd_cal::{ShdCalReport, ShdCalRunner, ShdCalSeedResult};
