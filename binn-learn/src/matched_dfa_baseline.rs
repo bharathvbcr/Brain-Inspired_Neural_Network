@@ -32,6 +32,7 @@ use binn_core::Rng;
 use binn_engine::THETA_REST;
 
 use crate::matched_local_baseline::{ForwardCache, MatchedArch, MatchedForward};
+use crate::rate_eligibility_baseline::accumulate_input_eligibility;
 use crate::{GradientExample, GradientReferenceReport, REFERENCE_SEQUENCE_LEN};
 
 const N_IN: usize = 2;
@@ -266,19 +267,16 @@ fn eligibility_in(arch: &MatchedArch, cache: &ForwardCache) -> Vec<f32> {
     let alpha = arch.alpha;
     let beta = arch.beta;
     let theta = THETA_REST;
-    let mut e_in = vec![0.0f32; h * N_IN];
-    for i in 0..h {
-        let mut ei0 = 0.0f32;
-        let mut ei1 = 0.0f32;
-        for t in 0..T {
-            let surr = surrogate(cache.u[i][t] - theta, beta);
-            ei0 = alpha * ei0 + surr * cache.x[t][0];
-            ei1 = alpha * ei1 + surr * cache.x[t][1];
+    let mut frames = vec![0.0f32; T * N_IN];
+    let mut surr_log = vec![0.0f32; T * h];
+    for t in 0..T {
+        frames[t * N_IN] = cache.x[t][0];
+        frames[t * N_IN + 1] = cache.x[t][1];
+        for i in 0..h {
+            surr_log[t * h + i] = surrogate(cache.u[i][t] - theta, beta);
         }
-        e_in[i * N_IN] = ei0;
-        e_in[i * N_IN + 1] = ei1;
     }
-    e_in
+    accumulate_input_eligibility(&frames, &surr_log, T, N_IN, h, alpha)
 }
 
 #[inline]

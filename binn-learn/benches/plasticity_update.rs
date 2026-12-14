@@ -4,10 +4,11 @@ use binn_core::Csr;
 use binn_engine::Engine;
 use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
-    shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
-    ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    accumulate_input_eligibility, shd_matched_forward_arm_tau,
+    shd_matched_loss_only_and_gradient_arm_tau_with_workspace, AttentionConfig, AttentionParams,
+    Learner, MatchedArm, MatchedShdSample, Modulators, ShdAlifArm, ShdAlifConfig, ShdAlifRule,
+    ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace, ShdDfa, ShdExample, ShdMatchedWeights,
+    ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -108,6 +109,23 @@ fn plasticity_update(c: &mut Criterion) {
     alif_group.bench_function("eprop_dfa_step_700x128_t100", |b| {
         b.iter(|| {
             black_box(dfa_arm.train_and_evaluate(1, std::slice::from_ref(&shd_ex), &shd_test));
+        });
+    });
+
+    let surr_log_700: Vec<f32> = (0..t_steps * hidden)
+        .map(|i| 0.05 + 0.01 * ((i % 11) as f32))
+        .collect();
+    let alpha_bench = (-1.0f32 / binn_engine::DEFAULT_TAU_M).exp();
+    alif_group.bench_function("rate_eligibility_700x128_t100", |b| {
+        b.iter(|| {
+            black_box(accumulate_input_eligibility(
+                &shd_ex.frames,
+                &surr_log_700,
+                t_steps,
+                n_in_700,
+                hidden,
+                alpha_bench,
+            ));
         });
     });
 

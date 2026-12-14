@@ -1,5 +1,7 @@
 # `ShdEpropCeiling` diagnosed — a constant predictor, by a *different* mechanism
 
+> **SUPERSEDED (2026-12-14):** The decaying eligibility trace (`e = alpha * e + surr * x`) that starved early-utterance spikes (by ~30x at `T = 16` and ~18,000x at `T = 100`) has been replaced across all five rate-readout baseline modules by the shared filtered-input e-prop kernel in `binn-learn/src/rate_eligibility_baseline.rs` (following the earlier 2026-08-22 silent-initialisation repair). See [`PREREG_2026-12-14_RATE_ELIGIBILITY_REPAIR.md`](PREREG_2026-12-14_RATE_ELIGIBILITY_REPAIR.md) and [`RESULT_2026-12-14_RATE_ELIGIBILITY_REPAIR.md`](RESULT_2026-12-14_RATE_ELIGIBILITY_REPAIR.md) for post-repair 8-seed results.
+
 **Found:** 2026-08-22, closing the last of the three references found at chance.
 **Companion to** [`FINDING_2026-08-22_MATCHED_DEEP_GRADIENT_COLLAPSES_TO_SILENCE.md`](FINDING_2026-08-22_MATCHED_DEEP_GRADIENT_COLLAPSES_TO_SILENCE.md).
 

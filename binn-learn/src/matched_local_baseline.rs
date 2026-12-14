@@ -53,6 +53,9 @@ use binn_core::Rng;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 
 pub use crate::bptt_baseline::{GradientExample, GradientReferenceReport, REFERENCE_SEQUENCE_LEN};
+use crate::rate_eligibility_baseline::{
+    accumulate_input_eligibility, accumulate_recurrent_eligibility,
+};
 
 const N_IN: usize = 2;
 const T: usize = REFERENCE_SEQUENCE_LEN;
@@ -466,35 +469,23 @@ impl MatchedLocal {
         let reward = if (a - y).abs() < 0.5 { 1.0f32 } else { -1.0 };
         let m = reward; // broadcast modulator M (attention·(reward+novelty), att=1)
 
-        // Per-synapse hidden eligibility: e_ij = Σ_t α·e + σ'(u_i[t]) · pre_j[t].
-        // Input eligibility (pre = x_j) and recurrent eligibility (pre = s_k[t-1]).
-        let mut e_in = vec![0.0f32; h * N_IN];
-        let mut e_rec = vec![0.0f32; h * h];
+        // Per-synapse hidden filtered-input e-prop eligibility:
+        // x_bar[j][t] = alpha * x_bar[j][t - 1] + x[t, j], E_in[i, j] += surr[t, i] * x_bar[j][t]
+        // s_bar[k][t] = alpha * s_bar[k][t - 1] + s[t - 1, k], E_rec[i, k] += surr[t, i] * s_bar[k][t]
         let theta = THETA_REST;
-        for i in 0..h {
-            let mut ei0 = 0.0f32;
-            let mut ei1 = 0.0f32;
-            let mut erow = vec![0.0f32; h];
-            for t in 0..T {
-                let surr = surrogate(cache.u[i][t] - theta, beta);
-                ei0 = alpha * ei0 + surr * cache.x[t][0];
-                ei1 = alpha * ei1 + surr * cache.x[t][1];
-                if t > 0 {
-                    for k in 0..h {
-                        erow[k] = alpha * erow[k] + surr * cache.s[k][t - 1];
-                    }
-                } else {
-                    for k in 0..h {
-                        erow[k] *= alpha;
-                    }
-                }
-            }
-            e_in[i * N_IN] = ei0;
-            e_in[i * N_IN + 1] = ei1;
-            for k in 0..h {
-                e_rec[i * h + k] = erow[k];
+        let mut frames = vec![0.0f32; T * N_IN];
+        let mut spikes = vec![0.0f32; T * h];
+        let mut surr_log = vec![0.0f32; T * h];
+        for t in 0..T {
+            frames[t * N_IN] = cache.x[t][0];
+            frames[t * N_IN + 1] = cache.x[t][1];
+            for i in 0..h {
+                spikes[t * h + i] = cache.s[i][t];
+                surr_log[t * h + i] = surrogate(cache.u[i][t] - theta, beta);
             }
         }
+        let e_in = accumulate_input_eligibility(&frames, &surr_log, T, N_IN, h, alpha);
+        let e_rec = accumulate_recurrent_eligibility(&spikes, &surr_log, T, h, alpha);
 
         // Readout uses the locally available post-minus-expected term (a − p).
         let e_out_scale = a - p;
