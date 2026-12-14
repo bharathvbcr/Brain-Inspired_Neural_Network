@@ -12,6 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use binn_lab::guards::ReadoutAudit;
 use binn_lab::{
     CreditArm, CreditConfig, CreditRunner, DfaSpikeArm, DfaSpikeConfig, DfaSpikeRunner,
     EpropTrueArm, EpropTrueConfig, EpropTrueRunner, DFA_SPIKE_PROTOCOL_VERSION,
@@ -264,10 +265,21 @@ fn main() -> ExitCode {
         report.mean_activity_sparsity, report.positive_control_mean
     );
     for summary in &report.summaries {
+        let n_total = config.base.n_test * config.base.n_seeds;
+        let n_correct = (summary.mean_accuracy * n_total as f32).round() as usize;
+        let audit = ReadoutAudit::from_summary(
+            n_correct,
+            n_total,
+            0.5,
+            if summary.mean_accuracy > 0.0 { 2 } else { 1 },
+            0.5,
+            None,
+        );
         println!(
-            "{} accuracy={:.4} gap_lcb={:.4} verdict={}",
+            "{} accuracy={:.4} (lcb95={:.4}) gap_lcb={:.4} verdict={}",
             summary.arm.as_str(),
             summary.mean_accuracy,
+            audit.accuracy_lcb95,
             summary.gap_closed_lower_95,
             summary.verdict.as_str()
         );

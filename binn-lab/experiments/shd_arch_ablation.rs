@@ -40,7 +40,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use binn_data::{default_shd_dir, load_fixture, load_shd_split_capped, SHD_CHANCE};
-use binn_lab::guards::{wilson_interval, CeilingHealth, Verdict, Z_95};
+use binn_lab::guards::{wilson_interval, CeilingHealth, ReadoutAudit, Verdict, Z_95};
 use binn_lab::{mean, shd_sample_to_example, std_error};
 use binn_learn::{
     shuffle_labels, AlifEval, ModulatorScale, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdExample,
@@ -106,6 +106,7 @@ struct Cell {
     lr: f32,
     accs: Vec<f32>,
     evals: Vec<AlifEval>,
+    audits: Vec<ReadoutAudit>,
     modulator: ModulatorScale,
     wall_secs: f64,
 }
@@ -139,7 +140,7 @@ impl Cell {
     }
 
     fn is_degenerate(&self) -> bool {
-        !self.defects().is_empty()
+        !self.defects().is_empty() || self.audits.iter().any(|a| a.is_degenerate())
     }
 
     fn defect_text(&self) -> String {
@@ -336,6 +337,16 @@ fn main() -> ExitCode {
     } else {
         1.0 / meta.n_classes as f32
     };
+    let test_majority_class_rate = {
+        let mut counts = vec![0usize; meta.n_classes.max(1)];
+        for ex in &test {
+            let idx = ex.label as usize;
+            if idx < counts.len() {
+                counts[idx] += 1;
+            }
+        }
+        counts.into_iter().max().unwrap_or(0) as f32 / test.len().max(1) as f32
+    };
 
     let base_cfg = ShdAlifConfig {
         hidden,
@@ -372,6 +383,7 @@ fn main() -> ExitCode {
                     lr,
                     accs: Vec::with_capacity(n_seeds),
                     evals: Vec::with_capacity(n_seeds),
+                    audits: Vec::with_capacity(n_seeds),
                     modulator: ModulatorScale::new(),
                     wall_secs: 0.0,
                 };
@@ -381,6 +393,14 @@ fn main() -> ExitCode {
                         0x00A1_1F00_0000_0001u64 ^ (s as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
                     let mut arm = ShdAlifArm::new(&train[0], &cfg, rule, seed);
                     let e = arm.train_and_evaluate_detailed(epochs, &train, &test);
+                    let audit = ReadoutAudit::from_summary(
+                        (e.accuracy * test.len() as f32).round() as usize,
+                        test.len(),
+                        test_majority_class_rate,
+                        e.n_distinct_predicted,
+                        e.majority_pred_frac,
+                        None,
+                    );
                     println!(
                         "  {:>9} lr={lr:<6.4} {:<24} seed {}/{}: acc={:.4} act={:.4} classes={} [{}]",
                         arch.label(),
@@ -390,10 +410,15 @@ fn main() -> ExitCode {
                         e.accuracy,
                         e.mean_activity,
                         e.n_distinct_predicted,
-                        if e.is_degenerate() { "DEGENERATE" } else { "ok" }
+                        if e.is_degenerate() || audit.is_degenerate() {
+                            "DEGENERATE"
+                        } else {
+                            "ok"
+                        }
                     );
                     cell.accs.push(e.accuracy);
                     cell.evals.push(e);
+                    cell.audits.push(audit);
                     cell.modulator.merge(&arm.modulator_scale());
                 }
                 cell.wall_secs = t0.elapsed().as_secs_f64();

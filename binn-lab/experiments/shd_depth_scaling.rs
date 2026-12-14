@@ -86,7 +86,7 @@ use rayon::prelude::*;
 
 use binn_data::{FrequencyGeometry, ShdEventContract, SHD_CHANCE, SHD_N_CLASSES};
 use binn_engine::THETA_REST;
-use binn_lab::guards::{CeilingHealth, Verdict};
+use binn_lab::guards::{CeilingHealth, ReadoutAudit, SeedAuditSummary, Verdict};
 use binn_lab::{
     authorize_campaign, class_histogram, contract_alpha, contract_timesteps,
     load_shd_dense_examples, majority_class_rate, mean, std_error, CampaignKind,
@@ -176,16 +176,15 @@ enum Job {
 }
 
 /// What one job produced.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct JobOutcome {
     accuracy: f32,
     /// Realised RMS of the credit modulator reaching each hidden layer, index 0
     /// being the input layer. Empty for the ceiling arms, which do not project
     /// through a feedback matrix.
     modulator_rms: Vec<f32>,
-    /// Distinct classes the arm ever predicted on the held-out split. `1` is a
-    /// collapse to a constant predictor.
-    distinct_predicted: usize,
+    /// Multi-class readout audit on the held-out split.
+    audit: ReadoutAudit,
 }
 
 impl Job {
@@ -208,41 +207,32 @@ impl Job {
                 // applying an update. Index 0 is the input layer: the deepest
                 // the credit has to travel, and the first place an attenuating
                 // transport shows up.
+                let audit = audit_model(&model, test);
                 JobOutcome {
-                    accuracy: model.accuracy(test),
+                    accuracy: audit.accuracy,
                     modulator_rms: model.feedback_modulator_rms(test, &feedback),
-                    distinct_predicted: distinct_predicted(&model, test),
+                    audit,
                 }
             }
             Job::Ceiling { depth_idx } => {
                 let mut model = build_model(DEPTHS[depth_idx], hidden, n_in, timesteps, seed);
                 train_bptt(&mut model, train, epochs);
+                let audit = audit_model(&model, test);
                 JobOutcome {
-                    accuracy: model.accuracy(test),
+                    accuracy: audit.accuracy,
                     modulator_rms: Vec::new(),
-                    distinct_predicted: distinct_predicted(&model, test),
+                    audit,
                 }
             }
         }
     }
 }
 
-/// How many distinct classes an arm ever predicts.
-///
-/// On a 20-class task an arm can sit far above the two-class notion of chance
-/// and still be a constant predictor of the majority class, so this is reported
-/// beside every accuracy. `binn_lab::guards::ReadoutAudit` owns this check for
-/// **binary** readouts and cannot be reused here; the collapse threshold comes
-/// from `shd_alif::MAJORITY_PRED_MAX`, which is the multi-class owner.
-fn distinct_predicted(model: &SharedTemporalNet, test: &[DenseTemporalExample]) -> usize {
-    let mut seen = vec![false; SHD_N_CLASSES];
-    for example in test {
-        let predicted = model.forward(example).prediction as usize;
-        if predicted < SHD_N_CLASSES {
-            seen[predicted] = true;
-        }
-    }
-    seen.into_iter().filter(|&s| s).count()
+/// Evaluate `model` on `test` and build a multi-class [`ReadoutAudit`].
+fn audit_model(model: &SharedTemporalNet, test: &[DenseTemporalExample]) -> ReadoutAudit {
+    let preds: Vec<u32> = test.iter().map(|ex| model.forward(ex).prediction).collect();
+    let labels: Vec<u32> = test.iter().map(|ex| ex.label).collect();
+    ReadoutAudit::new_multiclass_u32(&preds, &labels, None)
 }
 
 /// Mean firing rate of the deepest layer of `model`, and the fraction of its
@@ -285,8 +275,8 @@ struct DepthArm {
     ceiling: Vec<f32>,
     /// One row per seed, one column per hidden layer.
     modulator: Vec<Vec<f32>>,
-    treatment_distinct: Vec<usize>,
-    ceiling_distinct: Vec<usize>,
+    treatment_audits: Vec<ReadoutAudit>,
+    ceiling_audits: Vec<ReadoutAudit>,
 }
 
 /// Column-wise mean of a ragged-free matrix of per-layer values.
@@ -798,15 +788,11 @@ fn run(options: &Options) -> Result<(), String> {
                     arms[depth_idx]
                         .modulator
                         .push(outcome.modulator_rms.clone());
-                    arms[depth_idx]
-                        .treatment_distinct
-                        .push(outcome.distinct_predicted);
+                    arms[depth_idx].treatment_audits.push(outcome.audit.clone());
                 }
                 Job::Ceiling { depth_idx } => {
                     arms[depth_idx].ceiling.push(outcome.accuracy);
-                    arms[depth_idx]
-                        .ceiling_distinct
-                        .push(outcome.distinct_predicted);
+                    arms[depth_idx].ceiling_audits.push(outcome.audit.clone());
                 }
             }
         }
@@ -838,17 +824,17 @@ fn run(options: &Options) -> Result<(), String> {
         let per_layer = mean_per_layer(&arm.modulator);
         input_modulator.push(per_layer.first().copied().unwrap_or(f32::NAN));
         if arm
-            .treatment_distinct
+            .treatment_audits
             .iter()
-            .chain(&arm.ceiling_distinct)
-            .any(|&distinct| distinct <= 1)
+            .chain(&arm.ceiling_audits)
+            .any(|a| a.is_degenerate())
         {
             any_constant_predictor = true;
         }
-        let verdict = Verdict::evaluate_mean(
-            t_mean,
+        let treatment_summary = SeedAuditSummary::from_audits(&arm.treatment_audits);
+        let verdict = Verdict::evaluate_audited_seeds(
+            &treatment_summary,
             ACCURACY_FLOOR,
-            n_seeds,
             REQUIRED_SEEDS,
             health.is_usable(),
         );
@@ -862,8 +848,16 @@ fn run(options: &Options) -> Result<(), String> {
             } else {
                 "SATURATED"
             },
-            arm.treatment_distinct.iter().min().copied().unwrap_or(0),
-            arm.ceiling_distinct.iter().min().copied().unwrap_or(0),
+            arm.treatment_audits
+                .iter()
+                .map(|a| a.n_distinct_predictions)
+                .min()
+                .unwrap_or(0),
+            arm.ceiling_audits
+                .iter()
+                .map(|a| a.n_distinct_predictions)
+                .min()
+                .unwrap_or(0),
             health.label(),
         ));
         modulator_rows.push_str(&format!(
@@ -880,10 +874,10 @@ fn run(options: &Options) -> Result<(), String> {
         mean(&deepest_arm.treatment),
         majority,
     );
-    let overall = Verdict::evaluate_mean(
-        mean(&deepest_arm.treatment),
+    let deepest_summary = SeedAuditSummary::from_audits(&deepest_arm.treatment_audits);
+    let overall = Verdict::evaluate_audited_seeds(
+        &deepest_summary,
         ACCURACY_FLOOR,
-        n_seeds,
         REQUIRED_SEEDS,
         deepest_health.is_usable(),
     );
@@ -1090,7 +1084,7 @@ mod tests {
         assert!(live_silent < 1.0);
     }
 
-    /// `distinct_predicted` counts **classes**, not samples. Counting samples
+    /// `audit_model` counts **classes**, not samples. Counting samples
     /// would make the collapse check unfireable, because a healthy 500-sample
     /// split would read 500 either way.
     #[test]
@@ -1099,13 +1093,13 @@ mod tests {
         let one = dense(6, 5, 0, 7);
         let repeated = vec![one.clone(), one.clone(), one.clone(), one];
         assert_eq!(
-            distinct_predicted(&model, &repeated),
+            audit_model(&model, &repeated).n_distinct_predictions,
             1,
             "a deterministic model on four copies of one utterance predicts one class"
         );
         let varied: Vec<DenseTemporalExample> =
             (0..6).map(|s| dense(6, 5, (s % 3) as u32, 7 + s)).collect();
-        let distinct = distinct_predicted(&model, &varied);
+        let distinct = audit_model(&model, &varied).n_distinct_predictions;
         assert!(distinct >= 1, "an arm always predicts something");
         assert!(distinct <= SHD_N_CLASSES.min(varied.len()));
     }
@@ -1136,7 +1130,7 @@ mod tests {
         );
         assert!(treatment.modulator_rms.iter().all(|v| v.is_finite()));
         assert!((0.0..=1.0).contains(&treatment.accuracy));
-        assert!(treatment.distinct_predicted >= 1);
+        assert!(treatment.audit.n_distinct_predictions >= 1);
 
         let ceiling = Job::Ceiling { depth_idx: 2 }.run(4, 1, 5, &train, &test);
         assert!(

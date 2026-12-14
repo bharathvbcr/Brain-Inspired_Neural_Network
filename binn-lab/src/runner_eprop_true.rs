@@ -16,6 +16,7 @@ use binn_engine::{CellId, Engine};
 use binn_learn::{PostSynapticCredit, ThreeFactor};
 
 use crate::eprop_true_config::{EpropTrueArm, EpropTrueConfig, EPROP_TRUE_PROTOCOL_VERSION};
+use crate::guards::{ReadoutAudit, StimulusProbe};
 use crate::runner::{
     boost_readout_incoming, build_sparse_assembly, clear_eligibility, edge_index, freeze_trials,
     mean, mean_var, run_positive_control, FrozenSplit,
@@ -483,17 +484,22 @@ fn run_arm(
             ));
         }
     }
-    let mut correct = 0usize;
+    let mut predictions = Vec::with_capacity(split.test.len());
+    let mut truths = Vec::with_capacity(split.test.len());
+    let mut probe = StimulusProbe::new();
     let mut active = 0usize;
     let population = graph.n_hidden;
     for (sequence, label) in &split.test {
         let trace = graph.forward(sequence, *label);
-        correct += usize::from(trace.prediction == *label);
+        probe.observe_indices(&trace.winners);
+        predictions.push(trace.prediction);
+        truths.push(*label);
         active += trace.winners.len();
         let _ = graph.finish_trial(trace, arm, false, config.surrogate_beta);
     }
+    let audit = ReadoutAudit::new_multiclass_u32(&predictions, &truths, Some(&probe));
     ArmOutcome {
-        accuracy: correct as f32 / split.test.len().max(1) as f32,
+        accuracy: audit.accuracy,
         activity_sparsity: Metrics::sparsity(active.min(population), population.max(1)),
         training_updates,
     }

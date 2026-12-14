@@ -125,6 +125,10 @@ impl MatchedRlFlat {
             loss,
         }
     }
+
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        self.arch.predictions(test)
+    }
 }
 
 /// Graded correctness − baseline, broadcast to all hidden units.
@@ -186,6 +190,10 @@ impl MatchedRlGraded {
             accuracy,
             loss,
         }
+    }
+
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        self.arch.predictions(test)
     }
 }
 
@@ -261,6 +269,10 @@ impl MatchedRlReinforceFb {
     pub fn feedback_weights(&self) -> &[f32] {
         &self.feedback
     }
+
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        self.arch.predictions(test)
+    }
 }
 
 /// Continuous RPE critic broadcast arm on matched feed-forward.
@@ -307,6 +319,10 @@ impl MatchedRlRpe {
             accuracy,
             loss,
         }
+    }
+
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        self.arch.predictions(test)
     }
 }
 
@@ -388,6 +404,10 @@ impl MatchedRlLearnedFb {
 
     pub fn feedback_weights(&self) -> &[f32] {
         self.feedback.weights()
+    }
+
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        self.arch.predictions(test)
     }
 }
 
@@ -597,6 +617,48 @@ impl MatchedRlDeepLearnedFb {
             accuracy,
             loss: 0.0,
         }
+    }
+
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        let alpha = (-1.0f32 / DEFAULT_TAU_M).exp();
+        let mut out = Vec::with_capacity(test.len());
+        for (x1, x2, _) in test {
+            let mut u1 = vec![0.0f32; self.hidden1];
+            let mut s1 = vec![0.0f32; self.hidden1];
+            let mut u2 = vec![0.0f32; self.hidden2];
+            let mut s2 = vec![0.0f32; self.hidden2];
+            for t in 0..T {
+                let in_val = [x1[t], x2[t]];
+                for i in 0..self.hidden1 {
+                    let mut drive = 0.0f32;
+                    for c in 0..N_IN {
+                        drive += self.w_in[i * N_IN + c] * in_val[c];
+                    }
+                    u1[i] = alpha * u1[i] + drive;
+                    if u1[i] >= THETA_REST {
+                        u1[i] = V_RESET;
+                        s1[i] += 1.0;
+                    }
+                }
+                for j in 0..self.hidden2 {
+                    let mut drive = 0.0f32;
+                    for i in 0..self.hidden1 {
+                        drive += self.w_h1_h2[j * self.hidden1 + i] * (s1[i] / T as f32);
+                    }
+                    u2[j] = alpha * u2[j] + drive;
+                    if u2[j] >= THETA_REST {
+                        u2[j] = V_RESET;
+                        s2[j] += 1.0;
+                    }
+                }
+            }
+            let mut logit = 0.0f32;
+            for j in 0..self.hidden2 {
+                logit += self.w_out[j] * (s2[j] / T as f32);
+            }
+            out.push(logit >= 0.0);
+        }
+        out
     }
 }
 
@@ -862,6 +924,61 @@ impl MatchedRl3LayerLearnedFb {
             accuracy,
             loss: 0.0,
         }
+    }
+
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        let alpha = (-1.0f32 / DEFAULT_TAU_M).exp();
+        let mut out = Vec::with_capacity(test.len());
+        for (x1, x2, _) in test {
+            let mut u1 = vec![0.0f32; self.hidden1];
+            let mut s1 = vec![0.0f32; self.hidden1];
+            let mut u2 = vec![0.0f32; self.hidden2];
+            let mut s2 = vec![0.0f32; self.hidden2];
+            let mut u3 = vec![0.0f32; self.hidden3];
+            let mut s3 = vec![0.0f32; self.hidden3];
+            for t in 0..T {
+                let in_val = [x1[t], x2[t]];
+                for i in 0..self.hidden1 {
+                    let mut drive = 0.0f32;
+                    for c in 0..N_IN {
+                        drive += self.w_in[i * N_IN + c] * in_val[c];
+                    }
+                    u1[i] = alpha * u1[i] + drive;
+                    if u1[i] >= THETA_REST {
+                        u1[i] = V_RESET;
+                        s1[i] += 1.0;
+                    }
+                }
+                for j in 0..self.hidden2 {
+                    let mut drive = 0.0f32;
+                    for i in 0..self.hidden1 {
+                        drive += self.w_h1_h2[j * self.hidden1 + i] * (s1[i] / T as f32);
+                    }
+                    u2[j] = alpha * u2[j] + drive;
+                    if u2[j] >= THETA_REST {
+                        u2[j] = V_RESET;
+                        s2[j] += 1.0;
+                    }
+                }
+                for k in 0..self.hidden3 {
+                    let mut drive = 0.0f32;
+                    for j in 0..self.hidden2 {
+                        drive += self.w_h2_h3[k * self.hidden2 + j] * (s2[j] / T as f32);
+                    }
+                    u3[k] = alpha * u3[k] + drive;
+                    if u3[k] >= THETA_REST {
+                        u3[k] = V_RESET;
+                        s3[k] += 1.0;
+                    }
+                }
+            }
+            let mut logit = 0.0f32;
+            for k in 0..self.hidden3 {
+                logit += self.w_out[k] * (s3[k] / T as f32);
+            }
+            out.push(logit >= 0.0);
+        }
+        out
     }
 }
 
@@ -1184,6 +1301,74 @@ impl MatchedRl4LayerLearnedFb {
             accuracy,
             loss: 0.0,
         }
+    }
+
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        let alpha = (-1.0f32 / DEFAULT_TAU_M).exp();
+        let mut out = Vec::with_capacity(test.len());
+        for (x1, x2, _) in test {
+            let mut u1 = vec![0.0f32; self.hidden1];
+            let mut s1 = vec![0.0f32; self.hidden1];
+            let mut u2 = vec![0.0f32; self.hidden2];
+            let mut s2 = vec![0.0f32; self.hidden2];
+            let mut u3 = vec![0.0f32; self.hidden3];
+            let mut s3 = vec![0.0f32; self.hidden3];
+            let mut u4 = vec![0.0f32; self.hidden4];
+            let mut s4 = vec![0.0f32; self.hidden4];
+            for t in 0..T {
+                let in_val = [x1[t], x2[t]];
+                for i in 0..self.hidden1 {
+                    let mut drive = 0.0f32;
+                    for c in 0..N_IN {
+                        drive += self.w_in[i * N_IN + c] * in_val[c];
+                    }
+                    u1[i] = alpha * u1[i] + drive;
+                    if u1[i] >= THETA_REST {
+                        u1[i] = V_RESET;
+                        s1[i] += 1.0;
+                    }
+                }
+                for j in 0..self.hidden2 {
+                    let mut drive = 0.0f32;
+                    for i in 0..self.hidden1 {
+                        drive += self.w_h1_h2[j * self.hidden1 + i] * (s1[i] / T as f32);
+                    }
+                    u2[j] = alpha * u2[j] + drive;
+                    if u2[j] >= THETA_REST {
+                        u2[j] = V_RESET;
+                        s2[j] += 1.0;
+                    }
+                }
+                for k in 0..self.hidden3 {
+                    let mut drive = 0.0f32;
+                    for j in 0..self.hidden2 {
+                        drive += self.w_h2_h3[k * self.hidden2 + j] * (s2[j] / T as f32);
+                    }
+                    u3[k] = alpha * u3[k] + drive;
+                    if u3[k] >= THETA_REST {
+                        u3[k] = V_RESET;
+                        s3[k] += 1.0;
+                    }
+                }
+                for l in 0..self.hidden4 {
+                    let mut drive = 0.0f32;
+                    for k in 0..self.hidden3 {
+                        drive += self.w_h3_h4[l * self.hidden3 + k] * (s3[k] / T as f32);
+                    }
+                    u4[l] = alpha * u4[l] + drive;
+                    if u4[l] >= THETA_REST {
+                        u4[l] = V_RESET;
+                        s4[l] += 1.0;
+                    }
+                }
+            }
+            let mut logit = 0.0f32;
+            for l in 0..self.hidden4 {
+                logit += self.w_out[l] * (s4[l] / T as f32);
+            }
+            out.push(logit >= 0.0);
+        }
+        out
     }
 }
 

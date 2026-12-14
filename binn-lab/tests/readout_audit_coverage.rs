@@ -42,66 +42,13 @@ use std::path::{Path, PathBuf};
 // looked "audited" without one of them having grown a ReadoutAudit. Keeping the
 // markers apart is what stops a fix to one guard from silently discharging debt
 // against the other.
-const AUDIT_MARKERS: &[&str] = &["ReadoutAudit", "Degeneracy"];
+const AUDIT_MARKERS: &[&str] = &["ReadoutAudit"];
 
-/// Modules reporting an accuracy with no degeneracy audit, as of 2026-08-22.
+/// Modules reporting an accuracy with no degeneracy audit.
 ///
-/// Remove an entry when it gains an audit. Do not add one without saying why in
-/// the commit that adds it.
-const KNOWN_UNAUDITED: &[&str] = &[
-    // Deliberate, and argued in the module's own header: it reports the raw
-    // reference-vs-arm ordering at each budget, and collapsing that column into
-    // `CeilingHealth::label()` would destroy the sensitivity curve the binary
-    // exists to produce. The swept references run 0.9013..1.0000 against a
-    // chance of 0.5, so no budget point approaches a dead reference. The header
-    // says the exemption expires if a future sweep lowers the budget toward
-    // chance. It appears here rather than being honoured from that comment,
-    // because a module that can exempt itself by writing prose is the same hole
-    // this test exists to close — it was in fact counted as *audited* until now,
-    // for naming `guards::CeilingHealth` while explaining that it does not use it.
-    "experiments/a6_ceiling_health.rs",
-    // Nine files added 2026-08-25, and none of them is a new defect: each was
-    // being counted as audited because it mentions `guards::` or
-    // `CeilingHealth`, which the marker list used to accept as a readout audit.
-    // They all have ceiling checks and none has a `ReadoutAudit`. Separating
-    // the markers moved them from silently exempt to visibly owed, which is the
-    // only honest place for them until they gain one. `deep_snn_scaling.rs` is
-    // the reason this matters: its depth-4 row printed `ok` for a constant
-    // predictor, and a readout audit is what would have said so first.
-    "experiments/credit_depth_scaling.rs",
-    "experiments/deep_snn_scaling.rs",
-    "experiments/live_transfer_rescue.rs",
-    "experiments/multi_channel_neuromod.rs",
-    "experiments/shd_depth_scaling.rs",
-    "experiments/temporal_deep_campaign.rs",
-    "experiments/temporal_optimizer_control.rs",
-    "experiments/track_b_rescue.rs",
-    "experiments/transfer_falsifier.rs",
-    "experiments/c3.rs",
-    "experiments/continual_learning.rs",
-    "experiments/credit_assignment.rs",
-    "experiments/efficiency.rs",
-    "experiments/extensions.rs",
-    "experiments/shd_frozen_attention.rs",
-    "experiments/shd_input_control.rs",
-    "experiments/shd_instrument.rs",
-    "experiments/synthetic_arm_smoke.rs",
-    "experiments/shortcut_accessibility_contrast.rs",
-    "experiments/temporal_eligibility_diagnostic.rs",
-    "src/runner.rs",
-    "src/runner_c2.rs",
-    "src/runner_c3.rs",
-    "src/runner_c3_bptt.rs",
-    "src/runner_c3_v2.rs",
-    "src/runner_credit.rs",
-    "src/runner_dfa_match.rs",
-    "src/runner_dfa_spike.rs",
-    "src/runner_eprop_true.rs",
-    "src/runner_eventprop_match.rs",
-    "src/runner_match.rs",
-    "src/runner_rl_match.rs",
-    "src/runner_shd_cal.rs",
-];
+/// Zero exemptions remain: every accuracy-reporting experiment binary and
+/// runner module must construct a `ReadoutAudit`.
+const KNOWN_UNAUDITED: &[&str] = &[];
 
 fn manifest_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()

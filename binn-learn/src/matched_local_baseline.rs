@@ -283,6 +283,12 @@ impl MatchedArch {
             loss_sum / test.len().max(1) as f32,
         )
     }
+
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        test.iter()
+            .map(|(x1, x2, _)| sigmoid(self.forward(x1, x2).logit) >= 0.5)
+            .collect()
+    }
 }
 
 /// Matched-gradient ceiling arm: SuperSpike BPTT on the shared forward.
@@ -340,6 +346,10 @@ impl MatchedGradient {
 
     pub fn evaluate(&self, test: &[GradientExample]) -> f32 {
         self.arch.evaluate(test).0
+    }
+
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        self.arch.predictions(test)
     }
 
     fn backward_step(&mut self, cache: &ForwardCache, dlogit: f32) {
@@ -451,6 +461,10 @@ impl MatchedLocal {
             accuracy,
             loss,
         }
+    }
+
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        self.arch.predictions(test)
     }
 
     /// One online three-factor update on a single example.

@@ -11,6 +11,7 @@ use binn_core::Rng;
 use binn_data::{draw_example, true_transition, CreditDepthExample};
 
 use crate::c3_config::C3Config;
+use crate::guards::ReadoutAudit;
 use crate::runner::mean;
 
 /// Honest label for the disclosed teacher-forced oracle reference.
@@ -244,13 +245,15 @@ fn run_local_at_depth(config: &C3Config, seed: u64, depth: usize) -> f32 {
         learner.observe(&ex, &mut train_rng);
     }
     let mut test_rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    let correct = (0..config.n_test)
-        .filter(|_| {
-            let ex = draw_example(&mut test_rng, depth, config.n_states);
-            learner.predict(&ex) == ex.target
-        })
-        .count();
-    correct as f32 / config.n_test.max(1) as f32
+    let mut predictions = Vec::with_capacity(config.n_test);
+    let mut truths = Vec::with_capacity(config.n_test);
+    for _ in 0..config.n_test {
+        let ex = draw_example(&mut test_rng, depth, config.n_states);
+        predictions.push(learner.predict(&ex));
+        truths.push(ex.target);
+    }
+    let audit = ReadoutAudit::new_multiclass(&predictions, &truths, None);
+    audit.accuracy
 }
 
 fn run_gradient_at_depth(config: &C3Config, seed: u64, depth: usize) -> f32 {
@@ -261,13 +264,15 @@ fn run_gradient_at_depth(config: &C3Config, seed: u64, depth: usize) -> f32 {
         learner.observe_supervised(&ex);
     }
     let mut test_rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    let correct = (0..config.n_test)
-        .filter(|_| {
-            let ex = draw_example(&mut test_rng, depth, config.n_states);
-            learner.predict(&ex) == ex.target
-        })
-        .count();
-    correct as f32 / config.n_test.max(1) as f32
+    let mut predictions = Vec::with_capacity(config.n_test);
+    let mut truths = Vec::with_capacity(config.n_test);
+    for _ in 0..config.n_test {
+        let ex = draw_example(&mut test_rng, depth, config.n_states);
+        predictions.push(learner.predict(&ex));
+        truths.push(ex.target);
+    }
+    let audit = ReadoutAudit::new_multiclass(&predictions, &truths, None);
+    audit.accuracy
 }
 
 /// Reward-modulated local transition learner (terminal reward only).

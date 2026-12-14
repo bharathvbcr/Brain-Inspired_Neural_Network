@@ -40,13 +40,13 @@ use rayon::prelude::*;
 use binn_core::Rng;
 use binn_data::credit_depth::CreditDepthConfig;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST};
-use binn_lab::guards::{CeilingHealth, Verdict};
+use binn_lab::guards::{CeilingHealth, ReadoutAudit, SeedAuditSummary, Verdict};
 use binn_lab::{
     credit_depth_chance, credit_depth_examples, credit_depth_input_width, mean, std_error,
 };
 use binn_learn::{
     random_feedback, train_bptt, train_learned_feedback_adam, DenseTemporalExample,
-    SharedTemporalNet, DEFAULT_MATCHED_BETA, MAJORITY_PRED_MAX,
+    SharedTemporalNet, DEFAULT_MATCHED_BETA,
 };
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -92,52 +92,14 @@ fn build_model(
     )
 }
 
-/// What one arm produced at one depth and seed.
-#[derive(Clone, Copy, Debug, Default)]
-struct ArmOutcome {
-    accuracy: f32,
-    /// Distinct classes the arm actually predicted.
-    classes_predicted: usize,
-    /// Share of predictions falling in the single most-predicted class.
-    majority_prediction: f32,
-}
-
-/// Score an arm, recording *how* it predicted and not only how well.
+/// Score an arm with [`ReadoutAudit`], recording *how* it predicted and not only how well.
 ///
 /// An accuracy alone cannot distinguish a learner from a constant predictor, and
 /// this workspace has repeatedly published the latter as the former.
-fn score(model: &SharedTemporalNet, test: &[DenseTemporalExample], n_classes: usize) -> ArmOutcome {
-    let mut histogram = vec![0usize; n_classes];
-    let mut correct = 0usize;
-    for example in test {
-        let prediction = model.forward(example).prediction as usize;
-        if prediction < n_classes {
-            histogram[prediction] += 1;
-        }
-        if prediction as u32 == example.label {
-            correct += 1;
-        }
-    }
-    let top = histogram.iter().copied().max().unwrap_or(0);
-    ArmOutcome {
-        accuracy: correct as f32 / test.len() as f32,
-        classes_predicted: histogram.iter().filter(|&&c| c > 0).count(),
-        majority_prediction: top as f32 / test.len() as f32,
-    }
-}
-
-/// Reasons an arm's accuracy is not interpretable. Empty when healthy.
-fn readout_defects(outcome: &ArmOutcome) -> Vec<&'static str> {
-    let mut defects = Vec::new();
-    if outcome.classes_predicted <= 1 {
-        defects.push("CONSTANT PREDICTOR (one class)");
-    } else if outcome.majority_prediction > MAJORITY_PRED_MAX {
-        defects.push("NEAR-COLLAPSED (>95% of predictions in one class)");
-    }
-    if !outcome.accuracy.is_finite() {
-        defects.push("NON-FINITE ACCURACY");
-    }
-    defects
+fn score(model: &SharedTemporalNet, test: &[DenseTemporalExample]) -> ReadoutAudit {
+    let preds: Vec<u32> = test.iter().map(|ex| model.forward(ex).prediction).collect();
+    let labels: Vec<u32> = test.iter().map(|ex| ex.label).collect();
+    ReadoutAudit::new_multiclass_u32(&preds, &labels, None)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -155,18 +117,18 @@ impl Job {
         cfg: &CreditDepthConfig,
         train: &[DenseTemporalExample],
         test: &[DenseTemporalExample],
-    ) -> ArmOutcome {
+    ) -> ReadoutAudit {
         match self {
             Job::Treatment { depth_idx } => {
                 let mut model = build_model(cfg, DEPTHS[depth_idx], hidden, seed);
                 let mut feedback = random_feedback(&model, seed);
                 train_learned_feedback_adam(&mut model, &mut feedback, train, epochs, FEEDBACK_LR);
-                score(&model, test, cfg.n_states)
+                score(&model, test)
             }
             Job::Ceiling { depth_idx } => {
                 let mut model = build_model(cfg, DEPTHS[depth_idx], hidden, seed);
                 train_bptt(&mut model, train, epochs);
-                score(&model, test, cfg.n_states)
+                score(&model, test)
             }
         }
     }
@@ -183,11 +145,11 @@ fn job_grid() -> Vec<Job> {
 
 #[derive(Clone, Debug, Default)]
 struct Arm {
-    treatment: Vec<ArmOutcome>,
-    ceiling: Vec<ArmOutcome>,
+    treatment: Vec<ReadoutAudit>,
+    ceiling: Vec<ReadoutAudit>,
 }
 
-fn accuracies(outcomes: &[ArmOutcome]) -> Vec<f32> {
+fn accuracies(outcomes: &[ReadoutAudit]) -> Vec<f32> {
     outcomes.iter().map(|o| o.accuracy).collect()
 }
 
@@ -245,7 +207,7 @@ fn main() -> ExitCode {
     // Each cell is seeded solely by `seed` and reads its split immutably, so no
     // cell can observe another. `map(..).collect()` preserves input order and
     // there is no cross-seed accumulator inside the parallel region.
-    let per_seed: Vec<Vec<ArmOutcome>> = (0..n_seeds)
+    let per_seed: Vec<Vec<ReadoutAudit>> = (0..n_seeds)
         .into_par_iter()
         .map(|s_idx| {
             let seed = master_seed ^ ((s_idx as u64) * 0x1000_0005_u64);
@@ -263,8 +225,8 @@ fn main() -> ExitCode {
     for outcomes in &per_seed {
         for (job, outcome) in jobs.iter().zip(outcomes) {
             match *job {
-                Job::Treatment { depth_idx } => arms[depth_idx].treatment.push(*outcome),
-                Job::Ceiling { depth_idx } => arms[depth_idx].ceiling.push(*outcome),
+                Job::Treatment { depth_idx } => arms[depth_idx].treatment.push(outcome.clone()),
+                Job::Ceiling { depth_idx } => arms[depth_idx].ceiling.push(outcome.clone()),
             }
         }
     }
@@ -291,8 +253,13 @@ fn main() -> ExitCode {
             any_defect = true;
         }
 
-        let verdict =
-            Verdict::evaluate_mean(t_mean, chance + EFFECT_BAR, n_seeds, REQUIRED_SEEDS, usable);
+        let treatment_summary = SeedAuditSummary::from_audits(&arms[d].treatment);
+        let verdict = Verdict::evaluate_audited_seeds(
+            &treatment_summary,
+            chance + EFFECT_BAR,
+            REQUIRED_SEEDS,
+            usable,
+        );
         rows.push_str(&format!(
             "| {depth} | {hidden} x {depth} | {t_mean:.4} | {:.4} | {c_mean:.4} | {:.4} | \
              {:+.4} | {} | {} | {} |\n",
@@ -311,20 +278,25 @@ fn main() -> ExitCode {
             let classes = mean(
                 &outcomes
                     .iter()
-                    .map(|o| o.classes_predicted as f32)
+                    .map(|o| o.n_distinct_predictions as f32)
                     .collect::<Vec<_>>(),
             );
             let majority = mean(
                 &outcomes
                     .iter()
-                    .map(|o| o.majority_prediction)
+                    .map(|o| o.majority_prediction_rate)
                     .collect::<Vec<_>>(),
             );
             let worst = outcomes
                 .iter()
-                .map(readout_defects)
-                .find(|d| !d.is_empty())
-                .map(|d| d.join("; "))
+                .find(|o| o.is_degenerate())
+                .map(|o| {
+                    o.defects
+                        .iter()
+                        .map(|deg| format!("{deg:?}"))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
                 .unwrap_or_else(|| "none".to_string());
             if worst != "none" {
                 any_defect = true;

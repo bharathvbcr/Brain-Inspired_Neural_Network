@@ -16,6 +16,7 @@ use binn_learn::{
 };
 
 use crate::c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_PROTOCOL_VERSION};
+use crate::guards::{ReadoutAudit, StimulusProbe};
 use crate::runner::{clear_eligibility, mean_var};
 
 pub const C3_V2_MATCHED_GRADIENT_REFERENCE: &str =
@@ -624,15 +625,22 @@ fn run_arm(
         let _ = graph.learn_and_finish(trace, arm, true);
     }
     let before_test = fingerprint_weights(&graph.engine.edge_w);
-    let mut correct = 0usize;
+    let mut predictions = Vec::with_capacity(split.test.len());
+    let mut truths = Vec::with_capacity(split.test.len());
+    let mut probe = StimulusProbe::new();
     for example in &split.test {
         let trace = graph.forward(example);
-        correct += usize::from(trace.prediction == example.target);
+        if let Some(last) = trace.layers.last() {
+            probe.observe_f32(&last.scores);
+        }
+        predictions.push(trace.prediction);
+        truths.push(example.target);
         let _ = graph.learn_and_finish(trace, arm, false);
     }
     let after_test = fingerprint_weights(&graph.engine.edge_w);
+    let audit = ReadoutAudit::new_multiclass(&predictions, &truths, Some(&probe));
     ArmOutcome {
-        accuracy: correct as f32 / split.test.len().max(1) as f32,
+        accuracy: audit.accuracy,
         test_weights_unchanged: before_test == after_test,
     }
 }

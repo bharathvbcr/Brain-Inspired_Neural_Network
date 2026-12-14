@@ -15,6 +15,7 @@ use binn_learn::{
     MATCHED_RL_REINFORCE_FB_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
+use crate::guards::{ReadoutAudit, SeedAuditSummary};
 use crate::rl_match_config::{RlMatchConfig, C1_RL_CHANCE_BASELINE, C1_RL_PRIMARY_ARM};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
@@ -28,6 +29,8 @@ pub struct RlMatchSeedResult {
     pub matched_rl_flat: f32,
     pub matched_gradient: f32,
     pub gap_closed_rl: f32,
+    pub fb_audit: ReadoutAudit,
+    pub gradient_audit: ReadoutAudit,
 }
 
 /// Aggregated matched-RL report.
@@ -310,6 +313,12 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
     );
     let flat_report = flat.train_and_evaluate(epochs, &train, &test);
 
+    let truths: Vec<bool> = test.iter().map(|(_, _, y)| *y >= 0.5).collect();
+    let gradient_audit = ReadoutAudit::new(&gradient.predictions(&test), &truths, None);
+    let fb_audit = ReadoutAudit::new(&fb.predictions(&test), &truths, None);
+    let _graded_audit = ReadoutAudit::new(&graded.predictions(&test), &truths, None);
+    let _flat_audit = ReadoutAudit::new(&flat.predictions(&test), &truths, None);
+
     // Primary gap uses reinforce_fb (v12), not graded (v11).
     let gap = gap_closed_matched(
         fb_report.accuracy,
@@ -324,6 +333,8 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
         matched_rl_flat: flat_report.accuracy,
         matched_gradient: grad_report.accuracy,
         gap_closed_rl: gap,
+        fb_audit,
+        gradient_audit,
     }
 }
 
@@ -345,7 +356,16 @@ fn summarize(config: &RlMatchConfig, seeds: &[RlMatchSeedResult]) -> SummaryPart
         mean_gap
     };
 
-    let verdict = decide_verdict(config, mean_fb, mean_gradient, gap_lcb);
+    let fb_audits: Vec<ReadoutAudit> = seeds.iter().map(|s| s.fb_audit.clone()).collect();
+    let grad_audits: Vec<ReadoutAudit> = seeds.iter().map(|s| s.gradient_audit.clone()).collect();
+    let fb_summary = SeedAuditSummary::from_audits(&fb_audits);
+    let grad_summary = SeedAuditSummary::from_audits(&grad_audits);
+    let mut verdict = decide_verdict(config, mean_fb, mean_gradient, gap_lcb);
+    if verdict == GateG2Verdict::Pass
+        && (fb_summary.is_degenerate() || grad_summary.is_degenerate())
+    {
+        verdict = GateG2Verdict::InvalidHarness;
+    }
     SummaryParts {
         mean_graded,
         var_graded,

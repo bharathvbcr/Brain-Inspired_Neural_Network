@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use binn_data::{default_shd_dir, load_fixture, load_shd_split_capped, SHD_CHANCE};
+use binn_lab::guards::ReadoutAudit;
 use binn_lab::{mean_or_nan, shd_sample_to_example};
 use binn_learn::{
     hierarchical_bootstrap, shuffle_labels, InputRateClassifier, InputRateConfig,
@@ -225,6 +226,14 @@ fn run_comparison(
                 if predictions != hidden_model.predictions(&test) {
                     return Err("ALIF test prediction replay failed".into());
                 }
+                let audit = ReadoutAudit::new_multiclass_u32(&predictions, &labels, None);
+                if audit.is_degenerate() {
+                    eprintln!(
+                        "WARNING: {} ALIF seed {seed} readout degeneracy: {:?}",
+                        comparison.name(),
+                        audit.defects
+                    );
+                }
                 (report.accuracy, predictions)
             }
             Comparison::FullSuperSpike => {
@@ -240,6 +249,14 @@ fn run_comparison(
                 let predictions = hidden_model.predictions(&test);
                 if predictions != hidden_model.predictions(&test) {
                     return Err("SuperSpike test prediction replay failed".into());
+                }
+                let audit = ReadoutAudit::new_multiclass_u32(&predictions, &labels, None);
+                if audit.is_degenerate() {
+                    eprintln!(
+                        "WARNING: {} SuperSpike seed {seed} readout degeneracy: {:?}",
+                        comparison.name(),
+                        audit.defects
+                    );
                 }
                 (report.accuracy, predictions)
             }

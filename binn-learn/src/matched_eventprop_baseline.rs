@@ -104,6 +104,10 @@ impl MatchedEventProp {
         }
     }
 
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        self.arch.predictions(test)
+    }
+
     /// Discrete EventProp-style reverse step (hard spike gate + inv-drive jump).
     fn eventprop_backward_step(&mut self, cache: &ForwardCache, dlogit: f32) {
         let h = self.arch.hidden;

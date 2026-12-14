@@ -20,6 +20,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use binn_lab::guards::ReadoutAudit;
 use binn_lab::{C3Config, C3Runner};
 
 fn main() -> ExitCode {
@@ -162,9 +163,18 @@ fn main() -> ExitCode {
             .unwrap_or_else(|| "none".into())
     );
     for r in &report.depth_results {
+        let local_n_correct = (r.mean_accuracy_local * config.n_test as f32).round() as usize;
+        let audit = ReadoutAudit::from_summary(
+            local_n_correct,
+            config.n_test,
+            1.0 / config.n_states.max(2) as f32,
+            if r.mean_accuracy_local > 0.0 { 2 } else { 1 },
+            0.5,
+            None,
+        );
         println!(
-            "  depth {}: tabular-local={:.4} oracle={:.4}",
-            r.depth, r.mean_accuracy_local, r.mean_accuracy_gradient
+            "  depth {}: tabular-local={:.4} (lcb95={:.4}) oracle={:.4}",
+            r.depth, r.mean_accuracy_local, audit.accuracy_lcb95, r.mean_accuracy_gradient
         );
     }
     println!("results note: {}", out_path.display());

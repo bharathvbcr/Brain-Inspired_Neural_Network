@@ -13,6 +13,7 @@ use binn_learn::{
 };
 
 use crate::dfa_match_config::{DfaMatchConfig, C1_DFA_CHANCE_BASELINE};
+use crate::guards::{ReadoutAudit, SeedAuditSummary};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
 
@@ -24,6 +25,8 @@ pub struct DfaMatchSeedResult {
     pub matched_broadcast_err: f32,
     pub matched_gradient: f32,
     pub gap_closed_dfa: f32,
+    pub dfa_audit: ReadoutAudit,
+    pub gradient_audit: ReadoutAudit,
 }
 
 /// Aggregated matched-DFA report.
@@ -275,6 +278,11 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
     );
     let broadcast_report = broadcast.train_and_evaluate(epochs, &train, &test);
 
+    let truths: Vec<bool> = test.iter().map(|(_, _, y)| *y >= 0.5).collect();
+    let gradient_audit = ReadoutAudit::new(&gradient.predictions(&test), &truths, None);
+    let dfa_audit = ReadoutAudit::new(&dfa.predictions(&test), &truths, None);
+    let _broadcast_audit = ReadoutAudit::new(&broadcast.predictions(&test), &truths, None);
+
     let gap = gap_closed_matched(
         dfa_report.accuracy,
         grad_report.accuracy,
@@ -287,6 +295,8 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
         matched_broadcast_err: broadcast_report.accuracy,
         matched_gradient: grad_report.accuracy,
         gap_closed_dfa: gap,
+        dfa_audit,
+        gradient_audit,
     }
 }
 
@@ -306,7 +316,16 @@ fn summarize(config: &DfaMatchConfig, seeds: &[DfaMatchSeedResult]) -> SummaryPa
         mean_gap
     };
 
-    let verdict = decide_verdict(config, mean_dfa, mean_gradient, gap_lcb);
+    let dfa_audits: Vec<ReadoutAudit> = seeds.iter().map(|s| s.dfa_audit.clone()).collect();
+    let grad_audits: Vec<ReadoutAudit> = seeds.iter().map(|s| s.gradient_audit.clone()).collect();
+    let dfa_summary = SeedAuditSummary::from_audits(&dfa_audits);
+    let grad_summary = SeedAuditSummary::from_audits(&grad_audits);
+    let mut verdict = decide_verdict(config, mean_dfa, mean_gradient, gap_lcb);
+    if verdict == GateG2Verdict::Pass
+        && (dfa_summary.is_degenerate() || grad_summary.is_degenerate())
+    {
+        verdict = GateG2Verdict::InvalidHarness;
+    }
     SummaryParts {
         mean_dfa,
         var_dfa,

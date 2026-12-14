@@ -131,6 +131,12 @@ impl BpttBaseline {
         }
     }
 
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        test.iter()
+            .map(|(x1, x2, _)| sigmoid(self.forward(x1, x2).0) >= 0.5)
+            .collect()
+    }
+
     fn forward(&self, x1: &[f32; T], x2: &[f32; T]) -> (f32, ForwardCache) {
         let mut h = [0.0f32; H];
         let mut hs = [[0.0f32; H]; T];

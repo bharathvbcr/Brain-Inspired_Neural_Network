@@ -175,6 +175,12 @@ impl SurrogateLifReference {
         }
     }
 
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        test.iter()
+            .map(|(x1, x2, _)| sigmoid(self.forward(x1, x2).logit) >= 0.5)
+            .collect()
+    }
+
     fn forward(&self, x1: &[f32; T], x2: &[f32; T]) -> ForwardCache {
         let h = self.hidden;
         let theta = THETA_REST;

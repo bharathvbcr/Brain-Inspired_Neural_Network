@@ -38,6 +38,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use binn_core::Rng;
+use binn_lab::guards::{ReadoutAudit, SeedAuditSummary};
 use binn_lab::{mean, std_error};
 use binn_learn::{
     ShdBroadcastPm1, ShdDfa, ShdEpropCeiling, ShdExample, ShdRlLearnedFb, ShdRlReinforceFb,
@@ -152,26 +153,37 @@ fn main() -> ExitCode {
     let mut rfb_accs = Vec::new();
     let mut learned_accs = Vec::new();
     let mut eprop_accs = Vec::new();
+    let mut learned_audits = Vec::new();
 
     for s_idx in 0..n_seeds {
         let seed = master_seed ^ ((s_idx as u64) * 0x1000_0005_u64);
         let train = generate_synthetic_frames(100, n_in, t_frames, n_classes, seed);
         let test = generate_synthetic_frames(50, n_in, t_frames, n_classes, seed ^ 0x9999);
+        let labels: Vec<u32> = test.iter().map(|e| e.label).collect();
 
         let mut bcast = ShdBroadcastPm1::new(&train[0], cfg, seed);
         let r_bcast = bcast.train_and_evaluate(epochs, &train, &test);
+        let _bcast_audit =
+            ReadoutAudit::new_multiclass_u32(&bcast.predictions(&test), &labels, None);
 
         let mut dfa = ShdDfa::new(&train[0], cfg, seed);
         let r_dfa = dfa.train_and_evaluate(epochs, &train, &test);
+        let _dfa_audit = ReadoutAudit::new_multiclass_u32(&dfa.predictions(&test), &labels, None);
 
         let mut rfb = ShdRlReinforceFb::new(&train[0], cfg, seed);
         let r_rfb = rfb.train_and_evaluate(epochs, &train, &test);
+        let _rfb_audit = ReadoutAudit::new_multiclass_u32(&rfb.predictions(&test), &labels, None);
 
         let mut learned = ShdRlLearnedFb::new(&train[0], cfg, seed);
         let r_learned = learned.train_and_evaluate(epochs, &train, &test);
+        let learned_audit =
+            ReadoutAudit::new_multiclass_u32(&learned.predictions(&test), &labels, None);
+        learned_audits.push(learned_audit);
 
         let mut eprop = ShdEpropCeiling::new(&train[0], cfg, seed);
         let r_eprop = eprop.train_and_evaluate(epochs, &train, &test);
+        let _eprop_audit =
+            ReadoutAudit::new_multiclass_u32(&eprop.predictions(&test), &labels, None);
 
         bcast_accs.push(r_bcast.accuracy);
         dfa_accs.push(r_dfa.accuracy);
@@ -197,6 +209,8 @@ fn main() -> ExitCode {
     let se_eprop = std_error(&eprop_accs);
 
     let chance = 1.0 / n_classes as f32;
+    let learned_summary = SeedAuditSummary::from_audits(&learned_audits);
+    let learned_clears = m_learned > chance + 0.05 && !learned_summary.is_degenerate();
 
     let summary = format!(
         "# Multi-Seed Local-Rule Sweep Report (SYNTHETIC DATA)\n\n\
@@ -232,12 +246,8 @@ fn main() -> ExitCode {
         },
         if m_dfa > chance + 0.05 { "✓" } else { "FAIL" },
         if m_rfb > chance + 0.05 { "✓" } else { "FAIL" },
-        if m_learned > chance + 0.05 {
-            "✓"
-        } else {
-            "FAIL"
-        },
-        if m_learned > chance + 0.05 {
+        if learned_clears { "✓" } else { "FAIL" },
+        if learned_clears {
             "above chance on the synthetic task — not an SHD result"
         } else {
             "at or below chance on the synthetic task"

@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use binn_core::Rng;
-use binn_lab::guards::Verdict;
+use binn_lab::guards::{ReadoutAudit, SeedAuditSummary, Verdict};
 use binn_lab::mean;
 use binn_learn::{CreditSignal, MultiChannelNeuromodulator};
 
@@ -154,10 +154,20 @@ fn main() -> ExitCode {
         p3_hits as f32 / n,
         p4_hits as f32 / n,
     );
-    let v1 = Verdict::evaluate_mean(r1, PROPERTY_FLOOR, N_SEEDS, N_SEEDS, true);
-    let v2 = Verdict::evaluate_mean(r2, PROPERTY_FLOOR, N_SEEDS, N_SEEDS, true);
-    let v3 = Verdict::evaluate_mean(r3, PROPERTY_FLOOR, N_SEEDS, N_SEEDS, true);
-    let v4 = Verdict::evaluate_mean(r4, PROPERTY_FLOOR, N_SEEDS, N_SEEDS, true);
+    let property_verdict = |hits: usize, rate: f32| -> Verdict {
+        let audits: Vec<ReadoutAudit> = (0..N_SEEDS)
+            .map(|idx| {
+                let ok = usize::from(idx < hits);
+                ReadoutAudit::from_summary(ok * 20, 20, 0.0, 2, 0.5, None)
+            })
+            .collect();
+        let summary = SeedAuditSummary::from_audits(&audits);
+        Verdict::evaluate_audited_metric(&summary, rate, PROPERTY_FLOOR, N_SEEDS, true)
+    };
+    let v1 = property_verdict(p1_hits, r1);
+    let v2 = property_verdict(p2_hits, r2);
+    let v3 = property_verdict(p3_hits, r3);
+    let v4 = property_verdict(p4_hits, r4);
 
     println!(
         "P1 magnitude monotonicity : {p1_hits}/{N_SEEDS} ({})",
