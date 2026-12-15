@@ -12,10 +12,11 @@ use binn_core::{Csr, Rng, Tick};
 use binn_data::{draw_example, true_transition, CreditDepthExample};
 use binn_engine::{Cell, CellId, Engine, K};
 use binn_learn::{
-    FixedRandomFeedback, Modulators, PostSynapticCredit, RunningMeanBaseline, ThreeFactor,
+    CandidateSpike, FixedRandomFeedback, Modulators, PostSynapticCredit, RunningMeanBaseline,
+    ThreeFactor,
 };
 
-use crate::c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_PROTOCOL_VERSION};
+use crate::c3_v2_config::{C3V2Arm, C3V2Config};
 use crate::runner::{clear_eligibility, mean_var};
 
 pub const C3_V2_MATCHED_GRADIENT_REFERENCE: &str =
@@ -92,6 +93,24 @@ impl C3V2Report {
             .iter()
             .find(|result| result.arm == arm)
             .expect("C3 v2 arm result missing")
+    }
+
+    pub fn depth_mean(&self, arm: C3V2Arm, depth: usize) -> Option<f32> {
+        self.depth_results
+            .iter()
+            .find(|result| result.arm == arm && result.depth == depth)
+            .map(|result| result.mean_accuracy)
+    }
+
+    /// Preregistered kill criterion for `c3v2-isocf-*`:
+    /// at least one postsynaptic arm (`Eprop` or `Dfa`) must exceed `D* = 3`
+    /// while keeping `D = 1` mean accuracy strictly above `0.900`.
+    pub fn isocf_kill_criterion_passed(&self) -> bool {
+        [C3V2Arm::Eprop, C3V2Arm::Dfa].into_iter().any(|arm| {
+            let d_star_ok = self.arm_result(arm).d_star.is_some_and(|d| d > 3);
+            let d1_ok = self.depth_mean(arm, 1).is_some_and(|acc| acc > 0.900);
+            d_star_ok && d1_ok
+        })
     }
 }
 
@@ -185,7 +204,7 @@ impl C3V2Runner {
             C3V2Verdict::Measured
         };
         C3V2Report {
-            protocol_version: C3_V2_PROTOCOL_VERSION,
+            protocol_version: config.protocol_version(),
             verdict,
             depth_results,
             arm_results,
@@ -205,7 +224,7 @@ impl C3V2Runner {
         md.push_str(&format!(
             "- protocol version: {}\n- verdict: **{}**\n- seeds: {}\n\
              - depth: {}..={}\n- train/test per depth×seed: {}/{}\n\
-             - D* accuracy floor: {:.3}\n- production forward parity: **{}**\n\n",
+             - D* accuracy floor: {:.3}\n- production forward parity: **{}**\n",
             report.protocol_version,
             report.verdict.as_str(),
             config.n_seeds,
@@ -220,6 +239,13 @@ impl C3V2Runner {
                 "FAIL"
             }
         ));
+        if config.is_iso_cf() {
+            md.push_str(&format!(
+                "- trial isolation (pairing reset): {}\n- counterfactual STDP scale: {:.3}\n",
+                config.trial_isolation, config.counterfactual_scale
+            ));
+        }
+        md.push('\n');
         if report.verdict == C3V2Verdict::Pilot {
             md.push_str(
                 "> PILOT only: development seeds validate mechanics and cannot support a scientific D* claim.\n\n",
@@ -234,6 +260,33 @@ impl C3V2Runner {
                 result.arm.as_str(),
                 result.config_hash,
                 opt_depth(result.d_star)
+            ));
+        }
+
+        if config.is_iso_cf() {
+            let eprop_d = opt_depth(report.arm_result(C3V2Arm::Eprop).d_star);
+            let dfa_d = opt_depth(report.arm_result(C3V2Arm::Dfa).d_star);
+            let eprop_d1 = report
+                .depth_mean(C3V2Arm::Eprop, 1)
+                .map(|v| format!("{v:.4}"))
+                .unwrap_or_else(|| "n/a".into());
+            let dfa_d1 = report
+                .depth_mean(C3V2Arm::Dfa, 1)
+                .map(|v| format!("{v:.4}"))
+                .unwrap_or_else(|| "n/a".into());
+            let kill_verdict = if report.verdict == C3V2Verdict::Pilot {
+                "PILOT (unscored)"
+            } else if report.isocf_kill_criterion_passed() {
+                "PASS"
+            } else {
+                "KILLED (counterfactual extension killed in favor of pure pairing reset)"
+            };
+            md.push_str(&format!(
+                "\n## Preregistered kill criterion\n\n\
+                 - rule: at least one postsynaptic arm (`eprop-postsynaptic` or `dfa-fixed-feedback`) must exceed `D* = 3` (surpassing broadcast and RPE baselines) while keeping `D = 1` mean accuracy `> 0.900`\n\
+                 - `eprop-postsynaptic`: `D* = {eprop_d}`, `D = 1` mean = `{eprop_d1}`\n\
+                 - `dfa-fixed-feedback`: `D* = {dfa_d}`, `D = 1` mean = `{dfa_d1}`\n\
+                 - outcome: **{kill_verdict}**\n"
             ));
         }
 
@@ -329,6 +382,8 @@ struct C3ProductionGraph {
     n_operations: usize,
     layer_stride: usize,
     t_cursor: Tick,
+    trial_isolation: bool,
+    counterfactual_scale: f32,
     topology_fingerprint: u64,
     initial_weight_fingerprint: u64,
 }
@@ -369,6 +424,8 @@ impl C3ProductionGraph {
             n_operations: config.n_operations,
             layer_stride,
             t_cursor: 0,
+            trial_isolation: config.trial_isolation,
+            counterfactual_scale: config.counterfactual_scale,
             topology_fingerprint,
             initial_weight_fingerprint,
         }
@@ -422,6 +479,7 @@ impl C3ProductionGraph {
                 scores: scores.iter().map(|(_, score)| *score).collect(),
                 predicted_next,
                 true_next,
+                winner_at,
             });
             state = predicted_next;
             at = winner_at + 3;
@@ -432,6 +490,27 @@ impl C3ProductionGraph {
             layers,
             saved_cells: saved,
         }
+    }
+
+    fn queue_counterfactual_candidates(&mut self, trace: &DepthTrace) -> usize {
+        if !(self.counterfactual_scale.is_finite() && self.counterfactual_scale > 0.0) {
+            return 0;
+        }
+        let scale = self.counterfactual_scale;
+        let mut candidates =
+            Vec::with_capacity(trace.layers.len() * self.n_states.saturating_sub(1));
+        for layer in &trace.layers {
+            for state in 0..self.n_states {
+                if state != layer.predicted_next {
+                    candidates.push(CandidateSpike {
+                        cell: self.output(layer.layer, state),
+                        t: layer.winner_at,
+                        scale,
+                    });
+                }
+            }
+        }
+        self.learner.queue_candidate_spikes(candidates)
     }
 
     fn learn_and_finish(&mut self, trace: DepthTrace, arm: C3V2Arm, train: bool) -> u64 {
@@ -456,12 +535,14 @@ impl C3ProductionGraph {
                 }
                 C3V2Arm::Eprop => {
                     let signal = self.eprop_credit(&trace);
+                    let _ = self.queue_counterfactual_candidates(&trace);
                     applications = self
                         .learner
                         .update_with_credit_counted(&mut self.engine, &signal);
                 }
                 C3V2Arm::Dfa => {
                     let signal = self.dfa_credit(&trace);
+                    let _ = self.queue_counterfactual_candidates(&trace);
                     applications = self
                         .learner
                         .update_with_credit_counted(&mut self.engine, &signal);
@@ -473,6 +554,9 @@ impl C3ProductionGraph {
                 }
             }
             clear_eligibility(&mut self.engine);
+            if self.trial_isolation {
+                self.learner.reset_pairing_state();
+            }
 
             // Identical post-forward oracle correction pulses for every arm.
             // Only the matched reference converts them into a weight update.
@@ -497,6 +581,9 @@ impl C3ProductionGraph {
                 self.learner.observe_spikes(&mut self.engine);
             }
             clear_eligibility(&mut self.engine);
+            if self.trial_isolation {
+                self.learner.reset_pairing_state();
+            }
         }
 
         self.reset_dynamic_state(&trace.saved_cells);
@@ -571,6 +658,7 @@ struct LayerTrace {
     scores: Vec<f32>,
     predicted_next: usize,
     true_next: usize,
+    winner_at: Tick,
 }
 
 #[derive(Clone, Debug)]
@@ -814,5 +902,152 @@ mod tests {
         let seed = config.seeds()[0];
         let split = FrozenDepthSplit::new(&config, seed, 2);
         assert!(parity_probe(&config, seed, 2, &split).target_independent_forward);
+    }
+
+    #[test]
+    fn legacy_c3v2_replay_is_bit_identical_when_disabled() {
+        let mut config = C3V2Config::quick();
+        config.kill_gate_override = true;
+        config.n_seeds = 1;
+        config.max_depth = 2;
+        config.n_train = 24;
+        config.n_test = 16;
+        assert!(!config.trial_isolation);
+        assert_eq!(config.counterfactual_scale, 0.0);
+
+        let mut runner_a = C3V2Runner::new();
+        let report_a = runner_a.run(&config);
+        let mut runner_b = C3V2Runner::new();
+        let report_b = runner_b.run(&config);
+
+        assert_eq!(report_a.protocol_version, 2);
+        assert_eq!(report_a, report_b);
+        for (a, b) in report_a
+            .depth_results
+            .iter()
+            .zip(report_b.depth_results.iter())
+        {
+            assert_eq!(a.mean_accuracy.to_bits(), b.mean_accuracy.to_bits());
+            assert_eq!(a.variance_accuracy.to_bits(), b.variance_accuracy.to_bits());
+        }
+        for arm_result in &report_a.arm_results {
+            assert!(arm_result.config_hash.starts_with("c3v2-"));
+            assert!(!arm_result.config_hash.starts_with("c3v2-isocf-"));
+        }
+    }
+
+    #[test]
+    fn iso_cf_quick_passes_parity_and_uses_isocf_protocol() {
+        let mut config = C3V2Config::quick_iso_cf();
+        config.kill_gate_override = true;
+        config.n_seeds = 1;
+        config.max_depth = 2;
+        config.n_train = 16;
+        config.n_test = 8;
+        let mut runner = C3V2Runner::new();
+        let report = runner.run(&config);
+        assert_eq!(report.verdict, C3V2Verdict::Pilot);
+        assert_eq!(report.protocol_version, 12);
+        assert!(report.parity.all_pass());
+        for arm_result in &report.arm_results {
+            assert!(arm_result.config_hash.starts_with("c3v2-isocf-"));
+        }
+    }
+
+    #[test]
+    fn non_positive_or_non_finite_counterfactual_scale_matches_pure_isolation() {
+        let mut pure_iso = C3V2Config::quick_iso_cf();
+        pure_iso.counterfactual_scale = 0.0;
+        pure_iso.n_seeds = 1;
+        pure_iso.max_depth = 2;
+        pure_iso.n_train = 16;
+        pure_iso.n_test = 8;
+
+        let seed = pure_iso.seeds()[0];
+        let split = FrozenDepthSplit::new(&pure_iso, seed, 2);
+
+        for invalid_scale in [-1.0f32, f32::NAN, f32::INFINITY] {
+            let mut cfg = pure_iso.clone();
+            cfg.counterfactual_scale = invalid_scale;
+            for arm in [C3V2Arm::Eprop, C3V2Arm::Dfa] {
+                let mut g_iso = C3ProductionGraph::new(&pure_iso, seed, 2);
+                let mut g_alt = C3ProductionGraph::new(&cfg, seed, 2);
+                for ex in &split.train {
+                    let t_iso = g_iso.forward(ex);
+                    let _ = g_iso.learn_and_finish(t_iso, arm, true);
+                    let t_alt = g_alt.forward(ex);
+                    let _ = g_alt.learn_and_finish(t_alt, arm, true);
+                }
+                assert_eq!(
+                    fingerprint_weights(&g_iso.engine.edge_w),
+                    fingerprint_weights(&g_alt.engine.edge_w),
+                    "scale {invalid_scale} perturbed weights for {:?}",
+                    arm
+                );
+                assert_eq!(g_alt.learner.pending_candidate_count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn counterfactual_delivers_positive_dw_on_unspiked_targets_for_eprop_and_dfa() {
+        let mut cfg_cf = C3V2Config::quick_iso_cf();
+        cfg_cf.counterfactual_scale = 1.0;
+        let mut cfg_no_cf = cfg_cf.clone();
+        cfg_no_cf.counterfactual_scale = 0.0;
+
+        let seed = cfg_cf.seeds()[0];
+        let split = FrozenDepthSplit::new(&cfg_cf, seed, 1);
+
+        // Find an example where the initial forward prediction disagrees with the target.
+        let mut probe = C3ProductionGraph::new(&cfg_cf, seed, 1);
+        let mismatch = split
+            .train
+            .iter()
+            .find(|ex| {
+                let trace = probe.forward(ex);
+                let disagreed = trace.prediction != ex.target;
+                let _ = probe.learn_and_finish(trace, C3V2Arm::Eprop, false);
+                disagreed
+            })
+            .expect("expected at least one initial mismatch example")
+            .clone();
+
+        for arm in [C3V2Arm::Eprop, C3V2Arm::Dfa] {
+            let mut g_no_cf = C3ProductionGraph::new(&cfg_no_cf, seed, 1);
+            let trace_no_cf = g_no_cf.forward(&mismatch);
+            assert_ne!(trace_no_cf.prediction, mismatch.target);
+            let source = trace_no_cf.layers[0].source;
+            let target_cell = g_no_cf.output(0, mismatch.target);
+            let edge =
+                edge_index_local(&g_no_cf.engine.conn, source, target_cell).expect("target edge");
+            let w_before_no_cf = g_no_cf.engine.edge_w[edge];
+            let _ = g_no_cf.learn_and_finish(trace_no_cf, arm, true);
+            let dw_no_cf = g_no_cf.engine.edge_w[edge] - w_before_no_cf;
+            assert_eq!(
+                dw_no_cf, 0.0,
+                "unspiked target edge moved without counterfactuals for {:?}",
+                arm
+            );
+
+            let mut g_cf = C3ProductionGraph::new(&cfg_cf, seed, 1);
+            let trace_cf = g_cf.forward(&mismatch);
+            let w_before_cf = g_cf.engine.edge_w[edge];
+            let _ = g_cf.learn_and_finish(trace_cf, arm, true);
+            let dw_cf = g_cf.engine.edge_w[edge] - w_before_cf;
+            assert!(
+                dw_cf > 0.0,
+                "expected positive dw on unspiked target for {:?}, got {dw_cf}",
+                arm
+            );
+            assert_eq!(g_cf.learner.pending_candidate_count(), 0);
+
+            // Evaluation trial (train = false) must never queue candidates or change weights.
+            let w_before_eval = fingerprint_weights(&g_cf.engine.edge_w);
+            let eval_trace = g_cf.forward(&mismatch);
+            let _ = g_cf.learn_and_finish(eval_trace, arm, false);
+            assert_eq!(g_cf.learner.pending_candidate_count(), 0);
+            assert_eq!(fingerprint_weights(&g_cf.engine.edge_w), w_before_eval);
+        }
     }
 }

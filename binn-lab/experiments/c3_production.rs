@@ -12,6 +12,7 @@ fn main() -> ExitCode {
     let mut quick = false;
     let mut enabled = false;
     let mut bptt_reference = false;
+    let mut trial_isolation_cf = false;
     let mut hash: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut list_hashes = false;
@@ -22,6 +23,7 @@ fn main() -> ExitCode {
             "--list-hashes" => list_hashes = true,
             "--enable-c3-v2" => enabled = true,
             "--bptt-reference" => bptt_reference = true,
+            "--trial-isolation-cf" => trial_isolation_cf = true,
             "--override-g2-for" => {
                 i += 1;
                 let Some(value) = args.get(i) else {
@@ -81,8 +83,13 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         for preset in C3V2Config::known_presets() {
+            let family = if preset.is_iso_cf() {
+                " [trial-isolation + counterfactual / c3v2-isocf-*]"
+            } else {
+                " [frozen / c3v2-*]"
+            };
             println!(
-                "{}",
+                "{}{family}",
                 if preset.quick {
                     "PILOT/development"
                 } else {
@@ -112,7 +119,16 @@ fn main() -> ExitCode {
 
     let (mut config, replay_arm) = if let Some(hash) = hash {
         match C3V2Config::from_hash(&hash) {
-            Some((config, arm)) => (config, Some(arm)),
+            Some((config, arm)) => {
+                if trial_isolation_cf && !config.is_iso_cf() {
+                    eprintln!(
+                        "--trial-isolation-cf refuses non-isocf hash `{hash}`; \
+                         pass a c3v2-isocf-* hash or omit --config-hash"
+                    );
+                    return ExitCode::from(2);
+                }
+                (config, Some(arm))
+            }
             None => {
                 eprintln!("unknown C3 v2 hash `{hash}`; known hashes:");
                 for preset in C3V2Config::known_presets() {
@@ -122,6 +138,12 @@ fn main() -> ExitCode {
                 }
                 return ExitCode::from(2);
             }
+        }
+    } else if trial_isolation_cf {
+        if quick {
+            (C3V2Config::quick_iso_cf(), None)
+        } else {
+            (C3V2Config::scientific_iso_cf(), None)
         }
     } else if quick {
         (C3V2Config::quick(), None)
@@ -155,7 +177,13 @@ fn main() -> ExitCode {
     let report = runner.run(&config);
     let markdown = C3V2Runner::render_markdown(&report, &config);
     let out_path = out.unwrap_or_else(|| {
-        PathBuf::from(if config.quick {
+        PathBuf::from(if config.is_iso_cf() {
+            if config.quick {
+                "results/c3_v2_isocf_production_quick.md"
+            } else {
+                "results/c3_v2_isocf_production.md"
+            }
+        } else if config.quick {
             "results/c3_v2_production_quick.md"
         } else {
             "results/c3_v2_production.md"
@@ -285,11 +313,13 @@ fn env_override() -> bool {
 
 fn print_help() {
     eprintln!(
-        "Usage: c3-production --enable-c3-v2 [--quick] [--bptt-reference] [--config-hash HASH] [--out PATH]\n\
+        "Usage: c3-production --enable-c3-v2 [--quick] [--trial-isolation-cf] [--bptt-reference] [--config-hash HASH] [--out PATH]\n\
          c3-production --list-hashes\n\
          \n\
          Runs C3 v2 on the production event engine and ThreeFactor eligibility.\n\
-         `--bptt-reference` selects the separate real SuperSpike BPTT family\n\
-         (`c3-bptt-*`). C3 v1 remains a separate tabular proxy. `--quick` is PILOT only."
+         `--trial-isolation-cf` selects the opt-in pairing-reset + counterfactual\n\
+         STDP family (`c3v2-isocf-*`). `--bptt-reference` selects the separate real\n\
+         SuperSpike BPTT family (`c3-bptt-*`). C3 v1 remains a separate tabular\n\
+         proxy. `--quick` is PILOT only."
     );
 }
