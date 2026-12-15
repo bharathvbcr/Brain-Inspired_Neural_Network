@@ -9,11 +9,20 @@ use binn_data::ClassIncConfig;
 /// Prefix for C2 config hashes (distinct from `c1-`).
 pub const C2_HASH_PREFIX: &str = "c2-";
 
-/// Scientific protocol version mixed into every C2 config hash.
+/// Prefix for trial-isolated C2 config hashes.
+pub const C2_ISOLATION_HASH_PREFIX: &str = "c2-iso-";
+
+/// Scientific protocol version mixed into every non-isolated C2 config hash.
 pub const C2_PROTOCOL_VERSION: u64 = 1;
+
+/// Scientific protocol version mixed into trial-isolated C2 config hashes.
+pub const C2_ISOLATION_PROTOCOL_VERSION: u64 = 2;
 
 /// Experiment name for the default C2 preset.
 pub const C2_EXPERIMENT: &str = "c2";
+
+/// Experiment-name prefix for trial-isolated C2 presets.
+pub const C2_ISOLATION_EXPERIMENT: &str = "c2-iso";
 
 /// Public, hashable C2 configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +59,10 @@ pub struct C2Config {
     pub quick: bool,
     /// Explicit acknowledgment that this run overrides the v8 G2 kill-gate.
     pub kill_gate_override: bool,
+    /// Opt-in full trial and pre-evaluation dynamic state + STDP pairing reset.
+    ///
+    /// Default `false` preserves frozen `c2-*` hashes and legacy reset behavior.
+    pub trial_isolation: bool,
 }
 
 impl C2Config {
@@ -72,6 +85,7 @@ impl C2Config {
             scientific_n_seeds: 10,
             quick: false,
             kill_gate_override: false,
+            trial_isolation: false,
         }
     }
 
@@ -88,17 +102,67 @@ impl C2Config {
         c
     }
 
+    /// Scientific C2 schedule with full trial and pre-evaluation isolation.
+    pub fn c2_isolation() -> Self {
+        let mut c = Self::c2_default();
+        c.experiment = C2_ISOLATION_EXPERIMENT.into();
+        c.master_seed = 0xC215_0000_0001;
+        c.trial_isolation = true;
+        c
+    }
+
+    /// Quick/PILOT schedule for trial-isolated C2.
+    pub fn c2_isolation_quick() -> Self {
+        let mut c = Self::c2_quick();
+        c.experiment = format!("{C2_ISOLATION_EXPERIMENT}-quick");
+        c.master_seed = 0xC215_0000_001C;
+        c.trial_isolation = true;
+        c
+    }
+
     /// Known presets for hash round-trips.
     pub fn known_presets() -> Vec<Self> {
-        vec![Self::c2_default(), Self::c2_quick()]
+        vec![
+            Self::c2_default(),
+            Self::c2_quick(),
+            Self::c2_isolation(),
+            Self::c2_isolation_quick(),
+        ]
+    }
+
+    /// True when this config applies full trial and pre-evaluation isolation.
+    #[inline]
+    pub fn is_isolation_protocol(&self) -> bool {
+        self.trial_isolation || self.experiment.starts_with(C2_ISOLATION_EXPERIMENT)
+    }
+
+    /// Protocol version mixed into [`Self::hash`].
+    #[inline]
+    pub fn protocol_version(&self) -> u64 {
+        if self.is_isolation_protocol() {
+            C2_ISOLATION_PROTOCOL_VERSION
+        } else {
+            C2_PROTOCOL_VERSION
+        }
+    }
+
+    /// Hash prefix for this config (`c2-` or `c2-iso-`).
+    #[inline]
+    pub fn hash_prefix(&self) -> &'static str {
+        if self.is_isolation_protocol() {
+            C2_ISOLATION_HASH_PREFIX
+        } else {
+            C2_HASH_PREFIX
+        }
     }
 
     /// Reproduce a run from a previously printed hex hash of a known preset.
     pub fn from_hash(hash: &str) -> Option<Self> {
-        let h = hash
-            .trim()
-            .trim_start_matches("0x")
-            .trim_start_matches(C2_HASH_PREFIX)
+        let trimmed = hash.trim().trim_start_matches("0x");
+        let h = trimmed
+            .strip_prefix(C2_ISOLATION_HASH_PREFIX)
+            .or_else(|| trimmed.strip_prefix(C2_HASH_PREFIX))
+            .unwrap_or(trimmed)
             .to_lowercase();
         for preset in Self::known_presets() {
             if h == format!("{:016x}", preset.hash()) {
@@ -118,7 +182,7 @@ impl C2Config {
             *h ^= word;
             *h = (*h).wrapping_mul(0x100_0000_01b3);
         }
-        mix(&mut h, C2_PROTOCOL_VERSION);
+        mix(&mut h, self.protocol_version());
         for b in self.experiment.as_bytes() {
             mix(&mut h, *b as u64);
         }
@@ -142,7 +206,7 @@ impl C2Config {
     /// Hex string form used in logs and results notes.
     #[inline]
     pub fn hash_string(&self) -> String {
-        format!("{}{:016x}", C2_HASH_PREFIX, self.hash())
+        format!("{}{:016x}", self.hash_prefix(), self.hash())
     }
 
     /// Seed list of length `n_seeds`.
@@ -214,9 +278,40 @@ mod tests {
             eprintln!(
                 "C2 HASH {} proto={} quick={}",
                 p.hash_string(),
-                C2_PROTOCOL_VERSION,
+                p.protocol_version(),
                 p.quick
             );
         }
+    }
+
+    #[test]
+    fn c2_isolation_presets_use_distinct_protocol_and_prefix() {
+        let def = C2Config::c2_default();
+        let quick = C2Config::c2_quick();
+        let iso = C2Config::c2_isolation();
+        let iso_q = C2Config::c2_isolation_quick();
+
+        assert!(!def.trial_isolation);
+        assert!(!quick.trial_isolation);
+        assert!(iso.trial_isolation);
+        assert!(iso_q.trial_isolation);
+        assert_eq!(def.protocol_version(), C2_PROTOCOL_VERSION);
+        assert_eq!(iso.protocol_version(), C2_ISOLATION_PROTOCOL_VERSION);
+        assert_eq!(iso_q.protocol_version(), C2_ISOLATION_PROTOCOL_VERSION);
+        assert!(iso.hash_string().starts_with(C2_ISOLATION_HASH_PREFIX));
+        assert!(iso_q.hash_string().starts_with(C2_ISOLATION_HASH_PREFIX));
+        assert_ne!(iso.hash_string(), def.hash_string());
+        assert_ne!(iso_q.hash_string(), quick.hash_string());
+        assert_ne!(iso.hash_string(), iso_q.hash_string());
+
+        // Toggling trial_isolation on c2_default mints a distinct c2-iso- hash.
+        let mut toggled = def.clone();
+        toggled.trial_isolation = true;
+        assert!(toggled.hash_string().starts_with(C2_ISOLATION_HASH_PREFIX));
+        assert_ne!(toggled.hash_string(), def.hash_string());
+
+        // Frozen hashes stay byte-stable.
+        assert_eq!(def.hash_string(), "c2-c45f08841f2f9df9");
+        assert_eq!(quick.hash_string(), "c2-ddc6176952829d90");
     }
 }

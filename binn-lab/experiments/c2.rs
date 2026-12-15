@@ -118,7 +118,7 @@ fn main() -> ExitCode {
     config.kill_gate_override = true;
 
     println!("C2 config hash: {}", config.hash_string());
-    println!("protocol version: {}", binn_lab::C2_PROTOCOL_VERSION);
+    println!("protocol version: {}", config.protocol_version());
     println!("seeds: {:?}", config.seeds());
     println!("WARNING: kill-gate override active — G2 FAIL (c1-118207fbc3eaba53) still stands");
 
