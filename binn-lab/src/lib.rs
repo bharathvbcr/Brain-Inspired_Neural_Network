@@ -27,6 +27,7 @@ pub mod plots;
 pub mod r1_config;
 pub mod r2_config;
 pub mod r2_credit_config;
+pub mod r2_v2_config;
 pub mod replay;
 pub mod rl_match_config;
 pub mod runner;
@@ -44,6 +45,7 @@ pub mod runner_mech;
 pub mod runner_r1;
 pub mod runner_r2;
 pub mod runner_r2_credit;
+pub mod runner_r2_v2;
 pub mod runner_rl_match;
 pub mod runner_shd_cal;
 pub mod shd_cal_config;
@@ -141,6 +143,9 @@ pub use r2_credit_config::{
     R2CreditArm, R2CreditConfig, R2_CREDIT_EXPERIMENT, R2_CREDIT_HASH_PREFIX,
     R2_CREDIT_PROTOCOL_VERSION,
 };
+pub use r2_v2_config::{
+    R2V2Config, R2V2CreditMode, R2_V2_EXPERIMENT, R2_V2_HASH_PREFIX, R2_V2_PROTOCOL_VERSION,
+};
 pub use replay::{ReplayExport, ReplayGroup, ReplayTrial, REPLAY_FORMAT, REPLAY_OUT_ENV};
 pub use rl_match_config::{
     RlMatchConfig, C1_RL_CHANCE_BASELINE, C1_RL_EXPERIMENT, C1_RL_HASH_PREFIX, C1_RL_PRIMARY_ARM,
@@ -187,6 +192,11 @@ pub use runner_r1::{AreaSweepPoint, R1Report, R1Runner, R1Verdict};
 pub use runner_r2::{CurveShape, GateG4Decision, LogLinearFit, R2Report, R2Runner, ScalingPoint};
 pub use runner_r2_credit::{
     R2CreditArmCurve, R2CreditReport, R2CreditRunner, FROZEN_G2_HASH, FROZEN_R2_G4_HASH,
+};
+pub use runner_r2_v2::{
+    classify_shape_v2, compute_slope_stats, decide_g4_v2, run_spiking_point,
+    run_spiking_positive_control, CurveShapeV2, GateG4V2Decision, PointAuditSummary, R2V2Report,
+    R2V2Runner, ScalingPointV2, SlopeStatsV2, SpikingPointOutcome,
 };
 pub use runner_rl_match::{RlMatchReport, RlMatchRunner, RlMatchSeedResult};
 pub use runner_shd_cal::{ShdCalReport, ShdCalRunner, ShdCalSeedResult};

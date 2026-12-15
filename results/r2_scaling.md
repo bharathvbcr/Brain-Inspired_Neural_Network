@@ -1,5 +1,15 @@
 # R2 / U17 — scaling curve (Gate G4 DECISION)
 
+> **SUPERSEDED BY PROTOCOL v2 (`r2-v2-625b2ec4a3f2119e`) — 2026-12-14.**
+> This historical protocol-v1 report (`r2-afafa0fa6f43e3fc`) did **not** execute
+> `binn_engine::Engine`. Its runner (`binn-lab/src/runner_r2.rs`) trained a
+> non-spiking logistic regression proxy (`ComposedMajority`) on synthetic noisy
+> bits and classified curve shape from raw endpoint means without confidence
+> intervals, a chance floor, or `ReadoutAudit`. The frozen file and hash are
+> preserved intact below for historical audit and replay. See
+> [`r2_v2_scaling.md`](r2_v2_scaling.md) for the protocol-v2 spiking Gate G4
+> evaluation on `binn_engine::Engine`.
+
 **Kill-gate override:** this run is an **exploratory post-G2 branch**. Gate G2 FAIL under `c1-118207fbc3eaba53` still stands. R2 does **not** reopen the v8 kill-gate; it requires `--enable-r2` / `--override-g2-for r2`.
 
 **Gate G4 is DECISION, not kill.** A GO (healthy, non-plateauing) justifies exploring the *next order of magnitude* of areas. It is **not** proof the curve continues to 10⁴–10⁶ areas (v7 F6 / v8 U17).

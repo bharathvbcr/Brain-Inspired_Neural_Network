@@ -17,12 +17,16 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use binn_lab::{R2Config, R2CreditConfig, R2CreditRunner, R2Runner};
+use binn_lab::{
+    R2Config, R2CreditConfig, R2CreditRunner, R2Runner, R2V2Config, R2V2CreditMode, R2V2Runner,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut quick = false;
     let mut credit = false;
+    let mut legacy_v1 = false;
+    let mut credit_mode: Option<R2V2CreditMode> = None;
     let mut hash: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut enable_r2 = false;
@@ -31,6 +35,24 @@ fn main() -> ExitCode {
         match args[i].as_str() {
             "--quick" => quick = true,
             "--credit" | "--r2-credit" => credit = true,
+            "--legacy-v1" => legacy_v1 = true,
+            "--credit-mode" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--credit-mode requires a value (local | dfa | reinforce-fb)");
+                    return ExitCode::from(2);
+                }
+                match R2V2CreditMode::parse(&args[i]) {
+                    Some(m) => credit_mode = Some(m),
+                    None => {
+                        eprintln!(
+                            "unknown --credit-mode `{}` (expected: local | dfa | reinforce-fb)",
+                            args[i]
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--enable-r2" => enable_r2 = true,
             "--override-g2-for" => {
                 i += 1;
@@ -88,9 +110,9 @@ fn main() -> ExitCode {
              This is an exploratory post-kill-gate branch. To run R2 you must\n\
              explicitly override the gate:\n\
              \n\
-               cargo run -p binn-lab --bin r2 -- --enable-r2 [--quick] [--credit]\n\
-               cargo run -p binn-lab --bin r2 -- --override-g2-for r2 [--quick] [--credit]\n\
-               BINN_OVERRIDE_G2_FOR=r2 cargo run -p binn-lab --bin r2 -- [--quick] [--credit]\n\
+               cargo run -p binn-lab --bin r2 -- --enable-r2 [--quick] [--credit-mode local|dfa|reinforce-fb]\n\
+               cargo run -p binn-lab --bin r2 -- --override-g2-for r2 [--quick]\n\
+               BINN_OVERRIDE_G2_FOR=r2 cargo run -p binn-lab --bin r2 -- [--quick]\n\
              \n\
              See results/R2_OVERRIDE.md. Default program path (C1 / U-NEG) is unchanged."
         );
@@ -100,7 +122,107 @@ fn main() -> ExitCode {
     if credit {
         return run_credit(quick, hash, out);
     }
-    run_frozen_r2(quick, hash, out)
+    if legacy_v1
+        || hash.as_deref().is_some_and(|h| {
+            h.starts_with(binn_lab::R2_HASH_PREFIX)
+                && !h.starts_with(binn_lab::R2_V2_HASH_PREFIX)
+                && !h.starts_with(binn_lab::R2_CREDIT_HASH_PREFIX)
+        })
+    {
+        return run_frozen_r2(quick, hash, out);
+    }
+    run_r2_v2(quick, credit_mode, hash, out)
+}
+
+fn run_r2_v2(
+    quick: bool,
+    credit_mode: Option<R2V2CreditMode>,
+    hash: Option<String>,
+    out: Option<PathBuf>,
+) -> ExitCode {
+    let mut config = if let Some(h) = hash {
+        match R2V2Config::from_hash(&h) {
+            Some(c) => c,
+            None => {
+                eprintln!("unknown R2 protocol-v2 config hash `{h}` — known presets:");
+                for p in R2V2Config::known_presets() {
+                    eprintln!(
+                        "  {}  (quick={}, credit={})",
+                        p.hash_string(),
+                        p.quick,
+                        p.credit_mode.as_str()
+                    );
+                }
+                return ExitCode::from(2);
+            }
+        }
+    } else if quick {
+        let mut c = R2V2Config::quick();
+        if let Some(m) = credit_mode {
+            c.credit_mode = m;
+        }
+        c
+    } else {
+        match credit_mode {
+            Some(R2V2CreditMode::GradedDfa) => R2V2Config::scientific_dfa(),
+            Some(R2V2CreditMode::ReinforceFb) => R2V2Config::scientific_reinforce_fb(),
+            Some(R2V2CreditMode::LocalThreeFactor) | None => R2V2Config::scientific(),
+        }
+    };
+    config.kill_gate_override = true;
+
+    println!("R2-v2 config hash: {}", config.hash_string());
+    println!("protocol version: {}", binn_lab::R2_V2_PROTOCOL_VERSION);
+    println!("credit mode: {}", config.credit_mode.as_str());
+    println!("seeds: {:?}", config.seeds());
+    println!("area counts: {:?}", config.area_counts());
+    println!("WARNING: kill-gate override active — G2 FAIL (c1-118207fbc3eaba53) still stands");
+
+    let mut runner = R2V2Runner::new();
+    let report = runner.run(&config);
+    let md = R2V2Runner::render_results_markdown(&report, &config);
+
+    let out_path = out.unwrap_or_else(|| {
+        let default_name = if config.quick {
+            "results/r2_v2_scaling_quick.md"
+        } else {
+            "results/r2_v2_scaling.md"
+        };
+        resolve_out(default_name)
+    });
+    if let Err(code) = write_note(&out_path, &md) {
+        return code;
+    }
+
+    println!("G4 decision: {}", report.decision.as_str());
+    println!("curve shape: {}", report.shape.as_str());
+    println!(
+        "positive control: {:.4} (degenerate={}) | mean sparsity: {:.4}",
+        report.positive_control_mean,
+        report.positive_control_degenerate,
+        report.mean_activity_sparsity
+    );
+    println!(
+        "per-seed slope: mean={:.4} 95% CI=[{:.4}, {:.4}]",
+        report.slope_stats.mean_slope,
+        report.slope_stats.slope_ci95_low,
+        report.slope_stats.slope_ci95_high
+    );
+    for p in &report.points {
+        println!(
+            "  n={}: cap={:.4} [{:.4}, {:.4}] spikes={} deliveries={} audit_degen={}",
+            p.n_areas,
+            p.mean_capability,
+            p.ci95_low,
+            p.ci95_high,
+            p.mean_work.source_spikes,
+            p.mean_work.synaptic_deliveries,
+            p.audit.any_degenerate
+        );
+    }
+    println!("results note: {}", out_path.display());
+
+    ExitCode::SUCCESS
 }
 
 fn run_frozen_r2(quick: bool, hash: Option<String>, out: Option<PathBuf>) -> ExitCode {
@@ -280,19 +402,19 @@ fn env_override_r2() -> bool {
 
 fn print_help() {
     eprintln!(
-        "Usage: r2 --enable-r2 [--quick] [--credit] [--config-hash HASH] [--out PATH]\n\
+        "Usage: r2 --enable-r2 [--quick] [--credit-mode local|dfa|reinforce-fb] [--legacy-v1] [--credit] [--config-hash HASH] [--out PATH]\n\
          \n\
          Kill-gate override (required; pick one):\n\
            --enable-r2\n\
            --override-g2-for r2\n\
            BINN_OVERRIDE_G2_FOR=r2\n\
          \n\
-         Default: frozen R2 / Gate G4 DECISION (U17). Opt-in only.\n\
+         Default: protocol-v2 spiking R2 / Gate G4 DECISION (r2-v2-* on binn_engine::Engine).\n\
          Does not reopen protocol-v2 kill-gate c1-118207fbc3eaba53.\n\
          --quick is PILOT only (never a scientific GO/NO-GO).\n\
          \n\
-         --credit / --r2-credit: directed-credit mitigation probe (r2-credit-*).\n\
-         Same #areas grid; arms = graded DFA + REINFORCE×frozen B (+ optional\n\
-         1-seed ±1 smoke). Does NOT reopen frozen G4 NO-GO r2-afafa0fa6f43e3fc."
+         --credit-mode local|dfa|reinforce-fb: select plasticity/credit mode for protocol v2.\n\
+         --legacy-v1: replay frozen protocol-v1 logistic proxy (r2-afafa0fa6f43e3fc).\n\
+         --credit / --r2-credit: replay frozen protocol-v1 credit probe (r2-credit-2f5647981724c62b)."
     );
 }
