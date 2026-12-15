@@ -83,6 +83,17 @@ pub enum Phase {
     Sleep,
 }
 
+/// Winner selection mode for an [`Area`] (F4 in transfer gap decomposition).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SelectionMode {
+    /// Hard k-WTA: at most `k` highest-scoring cells fire and receive credit.
+    #[default]
+    HardKwta,
+    /// All-units selection: every finite-scored cell in the population fires
+    /// and receives credit (bypasses `k_wta`).
+    AllUnits,
+}
+
 /// Neural area: a contiguous population with a shared k-WTA cap.
 #[derive(Clone, Debug)]
 pub struct Area {
@@ -90,6 +101,8 @@ pub struct Area {
     pub cells: Range<CellId>,
     /// Maximum winners per cycle.
     pub k: usize,
+    /// Selection mode (`HardKwta` by default; `AllUnits` bypasses `k_wta`).
+    pub selection_mode: SelectionMode,
     /// Per-cycle activity log (GC7 hook).
     pub activity: ActivityLog,
     /// Operating phase for contrastive wake-sleep.
@@ -97,7 +110,7 @@ pub struct Area {
 }
 
 impl Area {
-    /// Area over `cells` with WTA cap `k`.
+    /// Area over `cells` with WTA cap `k` and default [`SelectionMode::HardKwta`].
     ///
     /// # Panics
     ///
@@ -108,9 +121,17 @@ impl Area {
         Self {
             cells,
             k,
+            selection_mode: SelectionMode::HardKwta,
             activity: ActivityLog::new(),
             phase: Phase::Wake,
         }
+    }
+
+    /// Configure the winner [`SelectionMode`] for this area.
+    #[inline]
+    pub fn with_selection_mode(mut self, mode: SelectionMode) -> Self {
+        self.selection_mode = mode;
+        self
     }
 
     /// Population size `N`.
@@ -137,10 +158,55 @@ impl Area {
         self.k.min(self.len())
     }
 
+    /// Select active cells according to [`Self::selection_mode`].
+    ///
+    /// Under [`SelectionMode::HardKwta`], delegates to [`crate::wta::k_wta`]
+    /// with [`Self::effective_k`]. Under [`SelectionMode::AllUnits`], bypasses
+    /// `k_wta` and returns every finite-scored cell in ascending `CellId` order.
+    pub fn select_winners(&self, scores: &[(CellId, f32)]) -> Vec<CellId> {
+        match self.selection_mode {
+            SelectionMode::HardKwta => crate::wta::k_wta(scores, self.effective_k()),
+            SelectionMode::AllUnits => {
+                let mut winners: Vec<CellId> = scores
+                    .iter()
+                    .filter(|&&(_, s)| s.is_finite())
+                    .map(|&(id, _)| id)
+                    .collect();
+                winners.sort_unstable();
+                winners
+            }
+        }
+    }
+
     /// Log a firing cycle with `winners` active cells (GC7).
     pub fn log_activity(&mut self, winners: usize) {
         let n = self.len();
         let capped = winners.min(n);
         self.activity.record(n, capped);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_mode_defaults_to_hard_kwta() {
+        let area = Area::new(0..8, 2);
+        assert_eq!(area.selection_mode, SelectionMode::HardKwta);
+        let scores = [(0, 1.0), (1, 5.0), (2, 3.0), (3, 4.0)];
+        assert_eq!(area.select_winners(&scores), vec![1, 3]);
+    }
+
+    #[test]
+    fn all_units_mode_bypasses_kwta_and_logs_full_sparsity() {
+        let mut area = Area::new(0..4, 1).with_selection_mode(SelectionMode::AllUnits);
+        assert_eq!(area.selection_mode, SelectionMode::AllUnits);
+        let scores = [(3, 0.2), (1, 5.0), (0, 1.0), (2, f32::NAN)];
+        let winners = area.select_winners(&scores);
+        assert_eq!(winners, vec![0, 1, 3]);
+        area.log_activity(winners.len());
+        assert_eq!(area.activity.len(), 1);
+        assert!((area.activity.mean_activity_sparsity() - 0.75).abs() < 1e-6);
     }
 }

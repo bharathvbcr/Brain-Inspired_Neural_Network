@@ -30,6 +30,7 @@ pub mod shd_matched;
 pub mod shd_matched_arms;
 pub mod shd_temporal;
 pub mod surrogate_lif_baseline;
+pub mod temporal_order_bptt_baseline;
 pub mod three_factor;
 
 pub use multi_area_learn::{winners_to_activity, MultiAreaLearner};
@@ -130,5 +131,10 @@ pub use shd_temporal::{
 };
 pub use surrogate_lif_baseline::{
     SurrogateLifReference, DEFAULT_SURROGATE_BETA, SURROGATE_LIF_REFERENCE_LABEL,
+};
+pub use temporal_order_bptt_baseline::{
+    tune_bptt_grid, BpttGridResult, MultiSeedStats, TemporalOrderBpttBaseline,
+    TemporalOrderBpttReport, DEFAULT_TEMPORAL_BPTT_BETA, TEMPORAL_BPTT_N_CLASSES,
+    TEMPORAL_BPTT_N_IN, TEMPORAL_BPTT_T, TEMPORAL_ORDER_BPTT_LABEL,
 };
 pub use three_factor::{CandidateSpike, Learner, ThreeFactor};

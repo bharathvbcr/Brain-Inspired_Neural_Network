@@ -11,12 +11,13 @@ use std::path::Path;
 use std::time::Instant;
 
 use binn_areas::{
-    boundary_below, k_wta, project, soft_k_wta, wire, Area, AreaRole, Assembly, Pos, WiringPrior,
+    boundary_below, k_wta, project, soft_k_wta, wire, Area, AreaRole, Assembly, Pos, SelectionMode,
+    WiringPrior,
 };
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
     CoincidenceTask, Encoder, LatencyEncoder, Metrics, Sample, TemporalOrderExample, WorkCosts,
-    WorkCounters, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
+    WorkCounters, TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
 use binn_engine::{CellId, Engine, K};
 use binn_learn::{
@@ -1454,25 +1455,41 @@ fn run_spiking_condition(
     split: &FrozenSplit,
     match_nnz: Option<usize>,
 ) -> CondOutcome {
-    let n_in = 2usize;
+    let (n_in, n_classes) = if config.is_temporal_decomp_protocol() {
+        (TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_N_CLASSES)
+    } else {
+        (2usize, 2usize)
+    };
     let n_hidden = config.n_hidden;
-    let readout_0 = (n_in + n_hidden) as CellId;
-    let readout_1 = readout_0 + 1;
-    let n_cells = n_in + n_hidden + 2;
+    let readout_start = (n_in + n_hidden) as CellId;
+    let readout_0 = readout_start;
+    let readout_1 = readout_start + 1;
+    let readout_end = readout_start + n_classes as CellId;
+    let n_cells = n_in + n_hidden + n_classes;
 
     let wall = Instant::now();
     let rss0 = peak_rss_bytes();
 
     let mut eng = Engine::with_cells(n_cells);
-    let (conn, base_init_w) = if assembly {
-        build_sparse_assembly(config, seed, n_in, n_hidden, readout_0, readout_1)
+    let (conn, base_init_w) = if n_in == 2 && n_classes == 2 {
+        if assembly {
+            build_sparse_assembly(config, seed, n_in, n_hidden, readout_0, readout_1)
+        } else {
+            build_dense_local(
+                config, seed, n_in, n_hidden, readout_0, readout_1, match_nnz,
+            )
+        }
+    } else if assembly {
+        build_sparse_assembly_multiclass(config, seed, n_in, n_hidden, n_classes)
     } else {
-        build_dense_local(
-            config, seed, n_in, n_hidden, readout_0, readout_1, match_nnz,
-        )
+        build_dense_local_multiclass(config, seed, n_in, n_hidden, n_classes, match_nnz)
     };
     let nnz = conn.nnz();
-    let geom = assembly_geometry_stats(&conn, n_in, n_hidden, readout_0, readout_1);
+    let geom = if n_classes == 2 {
+        assembly_geometry_stats(&conn, n_in, n_hidden, readout_0, readout_1)
+    } else {
+        assembly_geometry_stats_multiclass(&conn, n_in, n_hidden, readout_start, n_classes)
+    };
     let init_w = crate::mac_probe_config::effective_init_w(
         base_init_w,
         geom.mean_hidden_fan_in,
@@ -1495,23 +1512,33 @@ fn run_spiking_condition(
             config.readout_gain_normalize,
         )
     };
-    boost_readout_incoming(&mut eng, readout_0, readout_1, readout_boost);
+    if n_classes == 2 {
+        boost_readout_incoming(&mut eng, readout_0, readout_1, readout_boost);
+    } else {
+        boost_readout_incoming_range(&mut eng, readout_start, n_classes, readout_boost);
+    }
     let readout_edges: Vec<usize> = eng
         .conn
         .edges()
-        .filter(|&(_, post)| post == readout_0 || post == readout_1)
+        .filter(|&(_, post)| post >= readout_start && post < readout_end)
         .filter_map(|(pre, post)| edge_index(&eng.conn, pre, post))
         .collect();
 
-    let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, config.k_wta);
+    let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, config.k_wta)
+        .with_selection_mode(config.selection_mode);
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
-    // Spike / project protocols also isolate trial boundaries so new mechanisms
-    // are not confounded by sticky last_spike / dendrite residue.
-    let trial_isolation = config.is_isolation_protocol()
+    // Legacy spike / project / isolation / finth protocols couple F1+F2.
+    // Opt-in decoupled fields (`reset_pairing_state`, `full_membrane_reset`,
+    // `natural_spiking`, `selection_mode`) allow flipping each factor independently.
+    let legacy_trial_isolation = config.is_isolation_protocol()
         || config.is_spike_protocol()
         || config.is_project_protocol()
         || config.is_structured_fb_finth_protocol();
-    let natural_spiking = config.is_spike_protocol() || config.is_structured_fb_finth_protocol();
+    let reset_pairing_state = legacy_trial_isolation || config.reset_pairing_state;
+    let full_membrane_reset = legacy_trial_isolation || config.full_membrane_reset;
+    let natural_spiking = config.is_spike_protocol()
+        || config.is_structured_fb_finth_protocol()
+        || config.natural_spiking;
     let spike_count_wta = config.is_spike_s_protocol();
     let use_project = config.is_project_protocol();
     // Opt-in live ReinforceFeedback family (v13–v19, v21, v23–v25). Default C1
@@ -1523,25 +1550,31 @@ fn run_spiking_condition(
         None
     };
     let reinforce_fb = if config.uses_live_reinforce_feedback() && b_learned_fb.is_none() {
-        Some(if config.uses_structured_feedback_weights() {
-            structured_reinforce_feedback(
-                &eng,
-                n_cells,
-                n_in,
-                n_hidden,
-                readout_0,
-                readout_1,
-                seed,
-                config.uses_continuous_structured_feedback(),
-            )
-        } else {
-            ReinforceFeedback::new(n_cells, seed)
-        })
+        Some(
+            if config.uses_structured_feedback_weights() && n_classes == 2 {
+                structured_reinforce_feedback(
+                    &eng,
+                    n_cells,
+                    n_in,
+                    n_hidden,
+                    readout_0,
+                    readout_1,
+                    seed,
+                    config.uses_continuous_structured_feedback(),
+                )
+            } else {
+                ReinforceFeedback::new(n_cells, seed)
+            },
+        )
     } else {
         None
     };
     let dfa_live_fb = if config.is_dfa_live_protocol() {
-        Some(FixedRandomFeedback::new(n_cells, 2, seed ^ 0xDFA0_11FE))
+        Some(FixedRandomFeedback::new(
+            n_cells,
+            n_classes,
+            seed ^ 0xDFA0_11FE,
+        ))
     } else {
         None
     };
@@ -1552,7 +1585,7 @@ fn run_spiking_condition(
     // REINFORCE action sampler for live RFB family (Bernoulli from soft policy).
     let mut reinforce_rng = Rng::new(seed ^ 0xAFB1_AC71_0000_00A1);
     // Per-frame latency bins; full event stream uses frame_offset + latency.
-    let enc = LatencyEncoder::new(2, (config.sequence_len as Tick).max(1), 0);
+    let enc = LatencyEncoder::new(n_in, (config.sequence_len as Tick).max(1), 0);
 
     let mut weight_steps = Vec::new();
     let mut weight_trace = Vec::new();
@@ -1685,11 +1718,13 @@ fn run_spiking_condition(
                 &enc,
                 seq,
                 *label,
-                readout_0,
-                readout_1,
+                n_in,
+                readout_start,
+                n_classes,
                 t_cursor,
                 true,
-                trial_isolation,
+                reset_pairing_state,
+                full_membrane_reset,
                 natural_spiking,
                 spike_count_wta,
                 use_project,
@@ -1765,11 +1800,13 @@ fn run_spiking_condition(
             &enc,
             seq,
             *label,
-            readout_0,
-            readout_1,
+            n_in,
+            readout_start,
+            n_classes,
             t_cursor,
             false,
-            trial_isolation,
+            reset_pairing_state,
+            full_membrane_reset,
             natural_spiking,
             spike_count_wta,
             use_project,
@@ -2059,11 +2096,13 @@ fn run_trial(
     enc: &LatencyEncoder,
     seq: &[Sample],
     label: u32,
-    readout_0: CellId,
-    readout_1: CellId,
+    n_in: usize,
+    readout_start: CellId,
+    n_classes: usize,
     t0: Tick,
     train: bool,
-    trial_isolation: bool,
+    reset_pairing_state: bool,
+    full_membrane_reset: bool,
     natural_spiking: bool,
     spike_count_wta: bool,
     use_project: bool,
@@ -2078,6 +2117,11 @@ fn run_trial(
     counterfactual: Option<CounterfactualCredit>,
     mut trace: Option<&mut TraceTrialHook<'_>>,
 ) -> (bool, SparsitySample, TrialWork) {
+    debug_assert!(n_in >= 1);
+    debug_assert!(n_classes >= 2);
+    let max_input_cell = (n_in - 1) as CellId;
+    let readout_0 = readout_start;
+    let readout_1 = readout_start + 1;
     // True temporal input: encode every frame (no peak collapse).
     let frame_stride = enc.max_delay().saturating_add(1);
     let hidden_range = area.cells.clone();
@@ -2101,7 +2145,7 @@ fn run_trial(
         let mut members = Vec::new();
         for sample in seq {
             for ev in enc.encode(sample) {
-                let cell = ev.cell.min(1);
+                let cell = ev.cell.min(max_input_cell);
                 if !members.contains(&cell) {
                     members.push(cell);
                 }
@@ -2133,7 +2177,7 @@ fn run_trial(
         for (frame_i, sample) in seq.iter().enumerate() {
             let encoded = enc.encode(sample);
             for ev in &encoded {
-                let cell = ev.cell.min(1);
+                let cell = ev.cell.min(max_input_cell);
                 let at = t0
                     + (frame_i as Tick)
                         .saturating_mul(frame_stride)
@@ -2195,10 +2239,15 @@ fn run_trial(
                 })
                 .collect()
         };
-        let active_cells = if let Some(temp) = soft_wta_temp {
-            soft_k_wta(&scores, area.effective_k(), temp, soft_wta_seed ^ t0)
-        } else {
-            k_wta(&scores, area.effective_k())
+        let active_cells = match area.selection_mode {
+            SelectionMode::AllUnits => area.select_winners(&scores),
+            SelectionMode::HardKwta => {
+                if let Some(temp) = soft_wta_temp {
+                    soft_k_wta(&scores, area.effective_k(), temp, soft_wta_seed ^ t0)
+                } else {
+                    k_wta(&scores, area.effective_k())
+                }
+            }
         };
         (scores, active_cells, selection_until)
     };
@@ -2268,30 +2317,65 @@ fn run_trial(
         .expect("readout horizon overflow");
     let produced = eng.step_until(readout_until);
 
-    let fired_0 = produced.as_slice().iter().any(|sp| sp.cell == readout_0);
-    let fired_1 = produced.as_slice().iter().any(|sp| sp.cell == readout_1);
-    let charge_0 = eng.last_step_charge(readout_0);
-    let charge_1 = eng.last_step_charge(readout_1);
-
     // Protocol 18: lock winner→readout STDP into eligibility *before* the
     // REINFORCE action spike rearranges pairing / dilutes traces.
     if train && elig_preabsorb {
         learner.observe_spikes(eng);
     }
 
-    let pred = match (fired_0, fired_1) {
-        (true, false) => 0u32,
-        (false, true) => 1u32,
-        // Symmetric decision: choose the larger accumulated charge. Break exact
-        // ties with an unbiased, seed-derived parity rather than a fixed `>=`
-        // (which pins the readout to a constant class-1 predictor and produces
-        // the exact-0.5 / zero-variance artifact seen across all seeds).
-        _ => {
-            let diff = charge_1 - charge_0;
-            if diff.abs() > 1e-6 {
-                u32::from(diff > 0.0)
+    let charges: Vec<f32> = (0..n_classes)
+        .map(|c| eng.last_step_charge(readout_start + c as CellId))
+        .collect();
+    let pred = if n_classes == 2 {
+        let fired_0 = produced.as_slice().iter().any(|sp| sp.cell == readout_0);
+        let fired_1 = produced.as_slice().iter().any(|sp| sp.cell == readout_1);
+        let charge_0 = charges[0];
+        let charge_1 = charges[1];
+        match (fired_0, fired_1) {
+            (true, false) => 0u32,
+            (false, true) => 1u32,
+            // Symmetric decision: choose the larger accumulated charge. Break exact
+            // ties with an unbiased, seed-derived parity rather than a fixed `>=`
+            // (which pins the readout to a constant class-1 predictor and produces
+            // the exact-0.5 / zero-variance artifact seen across all seeds).
+            _ => {
+                let diff = charge_1 - charge_0;
+                if diff.abs() > 1e-6 {
+                    u32::from(diff > 0.0)
+                } else {
+                    (t0 & 1) as u32
+                }
+            }
+        }
+    } else {
+        let fired: Vec<bool> = (0..n_classes)
+            .map(|c| {
+                let cell = readout_start + c as CellId;
+                produced.as_slice().iter().any(|sp| sp.cell == cell)
+            })
+            .collect();
+        let any_fired = fired.iter().any(|&f| f);
+        let candidates: Vec<usize> = if any_fired {
+            (0..n_classes).filter(|&c| fired[c]).collect()
+        } else {
+            (0..n_classes).collect()
+        };
+        if candidates.len() == 1 {
+            candidates[0] as u32
+        } else {
+            let max_c = candidates
+                .iter()
+                .map(|&c| charges[c])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let near_max: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|&c| (max_c - charges[c]).abs() <= 1e-6)
+                .collect();
+            if near_max.len() == 1 {
+                near_max[0] as u32
             } else {
-                (t0 & 1) as u32
+                near_max[(t0 as usize) % near_max.len()] as u32
             }
         }
     };
@@ -2301,31 +2385,53 @@ fn run_trial(
     // from soft readout policy, apply `reinforce_term` × frozen `B_i`; no
     // secondary broadcast +1 teach (DFA-style observe-only on target spike).
     // Opt-in v20 (`dfa_live_fb`): graded readout error × FixedRandomFeedback.
-    let greedy_selected = if pred == 0 { readout_0 } else { readout_1 };
-    let target = if label == 0 { readout_0 } else { readout_1 };
+    let greedy_selected = readout_start + pred as CellId;
+    let target = readout_start + label.min((n_classes - 1) as u32) as CellId;
     let action_at = readout_until.checked_add(1).expect("action time overflow");
     let delay = eng.max_synaptic_delay().max(1) + 4;
 
     let mut plasticity_apps = 0u64;
     if train {
-        let policy = soft_readout_policy(charge_0, charge_1);
+        let probs = if n_classes == 2 {
+            let p1 = soft_readout_policy(charges[0], charges[1]);
+            vec![1.0 - p1, p1]
+        } else {
+            softmax_readout(&charges)
+        };
         let (selected, reward, elig_scalar) = if reinforce_fb.is_some() || b_learned_fb.is_some() {
             let rng = reinforce_rng
                 .as_mut()
                 .expect("reinforce_fb training requires an RNG");
-            let action = if rng.next_f32() < policy { 1.0f32 } else { 0.0 };
-            let selected = if action > 0.5 { readout_1 } else { readout_0 };
-            let reward = if (action > 0.5) == (label == 1) {
-                1.0f32
+            if n_classes == 2 {
+                let policy = probs[1];
+                let action = if rng.next_f32() < policy { 1.0f32 } else { 0.0 };
+                let selected = if action > 0.5 { readout_1 } else { readout_0 };
+                let reward = if (action > 0.5) == (label == 1) {
+                    1.0f32
+                } else {
+                    -1.0
+                };
+                let directional = reinforce_term(reward, action, policy);
+                (selected, reward, directional)
             } else {
-                -1.0
-            };
-            let directional = reinforce_term(reward, action, policy);
-            (selected, reward, directional)
+                let sampled = sample_categorical(&probs, rng);
+                let selected = readout_start + sampled as CellId;
+                let reward = if sampled as u32 == label {
+                    1.0f32
+                } else {
+                    -1.0
+                };
+                let directional = reward * (1.0 - probs[sampled]);
+                (selected, reward, directional)
+            }
         } else if dfa_live_fb.is_some() {
             // Graded supervised error on soft policy (matched-DFA teach = -(p−y)).
-            let y = if label == 1 { 1.0f32 } else { 0.0 };
-            let teach = -(policy - y);
+            let teach = if n_classes == 2 {
+                let y = if label == 1 { 1.0f32 } else { 0.0 };
+                -(probs[1] - y)
+            } else {
+                1.0 - probs[label.min((n_classes - 1) as u32) as usize]
+            };
             let reward = if pred == label { 1.0f32 } else { -1.0 };
             (greedy_selected, reward, teach)
         } else {
@@ -2356,13 +2462,15 @@ fn run_trial(
             }
             fb.update(elig_scalar, &post_acts);
         } else if let Some(fb) = dfa_live_fb {
-            let y1 = label as f32;
-            let p1 = policy;
-            let p0 = 1.0 - p1;
-            let errors = [1.0 - y1 - p0, y1 - p1];
+            let mut errors = vec![0.0f32; n_classes];
+            for c in 0..n_classes {
+                let y_c = if c as u32 == label { 1.0f32 } else { 0.0 };
+                errors[c] = y_c - probs[c];
+            }
             let mut signal = fb.project(&errors);
-            signal.set(readout_0, errors[0]);
-            signal.set(readout_1, errors[1]);
+            for (c, &err) in errors.iter().enumerate() {
+                signal.set(readout_start + c as CellId, err);
+            }
             plasticity_apps = learner.update_with_credit_counted(eng, &signal);
         } else {
             plasticity_apps = learner.update_counted(eng, Modulators::reward(reward));
@@ -2434,10 +2542,9 @@ fn run_trial(
         let _ = eng.step_until(until);
     }
 
-    if trial_isolation {
-        // Protocol v5 / c1-iso: C3-style full dynamic reset + clear STDP pairing.
+    if full_membrane_reset {
+        // F2: C3-style full dynamic membrane reset (soma v + dendrites + last + theta).
         reset_c1_dynamic_state_range(eng, hidden_range, saved_thresholds.as_deref());
-        learner.reset_pairing_state();
     } else if let Some(ref saved) = saved_thresholds {
         // Canonical protocol v2: soma v + theta only (H2 incomplete reset).
         for (cell, &theta) in hidden_range.zip(saved.iter()) {
@@ -2451,6 +2558,10 @@ fn run_trial(
             hidden.theta = binn_engine::THETA_REST;
             hidden.v = 0.0;
         }
+    }
+    if reset_pairing_state {
+        // F1: Clear STDP pairing residency (`last_spike`) at trial boundary.
+        learner.reset_pairing_state();
     }
     eng.close_inhibited_cycle();
 
@@ -2481,6 +2592,243 @@ fn run_trial(
         },
         work,
     )
+}
+
+pub(crate) fn build_sparse_assembly_multiclass(
+    config: &Config,
+    seed: u64,
+    n_in: usize,
+    n_hidden: usize,
+    n_classes: usize,
+) -> (Csr, f32) {
+    let readout_start = (n_in + n_hidden) as CellId;
+    let readout_end = readout_start + n_classes as CellId;
+    let n_cells = n_in + n_hidden + n_classes;
+    let hidden = n_in as CellId..(n_in + n_hidden) as CellId;
+    let areas = vec![
+        0..n_in as CellId,
+        hidden.clone(),
+        readout_start..readout_end,
+    ];
+    let prior = WiringPrior::new(
+        seed ^ 0xA55E,
+        areas,
+        config.p_sparse,
+        config.p_sparse * 0.15,
+    )
+    .with_max_fan_out(config.max_fan_out.max(1));
+    let csr0 = wire(AreaRole::Association, Pos::new(1), &prior);
+
+    let mut rows: Vec<Vec<u32>> = (0..n_cells)
+        .map(|pre| {
+            let start = csr0.row_ptr[pre] as usize;
+            let end = csr0.row_ptr[pre + 1] as usize;
+            csr0.col[start..end]
+                .iter()
+                .copied()
+                .filter(|&post| {
+                    let post = post as usize;
+                    if pre < n_in {
+                        (n_in..n_in + n_hidden).contains(&post)
+                    } else if pre < n_in + n_hidden {
+                        (n_in..n_in + n_hidden).contains(&post)
+                            || (post >= readout_start as usize && post < readout_end as usize)
+                    } else {
+                        false
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let mut rng = Rng::new(seed ^ 0x51A5);
+    for row in rows.iter_mut().take(n_in) {
+        let fan = config.k_wta.max(1) * 2;
+        for _ in 0..fan {
+            let post = n_in + rng.gen_index(n_hidden);
+            if !row.contains(&(post as u32)) {
+                row.push(post as u32);
+            }
+        }
+    }
+    for h in hidden {
+        let row = &mut rows[h as usize];
+        for c in 0..n_classes {
+            let ro = readout_start + c as CellId;
+            if let Err(pos) = row.binary_search(&ro) {
+                if rng.next_f32() < 0.5 {
+                    row.insert(pos, ro);
+                }
+            }
+        }
+    }
+    for c in 0..n_classes {
+        let ro = readout_start + c as CellId;
+        let has_ro = rows[n_in..n_in + n_hidden]
+            .iter()
+            .any(|row| row.contains(&ro));
+        if !has_ro {
+            let h = n_in + rng.gen_index(n_hidden.max(1));
+            rows[h].push(ro);
+        }
+    }
+    for row in &mut rows {
+        row.sort_unstable();
+        row.dedup();
+    }
+    (Csr::from_adjacency(&rows), config.init_w)
+}
+
+pub(crate) fn build_dense_local_multiclass(
+    config: &Config,
+    seed: u64,
+    n_in: usize,
+    n_hidden: usize,
+    n_classes: usize,
+    match_nnz: Option<usize>,
+) -> (Csr, f32) {
+    let readout_start = (n_in + n_hidden) as CellId;
+    let n_cells = n_in + n_hidden + n_classes;
+    let mut rows: Vec<Vec<u32>> = vec![Vec::new(); n_cells];
+    for row in rows.iter_mut().take(n_in) {
+        for post in n_in..(n_in + n_hidden) {
+            row.push(post as u32);
+        }
+    }
+    for (pre, row) in rows.iter_mut().enumerate().skip(n_in).take(n_hidden) {
+        for post in n_in..(n_in + n_hidden) {
+            if pre != post {
+                row.push(post as u32);
+            }
+        }
+        for c in 0..n_classes {
+            row.push(readout_start + c as CellId);
+        }
+    }
+
+    if let Some(target) = match_nnz {
+        let full_nnz: usize = rows.iter().map(Vec::len).sum();
+        if target < full_nnz {
+            let mut rng = Rng::new(seed ^ 0x7A7C_B001_u64 ^ (n_hidden as u64));
+            let mut hidden_hidden = Vec::new();
+            for (pre, row) in rows.iter().enumerate().skip(n_in).take(n_hidden) {
+                for &post in row {
+                    if (n_in..n_in + n_hidden).contains(&(post as usize)) {
+                        hidden_hidden.push((pre, post));
+                    }
+                }
+            }
+            let mandatory_nnz = n_in
+                .saturating_mul(n_hidden)
+                .saturating_add(n_hidden.saturating_mul(n_classes));
+            rows = vec![Vec::new(); n_cells];
+            if target >= mandatory_nnz {
+                for row in rows.iter_mut().take(n_in) {
+                    for post in n_in..(n_in + n_hidden) {
+                        row.push(post as u32);
+                    }
+                }
+                for row in rows.iter_mut().skip(n_in).take(n_hidden) {
+                    for c in 0..n_classes {
+                        row.push(readout_start + c as CellId);
+                    }
+                }
+                shuffle_edges(&mut hidden_hidden, &mut rng);
+                for (pre, post) in hidden_hidden
+                    .into_iter()
+                    .take(target.saturating_sub(mandatory_nnz))
+                {
+                    rows[pre].push(post);
+                }
+            } else {
+                let mut flat = Vec::with_capacity(full_nnz);
+                for pre in 0..n_in {
+                    for post in n_in..(n_in + n_hidden) {
+                        flat.push((pre, post as u32));
+                    }
+                }
+                flat.extend(hidden_hidden);
+                for pre in n_in..(n_in + n_hidden) {
+                    for c in 0..n_classes {
+                        flat.push((pre, readout_start + c as CellId));
+                    }
+                }
+                let mut reserved = Vec::new();
+                for c in 0..n_classes {
+                    if reserved.len() < target {
+                        reserved.push((n_in, readout_start + c as CellId));
+                    }
+                }
+                flat.retain(|edge| !reserved.contains(edge));
+                shuffle_edges(&mut flat, &mut rng);
+                let remaining = target.saturating_sub(reserved.len());
+                for (pre, post) in reserved.into_iter().chain(flat.into_iter().take(remaining)) {
+                    rows[pre].push(post);
+                }
+            }
+            for row in &mut rows {
+                row.sort_unstable();
+                row.dedup();
+            }
+        }
+    }
+    (Csr::from_adjacency(&rows), config.init_w)
+}
+
+fn assembly_geometry_stats_multiclass(
+    conn: &Csr,
+    n_in: usize,
+    n_hidden: usize,
+    readout_start: CellId,
+    n_classes: usize,
+) -> AssemblyGeometryStats {
+    let n_cells = conn.nrows();
+    let mut out_degrees = Vec::with_capacity(n_hidden);
+    let mut hidden_fan_in = vec![0usize; n_hidden];
+    let mut readout_fan_in = vec![0usize; n_classes.max(1)];
+    let ro_lo = readout_start as usize;
+    let ro_hi = ro_lo + n_classes;
+    for pre in 0..n_cells {
+        let start = conn.row_ptr[pre] as usize;
+        let end = conn.row_ptr[pre + 1] as usize;
+        let degree = end - start;
+        if (n_in..n_in + n_hidden).contains(&pre) {
+            out_degrees.push(degree);
+        }
+        for &post in &conn.col[start..end] {
+            let post = post as usize;
+            if (n_in..n_in + n_hidden).contains(&post) {
+                hidden_fan_in[post - n_in] += 1;
+            }
+            if post >= ro_lo && post < ro_hi {
+                readout_fan_in[post - ro_lo] += 1;
+            }
+        }
+    }
+    let mean_out = if out_degrees.is_empty() {
+        0.0
+    } else {
+        out_degrees.iter().sum::<usize>() as f32 / out_degrees.len() as f32
+    };
+    let p95 = if out_degrees.is_empty() {
+        0.0
+    } else {
+        let mut sorted = out_degrees;
+        sorted.sort_unstable();
+        let idx = ((sorted.len() as f32 - 1.0) * 0.95).round() as usize;
+        sorted[idx.min(sorted.len() - 1)] as f32
+    };
+    let mean_hin = if hidden_fan_in.is_empty() {
+        0.0
+    } else {
+        hidden_fan_in.iter().sum::<usize>() as f32 / hidden_fan_in.len() as f32
+    };
+    let mean_ro = readout_fan_in.iter().sum::<usize>() as f32 / n_classes.max(1) as f32;
+    AssemblyGeometryStats {
+        mean_out_degree: mean_out,
+        p95_out_degree: p95,
+        mean_readout_fan_in: mean_ro,
+        mean_hidden_fan_in: mean_hin,
+    }
 }
 
 pub(crate) fn build_sparse_assembly(
@@ -2929,6 +3277,40 @@ fn soft_readout_policy(charge_0: f32, charge_1: f32) -> f32 {
     1.0 / (1.0 + (-diff).exp())
 }
 
+/// Multi-class softmax over readout charges.
+pub(crate) fn softmax_readout(charges: &[f32]) -> Vec<f32> {
+    if charges.is_empty() {
+        return Vec::new();
+    }
+    let max_c = charges.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut probs: Vec<f32> = charges
+        .iter()
+        .map(|&c| (c - max_c).clamp(-20.0, 20.0).exp())
+        .collect();
+    let sum: f32 = probs.iter().sum();
+    if sum > 0.0 && sum.is_finite() {
+        for p in &mut probs {
+            *p /= sum;
+        }
+    } else {
+        let uniform = 1.0 / charges.len() as f32;
+        probs.fill(uniform);
+    }
+    probs
+}
+
+/// Sample a categorical index from `probs` using `rng`.
+pub(crate) fn sample_categorical(probs: &[f32], rng: &mut Rng) -> usize {
+    let mut draw = rng.next_f32();
+    for (i, &p) in probs.iter().enumerate() {
+        draw -= p;
+        if draw <= 0.0 {
+            return i;
+        }
+    }
+    probs.len().saturating_sub(1)
+}
+
 /// C3-style full dynamic membrane reset for C1 / exact-forward isolation protocols.
 ///
 /// Zeros soma `v` and all `v_dend` for every cell, stamps `last = now`, and
@@ -2954,7 +3336,7 @@ pub(crate) fn reset_c1_dynamic_state(
     }
 }
 
-fn reset_c1_dynamic_state_range(
+pub(crate) fn reset_c1_dynamic_state_range(
     eng: &mut Engine,
     hidden_range: std::ops::Range<CellId>,
     saved_thresholds: Option<&[f32]>,
@@ -3022,6 +3404,26 @@ fn structured_reinforce_feedback(
         }
     }
     ReinforceFeedback::from_weights(weights)
+}
+
+/// Scale incoming edges onto a contiguous readout range so active hidden units
+/// can reach θ=1.
+pub(crate) fn boost_readout_incoming_range(
+    eng: &mut Engine,
+    readout_start: CellId,
+    n_classes: usize,
+    boost: f32,
+) {
+    if (boost - 1.0).abs() < 1e-6 {
+        return;
+    }
+    let readout_end = readout_start + n_classes as CellId;
+    for (idx, &post) in eng.conn.col.iter().enumerate() {
+        if post >= readout_start && post < readout_end {
+            eng.edge_w[idx] *= boost;
+            eng.syn.set_weight_keeping_delay(idx, eng.edge_w[idx]);
+        }
+    }
 }
 
 /// Scale incoming edges onto the dual readouts so k winners can reach θ=1.
@@ -3153,8 +3555,15 @@ fn decide_g2_verdict(
     mean_activity_sparsity: f32,
     required_n: usize,
 ) -> GateG2Verdict {
-    let sparsity_ok = (config.activity_sparsity_min..=config.activity_sparsity_max)
-        .contains(&mean_activity_sparsity);
+    let sparsity_max = if config.is_temporal_decomp_protocol()
+        && config.selection_mode == SelectionMode::AllUnits
+    {
+        1.0
+    } else {
+        config.activity_sparsity_max
+    };
+    let sparsity_ok =
+        (config.activity_sparsity_min..=sparsity_max).contains(&mean_activity_sparsity);
     let positive_ok = positive_control_mean >= config.g2_min_positive_control;
     if !positive_ok || !sparsity_ok {
         return GateG2Verdict::InvalidHarness;
@@ -3951,10 +4360,12 @@ mod tests {
                 &enc,
                 seq,
                 *label,
+                n_in,
                 readout_0,
-                readout_1,
+                2,
                 t_cursor,
                 true,
+                false,
                 false,
                 false,
                 false,
@@ -4712,5 +5123,103 @@ mod tests {
         assert!((soft_readout_policy(0.0, 0.0) - 0.5).abs() < 1e-6);
         assert!(soft_readout_policy(0.0, 5.0) > 0.9);
         assert!(soft_readout_policy(5.0, 0.0) < 0.1);
+    }
+
+    #[test]
+    fn gc7_all_units_sparsity_up_to_one_allowed_only_for_opt_in_protocol() {
+        let summary = PairedSummary {
+            mean_local: 0.75,
+            mean_dense: 0.50,
+            mean_gradient_reference: 0.90,
+            mean_eligibility_reference: 0.80,
+            var_local: 0.001,
+            var_dense: 0.001,
+            var_gradient_reference: 0.001,
+            var_eligibility_reference: 0.001,
+            mean_gap_closed: 0.62,
+            var_gap_closed: 0.001,
+            gap_closed_lower_95: 0.55,
+            mean_dist_to_dense: 0.25,
+            n: 20,
+        };
+
+        // Canonical C1 rejects 1.0 activity sparsity as InvalidHarness.
+        let c1_default = Config::c1_default();
+        assert_eq!(
+            decide_g2_verdict(&c1_default, &summary, 0.98, 1.0, 20),
+            GateG2Verdict::InvalidHarness
+        );
+
+        // Opt-in protocol 30 with SelectionMode::AllUnits permits sparsity up to 1.0.
+        let tdecomp_all = Config::c1_temporal_decomp().with_selection_mode(SelectionMode::AllUnits);
+        assert_ne!(
+            decide_g2_verdict(&tdecomp_all, &summary, 0.98, 1.0, 10),
+            GateG2Verdict::InvalidHarness
+        );
+
+        // Opt-in protocol 30 with SelectionMode::HardKwta still enforces activity_sparsity_max.
+        let tdecomp_hard =
+            Config::c1_temporal_decomp().with_selection_mode(SelectionMode::HardKwta);
+        assert_eq!(
+            decide_g2_verdict(&tdecomp_hard, &summary, 0.98, 1.0, 10),
+            GateG2Verdict::InvalidHarness
+        );
+    }
+
+    #[test]
+    fn run_trial_supports_32_channels_4_classes_and_decoupled_resets() {
+        let cfg = Config::c1_temporal_decomp_quick();
+        let n_in = TEMPORAL_ORDER_N_IN;
+        let n_hidden = cfg.n_hidden;
+        let n_classes = TEMPORAL_ORDER_N_CLASSES;
+        let readout_start = (n_in + n_hidden) as CellId;
+        let mut eng = Engine::with_cells(n_in + n_hidden + n_classes);
+        let (conn, init_w) = build_sparse_assembly_multiclass(&cfg, 77, n_in, n_hidden, n_classes);
+        let nnz = conn.nnz();
+        eng.set_connectivity(conn, vec![init_w; nnz]);
+        boost_readout_incoming_range(&mut eng, readout_start, n_classes, 4.0);
+
+        let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, cfg.k_wta)
+            .with_selection_mode(SelectionMode::AllUnits);
+        let mut learner = ThreeFactor::new(cfg.eta, cfg.lambda, cfg.tau_e);
+        let enc = LatencyEncoder::new(n_in, 4, 0);
+        let dfa = FixedRandomFeedback::new(n_in + n_hidden + n_classes, n_classes, 99);
+
+        // Construct a 32-channel sample with spikes on channels 15 and 31 (well above 1).
+        let mut vals = vec![0.0f32; n_in];
+        vals[15] = 1.0;
+        vals[31] = 1.0;
+        let seq = vec![Sample::from_values(vals)];
+
+        let (_ok, sparsity, _work) = run_trial(
+            &mut eng,
+            &mut learner,
+            &mut area,
+            &enc,
+            &seq,
+            3,
+            n_in,
+            readout_start,
+            n_classes,
+            0,
+            true,
+            true,  // F1 on
+            false, // F2 off
+            true,  // F3 on
+            false,
+            false,
+            None,
+            None,
+            None,
+            false,
+            false,
+            Some(&dfa),
+            None,
+            0,
+            None,
+            None,
+        );
+        assert_eq!(sparsity.population, n_hidden);
+        assert_eq!(area.activity.len(), 1);
     }
 }
