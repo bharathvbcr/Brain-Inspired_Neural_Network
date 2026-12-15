@@ -25,10 +25,11 @@ use std::fs;
 use std::path::Path;
 
 /// Binaries whose treatment arms are feedforward, so whose ceiling must be too.
+/// (`continual_learning.rs` was deprecated and routed through `ContinualSuiteRunner`,
+/// which uses parameter-matched continual baselines rather than `MatchedGradient`.)
 const FEEDFORWARD_ARM_BINARIES: &[&str] = &[
     "track_b_rescue.rs",
     "live_transfer_rescue.rs",
-    "continual_learning.rs",
     "a6_ceiling_health.rs",
 ];
 

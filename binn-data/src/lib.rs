@@ -11,6 +11,7 @@ pub mod encoder;
 pub mod metrics;
 pub mod shd;
 pub mod shd_contract;
+pub mod split_shd;
 pub mod synth;
 pub mod temporal_order;
 pub mod transfer_bundle;
@@ -33,6 +34,7 @@ pub use shd_contract::{
     FrequencyGeometry, ShdEvent, ShdEventContract, ShdEventSample, SparseFrame, SHD_EVENT_MAGIC,
     SHD_FIXED_WINDOW_MS, SHD_PHYSICAL_TAU_MS, SHD_SPEAKER_MAGIC,
 };
+pub use split_shd::{ContinualStream, SplitShdConfig, SplitShdExample, SplitShdStream};
 pub use synth::{SynthConfig, SyntheticStream};
 pub use temporal_order::{
     time_shuffle, RateAccessibility, TemporalDifficulty, TemporalOrderExample, TemporalOrderSplit,

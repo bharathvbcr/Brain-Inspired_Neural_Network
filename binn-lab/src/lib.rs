@@ -34,6 +34,7 @@ pub mod runner_c2;
 pub mod runner_c3;
 pub mod runner_c3_bptt;
 pub mod runner_c3_v2;
+pub mod runner_continual_suite;
 pub mod runner_credit;
 pub mod runner_dfa_match;
 pub mod runner_dfa_spike;
@@ -164,6 +165,11 @@ pub use runner_c3_bptt::{
 pub use runner_c3_v2::{
     C3V2ArmResult, C3V2DepthResult, C3V2ParityEvidence, C3V2Report, C3V2Runner, C3V2Verdict,
     C3_V2_MATCHED_GRADIENT_REFERENCE,
+};
+pub use runner_continual_suite::{
+    ContinualArmMetrics, ContinualArmSummary, ContinualDataset, ContinualGateVerdict,
+    ContinualSuiteConfig, ContinualSuiteReport, ContinualSuiteRunner, ContinualSuiteSeedResult,
+    CONTINUAL_SUITE_HASH_PREFIX, CONTINUAL_SUITE_PROTOCOL_VERSION,
 };
 pub use runner_credit::{
     CreditArmSummary, CreditConditionOutcome, CreditReport, CreditRunner, CreditSeedResult,

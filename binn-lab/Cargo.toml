@@ -100,6 +100,10 @@ name = "continual-learning"
 path = "experiments/continual_learning.rs"
 
 [[bin]]
+name = "continual-suite"
+path = "experiments/continual_suite.rs"
+
+[[bin]]
 name = "deep-snn-scaling"
 path = "experiments/deep_snn_scaling.rs"
 

@@ -57,15 +57,21 @@ pub struct ConsolidationBudget {
 #[derive(Clone, Debug)]
 pub struct ExactReplayBuffer {
     capacity: usize,
-    cursor: usize,
+    seen: usize,
+    rng: Rng,
     items: Vec<ReplayItem>,
 }
 
 impl ExactReplayBuffer {
     pub fn new(capacity: usize) -> Self {
+        Self::with_seed(capacity, 0xEAC7_5E5E_0001)
+    }
+
+    pub fn with_seed(capacity: usize, seed: u64) -> Self {
         Self {
             capacity,
-            cursor: 0,
+            seen: 0,
+            rng: Rng::new(seed),
             items: Vec::with_capacity(capacity),
         }
     }
@@ -79,12 +85,23 @@ impl ExactReplayBuffer {
         if self.capacity == 0 {
             return;
         }
+        self.seen = self.seen.saturating_add(1);
         if self.items.len() < self.capacity {
             self.items.push(item);
         } else {
-            self.items[self.cursor % self.capacity] = item;
-            self.cursor = self.cursor.wrapping_add(1);
+            let j = self.rng.gen_index(self.seen);
+            if j < self.capacity {
+                self.items[j] = item;
+            }
         }
+    }
+
+    pub fn replay_policy(&self) -> &'static str {
+        "reservoir-algorithm-r"
+    }
+
+    pub fn items(&self) -> &[ReplayItem] {
+        &self.items
     }
 
     pub fn len(&self) -> usize {
@@ -1116,11 +1133,10 @@ mod tests {
         let summary = learner.revoke_task(0);
         assert!(summary.episodes_revoked > 0);
         assert!(summary.synapses_modified > 0);
-        for row_col in 0..n_features {
+        for (row_col, &w) in learner.slow_weights.iter().take(n_features).enumerate() {
             assert!(
-                learner.slow_weights[row_col].abs() < 1e-5,
-                "revoked class 0 synapse {row_col} not rolled back: {}",
-                learner.slow_weights[row_col]
+                w.abs() < 1e-5,
+                "revoked class 0 synapse {row_col} not rolled back: {w}"
             );
         }
         for class in 1..n_classes {
@@ -1211,5 +1227,40 @@ mod tests {
             eng.syn.as_slice()[0].weight.to_bits(),
             eng.edge_w[0].to_bits()
         );
+    }
+
+    #[test]
+    fn exact_replay_buffer_algorithm_r_retains_all_five_phases() {
+        let mut buf = ExactReplayBuffer::with_seed(64, 12345);
+        assert_eq!(buf.replay_policy(), "reservoir-algorithm-r");
+        // 5 sequential class phases, 80 examples each (> 64 buffer capacity).
+        for phase in 0..5u32 {
+            for _ in 0..80 {
+                let mut feats = vec![0.1; 5];
+                feats[phase as usize] = 0.9;
+                buf.observe(train(phase, &feats));
+            }
+        }
+        assert_eq!(buf.len(), 64);
+        let mut counts = [0usize; 5];
+        for item in buf.items() {
+            counts[item.label as usize] += 1;
+        }
+        for (phase, &c) in counts.iter().enumerate() {
+            assert!(
+                c > 0,
+                "phase {phase} was evicted completely (counts={counts:?})"
+            );
+        }
+        // Determinism check with identical seed.
+        let mut buf2 = ExactReplayBuffer::with_seed(64, 12345);
+        for phase in 0..5u32 {
+            for _ in 0..80 {
+                let mut feats = vec![0.1; 5];
+                feats[phase as usize] = 0.9;
+                buf2.observe(train(phase, &feats));
+            }
+        }
+        assert_eq!(buf.items(), buf2.items());
     }
 }
