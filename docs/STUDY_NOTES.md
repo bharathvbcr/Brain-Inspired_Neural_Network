@@ -1,6 +1,8 @@
 # Understanding BINN experiments from scratch
 
-Study notes for Bharath · 2026-09-10 · through Wave 29
+<!-- BEGIN GENERATED: study-notes-header -->
+Study notes for Bharath · updated 2026-11-11 · Waves 1–29 + post-Wave-29 research lines (synced from [`results/manifest.json`](../results/manifest.json))
+<!-- END GENERATED: study-notes-header -->
 
 **Learn by exploring:** open the [visual study lab](study-lab.html) for a neuron you can stimulate, a recording you can rearrange, and the real Wave 29 results you can inspect by training seed. The first two lessons use teaching examples; the third uses all 48 saved runs. An [explorable experiment map](diagrams/experiment-path.html) connects the input, spiking layer, and both readout branches. Both companions work offline.
 
@@ -281,5 +283,30 @@ Try answering before reading the sentence after each prompt.
 ## 12. Continue into the experiment record
 
 Read the [Wave 29 report](../results/RESULT_2026-09-09_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md) with its [preregistration](../results/PREREG_2026-09-07_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md) beside it. Then use [Wave 27](../results/RESULT_2026-09-05_W27_THE_TIMESCALE_IS_261_MS.md) for the timescale and assay-sensitivity story, and [Wave 9](../results/RESULT_2026-08-21_W9_THE_MECHANISM_HOLDS_AT_THE_HEADLINE.md) for the original order comparison. The [record index](../results/INDEX.md) leads to the broader history and identifies retired documents.
+
+<!-- BEGIN GENERATED: study-notes-manifest -->
+### Post-Wave-29 research lines and retired claims (synced from `results/manifest.json`)
+
+The tutorial above walks through the spiking substrate and Wave 29 in detail. Since Wave 29, the canonical manifest ([`results/manifest.json`](../results/manifest.json), updated **2026-11-11**) tracks **8** research lines and **3** retired claims so these notes, `README.md`, `study-lab.html`, and `binn.vbcr.dev` stay in lockstep:
+
+- **SHD anchor update (`n = 32`):** destroying temporal order removes **94.5%** of the intact gain (**90.9–97.9%** 95% CI, DiD **+0.1205**, **32/32** seeds). Order-dependence holds wherever attention has a gain to lose: **21/21** operating points at e100 and **16/21** at e400.
+
+| Research line | Status | Date | Verdict | Source |
+|---|---|---|---|---|
+| **C1 / Gate G2 & Matched Dense-LIF Controls** | `active` | 2026-08-25 | Broadcast ±1 three-factor FAIL (0.5000 ff / 0.5100 rec); Matched DFA (0.9925), Matched RL (0.9950), and Discrete EventProp (0.9450) PASS post-repair | [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](../results/RESULT_2026-08-25_MATCHED_ARCH_RERUN.md) |
+| **SHD Temporal Attention Readout (Waves 1–29 + 2026-09-29 Amendment)** | `active` | 2026-09-29 | Order-dependent wherever attention has a gain to lose (21/21 points at e100, 16/21 at e400); anchor share 94.5% (90.9–97.9% CI, n = 32); Wave 29 H29-1 & H29-2 MET | [`AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md`](../results/AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md) |
+| **Transfer-Gap Decomposition Task Precondition (2026-09-07)** | `active` | 2026-09-07 | BLOCKED / NO TASK (clause T-4 unsatisfied; dense pole saturates at ≥ 0.9750 across all 6 max_lag values) | [`MEASUREMENT_2026-09-07_THE_DECOMPOSITION_HAS_NO_TASK.md`](../results/MEASUREMENT_2026-09-07_THE_DECOMPOSITION_HAS_NO_TASK.md) |
+| **U21 Sleep-Provenance Consolidation** | `exploratory` | 2026-09-29 | 0.0000 mean forgetting / 1.0000 final accuracy across 10 seeds (post-G2 exploratory override) | [`u21_consolidation.md`](../results/u21_consolidation.md) |
+| **C3 v2 Production-Engine Credit Assignment vs Depth** | `exploratory` | 2026-09-29 | MEASURED: broadcast & RPE three-factor reach D* = 3; e-prop & DFA D* = none; oracle gradient reference D* = 8 (n = 20) | [`c3_v2_production.md`](../results/c3_v2_production.md) |
+| **Weight-Space Programming & Zero-Gradient Surgery** | `exploratory` | 2026-11-02 | DIAGNOSTIC & SURGERY: 0/150 on-disk .weights trained; c1-spike-s 0.4700 → 0.9887; C3 v2 D* = 3 → 8; C2 forgetting 5.1× cut | [`WEIGHT_SPACE_PROGRAMMING.md`](../results/WEIGHT_SPACE_PROGRAMMING.md) |
+| **BINN-Hybrid Credit Assignment & Hard-Event Transfer** | `exploratory` | 2026-10-15 | H0 HYBRID_NO_GO (D* = 2); smooth diagnostic direct-terminal D* = 5 collapses to D* = 1 on production hard-event k-WTA | [`RESEARCH_FINDINGS.md`](../hybrid-results/RESEARCH_FINDINGS.md) |
+| **November 2026 Performance, Delay-Substrate & Fast-Numerics Series** | `exploratory` | 2026-11-11 | Waves 1–4 exact speedup ~8.1× end-to-end; FMA fast-numerics CLOSED (≤1.11×); Accelerate BLAS passes 2.0× spike bar (2.32× cycles); 24-seed bridge & delay-substrate preregistered | [`PERF_AUDIT_2026-11-02_WAVES_1_3.md`](../results/PERF_AUDIT_2026-11-02_WAVES_1_3.md) |
+
+**Retired claims and superseded hashes:**
+
+- **[SUPERSEDED]** About 96% of the SHD intact attention advantage is lost under bin-shuffling (n = 12, Wave 9 point ratio with no confidence interval). **Replacement:** At the n = 32 anchor, destroying temporal order removes 94.5% of the intact gain (95% paired bootstrap CI: 90.9–97.9%, DiD +0.1205, 32/32 seeds; single-point post-hoc measurement that does not transfer across widths). ([`AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md`](../results/AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md))
+- **[SUPERSEDED]** The attention readout's order-dependence is present everywhere across all 21 operating points at e400. **Replacement:** Wherever the readout has a gain to lose (intact gain ≥ +0.03), that gain depends on temporal order: 21/21 operating points at e100 and 16/21 operating points at e400. ([`AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md`](../results/AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md))
+- **[WITHDRAWN]** Discrete EventProp H2H FAIL (0.5000) under retired hash c1-eventprop-5bb083d5e88d0ad2, and pre-repair silent-init DFA (0.9387) / RL (0.9200) figures. **Replacement:** Post-repair (MATCHED_INPUT_SCALE = 2.0, mixed into hashes), Discrete EventProp PASSes at 0.9450 ff / 0.8900 rec (c1-eventprop-f1e841c29755b1c8); Matched DFA reaches 0.9925 (c1-dfa-f79c01ea36fe27d7); Matched RL reaches 0.9950 (c1-rl-d35e13c758e522f8). ([`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](../results/RESULT_2026-08-25_MATCHED_ARCH_RERUN.md))
+<!-- END GENERATED: study-notes-manifest -->
 
 **Verification scope for these notes:** selected current code paths and relevant records were read; all 48 Wave 29 cells were checked and their group means recomputed; the Wave 27 and Wave 29 analysers and Wave 29 platform diagnostic were rerun; the existing published-number check passed 125/125 assertions, including the Wave 9 figures. Local-learning figures were checked in saved per-seed reports. Training, biological validation and a whole-repository scientific audit were not rerun for this tutorial.

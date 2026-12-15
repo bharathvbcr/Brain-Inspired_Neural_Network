@@ -94,6 +94,11 @@ run "the lead matched FAIL is never widened to 'broadcast'" "$PY" scripts/check_
 run "published verdicts match their analyser" "$PY" scripts/check_verdicts_transcribed.py
 # A stale index reports a state that has moved, which is worse than none.
 run "the record index is current" "$PY" scripts/build_results_index.py --check
+# All published study companions, README synced blocks, study-lab.html payload,
+# results/INDEX.md, and docs/binn-site-export.json derive from results/manifest.json.
+run "published artifacts match results/manifest.json" "$PY" scripts/build_published_artifacts.py --check
+# No published reproduction command or unmarked paper sentence may cite a retired hash.
+run "published hashes resolve and retired hashes are discharged" "$PY" scripts/test_published_hashes_resolve.py
 run "published numbers reproduce from cells" "$PY" scripts/verify_published_numbers.py
 # The reproducibility claim was a hand-picked overlap of three configurations.
 # Derived instead, it is eight — and the four that were missed include the

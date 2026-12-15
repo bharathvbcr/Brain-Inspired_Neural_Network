@@ -192,8 +192,10 @@ The central thesis was that compartmental LIF cells, sparse $k$-WTA assemblies, 
 2. **Live $k$-WTA Transfer Barrier:**
    - Transferring successful continuous credit rules to event-driven $k$-WTA architectures encounters severe performance drops due to hard competition boundaries and muted thresholds (v13–v24).
 3. **Temporal Attention Readout on LIF (SHD Breakthrough):**
+   <!-- BEGIN GENERATED: manifest-shd-attention -->
    - Adding a full-sequence self-attention branch alongside the rate readout over feedforward LIF spiking features achieves **0.8320** accuracy on Spiking Heidelberg Digits (**12/12 seeds $\ge 0.80$**, gain **+0.1258** over rate readout, on the glibc fleet). This instrument uses backpropagation through time.
-   - **Wave 9 measured order dependence at this configuration**: bin-shuffling reduces attention-arm accuracy by **0.1337**, leaving an advantage of **0.0050** over the rate arm (about 96% of the intact advantage is lost).
+   - **Order dependence (`n = 32` anchor, 2026-09-29 amendment):** bin-shuffling removes **94.5%** of the intact gain (**90.9–97.9%** paired bootstrap 95% CI; DiD **+0.1205**, **32/32** seeds; intact gain **+0.1275**). The earlier `n = 12` 96% point ratio is retired in favor of this interval-backed estimate ([`AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md`](results/AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md)). Order-dependence holds wherever attention has a gain to lose (**21/21** points at e100; **16/21** at e400).
+   <!-- END GENERATED: manifest-shd-attention -->
 4. **Sleep-Provenance Consolidation (`U21` / `binn-learn::consolidation`):**
    - Standard FIFO replay (`exact-replay`) and naive label-free replay (`offline-local-consolidation`) suffer catastrophic forgetting (`0.8000` mean forgetting, `0.2000` final mean accuracy across 10 scientific seeds in [`results/u21_consolidation.md`](results/u21_consolidation.md)).
    - Pairing dual-store fast/slow weights with decoupled coordinate-wise erase/write gating (`DecoupledConsolidationGate`), homeostatic dormancy threshold renewal (`HomeostaticRenewal`), and bipartite episodic provenance (`ProvenanceTable` in `SleepConsolidationLearner` and `SpikingSleepConsolidator`) eliminates forgetting (**`0.0000` mean forgetting, `1.0000` final mean accuracy** across 10 seeds) without disclosing labels during offline sleep, while supporting exact surgical episode/task revocation.
@@ -203,6 +205,23 @@ The central thesis was that compartmental LIF cells, sparse $k$-WTA assemblies, 
      - **Finite-threshold natural spiking (`c1-spike-s`):** programming a 4-cell 2-hop recurrent coincidence motif ($0.401\%$ of CSR edges) elevates 20-seed accuracy from **`0.4700` to `0.9887`** under finite $\theta = 1.0$ and live recurrence while keeping activity sparsity at $0.01562$.
      - **Compositional depth (`C3 v2`):** intra-checkpoint layer averaging fails at $D \ge 4$, whereas tiling a locally learned $D = 1$ block ($0$ gradients) extends the compositional horizon from **`D* = 3` to `D* = 8`** at **`1.0000` accuracy**.
      - **Continual forgetting (`C2`):** local plasticity drives $100\%$ ($37/37$) of afferent synapses negative; phase-boundary weight locking cuts forgetting **`5.1×`** ($0.8948 \to 0.1760$, 0 replay buffer). In 20-class `SHD`, row homeostasis wakes silent LIF units ($0.0500 \to 0.0861$), while 0-data Frobenius rescaling rescues Wave 26 attention saturation ($0.0043 \to 2.6614$ entropy).
+
+<!-- BEGIN GENERATED: manifest-research-lines -->
+### Synced Research Lines & Retirement Ledger (`results/manifest.json`)
+
+| Research Line | Status | Date | Summary Verdict | Primary Record |
+|---|---|---|---|---|
+| **C1 / Gate G2 & Matched Dense-LIF Controls** | `active` | 2026-08-25 | Broadcast ±1 three-factor FAIL (0.5000 ff / 0.5100 rec); Matched DFA (0.9925), Matched RL (0.9950), and Discrete EventProp (0.9450) PASS post-repair | [`RESULT_2026-08-25_MATCHED_ARCH_RERUN.md`](results/RESULT_2026-08-25_MATCHED_ARCH_RERUN.md) |
+| **SHD Temporal Attention Readout (Waves 1–29 + 2026-09-29 Amendment)** | `active` | 2026-09-29 | Order-dependent wherever attention has a gain to lose (21/21 points at e100, 16/21 at e400); anchor share 94.5% (90.9–97.9% CI, n = 32); Wave 29 H29-1 & H29-2 MET | [`AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md`](results/AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md) |
+| **Transfer-Gap Decomposition Task Precondition (2026-09-07)** | `active` | 2026-09-07 | BLOCKED / NO TASK (clause T-4 unsatisfied; dense pole saturates at ≥ 0.9750 across all 6 max_lag values) | [`MEASUREMENT_2026-09-07_THE_DECOMPOSITION_HAS_NO_TASK.md`](results/MEASUREMENT_2026-09-07_THE_DECOMPOSITION_HAS_NO_TASK.md) |
+| **U21 Sleep-Provenance Consolidation** | `exploratory` | 2026-09-29 | 0.0000 mean forgetting / 1.0000 final accuracy across 10 seeds (post-G2 exploratory override) | [`u21_consolidation.md`](results/u21_consolidation.md) |
+| **C3 v2 Production-Engine Credit Assignment vs Depth** | `exploratory` | 2026-09-29 | MEASURED: broadcast & RPE three-factor reach D* = 3; e-prop & DFA D* = none; oracle gradient reference D* = 8 (n = 20) | [`c3_v2_production.md`](results/c3_v2_production.md) |
+| **Weight-Space Programming & Zero-Gradient Surgery** | `exploratory` | 2026-11-02 | DIAGNOSTIC & SURGERY: 0/150 on-disk .weights trained; c1-spike-s 0.4700 → 0.9887; C3 v2 D* = 3 → 8; C2 forgetting 5.1× cut | [`WEIGHT_SPACE_PROGRAMMING.md`](results/WEIGHT_SPACE_PROGRAMMING.md) |
+| **BINN-Hybrid Credit Assignment & Hard-Event Transfer** | `exploratory` | 2026-10-15 | H0 HYBRID_NO_GO (D* = 2); smooth diagnostic direct-terminal D* = 5 collapses to D* = 1 on production hard-event k-WTA | [`RESEARCH_FINDINGS.md`](hybrid-results/RESEARCH_FINDINGS.md) |
+| **November 2026 Performance, Delay-Substrate & Fast-Numerics Series** | `exploratory` | 2026-11-11 | Waves 1–4 exact speedup ~8.1× end-to-end; FMA fast-numerics CLOSED (≤1.11×); Accelerate BLAS passes 2.0× spike bar (2.32× cycles); 24-seed bridge & delay-substrate preregistered | [`PERF_AUDIT_2026-11-02_WAVES_1_3.md`](results/PERF_AUDIT_2026-11-02_WAVES_1_3.md) |
+
+Retired claims and superseded hashes are tracked in [`results/manifest.json`](results/manifest.json) and exported for `binn.vbcr.dev` at [`docs/binn-site-export.json`](docs/binn-site-export.json).
+<!-- END GENERATED: manifest-research-lines -->
 
 ---
 

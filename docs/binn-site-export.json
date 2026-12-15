@@ -1,0 +1,848 @@
+{
+  "schema_version": "1.0.0",
+  "export_contract": "binn.vbcr.dev/manifest/v1",
+  "updated_date": "2026-11-11",
+  "source_manifest": "results/manifest.json",
+  "manifest_sha256": "900507bf2dac31cd400ba337c4e21127743944d655abf1a0ed030c9213e1c058",
+  "results_index_sha256": "2fb176bf439fa164c4b24c02360d7d3764d0ef3eefbbec0023df50d067dfe05b",
+  "shd_anchor": {
+    "platform_fleet": "aarch64-unknown-linux-gnu (glibc fleet)",
+    "configuration": "h128 · published-2ms · adjacent-sum-5 · d32/L4 · e400",
+    "n12_rate_intact": 0.706198,
+    "n12_attn_intact": 0.832008,
+    "n12_gain_intact": 0.12581,
+    "n12_rate_shuffled": 0.693352,
+    "n12_attn_shuffled": 0.698322,
+    "n12_gain_shuffled": 0.004969,
+    "n12_shuffle_drop": 0.133687,
+    "n12_seeds_above_080": 12,
+    "n32_seeds": 32,
+    "n32_gain_intact": 0.127498,
+    "n32_gain_intact_ci95": [
+      0.12275,
+      0.132247
+    ],
+    "n32_gain_shuffled": 0.006998,
+    "n32_gain_shuffled_ci95": [
+      0.002774,
+      0.01136
+    ],
+    "n32_did": 0.1205,
+    "n32_did_ci95": [
+      0.114247,
+      0.126698
+    ],
+    "n32_did_positive_seeds": 32,
+    "n32_order_share": 0.945112,
+    "n32_order_share_ci95": [
+      0.909278,
+      0.979497
+    ],
+    "hidden_shuffled_n": 12,
+    "hidden_shuffled_did": 0.115872,
+    "hidden_shuffled_did_ci95": [
+      0.106117,
+      0.124669
+    ],
+    "hidden_shuffled_positive_seeds": 12,
+    "timescale_half_life_ms": 261.0,
+    "e400_total_points": 21,
+    "e400_gain_to_lose_points": 16,
+    "e100_total_points": 21,
+    "e100_gain_to_lose_points": 21,
+    "claim_scope_amendment": "results/AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md"
+  },
+  "wave29": {
+    "wave": 29,
+    "date": "2026-09-09",
+    "platform": "aarch64-apple-darwin",
+    "source_directory": "results/shd_attention_wave29_local",
+    "report_doc": "results/RESULT_2026-09-09_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md",
+    "prereg_doc": "results/PREREG_2026-09-07_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md",
+    "cell_count": 48,
+    "seed_count": 12,
+    "rate_intact_mean": 0.706787,
+    "rate_deleted_mean": 0.595554,
+    "attention_intact_mean": 0.826082,
+    "attention_deleted_mean": 0.761521,
+    "did_mean": -0.046673,
+    "h29_1_passed_seeds": 12,
+    "h29_2_passed_seeds": 11,
+    "runs": [
+      {
+        "seed": 5290001,
+        "attentionIntact": 0.856448763,
+        "attentionDeleted": 0.777385159,
+        "rateIntact": 0.708922261,
+        "rateDeleted": 0.586572438
+      },
+      {
+        "seed": 5290002,
+        "attentionIntact": 0.84319788,
+        "attentionDeleted": 0.756625442,
+        "rateIntact": 0.704946996,
+        "rateDeleted": 0.60114841
+      },
+      {
+        "seed": 5290003,
+        "attentionIntact": 0.816254417,
+        "attentionDeleted": 0.76369258,
+        "rateIntact": 0.697879859,
+        "rateDeleted": 0.594081272
+      },
+      {
+        "seed": 5290004,
+        "attentionIntact": 0.824646643,
+        "attentionDeleted": 0.761484099,
+        "rateIntact": 0.704946996,
+        "rateDeleted": 0.602031802
+      },
+      {
+        "seed": 5290005,
+        "attentionIntact": 0.809628975,
+        "attentionDeleted": 0.745583039,
+        "rateIntact": 0.712897527,
+        "rateDeleted": 0.594964664
+      },
+      {
+        "seed": 5290006,
+        "attentionIntact": 0.831713781,
+        "attentionDeleted": 0.766784452,
+        "rateIntact": 0.700971731,
+        "rateDeleted": 0.593639576
+      },
+      {
+        "seed": 5290007,
+        "attentionIntact": 0.846731449,
+        "attentionDeleted": 0.750883392,
+        "rateIntact": 0.727031802,
+        "rateDeleted": 0.596289753
+      },
+      {
+        "seed": 5290008,
+        "attentionIntact": 0.82729682,
+        "attentionDeleted": 0.778710247,
+        "rateIntact": 0.701413428,
+        "rateDeleted": 0.597614841
+      },
+      {
+        "seed": 5290009,
+        "attentionIntact": 0.810954064,
+        "attentionDeleted": 0.756625442,
+        "rateIntact": 0.696996466,
+        "rateDeleted": 0.596731449
+      },
+      {
+        "seed": 5290010,
+        "attentionIntact": 0.80565371,
+        "attentionDeleted": 0.767226148,
+        "rateIntact": 0.712014134,
+        "rateDeleted": 0.594081272
+      },
+      {
+        "seed": 5290011,
+        "attentionIntact": 0.81360424,
+        "attentionDeleted": 0.753091873,
+        "rateIntact": 0.719522968,
+        "rateDeleted": 0.595848057
+      },
+      {
+        "seed": 5290012,
+        "attentionIntact": 0.826855124,
+        "attentionDeleted": 0.760159011,
+        "rateIntact": 0.693904594,
+        "rateDeleted": 0.593639576
+      }
+    ],
+    "sources": [
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__s5290001.json",
+        "sha256": "5c85c515231e45bc4badf16bb1e37821f34afb2cf992f53ec31ca3dce8dba2d2"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__s5290002.json",
+        "sha256": "5697a033b1e6535e314baf8072eef63f78ef91294678053b38222e2e1287aa21"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__s5290003.json",
+        "sha256": "2eae88e090d90247abe92c0e0f9609bcb1e3a31244e36ed8ebb8b80f919409f2"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__s5290004.json",
+        "sha256": "63e3872fe279eb0cce73bef3ff4d62a4aad18d0ba51102eedb03747a0658ae37"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__s5290005.json",
+        "sha256": "e72ed6695f833a1970659bfe1e17efe0fb078664b0dcb43ac9eabc0b37b2bba7"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__s5290006.json",
+        "sha256": "45498cf786f11b2b49b1c986d03986d6bf25062d57bc33329db6783685c4e1ae"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__s5290007.json",
+        "sha256": "fb200d126645724cc7eadbd3fea670f9de916e48562b6438f66a3dbfe81f5d07"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__s5290008.json",
+        "sha256": "b04fe02f6e25a16287c793301657a6bf2e71f48fb45709a27cef28cfc88b4d4b"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__s5290009.json",
+        "sha256": "45bd54cbc3503a658306600e298308dfee04b51a8f899fccb060e7a797519a3e"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__s5290010.json",
+        "sha256": "1a67133ccf707e194d5340fb1bf315d24e0f7f80e3ae82742a1131d5cbdcc7fa"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__s5290011.json",
+        "sha256": "59e174e6236db90428e3e0baefd754603064d583110b1346ee0faab8f21fa442"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__s5290012.json",
+        "sha256": "f73fb2c18b33ffb64545c355c2073d8fd5e525e1340aa18add7c4ffade02116a"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__spike-dropout-p90__s5290001.json",
+        "sha256": "c3b043234bdf86afe46e8640f4631b9729cc80d696f822cc351b3c5a4bc6b896"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__spike-dropout-p90__s5290002.json",
+        "sha256": "2c00a01aff4f2a2bddd40c0c9853e0796d743aeca259831df9eb8b8f0e1f5545"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__spike-dropout-p90__s5290003.json",
+        "sha256": "c4d215ae3ae6c445de466f1029fa5f97191447c383df7e07725d2449de63e1a1"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__spike-dropout-p90__s5290004.json",
+        "sha256": "006d3b29609ce700c2ba687082b7431b2f3a1f4a26a49c9bdbdc26862808497d"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__spike-dropout-p90__s5290005.json",
+        "sha256": "a95280013c284a9b3223937bda87976c9bed2b9a756fd03b0cfa87d78f99df41"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__spike-dropout-p90__s5290006.json",
+        "sha256": "89b8da27b02506489013ae671cdf27af86601b5dc37c117b7ef6598da9384b2b"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__spike-dropout-p90__s5290007.json",
+        "sha256": "ea427b02a92503e0c2de7bd8b7c09a647c40b7bfba8a1622048ba845fd802cd8"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__spike-dropout-p90__s5290008.json",
+        "sha256": "abf1f6ef70e58615da21b87d4c9dfc42fb374c97fe437f4edfebbb376e966d08"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__spike-dropout-p90__s5290009.json",
+        "sha256": "7e385816d9db4654940ec0950dfe0bd9df75ce14d4aa3aaccaaaab1a1c7dd88b"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__spike-dropout-p90__s5290010.json",
+        "sha256": "2dfbe259a7387c4d1c7202d71ce3b18f859e5c84e0e503f83077918c5b556c3e"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__spike-dropout-p90__s5290011.json",
+        "sha256": "5aa36ec38910f8566534254cead72b36371ad2564ae8b91983717d3580ee3d88"
+      },
+      {
+        "file": "w29asy__ff-fixed-attn__h128__e400__published-2ms__adjacent-sum-5__d32l4__spike-dropout-p90__s5290012.json",
+        "sha256": "539e981e43646999dcd66dee092a432521416b6590cff25a7ae0ddb3d129e833"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__s5290001.json",
+        "sha256": "d944752c9905a088ace618a65a771d8b249af4012b84b34926b2baa04f310692"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__s5290002.json",
+        "sha256": "404041ef6fe4cf2ee7925220e9a8ee70278d3b0ae488010e0bc86cca7c45105f"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__s5290003.json",
+        "sha256": "08a1cb47ce07f5840d84904f76eac9f0ad49a359960da565d00980650ccf43f0"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__s5290004.json",
+        "sha256": "0961df6116a50e2f2292aeb1fced0273552269ce03cb3e2d24628ded0e5ad8e8"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__s5290005.json",
+        "sha256": "62a215227b259f1c6ad64b303852a2bbe11efea26033af142b5d990c59f3ac5f"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__s5290006.json",
+        "sha256": "8548e76838813da73fde23d333003cf189116075904096ba43395b7547c2378b"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__s5290007.json",
+        "sha256": "f30bc2cae160e99062bede996fac47f6ced1987463d2cbbe69a15ae3c5f6ea42"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__s5290008.json",
+        "sha256": "cc6c18d4d20c7c50d2d6ca8e97893ebef75197aeaf7d485756300091989cffa4"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__s5290009.json",
+        "sha256": "7af2196f452b354b24a3a95ef6c00c30264d66fa1102b2954a6a353c5818b9d0"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__s5290010.json",
+        "sha256": "3d5429d06d934cd4d74980aead9c91fa9bb0bb5aea5d9a77f30b6dbaa14965a8"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__s5290011.json",
+        "sha256": "cf2c3ad7e0ebc392aa350110b0fc1196b9b43f6f1cc67e6e0ca0b32eb4d9718f"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__s5290012.json",
+        "sha256": "2783b42a5dffa27a772bd552bc55cbba18b2ae31926fbfbd092243624c6d159b"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__spike-dropout-p90__s5290001.json",
+        "sha256": "57c8bd25e09f9b24fad5845965cded237ddc8bc55bc56fcd1061a9953fe631c2"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__spike-dropout-p90__s5290002.json",
+        "sha256": "a147f97191df868e31940e9d89187810ea62dd5c9bfc4621e06a767004269b99"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__spike-dropout-p90__s5290003.json",
+        "sha256": "65003c10a860fde14f17dfb0551a1800df0a3980e0d292fe0441ab76fb76839d"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__spike-dropout-p90__s5290004.json",
+        "sha256": "131cce473d549e5074f42563d9332d03653fc667a363b5eae52ee4b766d75dc4"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__spike-dropout-p90__s5290005.json",
+        "sha256": "d87b3b43438b7d59ee811010409a34043dd76dc88bee5ce3deafaf13948fa54c"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__spike-dropout-p90__s5290006.json",
+        "sha256": "41337cea9bff3d53b9398fb6045c9dd661bad345b42df19c80ab4e35986c7c0c"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__spike-dropout-p90__s5290007.json",
+        "sha256": "5c55c64c573c6f9936d214165dbf6af5f3596180304bea78b29c465d82d4a65f"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__spike-dropout-p90__s5290008.json",
+        "sha256": "39a0403c4c8d6ea032f3f23aa92cae58a3d35f54c04afffebb6ad039d7889d1d"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__spike-dropout-p90__s5290009.json",
+        "sha256": "b4a41f16fa5ecc46c2e3f967650f4e943fc177b86f47375d555e9fa9ad4cd1f9"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__spike-dropout-p90__s5290010.json",
+        "sha256": "4ba3a7e8bad48495995e54c896f01985fb187159eebd038f842903eaefbd3d05"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__spike-dropout-p90__s5290011.json",
+        "sha256": "c80ba4e2747aac3e9ea423fec8e6bb5c7bd5187cf8647416baac98860d79d680"
+      },
+      {
+        "file": "w29asy__ff-fixed__h128__e400__published-2ms__adjacent-sum-5__spike-dropout-p90__s5290012.json",
+        "sha256": "0c6df9bd66b4b1bd1345bf512706b0e19d91ba735735ac680c3ec0af1d2b44fc"
+      }
+    ]
+  },
+  "research_lines": [
+    {
+      "id": "c1-matched-controls",
+      "title": "C1 / Gate G2 & Matched Dense-LIF Controls",
+      "category": "Local Credit Assignment",
+      "date": "2026-08-25",
+      "status": "active",
+      "superseded_by": null,
+      "verdict": "Broadcast ±1 three-factor FAIL (0.5000 ff / 0.5100 rec); Matched DFA (0.9925), Matched RL (0.9950), and Discrete EventProp (0.9450) PASS post-repair",
+      "summary": "On the repaired matched dense-LIF forward pass (MATCHED_INPUT_SCALE = 2.0, n = 20), broadcast ±1 three-factor plasticity remains at chance while spatially addressed DFA, REINFORCE×frozen-B, broadcast-graded (0.9975), and discrete EventProp pass.",
+      "headline_metrics": [
+        {
+          "label": "Broadcast ±1 three-factor (ff / rec)",
+          "value": "0.5000 / 0.5100 (FAIL, n = 20)"
+        },
+        {
+          "label": "Matched DFA (ff)",
+          "value": "0.9925 (PASS; broadcast-graded 0.9975)"
+        },
+        {
+          "label": "Matched RL × frozen B (ff)",
+          "value": "0.9950 (PASS)"
+        },
+        {
+          "label": "Discrete EventProp (ff / rec)",
+          "value": "0.9450 / 0.8900 (PASS)"
+        }
+      ],
+      "active_hashes": [
+        "c1-118207fbc3eaba53",
+        "c1-match-6f6000f148f7d30c",
+        "c1-dfa-f79c01ea36fe27d7",
+        "c1-rl-d35e13c758e522f8",
+        "c1-eventprop-f1e841c29755b1c8"
+      ],
+      "retired_hashes": [
+        "c1-match-5dc6822e71229e9e",
+        "c1-dfa-c8c4fe0899908b84",
+        "c1-rl-42eddc9c801308e9",
+        "c1-eventprop-5bb083d5e88d0ad2"
+      ],
+      "source_docs": [
+        "results/RESULT_2026-08-25_MATCHED_ARCH_RERUN.md",
+        "results/PAPER_METRICS_FULL.md"
+      ],
+      "caveats": [
+        "The lead negative is specific to broadcast ±1 three-factor plasticity, not broadcast credit topology in general (broadcast-graded reaches 0.9975).",
+        "Pre-repair 2026-07 matched hashes ran on a silent forward pass and are retired."
+      ]
+    },
+    {
+      "id": "shd-attention",
+      "title": "SHD Temporal Attention Readout (Waves 1–29 + 2026-09-29 Amendment)",
+      "category": "Temporal Information",
+      "date": "2026-09-29",
+      "status": "active",
+      "superseded_by": null,
+      "verdict": "Order-dependent wherever attention has a gain to lose (21/21 points at e100, 16/21 at e400); anchor share 94.5% (90.9–97.9% CI, n = 32); Wave 29 H29-1 & H29-2 MET",
+      "summary": "Adding a non-causal self-attention readout over feedforward LIF spikes reaches 0.8320 (12/12 seeds ≥ 0.80, +0.1258 gain) on SHD. At the n = 32 anchor, bin-shuffling removes 94.5% (95% CI 90.9–97.9%) of the gain (DiD +0.1205, 32/32). Half-loss timescale is 261 ms (Wave 27), and deleting 90% of input spikes grows the relative advantage by 4.67 points (Wave 29, DiD −0.0467, 11/12).",
+      "headline_metrics": [
+        {
+          "label": "Anchor accuracy (n = 12, glibc)",
+          "value": "0.8320 (+0.1258 over rate; 12/12 ≥ 0.80)"
+        },
+        {
+          "label": "Order-dependent share (n = 32 anchor)",
+          "value": "94.5% (95% CI 90.9–97.9%, DiD +0.1205, 32/32)"
+        },
+        {
+          "label": "Gain-to-lose scope (e100 / e400)",
+          "value": "21/21 points at e100; 16/21 points at e400"
+        },
+        {
+          "label": "Wave 29 90% spike deletion (macOS)",
+          "value": "DiD −0.0467 (+4.67 pt advantage growth, 11/12)"
+        }
+      ],
+      "active_hashes": [],
+      "retired_hashes": [],
+      "source_docs": [
+        "results/AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md",
+        "results/DID_INTERVALS_2026-09-29.md",
+        "results/RESULT_2026-09-09_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md",
+        "results/RESULT_2026-09-05_W27_THE_TIMESCALE_IS_261_MS.md"
+      ],
+      "caveats": [
+        "Trained with surrogate-gradient BPTT; does not establish non-backprop local learning.",
+        "The 94.5% share is a single-point anchor measurement (post-hoc, not preregistered) and does not transfer across widths (Spearman ρ = −0.1429)."
+      ]
+    },
+    {
+      "id": "transfer-gap-decomposition",
+      "title": "Transfer-Gap Decomposition Task Precondition (2026-09-07)",
+      "category": "Transfer Barrier",
+      "date": "2026-09-07",
+      "status": "active",
+      "superseded_by": null,
+      "verdict": "BLOCKED / NO TASK (clause T-4 unsatisfied; dense pole saturates at ≥ 0.9750 across all 6 max_lag values)",
+      "summary": "Exhaustively sweeping the only reachable difficulty knob (max_lag 1..=6 at fixed sequence_len = 8) across n = 20 seeds shows the dense matched ceiling stays at 0.9750–1.0000 and never enters the preregistered 0.7–0.9 band, blocking the 160-cell transfer-gap decomposition wave.",
+      "headline_metrics": [
+        {
+          "label": "Sweep range (max_lag)",
+          "value": "1..=6 (n = 20 seeds, exhaustive)"
+        },
+        {
+          "label": "Gradient ceiling minimum",
+          "value": "0.9750 (at max_lag = 5; 1.0000 at lag 6)"
+        },
+        {
+          "label": "Clause T-4 target band",
+          "value": "0.70–0.90 (unsatisfied on available tasks)"
+        }
+      ],
+      "active_hashes": [
+        "c1-match-6f6000f148f7d30c",
+        "c1-dfa-f79c01ea36fe27d7",
+        "c1-rl-d35e13c758e522f8"
+      ],
+      "retired_hashes": [],
+      "source_docs": [
+        "results/MEASUREMENT_2026-09-07_THE_DECOMPOSITION_HAS_NO_TASK.md",
+        "results/PREREG_2026-09-07_THE_TRANSFER_GAP_DECOMPOSITION.md"
+      ],
+      "caveats": [
+        "This is a precondition measurement, not a BINN verdict; degraded RL controls enter 0.7–0.9 by construction and are excluded by T-4."
+      ]
+    },
+    {
+      "id": "u21-consolidation",
+      "title": "U21 Sleep-Provenance Consolidation",
+      "category": "Continual Learning",
+      "date": "2026-09-29",
+      "status": "exploratory",
+      "superseded_by": null,
+      "verdict": "0.0000 mean forgetting / 1.0000 final accuracy across 10 seeds (post-G2 exploratory override)",
+      "summary": "Pairing dual-store fast/slow weights with decoupled coordinate-wise erase/write gating, homeostatic dormancy renewal, and bipartite episodic provenance eliminates catastrophic forgetting (0.0000 vs 0.8000 for no-sleep, exact-replay, and naive offline-local-consolidation) without disclosing labels during sleep.",
+      "headline_metrics": [
+        {
+          "label": "sleep-provenance-consolidation",
+          "value": "0.0000 forgetting / 1.0000 final accuracy (n = 10)"
+        },
+        {
+          "label": "exact-replay & offline-local baselines",
+          "value": "0.8000 forgetting / 0.2000 final accuracy (n = 10)"
+        },
+        {
+          "label": "Label disclosure in sleep",
+          "value": "None (locally predicted assembly reinforced)"
+        }
+      ],
+      "active_hashes": [
+        "c1-118207fbc3eaba53"
+      ],
+      "retired_hashes": [],
+      "source_docs": [
+        "results/u21_consolidation.md"
+      ],
+      "caveats": [
+        "Exploratory post-G2 override; canonical C1 Gate G2 (c1-118207fbc3eaba53) remains FAIL."
+      ]
+    },
+    {
+      "id": "c3-v2-depth",
+      "title": "C3 v2 Production-Engine Credit Assignment vs Depth",
+      "category": "Compositional Depth",
+      "date": "2026-09-29",
+      "status": "exploratory",
+      "superseded_by": null,
+      "verdict": "MEASURED: broadcast & RPE three-factor reach D* = 3; e-prop & DFA D* = none; oracle gradient reference D* = 8 (n = 20)",
+      "summary": "On the real event-engine transition substrate (depths 1..=8, 20 seeds, 0.650 floor, forward parity PASS), terminal-reward three-factor rules clear depth 3 and collapse at depth 4 (0.2615 broadcast, 0.6048 RPE), while the matched-forward oracle gradient reference solves all 8 depths (1.0000 at D = 2..8).",
+      "headline_metrics": [
+        {
+          "label": "broadcast-three-factor / rpe-three-factor",
+          "value": "D* = 3 (D = 4 mean 0.2615 / 0.6048)"
+        },
+        {
+          "label": "eprop-postsynaptic / dfa-fixed-feedback",
+          "value": "D* = none (below 0.650 at all depths)"
+        },
+        {
+          "label": "matched-forward-oracle-gradient-reference",
+          "value": "D* = 8 (1.0000 at depths 2–8, n = 20)"
+        }
+      ],
+      "active_hashes": [
+        "c3v2-broadcast-three-factor-c97b35589d7791c1",
+        "c3v2-rpe-three-factor-c0469d6f35801d37",
+        "c3v2-eprop-postsynaptic-d2b46d8fae0b8981",
+        "c3v2-dfa-fixed-feedback-9ad49817f517bead",
+        "c3v2-matched-forward-oracle-gradient-reference-5582ce8e7c3d56a9"
+      ],
+      "retired_hashes": [],
+      "source_docs": [
+        "results/c3_v2_production.md"
+      ],
+      "caveats": [
+        "Exploratory post-G2 preregistration; canonical C1 Gate G2 remains FAIL."
+      ]
+    },
+    {
+      "id": "weight-space-programming",
+      "title": "Weight-Space Programming & Zero-Gradient Surgery",
+      "category": "Diagnostics & Synthesis",
+      "date": "2026-11-02",
+      "status": "exploratory",
+      "superseded_by": null,
+      "verdict": "DIAGNOSTIC & SURGERY: 0/150 on-disk .weights trained; c1-spike-s 0.4700 → 0.9887; C3 v2 D* = 3 → 8; C2 forgetting 5.1× cut",
+      "summary": "Direct weight-space auditing and closed-form zero-gradient interventions diagnose local-learning collapse across C1, C2, C3 v2, and SHD: programming a 4-cell 2-hop motif (0.401% of CSR edges) lifts natural-spiking c1-spike-s from 0.4700 to 0.9887; tiling a locally learned D = 1 block extends C3 v2 from D* = 3 to D* = 8 at 1.0000 accuracy; phase-boundary weight locking cuts C2 forgetting 5.1× (0.8948 → 0.1760).",
+      "headline_metrics": [
+        {
+          "label": "On-disk .weights provenance audit",
+          "value": "0 / 150 post-training checkpoints (all Glorot init)"
+        },
+        {
+          "label": "c1-spike-s 2-hop WSP motif (n = 20)",
+          "value": "0.4700 → 0.9887 (0.401% CSR edges, sparsity 0.01562)"
+        },
+        {
+          "label": "C3 v2 local D = 1 tiling (0 grads)",
+          "value": "D* = 3 → D* = 8 at 1.0000 accuracy"
+        },
+        {
+          "label": "C2 phase-boundary locking",
+          "value": "0.8948 → 0.1760 forgetting (5.1× reduction, 0 replay)"
+        }
+      ],
+      "active_hashes": [
+        "c1-c3e47b1e5f564df6"
+      ],
+      "retired_hashes": [],
+      "source_docs": [
+        "results/WEIGHT_SPACE_PROGRAMMING.md"
+      ],
+      "caveats": [
+        "Demonstrates structural weight-space representability and surgical repair, not autonomous online discovery by local plasticity."
+      ]
+    },
+    {
+      "id": "binn-hybrid",
+      "title": "BINN-Hybrid Credit Assignment & Hard-Event Transfer",
+      "category": "Hybrid Successor Line",
+      "date": "2026-10-15",
+      "status": "exploratory",
+      "superseded_by": null,
+      "verdict": "H0 HYBRID_NO_GO (D* = 2); smooth diagnostic direct-terminal D* = 5 collapses to D* = 1 on production hard-event k-WTA",
+      "summary": "Across 20 development seeds and depths 1–8 (11,200 sweep rows each), smooth relaxation reaches D* = 3 for least-squares postsynaptic credit and D* = 5 for direct terminal gradients, but production hard-event k-WTA collapses all non-privileged arms to D* = 1 (privileged intermediate targets remain D* = 8).",
+      "headline_metrics": [
+        {
+          "label": "H0 protocol verdict",
+          "value": "HYBRID_NO_GO (terminal-teacher D* = 2)"
+        },
+        {
+          "label": "Smooth diagnostic D* (post / LS / direct / priv)",
+          "value": "none / 3 / 5 / 8"
+        },
+        {
+          "label": "Production event-engine D* (post / LS / direct / priv)",
+          "value": "1 / 1 / 1 / 8"
+        },
+        {
+          "label": "Production eligibility support",
+          "value": "3.1% (D = 1) to 6.2% (D = 8) of edges"
+        }
+      ],
+      "active_hashes": [
+        "binn-hybrid-h0-v3-caedeec1a47475a5",
+        "binn-hybrid-diagnostic-v3-fe72201b01e57cfe",
+        "binn-hybrid-production-diagnostic-v3-f72033fbf6906b99",
+        "binn-hybrid-winner-temp-v1-fa7710de68ad7bfe"
+      ],
+      "retired_hashes": [],
+      "source_docs": [
+        "hybrid-results/RESEARCH_FINDINGS.md",
+        "BINN_HYBRID_PROTOCOL.md"
+      ],
+      "caveats": [
+        "Development-only diagnostic studies cannot reverse H0 HYBRID_NO_GO; evidence lives under hybrid-results/, never results/."
+      ]
+    },
+    {
+      "id": "fast-numerics-2026-11",
+      "title": "November 2026 Performance, Delay-Substrate & Fast-Numerics Series",
+      "category": "Performance & Next-Wave Engineering",
+      "date": "2026-11-11",
+      "status": "exploratory",
+      "superseded_by": null,
+      "verdict": "Waves 1–4 exact speedup ~8.1× end-to-end; FMA fast-numerics CLOSED (≤1.11×); Accelerate BLAS passes 2.0× spike bar (2.32× cycles); 24-seed bridge & delay-substrate preregistered",
+      "summary": "Exact-mode performance Waves 1–4 cut c1 --micro from 844.0 ms to 104.3 ms (~8.1×) with bit-exact replay. On the SHD attention cell, the Nov 11 fast-numerics spike closed FMA (1.02–1.11× cycles) while Apple Accelerate BLAS cleared the 2.0× bar (2.32× fewer cycles at 3 threads, clean A/A), motivating a 24-seed Mac-exact equivalence bridge. Separately, attention on the DCLS 25-tap delay substrate is preregistered on c8g.8xlarge with a Nov 11 padded-batch amendment.",
+      "headline_metrics": [
+        {
+          "label": "Exact Waves 1–4 c1 --micro speedup",
+          "value": "~8.1× (844.0 ms → 104.3 ms, bit-exact)"
+        },
+        {
+          "label": "Fast-numerics FMA spike",
+          "value": "CLOSED (1.022×–1.114× cycles; below 2.0× bar)"
+        },
+        {
+          "label": "Fast-numerics Accelerate BLAS spike",
+          "value": "PASSES 2.0× bar (2.32× cycles at 3 threads, clean A/A)"
+        },
+        {
+          "label": "Bridging & delay-substrate registrations",
+          "value": "24-seed Mac-exact TOST bridge; DCLS padded-batch amendment"
+        }
+      ],
+      "active_hashes": [],
+      "retired_hashes": [],
+      "source_docs": [
+        "results/PERF_AUDIT_2026-11-02_WAVES_1_3.md",
+        "results/PREREG_2026-11-08_ATTENTION_ON_THE_DELAY_SUBSTRATE.md",
+        "results/AMENDMENT_2026-11-11_THE_READ_OUT_SEES_THE_PADDED_BATCH.md",
+        "results/PLAN_2026-11-11_FAST_NUMERICS_SERIES.md",
+        "results/MEASUREMENT_2026-11-11_FAST_NUMERICS_SPIKE.md",
+        "results/PREREG_2026-11-11_FAST_NUMERICS_BRIDGE.md"
+      ],
+      "caveats": [
+        "Accelerate BLAS is macOS-only and OS-dependent; no fast-numerics results are attested until the 24-seed bridge completes.",
+        "PREREG_2026-11-08 and PREREG_2026-11-11 carry DRAFT status notes prior to stage-1 execution."
+      ]
+    }
+  ],
+  "retired_claims": [
+    {
+      "id": "shd-anchor-96-percent-n12",
+      "status": "superseded",
+      "retired_claim": "About 96% of the SHD intact attention advantage is lost under bin-shuffling (n = 12, Wave 9 point ratio with no confidence interval).",
+      "superseded_by": "shd-anchor-94-5-percent-n32",
+      "replacement_claim": "At the n = 32 anchor, destroying temporal order removes 94.5% of the intact gain (95% paired bootstrap CI: 90.9–97.9%, DiD +0.1205, 32/32 seeds; single-point post-hoc measurement that does not transfer across widths).",
+      "retired_on": "2026-09-29",
+      "reason": "The 2026-09-29 amendment replaced the n = 12 point ratio with the n = 32 ratio of seed means and a paired bootstrap 95% confidence interval from scripts/did_confidence_intervals.py --share.",
+      "source_doc": "results/AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md"
+    },
+    {
+      "id": "shd-did-present-everywhere",
+      "status": "superseded",
+      "retired_claim": "The attention readout's order-dependence is present everywhere across all 21 operating points at e400.",
+      "superseded_by": "shd-did-where-gain-to-lose",
+      "replacement_claim": "Wherever the readout has a gain to lose (intact gain ≥ +0.03), that gain depends on temporal order: 21/21 operating points at e100 and 16/21 operating points at e400.",
+      "retired_on": "2026-09-29",
+      "reason": "At e400, five wide/shallow operating points have intact gain below +0.03 where a positive DiD reflects negative shuffled gain rather than lost intact temporal advantage.",
+      "source_doc": "results/AMENDMENT_2026-09-29_THE_CLAIM_IS_WHERE_THERE_IS_A_GAIN_TO_LOSE.md"
+    },
+    {
+      "id": "c1-eventprop-pre-repair-fail",
+      "status": "withdrawn",
+      "retired_claim": "Discrete EventProp H2H FAIL (0.5000) under retired hash c1-eventprop-5bb083d5e88d0ad2, and pre-repair silent-init DFA (0.9387) / RL (0.9200) figures.",
+      "superseded_by": "c1-eventprop-f1e841c29755b1c8",
+      "replacement_claim": "Post-repair (MATCHED_INPUT_SCALE = 2.0, mixed into hashes), Discrete EventProp PASSes at 0.9450 ff / 0.8900 rec (c1-eventprop-f1e841c29755b1c8); Matched DFA reaches 0.9925 (c1-dfa-f79c01ea36fe27d7); Matched RL reaches 0.9950 (c1-rl-d35e13c758e522f8).",
+      "retired_on": "2026-08-25",
+      "reason": "The 2026-07 matched forward pass used MATCHED_INPUT_SCALE = 0.5 (omitted from the hash) and emitted zero spikes at every seed, leaving EventProp with no spikes to differentiate through.",
+      "source_doc": "results/RESULT_2026-08-25_MATCHED_ARCH_RERUN.md"
+    }
+  ],
+  "hash_registry": {
+    "active": [
+      {
+        "hash": "c1-match-6f6000f148f7d30c",
+        "suite": "matched-arch",
+        "config_file": "binn-lab/src/match_config.rs",
+        "status": "active",
+        "description": "Scientific matched broadcast ±1 three-factor control (MATCHED_INPUT_SCALE = 2.0, mixed in)"
+      },
+      {
+        "hash": "c1-dfa-f79c01ea36fe27d7",
+        "suite": "matched-dfa",
+        "config_file": "binn-lab/src/dfa_match_config.rs",
+        "status": "active",
+        "description": "Scientific matched DFA control (MATCHED_INPUT_SCALE = 2.0, mixed in)"
+      },
+      {
+        "hash": "c1-rl-d35e13c758e522f8",
+        "suite": "matched-rl",
+        "config_file": "binn-lab/src/rl_match_config.rs",
+        "status": "active",
+        "description": "Scientific matched REINFORCE × frozen B control (MATCHED_INPUT_SCALE = 2.0, mixed in)"
+      },
+      {
+        "hash": "c1-eventprop-f1e841c29755b1c8",
+        "suite": "matched-eventprop",
+        "config_file": "binn-lab/src/eventprop_match_config.rs",
+        "status": "active",
+        "description": "Scientific discrete EventProp H2H vs SuperSpike (MATCHED_INPUT_SCALE = 2.0, mixed in)"
+      }
+    ],
+    "retired": [
+      {
+        "hash": "c1-match-5dc6822e71229e9e",
+        "suite": "matched-arch",
+        "config_file": "binn-lab/src/match_config.rs",
+        "status": "superseded",
+        "superseded_by": "c1-match-6f6000f148f7d30c",
+        "retired_on": "2026-08-25",
+        "reason": "Pre-repair scientific preset (MATCHED_INPUT_SCALE = 0.5 omitted from hash)."
+      },
+      {
+        "hash": "c1-match-85e9548f0615b85a",
+        "suite": "matched-arch",
+        "config_file": "binn-lab/src/match_config.rs",
+        "status": "superseded",
+        "superseded_by": "c1-match-6f6000f148f7d30c",
+        "retired_on": "2026-08-25",
+        "reason": "Pre-repair quick preset retired when MATCHED_INPUT_SCALE was mixed into the hash."
+      },
+      {
+        "hash": "c1-match-b46b23549b37d90a",
+        "suite": "matched-arch",
+        "config_file": "binn-lab/src/match_config.rs",
+        "status": "superseded",
+        "superseded_by": "c1-match-6f6000f148f7d30c",
+        "retired_on": "2026-08-25",
+        "reason": "Pre-repair ep4 undertrain preset retired when MATCHED_INPUT_SCALE was mixed into the hash."
+      },
+      {
+        "hash": "c1-match-4f37c70adaf02102",
+        "suite": "matched-arch",
+        "config_file": "binn-lab/src/match_config.rs",
+        "status": "superseded",
+        "superseded_by": "c1-match-6f6000f148f7d30c",
+        "retired_on": "2026-08-25",
+        "reason": "Pre-repair replay preset retired when MATCHED_INPUT_SCALE was mixed into the hash."
+      },
+      {
+        "hash": "c1-dfa-c8c4fe0899908b84",
+        "suite": "matched-dfa",
+        "config_file": "binn-lab/src/dfa_match_config.rs",
+        "status": "superseded",
+        "superseded_by": "c1-dfa-f79c01ea36fe27d7",
+        "retired_on": "2026-08-25",
+        "reason": "Pre-repair scientific DFA preset on silent forward pass (MATCHED_INPUT_SCALE = 0.5 omitted)."
+      },
+      {
+        "hash": "c1-dfa-c887a1117d28d518",
+        "suite": "matched-dfa",
+        "config_file": "binn-lab/src/dfa_match_config.rs",
+        "status": "superseded",
+        "superseded_by": "c1-dfa-f79c01ea36fe27d7",
+        "retired_on": "2026-08-25",
+        "reason": "Pre-repair quick DFA preset retired when MATCHED_INPUT_SCALE was mixed into the hash."
+      },
+      {
+        "hash": "c1-rl-42eddc9c801308e9",
+        "suite": "matched-rl",
+        "config_file": "binn-lab/src/rl_match_config.rs",
+        "status": "superseded",
+        "superseded_by": "c1-rl-d35e13c758e522f8",
+        "retired_on": "2026-08-25",
+        "reason": "Pre-repair scientific RL preset on silent forward pass (MATCHED_INPUT_SCALE = 0.5 omitted)."
+      },
+      {
+        "hash": "c1-rl-9a41bc8f876617a5",
+        "suite": "matched-rl",
+        "config_file": "binn-lab/src/rl_match_config.rs",
+        "status": "superseded",
+        "superseded_by": "c1-rl-d35e13c758e522f8",
+        "retired_on": "2026-08-25",
+        "reason": "Pre-repair quick RL preset retired when MATCHED_INPUT_SCALE was mixed into the hash."
+      },
+      {
+        "hash": "c1-rl-ef504db58916720d",
+        "suite": "matched-rl",
+        "config_file": "binn-lab/src/rl_match_config.rs",
+        "status": "superseded",
+        "superseded_by": "c1-rl-d35e13c758e522f8",
+        "retired_on": "2026-08-25",
+        "reason": "Pre-repair v11 graded-primary RL preset retired when MATCHED_INPUT_SCALE was mixed into the hash."
+      },
+      {
+        "hash": "c1-rl-8f65af11eb7af21d",
+        "suite": "matched-rl",
+        "config_file": "binn-lab/src/rl_match_config.rs",
+        "status": "superseded",
+        "superseded_by": "c1-rl-d35e13c758e522f8",
+        "retired_on": "2026-08-25",
+        "reason": "Pre-repair v11 quick RL preset retired when MATCHED_INPUT_SCALE was mixed into the hash."
+      },
+      {
+        "hash": "c1-eventprop-5bb083d5e88d0ad2",
+        "suite": "matched-eventprop",
+        "config_file": "binn-lab/src/eventprop_match_config.rs",
+        "status": "withdrawn",
+        "superseded_by": "c1-eventprop-f1e841c29755b1c8",
+        "retired_on": "2026-08-25",
+        "reason": "Pre-repair scientific EventProp preset (MATCHED_INPUT_SCALE = 0.5 omitted; silent forward pass)."
+      },
+      {
+        "hash": "c1-eventprop-d664f18d1390a416",
+        "suite": "matched-eventprop",
+        "config_file": "binn-lab/src/eventprop_match_config.rs",
+        "status": "withdrawn",
+        "superseded_by": "c1-eventprop-f1e841c29755b1c8",
+        "retired_on": "2026-08-25",
+        "reason": "Pre-repair quick EventProp preset retired when MATCHED_INPUT_SCALE was mixed into the hash."
+      }
+    ]
+  }
+}
