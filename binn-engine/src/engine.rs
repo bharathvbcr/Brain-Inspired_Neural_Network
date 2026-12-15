@@ -1683,15 +1683,9 @@ mod tests {
                 assert_eq!(eng_par.cell_theta(id).to_bits(), aos.theta.to_bits());
                 assert_eq!(eng_seq.cell_last(id), aos.last);
                 assert_eq!(eng_par.cell_last(id), aos.last);
-                for b in 0..K {
-                    assert_eq!(
-                        eng_seq.cell_v_dend(id)[b].to_bits(),
-                        aos.v_dend[b].to_bits()
-                    );
-                    assert_eq!(
-                        eng_par.cell_v_dend(id)[b].to_bits(),
-                        aos.v_dend[b].to_bits()
-                    );
+                for (b, &aos_vd) in aos.v_dend.iter().enumerate() {
+                    assert_eq!(eng_seq.cell_v_dend(id)[b].to_bits(), aos_vd.to_bits());
+                    assert_eq!(eng_par.cell_v_dend(id)[b].to_bits(), aos_vd.to_bits());
                 }
             }
         }
