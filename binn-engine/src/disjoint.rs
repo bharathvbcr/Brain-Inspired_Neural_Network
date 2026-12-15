@@ -17,10 +17,10 @@ struct SyncMutPtr<T> {
     len: usize,
 }
 
-// SAFETY: `SyncMutPtr<T>` is only used inside `par_for_each_disjoint_cells` and
+// `SyncMutPtr<T>` is only used inside `par_for_each_disjoint_cells` and
 // `par_for_each_disjoint_slices`, which guarantee that every parallel task
-// touches a pairwise-disjoint element or sub-slice of the underlying `&mut [T]`,
-// and `T: Send` permits moving/mutating elements across threads.
+// touches a pairwise-disjoint element or sub-slice of the underlying `&mut [T]`.
+// SAFETY: disjoint-access invariant is upheld by callers and `T: Send` permits cross-thread access.
 unsafe impl<T: Send> Sync for SyncMutPtr<T> {}
 
 impl<T> SyncMutPtr<T> {
@@ -40,6 +40,7 @@ impl<T> SyncMutPtr<T> {
     /// `self.ptr.add(index)`.
     #[inline]
     #[allow(clippy::mut_from_ref)]
+    // SAFETY: caller upholds bounds (`index < self.len`) and disjoint-access invariant.
     unsafe fn get_mut(&self, index: usize) -> &mut T {
         debug_assert!(index < self.len);
         &mut *self.ptr.add(index)
@@ -53,6 +54,7 @@ impl<T> SyncMutPtr<T> {
     /// aliases any element in `[start..end)`.
     #[inline]
     #[allow(clippy::mut_from_ref)]
+    // SAFETY: caller upholds bounds (`start <= end <= self.len`) and disjoint-slice invariant.
     unsafe fn slice_mut(&self, start: usize, end: usize) -> &mut [T] {
         debug_assert!(start <= end && end <= self.len);
         std::slice::from_raw_parts_mut(self.ptr.add(start), end - start)
@@ -144,7 +146,6 @@ pub(crate) fn par_for_each_disjoint_cells<J, E, F>(
         let ev_start = bucket_offsets[i];
         let ev_end = bucket_offsets[i + 1];
 
-        // SAFETY:
         // 1. `active_cells` contains pairwise-distinct in-bounds indices into
         //    `cells` (enforced by `cell_to_active` deduplication and verified
         //    by `debug_assert!` above). Since `i` is unique per invocation,
@@ -154,6 +155,7 @@ pub(crate) fn par_for_each_disjoint_cells<J, E, F>(
         //    ranges `[ev_start, ev_end)` are pairwise disjoint and in bounds.
         // 3. Neither `cells` nor `grouped_events` is accessed outside this
         //    parallel scope while `par_iter_mut` is executing.
+        // SAFETY: disjoint cell and event slice invariants (1)-(3) hold above.
         let (cell, ev_slice) = unsafe {
             (
                 cells_ptr.get_mut(cell_idx),
@@ -203,12 +205,12 @@ pub(crate) fn par_for_each_disjoint_slices<M, T, F>(
         let start = offsets[i];
         let end = offsets[i + 1];
 
-        // SAFETY:
         // 1. `offsets` is monotonically non-decreasing with
         //    `offsets[n] <= buf.len()`, so `[start, end)` is in bounds and
         //    pairwise disjoint across distinct `i`.
         // 2. `buf` is exclusively borrowed for the duration of this function
         //    and is not accessed elsewhere while `par_iter_mut` runs.
+        // SAFETY: disjoint sub-slice invariants (1)-(2) hold above.
         let slice = unsafe { buf_ptr.slice_mut(start, end) };
         f(i, slot, slice);
     });
