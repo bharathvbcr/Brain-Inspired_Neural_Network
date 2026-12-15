@@ -9,13 +9,16 @@
 
 use std::collections::BTreeSet;
 
-use binn_areas::{k_wta, wire, Area, AreaRole, Pos, WiringPrior};
+use binn_areas::{k_wta, wire, Area, AreaRole, Phase, Pos, WiringPrior};
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
     ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample,
 };
 use binn_engine::{CellId, Engine};
-use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL};
+use binn_learn::{
+    C2ReplayBaseline, Modulators, PostSynapticCredit, ReplayExample, SpikingEpisodicTrace,
+    SpikingSleepConsolidator, ThreeFactor, C2_REPLAY_BASELINE_LABEL,
+};
 
 use crate::c2_config::C2Config;
 use crate::runner::clear_eligibility;
@@ -66,6 +69,46 @@ impl GateG3Verdict {
     }
 }
 
+/// Multi-seed spread summary (mean, sample standard deviation, min, max).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MetricSpread {
+    pub mean: f32,
+    pub std_dev: f32,
+    pub min: f32,
+    pub max: f32,
+}
+
+impl MetricSpread {
+    /// Compute mean, sample standard deviation, min, and max from an iterator.
+    pub fn from_values(iter: impl Iterator<Item = f32>) -> Self {
+        let v: Vec<f32> = iter.collect();
+        if v.is_empty() {
+            return Self {
+                mean: 0.0,
+                std_dev: 0.0,
+                min: 0.0,
+                max: 0.0,
+            };
+        }
+        let n = v.len() as f32;
+        let mean = v.iter().sum::<f32>() / n;
+        let min = v.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let std_dev = if v.len() > 1 {
+            let var = v.iter().map(|&x| (x - mean) * (x - mean)).sum::<f32>() / (n - 1.0);
+            var.max(0.0).sqrt()
+        } else {
+            0.0
+        };
+        Self {
+            mean,
+            std_dev,
+            min,
+            max,
+        }
+    }
+}
+
 /// Per-seed C2 outcomes.
 #[derive(Clone, Debug)]
 pub struct C2SeedResult {
@@ -90,6 +133,16 @@ pub struct C2SeedResult {
     pub final_accuracy_local: f32,
     /// Final mean accuracy on all classes (baseline).
     pub final_accuracy_baseline: f32,
+    /// Mean GC7 activity sparsity (`winners / N`) logged during wake cycles.
+    pub wake_activity_sparsity: f32,
+    /// Mean GC7 activity sparsity (`winners / N`) logged during sleep cycles.
+    pub sleep_activity_sparsity: f32,
+    /// Minimum `HomeostaticRenewal::active_plastic_fraction()` observed across all phases.
+    pub min_active_plastic_fraction: f32,
+    /// Peak resident bytes of buffered `SpikingEpisodicTrace` events.
+    pub trace_buffer_bytes: usize,
+    /// Exact resident bytes of the `C2ReplayBaseline` raw-example buffer.
+    pub baseline_replay_bytes: usize,
 }
 
 /// Aggregated C2 report.
@@ -105,6 +158,15 @@ pub struct C2Report {
     pub mean_forgetting_high: f32,
     pub mean_forgetting_low: f32,
     pub mean_forgetting_shuffle: f32,
+    pub forgetting_local_spread: MetricSpread,
+    pub forgetting_baseline_spread: MetricSpread,
+    pub accuracy_local_spread: MetricSpread,
+    pub accuracy_baseline_spread: MetricSpread,
+    pub mean_wake_activity_sparsity: f32,
+    pub mean_sleep_activity_sparsity: f32,
+    pub min_active_plastic_fraction: f32,
+    pub max_trace_buffer_bytes: usize,
+    pub baseline_replay_bytes: usize,
     pub intervention_direction_ok: bool,
     pub below_baseline: bool,
     pub verdict: GateG3Verdict,
@@ -134,11 +196,33 @@ impl C2Runner {
             seeds.push(run_c2_seed(config, seed));
         }
 
-        let mean_forgetting_local = mean_f32(seeds.iter().map(|s| s.mean_forgetting_local));
-        let mean_forgetting_baseline = mean_f32(seeds.iter().map(|s| s.mean_forgetting_baseline));
+        let forgetting_local_spread =
+            MetricSpread::from_values(seeds.iter().map(|s| s.mean_forgetting_local));
+        let forgetting_baseline_spread =
+            MetricSpread::from_values(seeds.iter().map(|s| s.mean_forgetting_baseline));
+        let accuracy_local_spread =
+            MetricSpread::from_values(seeds.iter().map(|s| s.final_accuracy_local));
+        let accuracy_baseline_spread =
+            MetricSpread::from_values(seeds.iter().map(|s| s.final_accuracy_baseline));
+
+        let mean_forgetting_local = forgetting_local_spread.mean;
+        let mean_forgetting_baseline = forgetting_baseline_spread.mean;
         let mean_forgetting_high = mean_f32(seeds.iter().map(|s| s.forgetting_force_high));
         let mean_forgetting_low = mean_f32(seeds.iter().map(|s| s.forgetting_force_low));
         let mean_forgetting_shuffle = mean_f32(seeds.iter().map(|s| s.forgetting_shuffle));
+        let mean_wake_activity_sparsity = mean_f32(seeds.iter().map(|s| s.wake_activity_sparsity));
+        let mean_sleep_activity_sparsity =
+            mean_f32(seeds.iter().map(|s| s.sleep_activity_sparsity));
+        let min_active_plastic_fraction = seeds
+            .iter()
+            .map(|s| s.min_active_plastic_fraction)
+            .fold(1.0f32, f32::min);
+        let max_trace_buffer_bytes = seeds
+            .iter()
+            .map(|s| s.trace_buffer_bytes)
+            .max()
+            .unwrap_or(0);
+        let baseline_replay_bytes = seeds.first().map(|s| s.baseline_replay_bytes).unwrap_or(0);
 
         // Predicted direction: higher forced overlap → more forgetting.
         let intervention_direction_ok = mean_forgetting_high > mean_forgetting_low + 1e-6;
@@ -163,6 +247,15 @@ impl C2Runner {
             mean_forgetting_high,
             mean_forgetting_low,
             mean_forgetting_shuffle,
+            forgetting_local_spread,
+            forgetting_baseline_spread,
+            accuracy_local_spread,
+            accuracy_baseline_spread,
+            mean_wake_activity_sparsity,
+            mean_sleep_activity_sparsity,
+            min_active_plastic_fraction,
+            max_trace_buffer_bytes,
+            baseline_replay_bytes,
             intervention_direction_ok,
             below_baseline,
             verdict,
@@ -182,6 +275,10 @@ impl C2Runner {
         md.push_str(&format!(
             "- protocol version: {}\n",
             report.protocol_version
+        ));
+        md.push_str(&format!(
+            "- sleep consolidation: {}\n",
+            config.sleep_consolidation
         ));
         md.push_str(&format!("- quick/PILOT: {}\n", config.quick));
         md.push_str(&format!("- seeds: {}\n", config.n_seeds));
@@ -204,17 +301,65 @@ impl C2Runner {
              | mean forgetting (local) | {:.4} |\n\
              | mean forgetting (replay baseline) | {:.4} |\n\
              | local below baseline | {} |\n\
+             | mean final accuracy (local) | {:.4} |\n\
+             | mean final accuracy (replay baseline) | {:.4} |\n\
              | forgetting force-high | {:.4} |\n\
              | forgetting force-low | {:.4} |\n\
              | forgetting shuffle | {:.4} |\n\
-             | intervention direction (high > low) | {} |\n\n",
+             | intervention direction (high > low) | {} |\n\
+             | wake activity sparsity (GC7, cap k/N={:.4}) | {:.4} |\n\
+             | sleep activity sparsity (GC7, cap k/N={:.4}) | {:.4} |\n\
+             | min active plastic fraction | {:.4} |\n\
+             | trace ring buffer bytes (peak) | {} B |\n\
+             | replay baseline buffer bytes ({} examples) | {} B |\n\n",
             report.mean_forgetting_local,
             report.mean_forgetting_baseline,
             report.below_baseline,
+            report.accuracy_local_spread.mean,
+            report.accuracy_baseline_spread.mean,
             report.mean_forgetting_high,
             report.mean_forgetting_low,
             report.mean_forgetting_shuffle,
-            report.intervention_direction_ok
+            report.intervention_direction_ok,
+            config.nominal_activity_fraction(),
+            report.mean_wake_activity_sparsity,
+            config.nominal_activity_fraction(),
+            report.mean_sleep_activity_sparsity,
+            report.min_active_plastic_fraction,
+            report.max_trace_buffer_bytes,
+            config.baseline_replay_capacity,
+            report.baseline_replay_bytes
+        ));
+
+        md.push_str("## Multi-seed spread\n\n");
+        md.push_str("| metric | mean | std | min | max |\n|---|---:|---:|---:|---:|\n");
+        md.push_str(&format!(
+            "| forgetting (local) | {:.4} | {:.4} | {:.4} | {:.4} |\n",
+            report.forgetting_local_spread.mean,
+            report.forgetting_local_spread.std_dev,
+            report.forgetting_local_spread.min,
+            report.forgetting_local_spread.max
+        ));
+        md.push_str(&format!(
+            "| forgetting (replay baseline) | {:.4} | {:.4} | {:.4} | {:.4} |\n",
+            report.forgetting_baseline_spread.mean,
+            report.forgetting_baseline_spread.std_dev,
+            report.forgetting_baseline_spread.min,
+            report.forgetting_baseline_spread.max
+        ));
+        md.push_str(&format!(
+            "| final accuracy (local) | {:.4} | {:.4} | {:.4} | {:.4} |\n",
+            report.accuracy_local_spread.mean,
+            report.accuracy_local_spread.std_dev,
+            report.accuracy_local_spread.min,
+            report.accuracy_local_spread.max
+        ));
+        md.push_str(&format!(
+            "| final accuracy (replay baseline) | {:.4} | {:.4} | {:.4} | {:.4} |\n\n",
+            report.accuracy_baseline_spread.mean,
+            report.accuracy_baseline_spread.std_dev,
+            report.accuracy_baseline_spread.min,
+            report.accuracy_baseline_spread.max
         ));
 
         md.push_str("## Per-seed\n\n");
@@ -244,13 +389,23 @@ impl C2Runner {
              - `shuffle-overlap`: randomly reassign the reserved set at the same cardinality.\n\
              Predicted direction: **force-high forgetting > force-low forgetting**.\n\n",
         );
-        md.push_str(
+        let flag = if config.sleep_consolidation {
+            " --sleep-consolidation"
+        } else {
+            ""
+        };
+        let default_out = if config.sleep_consolidation {
+            "results/c2_g3_sleep_consolidation.md"
+        } else {
+            "results/c2_g3.md"
+        };
+        md.push_str(&format!(
             "## Full scientific schedule\n\n\
              ```bash\n\
-             cargo run -p binn-lab --release --bin c2 -- --enable-c2 \\\n\
-               --out results/c2_g3.md\n\
-             ```\n",
-        );
+             cargo run -p binn-lab --release --bin c2 -- --enable-c2{flag} \\\n\
+               --out {default_out}\n\
+             ```\n"
+        ));
         md
     }
 }
@@ -270,6 +425,9 @@ fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
     let low = run_local_continual(config, seed, OverlapIntervention::ForceLow);
     let shuffle = run_local_continual(config, seed, OverlapIntervention::ShuffleOverlap);
     let baseline = run_baseline_continual(config, seed);
+    let baseline_replay_bytes = config.baseline_replay_capacity
+        * (std::mem::size_of::<ReplayExample>()
+            + config.stream.n_features * std::mem::size_of::<f32>());
 
     C2SeedResult {
         seed,
@@ -283,6 +441,11 @@ fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
         n_params_baseline: baseline.n_params,
         final_accuracy_local: natural.final_accuracy,
         final_accuracy_baseline: baseline.final_accuracy,
+        wake_activity_sparsity: natural.wake_activity_sparsity,
+        sleep_activity_sparsity: natural.sleep_activity_sparsity,
+        min_active_plastic_fraction: natural.min_active_plastic_fraction,
+        trace_buffer_bytes: natural.trace_buffer_bytes,
+        baseline_replay_bytes,
     }
 }
 
@@ -291,6 +454,90 @@ struct ContinualOutcome {
     mean_overlap: f32,
     final_accuracy: f32,
     n_params: usize,
+    wake_activity_sparsity: f32,
+    sleep_activity_sparsity: f32,
+    min_active_plastic_fraction: f32,
+    trace_buffer_bytes: usize,
+}
+
+/// Capped ring buffer of compressed, task-ID-free `SpikingEpisodicTrace` events.
+///
+/// Deduplicates identical local `fired_cells` assemblies in-place so repeated
+/// consecutive trials of the same assembly do not flood the ring buffer, without
+/// ever reading task IDs, class labels, or raw input features.
+struct TraceRingBuffer {
+    capacity: usize,
+    cursor: usize,
+    traces: Vec<SpikingEpisodicTrace>,
+    peak_bytes: usize,
+}
+
+impl TraceRingBuffer {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            cursor: 0,
+            traces: Vec::with_capacity(capacity),
+            peak_bytes: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.traces.is_empty()
+    }
+
+    fn as_slice(&self) -> &[SpikingEpisodicTrace] {
+        &self.traces
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.traces
+            .iter()
+            .map(SpikingEpisodicTrace::memory_bytes)
+            .sum()
+    }
+
+    fn push(&mut self, trace: SpikingEpisodicTrace) {
+        if self.capacity == 0 || trace.active_synapses.is_empty() {
+            return;
+        }
+        if let Some(slot) = self
+            .traces
+            .iter_mut()
+            .find(|existing| existing.fired_cells == trace.fired_cells)
+        {
+            *slot = trace;
+        } else if self.traces.len() < self.capacity {
+            self.traces.push(trace);
+        } else {
+            let idx = self.cursor % self.capacity;
+            self.traces[idx] = trace;
+            self.cursor = self.cursor.wrapping_add(1);
+        }
+        let bytes = self.memory_bytes();
+        if bytes > self.peak_bytes {
+            self.peak_bytes = bytes;
+        }
+    }
+}
+
+/// Clears eligibility on non-afferent synapses while preserving `input -> hidden`
+/// afferent eligibility across within-trial target updates (Req 5).
+fn clear_non_afferent_eligibility(eng: &mut Engine, n_in: usize, hidden_end: usize) {
+    let input_edge_end = eng.conn.row_ptr.get(n_in).copied().unwrap_or(0) as usize;
+    let (_, conn, _, syn_table) = eng.spikes_and_topology_with_syn_mut();
+    let posts = &conn.col;
+    for (syn_idx, syn) in syn_table
+        .as_mut_slice_keeping_delays()
+        .iter_mut()
+        .enumerate()
+    {
+        let post = posts[syn_idx] as usize;
+        let is_afferent = syn_idx < input_edge_end && post >= n_in && post < hidden_end;
+        if !is_afferent {
+            syn.eligibility = 0.0;
+        }
+    }
 }
 
 fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
@@ -347,6 +594,10 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
         mean_overlap: 0.0,
         final_accuracy: final_acc,
         n_params: baseline.n_params(),
+        wake_activity_sparsity: 0.0,
+        sleep_activity_sparsity: 0.0,
+        min_active_plastic_fraction: 1.0,
+        trace_buffer_bytes: 0,
     }
 }
 
@@ -376,6 +627,33 @@ fn run_local_continual(
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
     let enc = LatencyEncoder::new(n_in, (config.stream.sequence_len as Tick).max(1), 0);
 
+    let mut consolidator = if config.sleep_consolidation {
+        let mut c = SpikingSleepConsolidator::new(n_cells, config.eta, config.eta_sleep)
+            .with_afferent_bounds(n_in as u32, (n_in + n_hidden) as u32, config.afferent_w_min)
+            .with_afferent_w_max(0.45)
+            .with_plastic_range(n_in as u32..(n_in + n_hidden) as u32)
+            .with_max_trace_synapses(config.max_trace_synapses);
+        // Scale HomeostaticRenewal thresholds to the C2 afferent synaptic drive (init_w = 0.15)
+        // so live Engine cells fire naturally on the earliest latency-encoded input wave.
+        c.homeostasis.theta_rest = 0.12;
+        c.homeostasis.theta_min = 0.04;
+        c.homeostasis.theta_max = 0.35;
+        c.homeostasis.delta_theta = 0.004;
+        c.homeostasis.homeo_rate = 0.03;
+        c.homeostasis.thresholds.fill(c.homeostasis.theta_rest);
+        c.sync_thresholds_to_engine(&mut eng);
+        Some(c)
+    } else {
+        None
+    };
+    let mut trace_ring = TraceRingBuffer::new(config.trace_ring_capacity);
+    let mut wake_sparsity_sum = 0.0f32;
+    let mut wake_cycles = 0usize;
+    let mut sleep_sparsity_sum = 0.0f32;
+    let mut sleep_cycles = 0usize;
+    let mut min_active_plastic_fraction = 1.0f32;
+    let mut trial_count = 0usize;
+
     let mut class_assemblies: Vec<Vec<CellId>> = vec![Vec::new(); n_classes];
     let mut acc_after_learn = vec![0.0f32; n_classes];
     let mut forgettings = Vec::new();
@@ -397,19 +675,47 @@ fn run_local_continual(
                 config.k_wta,
                 &mut intervention_rng,
             );
-            let (active, _) = run_multiclass_trial(
-                &mut eng,
-                &mut learner,
-                &mut area,
-                &enc,
-                &ex.sequence,
-                ex.label,
-                readout0,
-                n_classes,
-                t_cursor,
-                true,
-                reserved.as_ref(),
-            );
+            let before_len = area.activity.len();
+            area.phase = Phase::Wake;
+            let (active, _) = if let Some(ref mut cons) = consolidator {
+                let res = run_multiclass_trial_consolidated(
+                    &mut eng,
+                    &mut learner,
+                    cons,
+                    &mut trace_ring,
+                    &mut area,
+                    &enc,
+                    &ex.sequence,
+                    ex.label,
+                    n_in,
+                    readout0,
+                    n_classes,
+                    t_cursor,
+                    true,
+                    reserved.as_ref(),
+                );
+                // Req 5: reset pairing state between trials in the consolidation arm.
+                learner.reset_pairing_state();
+                res
+            } else {
+                run_multiclass_trial(
+                    &mut eng,
+                    &mut learner,
+                    &mut area,
+                    &enc,
+                    &ex.sequence,
+                    ex.label,
+                    readout0,
+                    n_classes,
+                    t_cursor,
+                    true,
+                    reserved.as_ref(),
+                )
+            };
+            for sample in &area.activity.samples()[before_len..] {
+                wake_sparsity_sum += sample.activity_sparsity;
+                wake_cycles += 1;
+            }
             for &cell in &active {
                 let idx = cell as usize - n_in;
                 if idx < n_hidden {
@@ -417,6 +723,37 @@ fn run_local_continual(
                 }
             }
             t_cursor = eng.time() + 20;
+            trial_count += 1;
+
+            // Req 4: bounded offline sleep consolidation on a fixed trial cadence,
+            // never triggered by phase boundaries.
+            if let Some(ref mut cons) = consolidator {
+                if config.sleep_cadence > 0
+                    && trial_count.is_multiple_of(config.sleep_cadence)
+                    && !trace_ring.is_empty()
+                {
+                    area.phase = Phase::Sleep;
+                    let sleep_before = area.activity.len();
+                    let k_cap = area.effective_k();
+                    for trace in trace_ring.as_slice() {
+                        let winners = trace
+                            .fired_cells
+                            .iter()
+                            .filter(|&&c| area.contains(c))
+                            .count()
+                            .min(k_cap);
+                        area.log_activity(winners);
+                    }
+                    for sample in &area.activity.samples()[sleep_before..] {
+                        sleep_sparsity_sum += sample.activity_sparsity;
+                        sleep_cycles += 1;
+                    }
+                    let _ = cons.consolidate_sleep_on_engine(&mut eng, trace_ring.as_slice());
+                    area.phase = Phase::Wake;
+                }
+                min_active_plastic_fraction =
+                    min_active_plastic_fraction.min(cons.homeostasis.active_plastic_fraction());
+            }
         }
 
         // Record assembly as top-k most frequently active cells.
@@ -438,9 +775,12 @@ fn run_local_continual(
         acc_after_learn[class] = eval_local(
             &mut eng,
             &mut learner,
+            consolidator.as_mut(),
+            &mut trace_ring,
             &mut area,
             &enc,
             &probe,
+            n_in,
             readout0,
             n_classes,
             &mut t_cursor,
@@ -451,9 +791,12 @@ fn run_local_continual(
             let after = eval_local(
                 &mut eng,
                 &mut learner,
+                consolidator.as_mut(),
+                &mut trace_ring,
                 &mut area,
                 &enc,
                 &p,
+                n_in,
                 readout0,
                 n_classes,
                 &mut t_cursor,
@@ -472,9 +815,12 @@ fn run_local_continual(
         final_acc += eval_local(
             &mut eng,
             &mut learner,
+            consolidator.as_mut(),
+            &mut trace_ring,
             &mut area,
             &enc,
             &p,
+            n_in,
             readout0,
             n_classes,
             &mut t_cursor,
@@ -496,6 +842,18 @@ fn run_local_continual(
         mean_overlap: mean_f32(overlaps.into_iter()),
         final_accuracy: final_acc,
         n_params: nnz,
+        wake_activity_sparsity: if wake_cycles > 0 {
+            wake_sparsity_sum / wake_cycles as f32
+        } else {
+            0.0
+        },
+        sleep_activity_sparsity: if sleep_cycles > 0 {
+            sleep_sparsity_sum / sleep_cycles as f32
+        } else {
+            0.0
+        },
+        min_active_plastic_fraction,
+        trace_buffer_bytes: trace_ring.peak_bytes,
     }
 }
 
@@ -554,9 +912,12 @@ enum ReservedPolicy {
 fn eval_local(
     eng: &mut Engine,
     learner: &mut ThreeFactor,
+    mut consolidator: Option<&mut SpikingSleepConsolidator>,
+    trace_ring: &mut TraceRingBuffer,
     area: &mut Area,
     enc: &LatencyEncoder,
     probe: &[ClassIncExample],
+    n_in: usize,
     readout0: CellId,
     n_classes: usize,
     t_cursor: &mut Tick,
@@ -566,25 +927,289 @@ fn eval_local(
     }
     let mut ok = 0usize;
     for ex in probe {
-        let (_active, correct) = run_multiclass_trial(
-            eng,
-            learner,
-            area,
-            enc,
-            &ex.sequence,
-            ex.label,
-            readout0,
-            n_classes,
-            *t_cursor,
-            false,
-            None,
-        );
+        let (_active, correct) = if let Some(cons) = consolidator.as_deref_mut() {
+            run_multiclass_trial_consolidated(
+                eng,
+                learner,
+                cons,
+                trace_ring,
+                area,
+                enc,
+                &ex.sequence,
+                ex.label,
+                n_in,
+                readout0,
+                n_classes,
+                *t_cursor,
+                false,
+                None,
+            )
+        } else {
+            run_multiclass_trial(
+                eng,
+                learner,
+                area,
+                enc,
+                &ex.sequence,
+                ex.label,
+                readout0,
+                n_classes,
+                *t_cursor,
+                false,
+                None,
+            )
+        };
         if correct {
             ok += 1;
         }
         *t_cursor = eng.time() + 20;
     }
     ok as f32 / probe.len() as f32
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_multiclass_trial_consolidated(
+    eng: &mut Engine,
+    learner: &mut ThreeFactor,
+    consolidator: &mut SpikingSleepConsolidator,
+    trace_ring: &mut TraceRingBuffer,
+    area: &mut Area,
+    enc: &LatencyEncoder,
+    seq: &[Sample],
+    label: u32,
+    n_in: usize,
+    readout0: CellId,
+    n_classes: usize,
+    t0: Tick,
+    train: bool,
+    reserved: Option<&ReservedPolicy>,
+) -> (Vec<CellId>, bool) {
+    let frame_stride = enc.max_delay().saturating_add(1);
+    let hidden_cells: Vec<CellId> = area.cells.clone().collect();
+    let hidden_end = n_in + hidden_cells.len();
+    let n_cells = eng.num_cells();
+
+    // Live Engine cell thresholds synchronized from HomeostaticRenewal (Req 3).
+    let saved_thresholds: Vec<f32> = hidden_cells
+        .iter()
+        .map(|&cell| eng.cell(cell).theta)
+        .collect();
+
+    let excluded_set: BTreeSet<CellId> = match reserved {
+        Some(ReservedPolicy::Exclude(excl)) => excl.iter().copied().collect(),
+        _ => BTreeSet::new(),
+    };
+    for &cell in &hidden_cells {
+        let c = eng.cell_mut(cell);
+        c.v = 0.0;
+        c.v_dend = [0.0; 4];
+        // Hold somatic firing under lateral inhibition until k-WTA selects the first-crossing wave.
+        c.theta = f32::INFINITY;
+    }
+
+    let mut latest_input_at = t0;
+    let mut earliest_input_at = Tick::MAX;
+    for (frame_i, sample) in seq.iter().enumerate() {
+        let encoded = enc.encode(sample);
+        for ev in &encoded {
+            let at = t0
+                + (frame_i as Tick)
+                    .saturating_mul(frame_stride)
+                    .saturating_add(ev.t);
+            latest_input_at = latest_input_at.max(at);
+            earliest_input_at = earliest_input_at.min(at);
+            eng.force_spike(ev.cell, at);
+        }
+    }
+
+    // Step tick-by-tick from the earliest input spike until the first hidden wave crosses
+    // its live Engine HomeostaticRenewal threshold (first-spike latency k-WTA).
+    let selection_until = latest_input_at
+        .checked_add(eng.max_synaptic_delay().max(1))
+        .expect("selection window overflow");
+    let start_tick = if earliest_input_at == Tick::MAX {
+        t0
+    } else {
+        earliest_input_at
+    };
+    let mut fired_wave: Vec<(CellId, f32)> = Vec::new();
+    let mut wave_tick = selection_until;
+    for t in start_tick..=selection_until {
+        let _ = eng.step_until(t);
+        for (&cell, &theta) in hidden_cells.iter().zip(saved_thresholds.iter()) {
+            if excluded_set.contains(&cell) {
+                continue;
+            }
+            eng.cell_mut(cell).advance_to(t);
+            let v = eng.cell(cell).v;
+            if v.is_finite() && v >= theta {
+                fired_wave.push((cell, v - theta));
+            }
+        }
+        if !fired_wave.is_empty() {
+            wave_tick = t;
+            break;
+        }
+    }
+
+    let mut scores: Vec<(CellId, f32)> = if !fired_wave.is_empty() {
+        let mut s = fired_wave;
+        // Under ForceHigh intervention, include preferred prior-assembly cells so the
+        // causal overlap intervention can bias k-WTA toward prior assemblies.
+        if let Some(ReservedPolicy::Prefer(pref)) = reserved {
+            for &cell in pref {
+                if area.contains(cell) && !s.iter().any(|&(c, _)| c == cell) {
+                    s.push((cell, -1.0));
+                }
+            }
+        }
+        s
+    } else {
+        hidden_cells
+            .iter()
+            .zip(saved_thresholds.iter())
+            .filter(|(&cell, _)| !excluded_set.contains(&cell))
+            .map(|(&cell, &theta)| {
+                eng.cell_mut(cell).advance_to(wave_tick);
+                (cell, eng.cell(cell).v, theta)
+            })
+            .filter(|(_, v, _)| v.is_finite() && *v > 0.0)
+            .map(|(cell, v, theta)| (cell, v - theta))
+            .collect()
+    };
+
+    // Mechanistic overlap intervention: bias scores before k-WTA.
+    if let Some(policy) = reserved {
+        match policy {
+            ReservedPolicy::Prefer(pref) => {
+                let set: BTreeSet<_> = pref.iter().copied().collect();
+                for (cell, v) in &mut scores {
+                    if set.contains(cell) {
+                        *v += 10.0;
+                    }
+                }
+            }
+            ReservedPolicy::Exclude(excl) => {
+                let set: BTreeSet<_> = excl.iter().copied().collect();
+                scores.retain(|(cell, _)| !set.contains(cell));
+            }
+        }
+    }
+
+    let active_cells = k_wta(&scores, area.effective_k());
+    let active = active_cells.len();
+    area.log_activity(active);
+
+    for &cell in &hidden_cells {
+        let c = eng.cell_mut(cell);
+        c.theta = f32::INFINITY;
+        c.v = 0.0;
+        c.v_dend = [0.0; 4];
+    }
+    // Drain remaining input events before emitting the winning assembly spike.
+    if wave_tick < selection_until {
+        let _ = eng.step_until(selection_until);
+    }
+    let winner_at = selection_until
+        .checked_add(1)
+        .expect("winner time overflow");
+    for &cell in &active_cells {
+        eng.force_spike(cell, winner_at);
+    }
+    let readout_until = winner_at
+        .checked_add(eng.max_synaptic_delay().max(1) + 4)
+        .expect("readout horizon overflow");
+    let produced = eng.step_until(readout_until);
+
+    let mut charges: Vec<f32> = (0..n_classes)
+        .map(|c| eng.last_step_charge(readout0 + c as CellId))
+        .collect();
+    for (c, ch) in charges.iter_mut().enumerate() {
+        let cell = readout0 + c as CellId;
+        if produced.as_slice().iter().any(|sp| sp.cell == cell) {
+            *ch += 1.0;
+        }
+    }
+    let pred = charges
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i as u32)
+        .unwrap_or(0);
+
+    let selected = readout0 + pred;
+    let target = readout0 + label;
+    let action_at = readout_until.checked_add(1).expect("action time overflow");
+    let delay = eng.max_synaptic_delay().max(1) + 4;
+
+    if train {
+        let correct = pred == label;
+        eng.force_spike(selected, action_at);
+        let until_sel = action_at
+            .checked_add(delay)
+            .expect("selected horizon overflow");
+        let _ = eng.step_until(until_sel);
+
+        if correct {
+            let mut credit = PostSynapticCredit::zeros(n_cells);
+            credit.set(selected, 1.0);
+            for &h in &active_cells {
+                credit.set(h, 0.5);
+            }
+            let trace = consolidator.capture_wake_episode(eng, learner, &credit);
+            trace_ring.push(trace);
+            clear_eligibility(eng);
+        } else {
+            let mut credit_wrong = PostSynapticCredit::zeros(n_cells);
+            credit_wrong.set(selected, -1.0);
+            let _ = consolidator.capture_wake_episode(eng, learner, &credit_wrong);
+            // Req 5: preserve afferent (input -> hidden) eligibility across target update.
+            clear_non_afferent_eligibility(eng, n_in, hidden_end);
+
+            if target != selected {
+                let target_at = until_sel
+                    .checked_add(2)
+                    .expect("target action time overflow");
+                eng.force_spike(target, target_at);
+                let until_tgt = target_at
+                    .checked_add(delay)
+                    .expect("target horizon overflow");
+                let _ = eng.step_until(until_tgt);
+
+                let mut credit_tgt = PostSynapticCredit::zeros(n_cells);
+                credit_tgt.set(target, 1.0);
+                for &h in &active_cells {
+                    credit_tgt.set(h, 0.5);
+                }
+                let trace = consolidator.capture_wake_episode(eng, learner, &credit_tgt);
+                trace_ring.push(trace);
+            }
+            clear_eligibility(eng);
+        }
+    } else {
+        eng.force_spike(selected, action_at);
+        let until = action_at
+            .checked_add(delay)
+            .expect("trial horizon overflow");
+        let _ = eng.step_until(until);
+    }
+
+    // Restore synchronized HomeostaticRenewal thresholds (updated on train, preserved on eval).
+    if train {
+        consolidator.sync_thresholds_to_engine(eng);
+        for &cell in &hidden_cells {
+            eng.cell_mut(cell).v = 0.0;
+        }
+    } else {
+        for (&cell, &theta) in hidden_cells.iter().zip(saved_thresholds.iter()) {
+            let hidden = eng.cell_mut(cell);
+            hidden.theta = theta;
+            hidden.v = 0.0;
+        }
+    }
+    eng.close_inhibited_cycle();
+
+    (active_cells, pred == label)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -921,6 +1546,85 @@ mod tests {
         assert_eq!(
             OverlapIntervention::ShuffleOverlap.as_str(),
             "shuffle-overlap"
+        );
+    }
+
+    #[test]
+    fn c2_default_parity_matches_archived_c2_g3_metrics() {
+        let mut cfg = C2Config::c2_default();
+        assert_eq!(cfg.hash_string(), "c2-c45f08841f2f9df9");
+        cfg.kill_gate_override = true;
+        // Verify exact reproduction of archived seed 0 (11400787387090631700) in results/c2_g3.md.
+        let s0 = run_c2_seed(&cfg, cfg.seeds()[0]);
+        assert_eq!(s0.seed, 11400787387090631700);
+        assert!((s0.mean_forgetting_local - 0.9106).abs() < 1e-3);
+        assert!((s0.mean_forgetting_baseline - 0.2725).abs() < 1e-3);
+        assert!((s0.forgetting_force_high - 1.0000).abs() < 1e-3);
+        assert!((s0.forgetting_force_low - 0.0000).abs() < 1e-3);
+        assert!((s0.forgetting_shuffle - 0.5474).abs() < 1e-3);
+        assert!((s0.final_accuracy_local - 0.2050).abs() < 1e-3);
+        assert!((s0.final_accuracy_baseline - 0.6650).abs() < 1e-3);
+    }
+
+    #[test]
+    fn sleep_consolidation_is_zero_ulp_deterministic_and_obeys_budget_and_gc7() {
+        let mut cfg = C2Config::c2_sleep_consolidation_quick();
+        cfg.kill_gate_override = true;
+        let seed = cfg.seeds()[0];
+
+        let run_a = run_c2_seed(&cfg, seed);
+        let run_b = run_c2_seed(&cfg, seed);
+
+        // 0-ULP bit-identical determinism (GC3).
+        assert_eq!(
+            run_a.mean_forgetting_local.to_bits(),
+            run_b.mean_forgetting_local.to_bits()
+        );
+        assert_eq!(
+            run_a.final_accuracy_local.to_bits(),
+            run_b.final_accuracy_local.to_bits()
+        );
+        assert_eq!(
+            run_a.forgetting_force_high.to_bits(),
+            run_b.forgetting_force_high.to_bits()
+        );
+        assert_eq!(
+            run_a.forgetting_force_low.to_bits(),
+            run_b.forgetting_force_low.to_bits()
+        );
+        assert_eq!(
+            run_a.forgetting_shuffle.to_bits(),
+            run_b.forgetting_shuffle.to_bits()
+        );
+        assert_eq!(
+            run_a.wake_activity_sparsity.to_bits(),
+            run_b.wake_activity_sparsity.to_bits()
+        );
+        assert_eq!(
+            run_a.sleep_activity_sparsity.to_bits(),
+            run_b.sleep_activity_sparsity.to_bits()
+        );
+        assert_eq!(
+            run_a.min_active_plastic_fraction.to_bits(),
+            run_b.min_active_plastic_fraction.to_bits()
+        );
+        assert_eq!(run_a.trace_buffer_bytes, run_b.trace_buffer_bytes);
+
+        // GC7 wake & sleep sparsity bounded by k / N, and active plastic fraction > 0.90.
+        let cap = cfg.nominal_activity_fraction() + 1e-6;
+        assert!(run_a.wake_activity_sparsity > 0.0 && run_a.wake_activity_sparsity <= cap);
+        assert!(run_a.sleep_activity_sparsity > 0.0 && run_a.sleep_activity_sparsity <= cap);
+        assert!(
+            run_a.min_active_plastic_fraction > 0.90,
+            "min_active_plastic_fraction={}",
+            run_a.min_active_plastic_fraction
+        );
+        // Budget parity: compressed trace ring buffer stays strictly below replay baseline bytes.
+        assert!(
+            run_a.trace_buffer_bytes > 0 && run_a.trace_buffer_bytes < run_a.baseline_replay_bytes,
+            "trace_bytes={} baseline_bytes={}",
+            run_a.trace_buffer_bytes,
+            run_a.baseline_replay_bytes
         );
     }
 }

@@ -242,6 +242,20 @@ That two-class task has a 50% chance baseline; SHD has twenty classes and a 5% u
 
 Some earlier local-learning results were withdrawn after discovering an input scale that left the matched forward pass without spikes. That is analogous to interpreting a perturbation in a preparation that was not responding in the first place. The repaired results, and the limits of the now-easy task, are explained in the [rerun report](../results/RESULT_2026-08-25_MATCHED_ARCH_RERUN.md). Failure of one tested rule does not establish impossibility of biological local learning.
 
+### Continual learning (`C2` / Gate G3): task-ID-free spiking sleep consolidation
+
+**Verified (10-seed scientific `C2` schedule, exploratory post-G2 branch):** The legacy local `C2` baseline (`c2-c45f08841f2f9df9`, [legacy record](../results/c2_g3.md)) — which suffered **0.8948** mean forgetting and **0.2165** final accuracy because negative rewards drove `input -> hidden` weights below zero and extinguished hidden cells — is **superseded** on the opt-in consolidation arm (`c2-4fb1030fbca0d54e`, `--enable-c2 --sleep-consolidation`, [sleep consolidation record](../results/c2_g3_sleep_consolidation.md)).
+
+Coupling task-ID-free `SpikingSleepConsolidator` (`DecoupledConsolidationGate` with excitatory `input -> hidden` lower bounds and fixed-cadence offline replay of compressed `SpikingEpisodicTrace` events) with live `Engine`-synchronized `HomeostaticRenewal` thresholds passes Gate G3 without task boundaries or raw-example replay:
+
+| Arm (10 seeds, 5 classes) | Mean Forgetting (std / min–max) | Final Accuracy (std / min–max) | Buffer Footprint | G3 Verdict |
+|---|---:|---:|---:|---|
+| Legacy local `C2` (`c2-c45f08841f2f9df9`, *superseded*) | 0.8948 (0.1121 / 0.6006–1.0000) | 0.2165 (0.0578 / 0.1800–0.3800) | 0 B | FAIL |
+| 64-example gradient replay baseline | 0.2725 (0.0122 / 0.2500–0.2875) | 0.6575 (0.0250 / 0.6250–0.7050) | 3,328 B | Reference |
+| **Spiking sleep consolidation (`c2-4fb1030fbca0d54e`)** | **0.1900** (0.0994 / 0.0000–0.3000) | **0.7400** (0.1350 / 0.6000–1.0000) | **1,612 B** | **PASS** |
+
+Overlap interventions preserve the preregistered causal direction (`force-high = 0.3700 > force-low = 0.0300`), `HomeostaticRenewal::active_plastic_fraction()` stays at **1.0000** across all 5 phases, and GC7 activity sparsity stays within `k/N = 0.0312` during both wake (`0.0312`) and sleep (`0.0164`). Gate G2 FAIL (`c1-118207fbc3eaba53`) still stands.
+
 ## 10. Reading the filenames and status labels
 
 | Label | Translation |

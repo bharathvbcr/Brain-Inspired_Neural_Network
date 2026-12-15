@@ -15,10 +15,13 @@ pub const C2_PROTOCOL_VERSION: u64 = 1;
 /// Experiment name for the default C2 preset.
 pub const C2_EXPERIMENT: &str = "c2";
 
+/// Experiment name for the opt-in spiking sleep consolidation C2 preset.
+pub const C2_SLEEP_EXPERIMENT: &str = "c2-sleep";
+
 /// Public, hashable C2 configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct C2Config {
-    /// Experiment name (`"c2"`, …).
+    /// Experiment name (`"c2"`, `"c2-sleep"`, …).
     pub experiment: String,
     /// Master seed; per-seed runs use `master_seed ^ seed_i`.
     pub master_seed: u64,
@@ -50,6 +53,18 @@ pub struct C2Config {
     pub quick: bool,
     /// Explicit acknowledgment that this run overrides the v8 G2 kill-gate.
     pub kill_gate_override: bool,
+    /// Opt-in task-ID-free spiking sleep consolidation with Engine threshold renewal.
+    pub sleep_consolidation: bool,
+    /// Fixed trial cadence for bounded offline sleep bursts (never phase boundaries).
+    pub sleep_cadence: usize,
+    /// Maximum compressed `SpikingEpisodicTrace` events retained in the ring buffer.
+    pub trace_ring_capacity: usize,
+    /// Maximum active synapse events retained per compressed trace (budget parity).
+    pub max_trace_synapses: usize,
+    /// Offline sleep consolidation learning rate (`η_sleep`).
+    pub eta_sleep: f32,
+    /// Strictly positive excitatory lower bound (`> 0.0`) on `input -> hidden` edges.
+    pub afferent_w_min: f32,
 }
 
 impl C2Config {
@@ -72,6 +87,12 @@ impl C2Config {
             scientific_n_seeds: 10,
             quick: false,
             kill_gate_override: false,
+            sleep_consolidation: false,
+            sleep_cadence: 16,
+            trace_ring_capacity: 8,
+            max_trace_synapses: 4,
+            eta_sleep: 0.15,
+            afferent_w_min: 0.02,
         }
     }
 
@@ -88,9 +109,41 @@ impl C2Config {
         c
     }
 
+    /// Opt-in scientific C2 schedule with task-ID-free spiking sleep consolidation
+    /// and Engine-coupled homeostatic threshold renewal.
+    pub fn c2_sleep_consolidation() -> Self {
+        let mut c = Self::c2_default();
+        c.experiment = C2_SLEEP_EXPERIMENT.into();
+        c.sleep_consolidation = true;
+        c.sleep_cadence = 16;
+        c.trace_ring_capacity = 8;
+        c.max_trace_synapses = 4;
+        c.eta_sleep = 0.15;
+        c.afferent_w_min = 0.02;
+        c
+    }
+
+    /// Quick/PILOT schedule for sleep-consolidation CI + smoke.
+    pub fn c2_sleep_consolidation_quick() -> Self {
+        let mut c = Self::c2_quick();
+        c.experiment = C2_SLEEP_EXPERIMENT.into();
+        c.sleep_consolidation = true;
+        c.sleep_cadence = 8;
+        c.trace_ring_capacity = 6;
+        c.max_trace_synapses = 4;
+        c.eta_sleep = 0.15;
+        c.afferent_w_min = 0.02;
+        c
+    }
+
     /// Known presets for hash round-trips.
     pub fn known_presets() -> Vec<Self> {
-        vec![Self::c2_default(), Self::c2_quick()]
+        vec![
+            Self::c2_default(),
+            Self::c2_quick(),
+            Self::c2_sleep_consolidation(),
+            Self::c2_sleep_consolidation_quick(),
+        ]
     }
 
     /// Reproduce a run from a previously printed hex hash of a known preset.
@@ -136,6 +189,14 @@ impl C2Config {
         mix(&mut h, self.baseline_lr.to_bits() as u64);
         mix(&mut h, self.scientific_n_seeds as u64);
         mix(&mut h, u64::from(self.quick));
+        if self.sleep_consolidation {
+            mix(&mut h, 0x51EE_0001);
+            mix(&mut h, self.sleep_cadence as u64);
+            mix(&mut h, self.trace_ring_capacity as u64);
+            mix(&mut h, self.max_trace_synapses as u64);
+            mix(&mut h, self.eta_sleep.to_bits() as u64);
+            mix(&mut h, self.afferent_w_min.to_bits() as u64);
+        }
         h
     }
 
@@ -206,6 +267,12 @@ mod tests {
     fn pinned_c2_hashes() {
         assert_eq!(C2Config::c2_default().hash_string(), "c2-c45f08841f2f9df9");
         assert_eq!(C2Config::c2_quick().hash_string(), "c2-ddc6176952829d90");
+        let sleep = C2Config::c2_sleep_consolidation();
+        assert_eq!(sleep.hash_string(), "c2-4fb1030fbca0d54e");
+        assert_ne!(sleep.hash_string(), C2Config::c2_default().hash_string());
+        let mut tweaked = sleep.clone();
+        tweaked.sleep_cadence += 1;
+        assert_ne!(sleep.hash(), tweaked.hash());
     }
 
     #[test]
