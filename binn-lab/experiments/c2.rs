@@ -174,14 +174,6 @@ fn main() -> ExitCode {
         report.below_baseline
     );
     println!(
-        "final accuracy: local={:.4} (std={:.4}, min={:.4}, max={:.4}) baseline={:.4}",
-        report.accuracy_local_spread.mean,
-        report.accuracy_local_spread.std_dev,
-        report.accuracy_local_spread.min,
-        report.accuracy_local_spread.max,
-        report.accuracy_baseline_spread.mean
-    );
-    println!(
         "overlap intervention: high={:.4} low={:.4} shuffle={:.4}  direction_ok={}",
         report.mean_forgetting_high,
         report.mean_forgetting_low,
