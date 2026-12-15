@@ -8,7 +8,11 @@ use binn_core::sparse::{Csc, Csr};
 use binn_core::time::Tick;
 use rayon::prelude::*;
 
-use crate::cell::{Cell, CellId, INJECT_WEIGHT, K};
+use crate::cell::{
+    advance_hot_default, advance_hot_general, batch_advance_hot_default,
+    dendritic_coincidence_score_from_v_dend, Cell, CellHot, CellId, DEFAULT_G_C, DEFAULT_TAU_D,
+    DEFAULT_TAU_M, DELTA_THETA, INJECT_WEIGHT, K, THETA_REST, V_RESET,
+};
 use crate::parallel::{ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
 use crate::queue::{Event, TimingWheel};
 use crate::spikelog::SpikeLog;
@@ -51,12 +55,25 @@ struct PartitionScratch {
     part_offsets: Vec<usize>,
     ordered_active: Vec<u32>,
     active_rank: Vec<u32>,
+    parallel_hots: Vec<CellHot>,
     fired: Vec<(usize, CellId)>,
 }
 
 /// Event-driven substrate engine.
 pub struct Engine {
-    cells: Vec<Cell>,
+    /// Hot dynamic cell state (SoA: 32 B/cell total across `v`, `v_dend`, `theta`, `last`).
+    cell_v: Vec<f32>,
+    cell_v_dend: Vec<[f32; K]>,
+    cell_theta: Vec<f32>,
+    cell_last: Vec<Tick>,
+    /// Cold cell parameters (SoA: 28 B/cell total across `tau_m`, `tau_d`, `g_c`, `branches`).
+    cell_tau_m: Vec<f32>,
+    cell_tau_d: Vec<f32>,
+    cell_g_c: Vec<f32>,
+    cell_branches: Vec<[f32; K]>,
+    /// True when every cell holds exact default `tau_m`, `tau_d`, `g_c`, and `+0.0` `branches`.
+    /// When set, stepping touches only the 32 bytes of hot state per active cell.
+    uniform_default_params: bool,
     /// Synapse storage (plasticity rules live in L5).
     pub syn: Synapses,
     /// Directed sparse connectivity: row = presynaptic cell, col = postsynaptic cell.
@@ -101,7 +118,15 @@ impl Engine {
     /// Empty engine at tick 0.
     pub fn new() -> Self {
         Self {
-            cells: Vec::new(),
+            cell_v: Vec::new(),
+            cell_v_dend: Vec::new(),
+            cell_theta: Vec::new(),
+            cell_last: Vec::new(),
+            cell_tau_m: Vec::new(),
+            cell_tau_d: Vec::new(),
+            cell_g_c: Vec::new(),
+            cell_branches: Vec::new(),
+            uniform_default_params: true,
             syn: Synapses::new(),
             conn: Csr::empty(0),
             conn_rev: Csc::empty(0),
@@ -122,7 +147,15 @@ impl Engine {
     /// Engine with `n` default-parameter cells.
     pub fn with_cells(n: usize) -> Self {
         let mut eng = Self::new();
-        eng.cells.resize_with(n, Cell::default_params);
+        eng.cell_v.resize(n, V_RESET);
+        eng.cell_v_dend.resize(n, [0.0; K]);
+        eng.cell_theta.resize(n, THETA_REST);
+        eng.cell_last.resize(n, 0);
+        eng.cell_tau_m.resize(n, DEFAULT_TAU_M);
+        eng.cell_tau_d.resize(n, DEFAULT_TAU_D);
+        eng.cell_g_c.resize(n, DEFAULT_G_C);
+        eng.cell_branches.resize(n, [0.0; K]);
+        eng.uniform_default_params = true;
         eng.last_step_charge.resize(n, 0.0);
         eng.conn = Csr::empty(n);
         eng.conn_rev = Csc::empty(n);
@@ -144,7 +177,7 @@ impl Engine {
             weights.len(),
             conn.nnz()
         );
-        let n = self.cells.len();
+        let n = self.num_cells();
         assert!(
             conn.nrows() == n || (conn.nrows() == 0 && n == 0),
             "connectivity nrows ({}) must equal num_cells ({n})",
@@ -228,19 +261,123 @@ impl Engine {
     /// Number of cells.
     #[inline]
     pub fn num_cells(&self) -> usize {
-        self.cells.len()
+        self.cell_v.len()
     }
 
-    /// Borrow cell table.
+    /// Somatic membrane potential of cell `id`.
     #[inline]
-    pub fn cells(&self) -> &[Cell] {
-        &self.cells
+    pub fn cell_v(&self, id: CellId) -> f32 {
+        self.cell_v[id as usize]
     }
 
-    /// Borrow cell `id`.
+    /// Per-compartment dendritic voltages of cell `id`.
     #[inline]
-    pub fn cell(&self, id: CellId) -> &Cell {
-        &self.cells[id as usize]
+    pub fn cell_v_dend(&self, id: CellId) -> [f32; K] {
+        self.cell_v_dend[id as usize]
+    }
+
+    /// Adaptive spike threshold of cell `id`.
+    #[inline]
+    pub fn cell_theta(&self, id: CellId) -> f32 {
+        self.cell_theta[id as usize]
+    }
+
+    /// Last state update tick of cell `id`.
+    #[inline]
+    pub fn cell_last(&self, id: CellId) -> Tick {
+        self.cell_last[id as usize]
+    }
+
+    /// Soma membrane time constant of cell `id`.
+    #[inline]
+    pub fn cell_tau_m(&self, id: CellId) -> f32 {
+        self.cell_tau_m[id as usize]
+    }
+
+    /// Dendritic compartment time constant of cell `id`.
+    #[inline]
+    pub fn cell_tau_d(&self, id: CellId) -> f32 {
+        self.cell_tau_d[id as usize]
+    }
+
+    /// Dendrite→soma coupling conductance of cell `id`.
+    #[inline]
+    pub fn cell_g_c(&self, id: CellId) -> f32 {
+        self.cell_g_c[id as usize]
+    }
+
+    /// Tonic branch currents of cell `id`.
+    #[inline]
+    pub fn cell_branches(&self, id: CellId) -> [f32; K] {
+        self.cell_branches[id as usize]
+    }
+
+    /// Contiguous slice of somatic membrane potentials.
+    #[inline]
+    pub fn cells_v(&self) -> &[f32] {
+        &self.cell_v
+    }
+
+    /// Contiguous slice of per-cell dendritic voltage arrays.
+    #[inline]
+    pub fn cells_v_dend(&self) -> &[[f32; K]] {
+        &self.cell_v_dend
+    }
+
+    /// Contiguous slice of adaptive spike thresholds.
+    #[inline]
+    pub fn cells_theta(&self) -> &[f32] {
+        &self.cell_theta
+    }
+
+    /// Nonlinear sub-compartment dendritic coincidence score of cell `id`.
+    #[inline]
+    pub fn cell_dendritic_coincidence_score(&self, id: CellId) -> f32 {
+        dendritic_coincidence_score_from_v_dend(&self.cell_v_dend[id as usize])
+    }
+
+    /// True iff every dynamic state field of cell `id` holds the exact IEEE-754
+    /// bit pattern written by [`Cell::reset`].
+    #[inline]
+    pub fn cell_is_at_rest(&self, id: CellId) -> bool {
+        let idx = id as usize;
+        let vd = self.cell_v_dend[idx];
+        let br = self.cell_branches[idx];
+        self.cell_v[idx].to_bits() == V_RESET.to_bits()
+            && (vd[0].to_bits()
+                | vd[1].to_bits()
+                | vd[2].to_bits()
+                | vd[3].to_bits()
+                | br[0].to_bits()
+                | br[1].to_bits()
+                | br[2].to_bits()
+                | br[3].to_bits())
+                == 0
+            && self.cell_theta[idx].to_bits() == THETA_REST.to_bits()
+            && self.cell_last[idx] == 0
+    }
+
+    /// Reconstruct an AoS [`Cell`] snapshot for `id`.
+    #[inline]
+    pub fn cell_snapshot(&self, id: CellId) -> Cell {
+        let idx = id as usize;
+        Cell {
+            v: self.cell_v[idx],
+            v_dend: self.cell_v_dend[idx],
+            theta: self.cell_theta[idx],
+            tau_m: self.cell_tau_m[idx],
+            tau_d: self.cell_tau_d[idx],
+            g_c: self.cell_g_c[idx],
+            branches: self.cell_branches[idx],
+            last: self.cell_last[idx],
+        }
+    }
+
+    /// Snapshot all cells into an AoS `Vec<Cell>`.
+    pub fn snapshot_cells(&self) -> Vec<Cell> {
+        (0..self.num_cells() as CellId)
+            .map(|id| self.cell_snapshot(id))
+            .collect()
     }
 
     #[inline]
@@ -255,18 +392,136 @@ impl Engine {
         }
     }
 
-    /// Mutably borrow cell `id` (does not advance time).
+    /// Set somatic membrane potential of cell `id`.
     #[inline]
-    pub fn cell_mut(&mut self, id: CellId) -> &mut Cell {
+    pub fn set_cell_v(&mut self, id: CellId, v: f32) {
         self.mark_cell_dirty(id);
-        &mut self.cells[id as usize]
+        self.cell_v[id as usize] = v;
+    }
+
+    /// Set all dendritic voltages of cell `id`.
+    #[inline]
+    pub fn set_cell_v_dend(&mut self, id: CellId, v_dend: [f32; K]) {
+        self.mark_cell_dirty(id);
+        self.cell_v_dend[id as usize] = v_dend;
+    }
+
+    /// Set a single dendritic branch voltage of cell `id`.
+    #[inline]
+    pub fn set_cell_v_dend_branch(&mut self, id: CellId, branch: u8, v: f32) {
+        let b = branch as usize;
+        assert!(b < K, "branch index {branch} out of range (K={K})");
+        self.mark_cell_dirty(id);
+        self.cell_v_dend[id as usize][b] = v;
+    }
+
+    /// Set adaptive threshold of cell `id`.
+    #[inline]
+    pub fn set_cell_theta(&mut self, id: CellId, theta: f32) {
+        self.mark_cell_dirty(id);
+        self.cell_theta[id as usize] = theta;
+    }
+
+    /// Set last update tick of cell `id`.
+    #[inline]
+    pub fn set_cell_last(&mut self, id: CellId, last: Tick) {
+        self.mark_cell_dirty(id);
+        self.cell_last[id as usize] = last;
+    }
+
+    /// Set tonic current for one dendritic compartment of cell `id`.
+    #[inline]
+    pub fn set_cell_branch_current(&mut self, id: CellId, branch: u8, current: f32) {
+        let b = branch as usize;
+        assert!(b < K, "branch index {branch} out of range (K={K})");
+        assert!(current.is_finite(), "branch current must be finite");
+        self.mark_cell_dirty(id);
+        self.cell_branches[id as usize][b] = current;
+        if current.to_bits() != 0 {
+            self.uniform_default_params = false;
+        }
+    }
+
+    /// Set all tonic branch currents of cell `id`.
+    #[inline]
+    pub fn set_cell_branches(&mut self, id: CellId, branches: [f32; K]) {
+        self.mark_cell_dirty(id);
+        self.cell_branches[id as usize] = branches;
+        if (branches[0].to_bits()
+            | branches[1].to_bits()
+            | branches[2].to_bits()
+            | branches[3].to_bits())
+            != 0
+        {
+            self.uniform_default_params = false;
+        }
+    }
+
+    /// Set cold membrane/coupling parameters of cell `id`.
+    #[inline]
+    pub fn set_cell_params(&mut self, id: CellId, tau_m: f32, tau_d: f32, g_c: f32) {
+        let idx = id as usize;
+        self.cell_tau_m[idx] = tau_m;
+        self.cell_tau_d[idx] = tau_d;
+        self.cell_g_c[idx] = g_c;
+        if tau_m.to_bits() != DEFAULT_TAU_M.to_bits()
+            || tau_d.to_bits() != DEFAULT_TAU_D.to_bits()
+            || g_c.to_bits() != DEFAULT_G_C.to_bits()
+        {
+            self.uniform_default_params = false;
+        }
+    }
+
+    /// Exact lazy integrate of cell `id` from its `last` tick to `t`.
+    #[inline]
+    pub fn advance_cell_to(&mut self, id: CellId, t: Tick) {
+        self.mark_cell_dirty(id);
+        let idx = id as usize;
+        if self.uniform_default_params {
+            advance_hot_default(
+                &mut self.cell_v[idx],
+                &mut self.cell_v_dend[idx],
+                &mut self.cell_theta[idx],
+                &mut self.cell_last[idx],
+                t,
+            );
+        } else {
+            advance_hot_general(
+                &mut self.cell_v[idx],
+                &mut self.cell_v_dend[idx],
+                &mut self.cell_theta[idx],
+                &mut self.cell_last[idx],
+                self.cell_tau_m[idx],
+                self.cell_tau_d[idx],
+                self.cell_g_c[idx],
+                &self.cell_branches[idx],
+                t,
+            );
+        }
+    }
+
+    /// Advance cell `id` to `t` and return its updated somatic voltage `v`.
+    #[inline]
+    pub fn advance_cell_and_v(&mut self, id: CellId, t: Tick) -> f32 {
+        self.advance_cell_to(id, t);
+        self.cell_v[id as usize]
     }
 
     /// Append a cell; returns its id.
     pub fn push_cell(&mut self, cell: Cell) -> CellId {
-        let id = self.cells.len() as CellId;
+        let id = self.cell_v.len() as CellId;
         let dirty = !cell.is_at_rest();
-        self.cells.push(cell);
+        if !has_default_params(cell.tau_m, cell.tau_d, cell.g_c, &cell.branches) {
+            self.uniform_default_params = false;
+        }
+        self.cell_v.push(cell.v);
+        self.cell_v_dend.push(cell.v_dend);
+        self.cell_theta.push(cell.theta);
+        self.cell_last.push(cell.last);
+        self.cell_tau_m.push(cell.tau_m);
+        self.cell_tau_d.push(cell.tau_d);
+        self.cell_g_c.push(cell.g_c);
+        self.cell_branches.push(cell.branches);
         self.last_step_charge.push(0.0);
         if self.dirty_cells_armed {
             self.cell_dirty.push(u8::from(dirty));
@@ -294,9 +549,9 @@ impl Engine {
             self.t
         );
         assert!(
-            (cell as usize) < self.cells.len(),
+            (cell as usize) < self.num_cells(),
             "cell id {cell} out of range (n={})",
-            self.cells.len()
+            self.num_cells()
         );
         assert!(
             (branch as usize) < K,
@@ -311,7 +566,7 @@ impl Engine {
     /// The emitted spike propagates through ordinary weighted synapses.
     pub fn force_spike(&mut self, cell: CellId, at: Tick) {
         assert!(at >= self.t, "force_spike requires at >= engine time");
-        assert!((cell as usize) < self.cells.len(), "cell id out of range");
+        assert!((cell as usize) < self.num_cells(), "cell id out of range");
         self.queue.insert(at, encode_event(cell, 0, 0.0, true));
     }
 
@@ -389,13 +644,12 @@ impl Engine {
         );
         assert_eq!(
             plan.n_cells(),
-            self.cells.len(),
+            self.num_cells(),
             "partition plan must cover every cell"
         );
 
         struct ParallelCellJob<'a> {
             cell_id: CellId,
-            cell: Cell,
             events: &'a mut [DecodedEvent],
             charge: f32,
         }
@@ -405,8 +659,8 @@ impl Engine {
         self.clear_last_step_charge();
 
         let mut scratch = std::mem::take(&mut self.scratch);
-        if scratch.cell_to_active.len() < self.cells.len() {
-            scratch.cell_to_active.resize(self.cells.len(), u32::MAX);
+        if scratch.cell_to_active.len() < self.num_cells() {
+            scratch.cell_to_active.resize(self.num_cells(), u32::MAX);
         }
 
         while self
@@ -493,16 +747,57 @@ impl Engine {
                 // every other cell's, `advance_to(tick)` is idempotent on equal
                 // ticks (`dt == 0` early-returns), and `fired` lands in strictly
                 // increasing `ordinal` order with zero sorting.
+                let uniform_defaults = self.uniform_default_params;
                 for &(bucket, event) in &scratch.raw_decoded {
                     let cell_id = scratch.active_cells[bucket as usize];
-                    let did_fire = {
-                        let cell = &mut self.cells[cell_id as usize];
-                        cell.advance_to(tick);
+                    let idx = cell_id as usize;
+                    let did_fire = if uniform_defaults {
+                        advance_hot_default(
+                            &mut self.cell_v[idx],
+                            &mut self.cell_v_dend[idx],
+                            &mut self.cell_theta[idx],
+                            &mut self.cell_last[idx],
+                            tick,
+                        );
                         if event.forced {
-                            cell.v = cell.theta;
-                            cell.try_fire()
+                            self.cell_v[idx] = self.cell_theta[idx];
+                            try_fire_at(&mut self.cell_v[idx], &mut self.cell_theta[idx])
                         } else {
-                            let res = cell.deposit(event.branch, event.amount);
+                            let res = deposit_at(
+                                &mut self.cell_v[idx],
+                                &mut self.cell_v_dend[idx],
+                                &mut self.cell_theta[idx],
+                                DEFAULT_G_C,
+                                event.branch,
+                                event.amount,
+                            );
+                            self.add_step_charge(cell_id, event.amount);
+                            res
+                        }
+                    } else {
+                        advance_hot_general(
+                            &mut self.cell_v[idx],
+                            &mut self.cell_v_dend[idx],
+                            &mut self.cell_theta[idx],
+                            &mut self.cell_last[idx],
+                            self.cell_tau_m[idx],
+                            self.cell_tau_d[idx],
+                            self.cell_g_c[idx],
+                            &self.cell_branches[idx],
+                            tick,
+                        );
+                        if event.forced {
+                            self.cell_v[idx] = self.cell_theta[idx];
+                            try_fire_at(&mut self.cell_v[idx], &mut self.cell_theta[idx])
+                        } else {
+                            let res = deposit_at(
+                                &mut self.cell_v[idx],
+                                &mut self.cell_v_dend[idx],
+                                &mut self.cell_theta[idx],
+                                self.cell_g_c[idx],
+                                event.branch,
+                                event.amount,
+                            );
                             self.add_step_charge(cell_id, event.amount);
                             res
                         }
@@ -564,6 +859,8 @@ impl Engine {
                     scratch.grouped_events[dst] = ev;
                 }
 
+                scratch.parallel_hots.clear();
+                scratch.parallel_hots.reserve(distinct);
                 let mut jobs = Vec::with_capacity(distinct);
                 let mut rem = &mut scratch.grouped_events[..n_events];
                 for &orig_b in &scratch.ordered_active[..distinct] {
@@ -571,32 +868,91 @@ impl Engine {
                     let (events_slice, rest) = rem.split_at_mut(len);
                     rem = rest;
                     let cell_id = scratch.active_cells[orig_b as usize];
+                    let idx = cell_id as usize;
+                    scratch.parallel_hots.push(CellHot {
+                        last: self.cell_last[idx],
+                        v_dend: self.cell_v_dend[idx],
+                        v: self.cell_v[idx],
+                        theta: self.cell_theta[idx],
+                    });
                     jobs.push(ParallelCellJob {
                         cell_id,
-                        cell: self.cells[cell_id as usize].clone(),
                         events: events_slice,
-                        charge: self.last_step_charge[cell_id as usize],
+                        charge: self.last_step_charge[idx],
                     });
                 }
 
-                jobs.par_iter_mut().for_each(|job| {
-                    job.cell.advance_to(tick);
-                    for event in job.events.iter_mut() {
-                        let did_fire = if event.forced {
-                            job.cell.v = job.cell.theta;
-                            job.cell.try_fire()
-                        } else {
-                            job.charge += event.amount;
-                            job.cell.deposit(event.branch, event.amount)
-                        };
-                        if did_fire {
-                            event.fired = true;
-                        }
-                    }
-                });
+                const BATCH_CHUNK: usize = 256;
+                if self.uniform_default_params {
+                    scratch.parallel_hots[..distinct]
+                        .par_chunks_mut(BATCH_CHUNK)
+                        .zip(jobs.par_chunks_mut(BATCH_CHUNK))
+                        .for_each(|(hot_chunk, job_chunk)| {
+                            batch_advance_hot_default(hot_chunk, tick);
+                            for (hot, job) in hot_chunk.iter_mut().zip(job_chunk.iter_mut()) {
+                                for event in job.events.iter_mut() {
+                                    let did_fire = if event.forced {
+                                        hot.v = hot.theta;
+                                        hot.try_fire()
+                                    } else {
+                                        job.charge += event.amount;
+                                        hot.deposit_with_g_c(
+                                            event.branch,
+                                            event.amount,
+                                            DEFAULT_G_C,
+                                        )
+                                    };
+                                    if did_fire {
+                                        event.fired = true;
+                                    }
+                                }
+                            }
+                        });
+                } else {
+                    let tau_m = &self.cell_tau_m;
+                    let tau_d = &self.cell_tau_d;
+                    let g_c = &self.cell_g_c;
+                    let branches = &self.cell_branches;
+                    scratch.parallel_hots[..distinct]
+                        .par_chunks_mut(BATCH_CHUNK)
+                        .zip(jobs.par_chunks_mut(BATCH_CHUNK))
+                        .for_each(|(hot_chunk, job_chunk)| {
+                            for (hot, job) in hot_chunk.iter_mut().zip(job_chunk.iter_mut()) {
+                                let idx = job.cell_id as usize;
+                                let cell_g_c = g_c[idx];
+                                advance_hot_general(
+                                    &mut hot.v,
+                                    &mut hot.v_dend,
+                                    &mut hot.theta,
+                                    &mut hot.last,
+                                    tau_m[idx],
+                                    tau_d[idx],
+                                    cell_g_c,
+                                    &branches[idx],
+                                    tick,
+                                );
+                                for event in job.events.iter_mut() {
+                                    let did_fire = if event.forced {
+                                        hot.v = hot.theta;
+                                        hot.try_fire()
+                                    } else {
+                                        job.charge += event.amount;
+                                        hot.deposit_with_g_c(event.branch, event.amount, cell_g_c)
+                                    };
+                                    if did_fire {
+                                        event.fired = true;
+                                    }
+                                }
+                            }
+                        });
+                }
 
-                for job in jobs {
-                    self.cells[job.cell_id as usize] = job.cell;
+                for (hot, job) in scratch.parallel_hots[..distinct].iter().zip(jobs) {
+                    let idx = job.cell_id as usize;
+                    self.cell_v[idx] = hot.v;
+                    self.cell_v_dend[idx] = hot.v_dend;
+                    self.cell_theta[idx] = hot.theta;
+                    self.cell_last[idx] = hot.last;
                     self.set_step_charge(job.cell_id, job.charge);
                     for ev in job.events {
                         if ev.fired {
@@ -646,28 +1002,47 @@ impl Engine {
     }
 
     /// Completely reset all cell states, clear event queue and spike log, and reset tick to 0.
+    ///
+    /// Resets hot dynamic fields (`v`, `v_dend`, `theta`, `last`) and tonic `branches`,
+    /// while preserving custom `tau_m`, `tau_d`, and `g_c` parameters.
     pub fn reset_state(&mut self) {
+        let n = self.num_cells();
         if !self.dirty_cells_armed {
-            for c in &mut self.cells {
-                c.reset();
+            self.cell_v.fill(V_RESET);
+            self.cell_v_dend.fill([0.0; K]);
+            self.cell_theta.fill(THETA_REST);
+            self.cell_last.fill(0);
+            if !self.uniform_default_params {
+                self.cell_branches.fill([0.0; K]);
             }
             self.cell_dirty.clear();
-            self.cell_dirty.resize(self.cells.len(), 0);
+            self.cell_dirty.resize(n, 0);
             self.dirty_cells.clear();
-            self.dirty_cells.reserve(self.cells.len().min(1_024));
+            self.dirty_cells.reserve(n.min(1_024));
             self.dirty_cells_armed = true;
-        } else if self.dirty_cells.len() > self.cells.len() / 2 {
-            for c in &mut self.cells {
-                c.reset();
+        } else if self.dirty_cells.len() > n / 2 {
+            self.cell_v.fill(V_RESET);
+            self.cell_v_dend.fill([0.0; K]);
+            self.cell_theta.fill(THETA_REST);
+            self.cell_last.fill(0);
+            if !self.uniform_default_params {
+                self.cell_branches.fill([0.0; K]);
             }
             for id in self.dirty_cells.drain(..) {
                 self.cell_dirty[id as usize] = 0;
             }
         } else {
+            let clear_branches = !self.uniform_default_params;
             for id in self.dirty_cells.drain(..) {
                 let idx = id as usize;
                 self.cell_dirty[idx] = 0;
-                self.cells[idx].reset();
+                self.cell_v[idx] = V_RESET;
+                self.cell_v_dend[idx] = [0.0; K];
+                self.cell_theta[idx] = THETA_REST;
+                self.cell_last[idx] = 0;
+                if clear_branches {
+                    self.cell_branches[idx] = [0.0; K];
+                }
             }
         }
         self.queue.clear();
@@ -692,14 +1067,54 @@ impl Engine {
         produced: &mut SpikeLog,
     ) {
         self.mark_cell_dirty(cell);
-        let fired = {
-            let c = &mut self.cells[cell as usize];
-            c.advance_to(at);
+        let idx = cell as usize;
+        let fired = if self.uniform_default_params {
+            advance_hot_default(
+                &mut self.cell_v[idx],
+                &mut self.cell_v_dend[idx],
+                &mut self.cell_theta[idx],
+                &mut self.cell_last[idx],
+                at,
+            );
             if forced {
-                c.v = c.theta;
-                c.try_fire()
+                self.cell_v[idx] = self.cell_theta[idx];
+                try_fire_at(&mut self.cell_v[idx], &mut self.cell_theta[idx])
             } else {
-                let res = c.deposit(branch, amount);
+                let res = deposit_at(
+                    &mut self.cell_v[idx],
+                    &mut self.cell_v_dend[idx],
+                    &mut self.cell_theta[idx],
+                    DEFAULT_G_C,
+                    branch,
+                    amount,
+                );
+                self.add_step_charge(cell, amount);
+                res
+            }
+        } else {
+            advance_hot_general(
+                &mut self.cell_v[idx],
+                &mut self.cell_v_dend[idx],
+                &mut self.cell_theta[idx],
+                &mut self.cell_last[idx],
+                self.cell_tau_m[idx],
+                self.cell_tau_d[idx],
+                self.cell_g_c[idx],
+                &self.cell_branches[idx],
+                at,
+            );
+            if forced {
+                self.cell_v[idx] = self.cell_theta[idx];
+                try_fire_at(&mut self.cell_v[idx], &mut self.cell_theta[idx])
+            } else {
+                let res = deposit_at(
+                    &mut self.cell_v[idx],
+                    &mut self.cell_v_dend[idx],
+                    &mut self.cell_theta[idx],
+                    self.cell_g_c[idx],
+                    branch,
+                    amount,
+                );
                 self.add_step_charge(cell, amount);
                 res
             }
@@ -788,6 +1203,47 @@ impl Engine {
     }
 }
 
+/// True iff cold parameters match exact uniform defaults (`DEFAULT_TAU_M`,
+/// `DEFAULT_TAU_D`, `DEFAULT_G_C`, and exact `+0.0` branches).
+#[inline]
+fn has_default_params(tau_m: f32, tau_d: f32, g_c: f32, branches: &[f32; K]) -> bool {
+    tau_m.to_bits() == DEFAULT_TAU_M.to_bits()
+        && tau_d.to_bits() == DEFAULT_TAU_D.to_bits()
+        && g_c.to_bits() == DEFAULT_G_C.to_bits()
+        && (branches[0].to_bits()
+            | branches[1].to_bits()
+            | branches[2].to_bits()
+            | branches[3].to_bits())
+            == 0
+}
+
+#[inline]
+fn try_fire_at(v: &mut f32, theta: &mut f32) -> bool {
+    if *v < *theta {
+        return false;
+    }
+    *v = V_RESET;
+    *theta += DELTA_THETA;
+    true
+}
+
+#[inline]
+fn deposit_at(
+    v: &mut f32,
+    v_dend: &mut [f32; K],
+    theta: &mut f32,
+    g_c: f32,
+    branch: u8,
+    amount: f32,
+) -> bool {
+    let b = branch as usize;
+    assert!(b < K, "branch index {branch} out of range (K={K})");
+    assert!(amount.is_finite(), "deposit amount must be finite");
+    v_dend[b] += amount;
+    *v += g_c * amount;
+    try_fire_at(v, theta)
+}
+
 /// Pack `(cell, branch)` into a wheel [`Event`].
 #[inline]
 fn encode_event(cell: CellId, branch: u8, amount: f32, forced: bool) -> Event {
@@ -823,10 +1279,10 @@ mod tests {
         cell.set_branch_current(0, i);
         let id = eng.push_cell(cell);
 
-        eng.cell_mut(id).advance_to(100);
+        eng.advance_cell_to(id, 100);
         let expected = analytic_lif(0.0, i, tau, 100.0);
-        assert!((eng.cell(id).v_dend[0] - expected).abs() <= 1e-5);
-        assert!(eng.cell(id).v.abs() <= 1e-5);
+        assert!((eng.cell_v_dend(id)[0] - expected).abs() <= 1e-5);
+        assert!(eng.cell_v(id).abs() <= 1e-5);
     }
 
     #[test]
@@ -839,7 +1295,7 @@ mod tests {
         assert_eq!(produced.as_slice()[0].t, 5);
         assert_eq!(produced.as_slice()[0].cell, 0);
         assert_eq!(eng.spikes().len(), 1);
-        assert!(eng.cell(0).theta > THETA_REST);
+        assert!(eng.cell_theta(0) > THETA_REST);
         assert_eq!(eng.time(), 10);
     }
 
@@ -1045,8 +1501,8 @@ mod tests {
                     par_always.last_step_charge(c).to_bits(),
                     seq.last_step_charge(c).to_bits()
                 );
-                assert_eq!(par_adapt.cell(c).v.to_bits(), seq.cell(c).v.to_bits());
-                assert_eq!(par_always.cell(c).v.to_bits(), seq.cell(c).v.to_bits());
+                assert_eq!(par_adapt.cell_v(c).to_bits(), seq.cell_v(c).to_bits());
+                assert_eq!(par_always.cell_v(c).to_bits(), seq.cell_v(c).to_bits());
             }
         }
 
@@ -1095,18 +1551,18 @@ mod tests {
         eng.set_connectivity(conn_ext.clone(), w_ext.clone());
 
         // Trial 1: sparse touches (< 50% dirty) + cell_mut with -0.0.
-        eng.cell_mut(3).v_dend[2] = -0.0;
+        eng.set_cell_v_dend_branch(3, 2, -0.0);
         eng.force_spike(0, 2);
         let log1 = eng.step_until(8);
         assert!(!log1.is_empty());
         eng.reset_state();
         for id in 0..=n as CellId {
             assert!(
-                eng.cell(id).is_at_rest(),
+                eng.cell_is_at_rest(id),
                 "cell {id} not cleanly reset after sparse trial"
             );
         }
-        assert!((eng.cell(extra).tau_m - 15.0).abs() <= 1e-6);
+        assert!((eng.cell_tau_m(extra) - 15.0).abs() <= 1e-6);
 
         // Trial 2: dense touches (> 50% dirty) via partitioned stepping + unsynced Synapses.
         let plan = PartitionPlan::degree_balanced(&conn_ext, 4);
@@ -1119,7 +1575,7 @@ mod tests {
         eng.reset_state();
         for id in 0..=n as CellId {
             assert!(
-                eng.cell(id).is_at_rest(),
+                eng.cell_is_at_rest(id),
                 "cell {id} not cleanly reset after dense trial"
             );
         }
@@ -1140,8 +1596,98 @@ mod tests {
         let exp = fresh.step_until(12);
         assert_eq!(got, exp);
         for id in 0..=n as CellId {
-            assert_eq!(eng.cell(id).v.to_bits(), fresh.cell(id).v.to_bits());
-            assert_eq!(eng.cell(id).theta.to_bits(), fresh.cell(id).theta.to_bits());
+            assert_eq!(eng.cell_v(id).to_bits(), fresh.cell_v(id).to_bits());
+            assert_eq!(eng.cell_theta(id).to_bits(), fresh.cell_theta(id).to_bits());
+        }
+    }
+
+    #[test]
+    fn soa_engine_matches_aos_cell_reference_bit_exact() {
+        let n = 32usize;
+        for heterogeneous in [false, true] {
+            let mut eng_seq = Engine::new();
+            let mut eng_par = Engine::new();
+            let mut aos_cells = Vec::with_capacity(n);
+
+            for i in 0..n {
+                let mut cell = Cell::default_params();
+                if heterogeneous && i % 4 == 1 {
+                    cell.tau_m = 14.0;
+                    cell.tau_d = 8.0;
+                    cell.g_c = 0.75;
+                    cell.branches[i % K] = 0.08;
+                } else if heterogeneous && i % 4 == 3 {
+                    cell.g_c = 0.0;
+                }
+                aos_cells.push(cell.clone());
+                eng_seq.push_cell(cell.clone());
+                eng_par.push_cell(cell);
+            }
+            assert_eq!(eng_seq.uniform_default_params, !heterogeneous);
+
+            let plan = PartitionPlan::degree_balanced(&Csr::empty(n), 4);
+            let mut rng = Rng::new(if heterogeneous {
+                0xBEEF_0002
+            } else {
+                0xBEEF_0001
+            });
+            let ticks = [1u64, 2, 5, 11, 75, 76, 150];
+            let mut aos_spikes = SpikeLog::new();
+            for &tick in &ticks {
+                // Wide burst on odd ticks, thin on even ticks.
+                let count = if tick % 2 == 1 { n } else { 6 };
+                for k in 0..count {
+                    let cell = if count == n {
+                        k as CellId
+                    } else {
+                        rng.gen_index(n) as CellId
+                    };
+                    let branch = rng.gen_index(K) as u8;
+                    let forced = k % 11 == 0;
+                    let amount = if rng.gen_index(3) == 0 {
+                        1.15 + 0.25 * rng.next_f32()
+                    } else {
+                        0.30 + 0.40 * rng.next_f32()
+                    };
+                    if forced {
+                        eng_seq.force_spike(cell, tick);
+                        eng_par.force_spike(cell, tick);
+                        let c = &mut aos_cells[cell as usize];
+                        c.advance_to(tick);
+                        c.v = c.theta;
+                        if c.try_fire() {
+                            aos_spikes.push(tick, cell);
+                        }
+                    } else {
+                        eng_seq.inject_weighted(cell, branch, tick, amount);
+                        eng_par.inject_weighted(cell, branch, tick, amount);
+                        let c = &mut aos_cells[cell as usize];
+                        c.advance_to(tick);
+                        if c.deposit(branch, amount) {
+                            aos_spikes.push(tick, cell);
+                        }
+                    }
+                }
+            }
+
+            let seq_spikes = eng_seq.step_until(200);
+            let (par_spikes, _) = eng_par.step_until_partitioned_threshold(200, &plan, 1);
+            assert_eq!(seq_spikes, aos_spikes);
+            assert_eq!(par_spikes, aos_spikes);
+
+            for (i, aos) in aos_cells.iter().enumerate() {
+                let id = i as CellId;
+                assert_eq!(eng_seq.cell_v(id).to_bits(), aos.v.to_bits());
+                assert_eq!(eng_par.cell_v(id).to_bits(), aos.v.to_bits());
+                assert_eq!(eng_seq.cell_theta(id).to_bits(), aos.theta.to_bits());
+                assert_eq!(eng_par.cell_theta(id).to_bits(), aos.theta.to_bits());
+                assert_eq!(eng_seq.cell_last(id), aos.last);
+                assert_eq!(eng_par.cell_last(id), aos.last);
+                for (b, &aos_vd) in aos.v_dend.iter().enumerate() {
+                    assert_eq!(eng_seq.cell_v_dend(id)[b].to_bits(), aos_vd.to_bits());
+                    assert_eq!(eng_par.cell_v_dend(id)[b].to_bits(), aos_vd.to_bits());
+                }
+            }
         }
     }
 }

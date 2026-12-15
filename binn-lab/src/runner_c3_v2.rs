@@ -383,7 +383,7 @@ impl C3ProductionGraph {
     }
 
     fn forward(&mut self, example: &CreditDepthExample) -> DepthTrace {
-        let saved: Vec<Cell> = self.engine.cells().to_vec();
+        let saved: Vec<Cell> = self.engine.snapshot_cells();
         let mut state = example.start;
         let mut layers = Vec::with_capacity(self.depth);
         let mut at = self.t_cursor;
@@ -393,24 +393,21 @@ impl C3ProductionGraph {
                 .map(|next| self.output(layer, next))
                 .collect();
             for &output in &outputs {
-                self.engine.cell_mut(output).theta = f32::INFINITY;
+                self.engine.set_cell_theta(output, f32::INFINITY);
             }
             self.engine.force_spike(source, at);
             let score_at = at + self.engine.max_synaptic_delay().max(1);
             let _ = self.engine.step_until(score_at);
             let scores: Vec<(CellId, f32)> = outputs
                 .iter()
-                .map(|&output| {
-                    self.engine.cell_mut(output).advance_to(score_at);
-                    (output, self.engine.cell(output).v)
-                })
+                .map(|&output| (output, self.engine.advance_cell_and_v(output, score_at)))
                 .collect();
             let winner = k_wta(&scores, 1)[0];
             let predicted_next =
                 (winner as usize) - (layer * self.layer_stride + self.n_states * self.n_operations);
             let true_next = true_transition(state, operation, self.n_states);
             for &output in &outputs {
-                self.engine.cell_mut(output).v = 0.0;
+                self.engine.set_cell_v(output, 0.0);
             }
             let winner_at = score_at + 1;
             self.engine.force_spike(winner, winner_at);
@@ -508,12 +505,12 @@ impl C3ProductionGraph {
     fn reset_dynamic_state(&mut self, saved: &[Cell]) {
         let now = self.engine.time();
         for (index, previous) in saved.iter().enumerate() {
-            let cell = self.engine.cell_mut(index as CellId);
-            cell.v = previous.v;
-            cell.v_dend = [0.0; K];
-            cell.theta = previous.theta;
-            cell.branches = previous.branches;
-            cell.last = now;
+            let id = index as CellId;
+            self.engine.set_cell_v(id, previous.v);
+            self.engine.set_cell_v_dend(id, [0.0; K]);
+            self.engine.set_cell_theta(id, previous.theta);
+            self.engine.set_cell_branches(id, previous.branches);
+            self.engine.set_cell_last(id, now);
         }
     }
 

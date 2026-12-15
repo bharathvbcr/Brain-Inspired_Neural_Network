@@ -151,12 +151,11 @@ impl MultiAreaNetwork {
         }
 
         // Combine charge + dendritic coincidence score in reusable scratch.
-        let cells = engine.cells();
         self.scores_scratch.clear();
         self.scores_scratch.reserve(dst_len);
         for (i, &charge) in dst_charge.iter().enumerate() {
             let id = dst_start + i as CellId;
-            let dend_score = cells[id as usize].dendritic_coincidence_score();
+            let dend_score = engine.cell_dendritic_coincidence_score(id);
             self.scores_scratch.push((id, charge + dend_score));
         }
 
