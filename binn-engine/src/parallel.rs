@@ -9,9 +9,16 @@ use binn_core::Csr;
 /// Minimum distinct target cells in a delta bucket before rayon is used.
 ///
 /// Below this threshold, in-place sequential integration is both faster and
-/// observationally identical. Empirically chosen against the U18 microbench
-/// where always-on rayon was slower than sequential on sparse event streams.
-pub const PARALLEL_CELL_THRESHOLD: usize = 8;
+/// observationally identical. Calibrated above the Rayon fork-join break-even
+/// point so thin and moderate ticks stay on the zero-overhead sequential path.
+pub const PARALLEL_CELL_THRESHOLD: usize = 256;
+
+/// Minimum outgoing CSR edges across all fired spikes in a tick before
+/// synaptic fan-out staging runs in parallel across Rayon worker threads.
+///
+/// Below this threshold, serial `schedule_fan_out` avoids staging buffer and
+/// fork-join overhead while producing identical `TimingWheel` insertions.
+pub const PARALLEL_FANOUT_EDGE_THRESHOLD: usize = 2_048;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionPlan {
@@ -180,7 +187,7 @@ mod tests {
     fn profile_records_thin_vs_wide_ticks() {
         let mut profile = ParallelismProfile::default();
         profile.record_bucket(2, 4);
-        profile.record_bucket(PARALLEL_CELL_THRESHOLD, 16);
+        profile.record_bucket(PARALLEL_CELL_THRESHOLD, PARALLEL_CELL_THRESHOLD * 2);
         assert_eq!(profile.ticks_with_events, 2);
         assert_eq!(profile.sequential_ticks, 1);
         assert_eq!(profile.parallel_ticks, 1);

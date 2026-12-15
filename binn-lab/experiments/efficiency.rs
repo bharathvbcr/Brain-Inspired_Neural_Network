@@ -11,9 +11,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use binn_core::Csr;
+use binn_core::{Csr, Rng};
 use binn_data::{Metrics, WorkCosts};
-use binn_engine::{Engine, ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
+use binn_engine::{
+    Engine, ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD,
+    PARALLEL_FANOUT_EDGE_THRESHOLD,
+};
 use binn_lab::{ConditionLabel, Config, Runner};
 use binn_learn::forward_scan_training;
 
@@ -57,6 +60,16 @@ fn main() -> ExitCode {
     let n_cells = if quick { 128 } else { 512 };
     let (parallel_parity, sequential_secs, partitioned_secs, cut_edges, profile, always_par_secs) =
         partitioned_benchmark(n_cells);
+    let connected_seeds: &[u64] = if quick {
+        &[0xF1_0001, 0xF1_0002, 0xF1_0003]
+    } else {
+        &[0xF1_0001, 0xF1_0002, 0xF1_0003, 0xF1_0004, 0xF1_0005]
+    };
+    let connected_n = 16_384usize;
+    let connected_deg = 64usize;
+    let connected_until = if quick { 10 } else { 12 };
+    let connected_f1 =
+        connected_recurrent_benchmark(connected_n, connected_deg, connected_until, connected_seeds);
     let scan_steps = if quick { 10_000 } else { 250_000 };
     let (scan_secs, scan_trace) = scan_benchmark(scan_steps);
 
@@ -134,7 +147,12 @@ fn main() -> ExitCode {
          | parity with sequential | graph cut edges | sequential seconds | adaptive partitioned seconds | always-rayon seconds |\n\
          |---|---:|---:|---:|---:|\n\
          | {} | {} | {:.6} | {:.6} | {:.6} |\n\n\
-         Parallel threshold: `PARALLEL_CELL_THRESHOLD={}` distinct cells/tick.\n\n\
+         Parallel threshold: `PARALLEL_CELL_THRESHOLD={}` distinct cells/tick, \
+         `PARALLEL_FANOUT_EDGE_THRESHOLD={}` outgoing edges/tick.\n\n\
+         ### Connected recurrent graph workload (multi-seed)\n\n\
+         | N | d_out | seeds | parity | step_until mean±sd (s) | adaptive mean±sd (s) | step_until (ev/s) | adaptive (ev/s) | speedup | mean width | parallel ticks |\n\
+         |---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|\n\
+         | {} | {} | {} | {} | {:.6}±{:.6} | {:.6}±{:.6} | {:.0}±{:.0} | {:.0}±{:.0} | {:.3}x | {:.1} | {} |\n\n\
          ## U19 reset-aware scan training (F1 barriers)\n\n\
          | scanned steps | reset-free segments | sequential reset barriers | mean seg len | max seg len | barrier fraction | scan headroom | wall seconds |\n\
          |---:|---:|---:|---:|---:|---:|---:|---:|\n\
@@ -175,6 +193,22 @@ fn main() -> ExitCode {
         partitioned_secs,
         always_par_secs,
         PARALLEL_CELL_THRESHOLD,
+        PARALLEL_FANOUT_EDGE_THRESHOLD,
+        connected_f1.n_cells,
+        connected_f1.out_degree,
+        connected_f1.n_seeds,
+        connected_f1.parity,
+        connected_f1.seq_secs_mean,
+        connected_f1.seq_secs_std,
+        connected_f1.par_secs_mean,
+        connected_f1.par_secs_std,
+        connected_f1.seq_eps_mean,
+        connected_f1.seq_eps_std,
+        connected_f1.par_eps_mean,
+        connected_f1.par_eps_std,
+        connected_f1.speedup,
+        connected_f1.profile.mean_width(),
+        connected_f1.profile.parallel_ticks,
         scan_steps,
         scan_trace.segments,
         scan_trace.reset_barriers,
@@ -265,7 +299,22 @@ fn main() -> ExitCode {
          | mean width (distinct cells/tick) | {:.2} |\n\
          | max width | {} |\n\
          | width headroom (mean/threshold, cap 1) | {:.3} |\n\
-         | PARALLEL_CELL_THRESHOLD | {} |\n\n\
+         | PARALLEL_CELL_THRESHOLD | {} |\n\
+         | PARALLEL_FANOUT_EDGE_THRESHOLD | {} |\n\n\
+         ### Connected recurrent graph workload (multi-seed)\n\n\
+         | metric | value |\n\
+         |---|---:|\n\
+         | network scale | N={}, d_out={}, seeds={} |\n\
+         | Engine::step_until wall mean±sd (s) | {:.6} ± {:.6} |\n\
+         | adaptive partitioned wall mean±sd (s) | {:.6} ± {:.6} |\n\
+         | Engine::step_until throughput mean±sd (ev/s) | {:.0} ± {:.0} |\n\
+         | adaptive partitioned throughput mean±sd (ev/s) | {:.0} ± {:.0} |\n\
+         | adaptive / step_until speedup | {:.3}x |\n\
+         | parity across all seeds | {} |\n\
+         | ticks with events (seed 0) | {} |\n\
+         | parallel ticks (seed 0) | {} |\n\
+         | mean width (seed 0) | {:.1} |\n\
+         | max width (seed 0) | {} |\n\n\
          **Reading:** width headroom near 1 means many buckets meet the parallel \
          threshold; values ≪ 1 mean the stream is thin-tick dominated. Cross-tick \
          spike reset / fan-out remains a sequential barrier. Adaptive path skips \
@@ -321,6 +370,24 @@ fn main() -> ExitCode {
         profile.max_width,
         profile.width_headroom(),
         PARALLEL_CELL_THRESHOLD,
+        PARALLEL_FANOUT_EDGE_THRESHOLD,
+        connected_f1.n_cells,
+        connected_f1.out_degree,
+        connected_f1.n_seeds,
+        connected_f1.seq_secs_mean,
+        connected_f1.seq_secs_std,
+        connected_f1.par_secs_mean,
+        connected_f1.par_secs_std,
+        connected_f1.seq_eps_mean,
+        connected_f1.seq_eps_std,
+        connected_f1.par_eps_mean,
+        connected_f1.par_eps_std,
+        connected_f1.speedup,
+        connected_f1.parity,
+        connected_f1.profile.ticks_with_events,
+        connected_f1.profile.parallel_ticks,
+        connected_f1.profile.mean_width(),
+        connected_f1.profile.max_width,
         scan_steps,
         scan_trace.reset_barriers,
         scan_trace.segments,
@@ -364,8 +431,22 @@ fn main() -> ExitCode {
         }
     }
 
-    println!("U18 sequential parity: {parallel_parity}");
-    println!("F1 adaptive speedup: {speedup:.3}x (always-rayon {always_par_speedup:.3}x)");
+    println!(
+        "U18 sequential parity: {} (connected: {})",
+        parallel_parity, connected_f1.parity
+    );
+    println!("F1 sparse adaptive speedup: {speedup:.3}x (always-rayon {always_par_speedup:.3}x)");
+    println!(
+        "F1 connected (N={}, d_out={}, seeds={}) speedup: {:.3}x (seq {:.0}±{:.0} ev/s vs par {:.0}±{:.0} ev/s)",
+        connected_f1.n_cells,
+        connected_f1.out_degree,
+        connected_f1.n_seeds,
+        connected_f1.speedup,
+        connected_f1.seq_eps_mean,
+        connected_f1.seq_eps_std,
+        connected_f1.par_eps_mean,
+        connected_f1.par_eps_std,
+    );
     println!(
         "F1 scan headroom: {:.4} (barriers {})",
         scan_trace.scan_headroom, scan_trace.reset_barriers
@@ -413,13 +494,14 @@ fn build_connected_engines(n_cells: usize) -> (Csr, Engine, Engine, Engine) {
     partitioned.set_connectivity(conn.clone(), weights.clone());
     let mut always_par = Engine::with_cells(n_cells);
     always_par.set_connectivity(conn.clone(), weights);
-    // Mostly thin ticks (1 cell), with occasional wide bursts (≥ threshold).
+    // Mostly thin ticks (1 cell), with occasional small bursts (width 8).
+    const LEGACY_BURST_WIDTH: usize = 8;
     let n_events = n_cells * 4;
     for i in 0..n_events {
-        let in_burst = i % 64 < PARALLEL_CELL_THRESHOLD;
+        let in_burst = i % 64 < LEGACY_BURST_WIDTH;
         let (cell, tick) = if in_burst {
             let burst_id = i / 64;
-            let slot = i % PARALLEL_CELL_THRESHOLD;
+            let slot = i % LEGACY_BURST_WIDTH;
             ((slot % n_cells) as u32, 1 + burst_id as u64)
         } else {
             ((i * 17 % n_cells) as u32, 1_000 + i as u64)
@@ -429,6 +511,164 @@ fn build_connected_engines(n_cells: usize) -> (Csr, Engine, Engine, Engine) {
         always_par.force_spike(cell, tick);
     }
     (conn, sequential, partitioned, always_par)
+}
+
+struct ConnectedBenchmarkSummary {
+    n_cells: usize,
+    out_degree: usize,
+    n_seeds: usize,
+    parity: bool,
+    seq_secs_mean: f64,
+    seq_secs_std: f64,
+    par_secs_mean: f64,
+    par_secs_std: f64,
+    seq_eps_mean: f64,
+    seq_eps_std: f64,
+    par_eps_mean: f64,
+    par_eps_std: f64,
+    speedup: f64,
+    profile: ParallelismProfile,
+}
+
+fn mean_and_std(samples: &[f64]) -> (f64, f64) {
+    if samples.is_empty() {
+        return (0.0, 0.0);
+    }
+    let n = samples.len() as f64;
+    let mean = samples.iter().sum::<f64>() / n;
+    let var = samples
+        .iter()
+        .map(|x| {
+            let d = x - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    (mean, var.sqrt())
+}
+
+fn connected_recurrent_benchmark(
+    n_cells: usize,
+    out_degree: usize,
+    until: u64,
+    seeds: &[u64],
+) -> ConnectedBenchmarkSummary {
+    let mut seq_secs_samples = Vec::with_capacity(seeds.len());
+    let mut par_secs_samples = Vec::with_capacity(seeds.len());
+    let mut seq_eps_samples = Vec::with_capacity(seeds.len());
+    let mut par_eps_samples = Vec::with_capacity(seeds.len());
+    let mut all_parity = true;
+    let mut first_profile = ParallelismProfile::default();
+
+    for (seed_idx, &seed) in seeds.iter().enumerate() {
+        let mut rng = Rng::new(seed);
+        let mut rows = Vec::with_capacity(n_cells);
+        for _ in 0..n_cells {
+            let mut row: Vec<u32> = (0..out_degree)
+                .map(|_| rng.gen_index(n_cells) as u32)
+                .collect();
+            row.sort_unstable();
+            row.dedup();
+            rows.push(row);
+        }
+        let conn = Csr::from_adjacency(&rows);
+        let exc_w = 1.6 / (out_degree as f32);
+        let inh_w = -3.6 / (out_degree as f32);
+        let weights: Vec<f32> = (0..conn.nnz())
+            .map(|i| {
+                if i % 16 == 0 {
+                    0.0
+                } else if i % 4 == 3 {
+                    inh_w
+                } else {
+                    exc_w * (0.8 + 0.4 * ((i % 5) as f32 / 4.0))
+                }
+            })
+            .collect();
+        let n_init = (n_cells / 6).max(1);
+        let initial_spikes: Vec<u32> = (0..n_init)
+            .map(|i| ((i * 5 + 3) % n_cells) as u32)
+            .collect();
+        let plan = PartitionPlan::degree_balanced(&conn, 4);
+
+        let mut sequential = Engine::with_cells(n_cells);
+        let mut partitioned = Engine::with_cells(n_cells);
+        for c in 0..n_cells as u32 {
+            sequential.cell_mut(c).set_branch_current(0, 0.15);
+            partitioned.cell_mut(c).set_branch_current(0, 0.15);
+        }
+        sequential.set_connectivity(conn.clone(), weights.clone());
+        partitioned.set_connectivity(conn, weights);
+        for &cell in &initial_spikes {
+            sequential.force_spike(cell, 1);
+            partitioned.force_spike(cell, 1);
+        }
+        let step = 10usize;
+        for tick in 2..=until {
+            let offset = (tick as usize * 7) % step;
+            let mut c = offset;
+            while c < n_cells {
+                sequential.inject_weighted(c as u32, (c % 4) as u8, tick, 0.95);
+                partitioned.inject_weighted(c as u32, (c % 4) as u8, tick, 0.95);
+                c += step;
+            }
+        }
+
+        let start = Instant::now();
+        let seq_spikes = sequential.step_until(until);
+        let seq_secs = start.elapsed().as_secs_f64();
+
+        let start = Instant::now();
+        let (par_spikes, profile) = partitioned.step_until_partitioned_profiled(until, &plan);
+        let par_secs = start.elapsed().as_secs_f64();
+
+        if seed_idx == 0 {
+            first_profile = profile;
+        }
+        if seq_spikes != par_spikes || sequential.work() != partitioned.work() {
+            all_parity = false;
+        }
+        let events = sequential.work().cell_updates as f64;
+        seq_secs_samples.push(seq_secs);
+        par_secs_samples.push(par_secs);
+        seq_eps_samples.push(if seq_secs > 0.0 {
+            events / seq_secs
+        } else {
+            0.0
+        });
+        par_eps_samples.push(if par_secs > 0.0 {
+            events / par_secs
+        } else {
+            0.0
+        });
+    }
+
+    let (seq_secs_mean, seq_secs_std) = mean_and_std(&seq_secs_samples);
+    let (par_secs_mean, par_secs_std) = mean_and_std(&par_secs_samples);
+    let (seq_eps_mean, seq_eps_std) = mean_and_std(&seq_eps_samples);
+    let (par_eps_mean, par_eps_std) = mean_and_std(&par_eps_samples);
+    let speedup = if par_secs_mean > 0.0 {
+        seq_secs_mean / par_secs_mean
+    } else {
+        0.0
+    };
+
+    ConnectedBenchmarkSummary {
+        n_cells,
+        out_degree,
+        n_seeds: seeds.len(),
+        parity: all_parity,
+        seq_secs_mean,
+        seq_secs_std,
+        par_secs_mean,
+        par_secs_std,
+        seq_eps_mean,
+        seq_eps_std,
+        par_eps_mean,
+        par_eps_std,
+        speedup,
+        profile: first_profile,
+    }
 }
 
 fn partitioned_benchmark(n_cells: usize) -> (bool, f64, f64, usize, ParallelismProfile, f64) {
