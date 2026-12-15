@@ -10,6 +10,7 @@
 //! Opt-in only: requires `kill_gate_override` (`--enable-c2` / `--override-g2-for c2`
 //! / `BINN_OVERRIDE_G2_FOR=c2`). Does not reopen Gate G2 FAIL under `c1-118207fbc3eaba53`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use binn_areas::{k_wta, wire, Area, AreaRole, Pos, WiringPrior};
@@ -26,6 +27,7 @@ use binn_learn::{
     CONTINUAL_EWC_BASELINE_LABEL, CONTINUAL_SI_BASELINE_LABEL, DEFAULT_PARAM_MATCH_TOLERANCE,
 };
 
+use crate::guards::{Degeneracy, CONSTANT_PREDICTOR_EPS, MIN_EVAL_SAMPLES};
 use crate::runner::clear_eligibility;
 
 /// Protocol version mixed into every continual-suite config hash.
@@ -237,6 +239,10 @@ pub struct ContinualArmMetrics {
     pub forgetting: f32,
     /// Activity sparsity (`Metrics::sparsity`) for spiking learners; `0.0` for dense MLPs.
     pub activity_sparsity: f32,
+    /// Number of distinct predicted classes on the final evaluation probe.
+    pub n_distinct_predictions: usize,
+    /// Whether the final evaluation readout triggered a fatal [`Degeneracy`].
+    pub degenerate: bool,
 }
 
 /// Per-seed results across all 5 continual learning arms.
@@ -261,6 +267,7 @@ pub struct ContinualArmSummary {
     pub mean_accuracy: f32,
     pub mean_forgetting: f32,
     pub mean_activity_sparsity: f32,
+    pub any_degenerate: bool,
 }
 
 /// Complete multi-seed report from [`ContinualSuiteRunner`].
@@ -279,6 +286,7 @@ pub struct ContinualSuiteReport {
     pub max_param_rel_error: f64,
     pub param_parity_ok: bool,
     pub sparsity_ok: bool,
+    pub local_readout_ok: bool,
     pub local_beats_reg_forgetting: bool,
     pub verdict: ContinualGateVerdict,
     pub local: ContinualArmSummary,
@@ -360,6 +368,7 @@ impl ContinualSuiteRunner {
         let param_parity_ok = max_param_rel_error <= config.param_match_tolerance + 1e-12;
         let sparsity_ok =
             local.mean_activity_sparsity > 0.0 && local.mean_activity_sparsity <= 0.15;
+        let local_readout_ok = !local.any_degenerate;
         let reg_min_forgetting = ewc.mean_forgetting.min(si.mean_forgetting);
         let local_beats_reg_forgetting = local.mean_forgetting + 1e-6 < reg_min_forgetting;
 
@@ -367,6 +376,7 @@ impl ContinualSuiteRunner {
             ContinualGateVerdict::Pilot
         } else if param_parity_ok
             && sparsity_ok
+            && local_readout_ok
             && local_beats_reg_forgetting
             && local.mean_accuracy > (1.0 / n_classes.max(1) as f32) + 0.05
         {
@@ -389,6 +399,7 @@ impl ContinualSuiteRunner {
             max_param_rel_error,
             param_parity_ok,
             sparsity_ok,
+            local_readout_ok,
             local_beats_reg_forgetting,
             verdict,
             local,
@@ -523,6 +534,10 @@ impl ContinualSuiteRunner {
             report.sparsity_ok, report.local.mean_activity_sparsity
         ));
         md.push_str(&format!(
+            "- local readout non-degenerate: {}\n",
+            report.local_readout_ok
+        ));
+        md.push_str(&format!(
             "- local F_T below min(EWC, SI): {}\n",
             report.local_beats_reg_forgetting
         ));
@@ -541,7 +556,49 @@ fn summarize_arm(iter: impl Iterator<Item = ContinualArmMetrics>) -> ContinualAr
         mean_accuracy: v.iter().map(|x| x.final_accuracy).sum::<f32>() / n as f32,
         mean_forgetting: v.iter().map(|x| x.forgetting).sum::<f32>() / n as f32,
         mean_activity_sparsity: v.iter().map(|x| x.activity_sparsity).sum::<f32>() / n as f32,
+        any_degenerate: v.iter().any(|x| x.degenerate),
     }
+}
+
+/// Audit multi-class predictions against ground truth for readout [`Degeneracy`].
+fn audit_multiclass_readout(preds: &[u32], truths: &[u32]) -> (usize, Vec<Degeneracy>) {
+    assert_eq!(preds.len(), truths.len());
+    let n = preds.len();
+    let distinct_preds: BTreeSet<u32> = preds.iter().copied().collect();
+    let mut class_counts: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut n_correct = 0usize;
+    for (&p, &t) in preds.iter().zip(truths.iter()) {
+        *class_counts.entry(t).or_insert(0) += 1;
+        if p == t {
+            n_correct += 1;
+        }
+    }
+
+    let mut defects = Vec::new();
+    if n < MIN_EVAL_SAMPLES {
+        defects.push(Degeneracy::UnderpoweredEvalSet);
+    }
+    if n > 0 && class_counts.len() <= 1 {
+        defects.push(Degeneracy::SingleClassEvalSet);
+    }
+    if n > 0 && distinct_preds.len() <= 1 {
+        defects.push(Degeneracy::ConstantPrediction);
+    }
+    if n > 0 {
+        let accuracy = n_correct as f32 / n as f32;
+        let max_count = class_counts.values().copied().max().unwrap_or(0);
+        let majority_rate = max_count as f32 / n as f32;
+        if (accuracy - majority_rate).abs() <= CONSTANT_PREDICTOR_EPS {
+            defects.push(Degeneracy::EqualsMajorityClass);
+        }
+    }
+    defects.sort_unstable();
+    defects.dedup();
+    (distinct_preds.len(), defects)
+}
+
+fn has_fatal_degeneracy(defects: &[Degeneracy]) -> bool {
+    defects.iter().any(|d| d.is_fatal())
 }
 
 fn mean_f32(iter: impl Iterator<Item = f32>) -> f32 {
@@ -733,6 +790,15 @@ fn run_matched_baselines_on_split_shd(
     for p in 0..n_phases {
         all_probes.extend(to_flat_shd(&stream.probe_phase(p)));
     }
+    let truths: Vec<u32> = all_probes.iter().map(|(_, y)| *y).collect();
+    let ewc_preds: Vec<u32> = all_probes.iter().map(|(x, _)| ewc.predict(x)).collect();
+    let si_preds: Vec<u32> = all_probes.iter().map(|(x, _)| si.predict(x)).collect();
+    let er_preds: Vec<u32> = all_probes.iter().map(|(x, _)| er.predict(x)).collect();
+    let derpp_preds: Vec<u32> = all_probes.iter().map(|(x, _)| derpp.predict(x)).collect();
+    let (ewc_distinct, ewc_defects) = audit_multiclass_readout(&ewc_preds, &truths);
+    let (si_distinct, si_defects) = audit_multiclass_readout(&si_preds, &truths);
+    let (er_distinct, er_defects) = audit_multiclass_readout(&er_preds, &truths);
+    let (derpp_distinct, derpp_defects) = audit_multiclass_readout(&derpp_preds, &truths);
 
     (
         ContinualArmMetrics {
@@ -740,24 +806,32 @@ fn run_matched_baselines_on_split_shd(
             final_accuracy: ewc.accuracy(&all_probes),
             forgetting: mean_f32(ewc_forg.into_iter()),
             activity_sparsity: 0.0,
+            n_distinct_predictions: ewc_distinct,
+            degenerate: has_fatal_degeneracy(&ewc_defects),
         },
         ContinualArmMetrics {
             n_params: si.n_params(),
             final_accuracy: si.accuracy(&all_probes),
             forgetting: mean_f32(si_forg.into_iter()),
             activity_sparsity: 0.0,
+            n_distinct_predictions: si_distinct,
+            degenerate: has_fatal_degeneracy(&si_defects),
         },
         ContinualArmMetrics {
             n_params: er.n_params(),
             final_accuracy: er.accuracy(&all_probes),
             forgetting: mean_f32(er_forg.into_iter()),
             activity_sparsity: 0.0,
+            n_distinct_predictions: er_distinct,
+            degenerate: has_fatal_degeneracy(&er_defects),
         },
         ContinualArmMetrics {
             n_params: derpp.n_params(),
             final_accuracy: derpp.accuracy(&all_probes),
             forgetting: mean_f32(derpp_forg.into_iter()),
             activity_sparsity: 0.0,
+            n_distinct_predictions: derpp_distinct,
+            degenerate: has_fatal_degeneracy(&derpp_defects),
         },
     )
 }
@@ -887,6 +961,15 @@ fn run_matched_baselines_on_synthetic(
                 .map(|e| (e.flat_features(), e.label)),
         );
     }
+    let truths: Vec<u32> = all_probes.iter().map(|(_, y)| *y).collect();
+    let ewc_preds: Vec<u32> = all_probes.iter().map(|(x, _)| ewc.predict(x)).collect();
+    let si_preds: Vec<u32> = all_probes.iter().map(|(x, _)| si.predict(x)).collect();
+    let er_preds: Vec<u32> = all_probes.iter().map(|(x, _)| er.predict(x)).collect();
+    let derpp_preds: Vec<u32> = all_probes.iter().map(|(x, _)| derpp.predict(x)).collect();
+    let (ewc_distinct, ewc_defects) = audit_multiclass_readout(&ewc_preds, &truths);
+    let (si_distinct, si_defects) = audit_multiclass_readout(&si_preds, &truths);
+    let (er_distinct, er_defects) = audit_multiclass_readout(&er_preds, &truths);
+    let (derpp_distinct, derpp_defects) = audit_multiclass_readout(&derpp_preds, &truths);
 
     (
         ContinualArmMetrics {
@@ -894,24 +977,32 @@ fn run_matched_baselines_on_synthetic(
             final_accuracy: ewc.accuracy(&all_probes),
             forgetting: mean_f32(ewc_forg.into_iter()),
             activity_sparsity: 0.0,
+            n_distinct_predictions: ewc_distinct,
+            degenerate: has_fatal_degeneracy(&ewc_defects),
         },
         ContinualArmMetrics {
             n_params: si.n_params(),
             final_accuracy: si.accuracy(&all_probes),
             forgetting: mean_f32(si_forg.into_iter()),
             activity_sparsity: 0.0,
+            n_distinct_predictions: si_distinct,
+            degenerate: has_fatal_degeneracy(&si_defects),
         },
         ContinualArmMetrics {
             n_params: er.n_params(),
             final_accuracy: er.accuracy(&all_probes),
             forgetting: mean_f32(er_forg.into_iter()),
             activity_sparsity: 0.0,
+            n_distinct_predictions: er_distinct,
+            degenerate: has_fatal_degeneracy(&er_defects),
         },
         ContinualArmMetrics {
             n_params: derpp.n_params(),
             final_accuracy: derpp.accuracy(&all_probes),
             forgetting: mean_f32(derpp_forg.into_iter()),
             activity_sparsity: 0.0,
+            n_distinct_predictions: derpp_distinct,
+            degenerate: has_fatal_degeneracy(&derpp_defects),
         },
     )
 }
@@ -1016,7 +1107,7 @@ fn run_local_split_shd(
     for p in 0..n_phases {
         all_probes.extend(stream.probe_phase(p));
     }
-    let final_accuracy = eval_local_shd(
+    let (final_accuracy, final_preds, final_truths) = eval_local_shd_audited(
         &mut eng,
         &mut learner,
         &mut area,
@@ -1025,6 +1116,7 @@ fn run_local_split_shd(
         n_classes,
         &mut t_cursor,
     );
+    let (n_distinct_predictions, defects) = audit_multiclass_readout(&final_preds, &final_truths);
 
     let activity_sparsity = if area.activity.is_empty() {
         0.0
@@ -1042,6 +1134,8 @@ fn run_local_split_shd(
         final_accuracy,
         forgetting: mean_f32(forgettings.into_iter()),
         activity_sparsity,
+        n_distinct_predictions,
+        degenerate: has_fatal_degeneracy(&defects),
     }
 }
 
@@ -1112,7 +1206,9 @@ fn run_local_synthetic(
                 n_classes,
                 t_cursor,
                 false,
-            ) {
+            )
+            .0
+            {
                 ok += 1;
             }
             t_cursor = eng.time() + 20;
@@ -1138,7 +1234,9 @@ fn run_local_synthetic(
                     n_classes,
                     t_cursor,
                     false,
-                ) {
+                )
+                .0
+                {
                     ok_prev += 1;
                 }
                 t_cursor = eng.time() + 20;
@@ -1158,10 +1256,12 @@ fn run_local_synthetic(
 
     let mut total_ok = 0usize;
     let mut total_n = 0usize;
+    let mut final_preds = Vec::new();
+    let mut final_truths = Vec::new();
     for p in 0..n_phases {
         let probe = stream.probe_phase(p);
         for ex in &probe {
-            if run_sample_spiking_trial(
+            let (correct, pred) = run_sample_spiking_trial(
                 &mut eng,
                 &mut learner,
                 &mut area,
@@ -1172,9 +1272,12 @@ fn run_local_synthetic(
                 n_classes,
                 t_cursor,
                 false,
-            ) {
+            );
+            if correct {
                 total_ok += 1;
             }
+            final_preds.push(pred);
+            final_truths.push(ex.label);
             total_n += 1;
             t_cursor = eng.time() + 20;
         }
@@ -1184,6 +1287,7 @@ fn run_local_synthetic(
     } else {
         total_ok as f32 / total_n as f32
     };
+    let (n_distinct_predictions, defects) = audit_multiclass_readout(&final_preds, &final_truths);
     let activity_sparsity = if area.activity.is_empty() {
         0.0
     } else {
@@ -1200,6 +1304,8 @@ fn run_local_synthetic(
         final_accuracy,
         forgetting: mean_f32(forgettings.into_iter()),
         activity_sparsity,
+        n_distinct_predictions,
+        degenerate: has_fatal_degeneracy(&defects),
     }
 }
 
@@ -1212,19 +1318,36 @@ fn eval_local_shd(
     n_classes: usize,
     t_cursor: &mut Tick,
 ) -> f32 {
+    eval_local_shd_audited(eng, learner, area, probe, readout0, n_classes, t_cursor).0
+}
+
+fn eval_local_shd_audited(
+    eng: &mut Engine,
+    learner: &mut ThreeFactor,
+    area: &mut Area,
+    probe: &[SplitShdExample],
+    readout0: CellId,
+    n_classes: usize,
+    t_cursor: &mut Tick,
+) -> (f32, Vec<u32>, Vec<u32>) {
     if probe.is_empty() {
-        return 0.0;
+        return (0.0, Vec::new(), Vec::new());
     }
     let mut ok = 0usize;
+    let mut preds = Vec::with_capacity(probe.len());
+    let mut truths = Vec::with_capacity(probe.len());
     for ex in probe {
-        if run_shd_spiking_trial(
+        let (correct, pred) = run_shd_spiking_trial(
             eng, learner, area, ex, readout0, n_classes, *t_cursor, false,
-        ) {
+        );
+        if correct {
             ok += 1;
         }
+        preds.push(pred);
+        truths.push(ex.label);
         *t_cursor = eng.time() + 20;
     }
-    ok as f32 / probe.len() as f32
+    (ok as f32 / probe.len() as f32, preds, truths)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1237,7 +1360,7 @@ fn run_shd_spiking_trial(
     n_classes: usize,
     t0: Tick,
     train: bool,
-) -> bool {
+) -> (bool, u32) {
     let hidden_cells: Vec<CellId> = area.cells.clone().collect();
     let saved_thresholds: Vec<f32> = hidden_cells
         .iter()
@@ -1285,7 +1408,7 @@ fn run_sample_spiking_trial(
     n_classes: usize,
     t0: Tick,
     train: bool,
-) -> bool {
+) -> (bool, u32) {
     let frame_stride = enc.max_delay().saturating_add(1);
     let hidden_cells: Vec<CellId> = area.cells.clone().collect();
     let saved_thresholds: Vec<f32> = hidden_cells
@@ -1335,7 +1458,7 @@ fn finish_spiking_trial(
     readout0: CellId,
     n_classes: usize,
     train: bool,
-) -> bool {
+) -> (bool, u32) {
     let selection_until = latest_input_at
         .checked_add(eng.max_synaptic_delay().max(1))
         .expect("selection window overflow");
@@ -1425,7 +1548,7 @@ fn finish_spiking_trial(
     }
     eng.close_inhibited_cycle();
 
-    pred == label
+    (pred == label, pred)
 }
 
 fn boost_readouts(eng: &mut Engine, readout0: CellId, n_classes: usize, boost: f32) {
@@ -1582,5 +1705,15 @@ mod tests {
                 "markdown missing required token: {token}"
             );
         }
+    }
+
+    #[test]
+    fn audit_multiclass_readout_catches_constant_predictor() {
+        let preds = vec![0u32; 60];
+        let truths: Vec<u32> = (0..60).map(|i| (i % 4) as u32).collect();
+        let (distinct, defects) = audit_multiclass_readout(&preds, &truths);
+        assert_eq!(distinct, 1);
+        assert!(defects.contains(&Degeneracy::ConstantPrediction));
+        assert!(has_fatal_degeneracy(&defects));
     }
 }
