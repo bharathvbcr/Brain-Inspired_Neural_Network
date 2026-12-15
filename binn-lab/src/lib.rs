@@ -10,6 +10,7 @@ pub mod credit_config;
 pub mod credit_depth_dense;
 pub mod dfa_match_config;
 pub mod dfa_spike_config;
+pub mod drift_config;
 pub mod eprop_true_config;
 pub mod eventprop_match_config;
 pub mod gradient_clip;
@@ -37,6 +38,7 @@ pub mod runner_c3_v2;
 pub mod runner_credit;
 pub mod runner_dfa_match;
 pub mod runner_dfa_spike;
+pub mod runner_drift;
 pub mod runner_eprop_true;
 pub mod runner_eventprop_match;
 pub mod runner_match;
@@ -92,6 +94,10 @@ pub use dfa_match_config::{
 pub use dfa_spike_config::{
     DfaSpikeArm, DfaSpikeConfig, DFA_SPIKE_CHANCE_BASELINE, DFA_SPIKE_EXPERIMENT,
     DFA_SPIKE_HASH_PREFIX, DFA_SPIKE_PROTOCOL_VERSION,
+};
+pub use drift_config::{
+    parse_seed_spec, DriftRunConfig, DriftSuite, DRIFT_EXPERIMENT, DRIFT_HASH_PREFIX,
+    DRIFT_PROTOCOL_VERSION,
 };
 pub use eprop_true_config::{
     EpropTrueArm, EpropTrueConfig, EPROP_TRUE_EXPERIMENT, EPROP_TRUE_HASH_PREFIX,
@@ -173,6 +179,10 @@ pub use runner_dfa_match::{DfaMatchReport, DfaMatchRunner, DfaMatchSeedResult};
 pub use runner_dfa_spike::{
     DfaSpikeArmSummary, DfaSpikeReport, DfaSpikeRunner, DfaSpikeSeedResult,
     HYBRID_STDP_DFA_CONTRAST, SURROGATE_GRADIENT_SPIKE_CEILING, TRUE_DFA_SPIKE_REFERENCE,
+};
+pub use runner_drift::{
+    DriftArmOutcome, DriftReport, DriftRunner, DriftSeedResult, DriftTraceRecord, ParamParityCheck,
+    ARM_CONTINUAL_BPTT, ARM_SLIDING_WINDOW_SGD, ARM_THREE_FACTOR_LOCAL,
 };
 pub use runner_eprop_true::{
     EpropTrueArmSummary, EpropTrueReport, EpropTrueRunner, EpropTrueSeedResult,

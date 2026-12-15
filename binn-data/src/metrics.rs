@@ -170,9 +170,290 @@ impl Metrics {
     }
 }
 
+/// Fixed-window rolling accuracy tracker over the last `W` prequential steps.
+#[derive(Clone, Debug)]
+pub struct RollingAccuracyTracker {
+    window: usize,
+    ring: Vec<bool>,
+    cursor: usize,
+    filled: usize,
+    correct: usize,
+    total_steps: usize,
+}
+
+impl RollingAccuracyTracker {
+    /// Create a tracker with fixed window size `window >= 1`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `window == 0`.
+    pub fn new(window: usize) -> Self {
+        assert!(window > 0, "rolling accuracy window must be >= 1");
+        Self {
+            window,
+            ring: vec![false; window],
+            cursor: 0,
+            filled: 0,
+            correct: 0,
+            total_steps: 0,
+        }
+    }
+
+    /// Record one step's correctness and return the updated rolling accuracy.
+    pub fn push(&mut self, is_correct: bool) -> f64 {
+        if self.filled == self.window {
+            if self.ring[self.cursor] {
+                self.correct -= 1;
+            }
+        } else {
+            self.filled += 1;
+        }
+        self.ring[self.cursor] = is_correct;
+        if is_correct {
+            self.correct += 1;
+        }
+        self.cursor = (self.cursor + 1) % self.window;
+        self.total_steps += 1;
+        self.accuracy()
+    }
+
+    /// Current rolling accuracy in `[0.0, 1.0]` (`0.0` before any step).
+    #[inline]
+    pub fn accuracy(&self) -> f64 {
+        if self.filled == 0 {
+            0.0
+        } else {
+            self.correct as f64 / self.filled as f64
+        }
+    }
+
+    /// Configured window size `W`.
+    #[inline]
+    pub fn window(&self) -> usize {
+        self.window
+    }
+
+    /// Number of observations currently inside the window (`<= W`).
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.filled
+    }
+
+    /// True if zero observations have been recorded.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.filled == 0
+    }
+
+    /// True once at least `W` observations have been recorded.
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.filled == self.window
+    }
+
+    /// Total steps recorded since creation or last reset.
+    #[inline]
+    pub fn total_steps(&self) -> usize {
+        self.total_steps
+    }
+
+    /// Clear all observations while preserving window size.
+    pub fn reset(&mut self) {
+        self.ring.fill(false);
+        self.cursor = 0;
+        self.filled = 0;
+        self.correct = 0;
+        self.total_steps = 0;
+    }
+}
+
+/// Recovery summary for a single change point `t_c`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecoveryEvent {
+    /// Change-point step index `t_c`.
+    pub change_point: usize,
+    /// Mean rolling accuracy over the pre-drift baseline window before `t_c`.
+    pub pre_drift_baseline: f64,
+    /// Lowest rolling accuracy observed in the post-drift segment.
+    pub post_drift_min: f64,
+    /// Steps from `t_c` until rolling accuracy returns within `epsilon` of
+    /// `pre_drift_baseline`, or `None` if unrecovered before the next change
+    /// point / end of stream.
+    pub recovery_steps: Option<usize>,
+}
+
+/// Computes post-drift recovery times from rolling-accuracy trajectories.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecoveryTimeMetric;
+
+impl RecoveryTimeMetric {
+    /// Compute [`RecoveryEvent`] for each change point `t_c` in `change_points`.
+    ///
+    /// - `pre_drift_baseline` is the mean of `rolling_curve[t_c - baseline_window .. t_c]`.
+    /// - Within the segment `[t_c, next_t_c)`, if rolling accuracy never drops
+    ///   below `pre_drift_baseline - epsilon`, recovery is `Some(0)`.
+    /// - Otherwise, once a drop occurs at `t_drop >= t_c`, recovery is
+    ///   `Some(t - t_c)` at the first `t > t_drop` where
+    ///   `rolling_curve[t] >= pre_drift_baseline - epsilon`, or `None` if
+    ///   unrecovered before the segment ends.
+    pub fn compute(
+        rolling_curve: &[f64],
+        change_points: &[usize],
+        baseline_window: usize,
+        epsilon: f64,
+    ) -> Vec<RecoveryEvent> {
+        assert!(
+            epsilon.is_finite() && epsilon >= 0.0,
+            "epsilon must be finite and non-negative"
+        );
+        let bw = baseline_window.max(1);
+        let mut sorted_cps: Vec<usize> = change_points
+            .iter()
+            .copied()
+            .filter(|&cp| cp < rolling_curve.len())
+            .collect();
+        sorted_cps.sort_unstable();
+        sorted_cps.dedup();
+
+        let mut events = Vec::with_capacity(sorted_cps.len());
+        for (idx, &t_c) in sorted_cps.iter().enumerate() {
+            let pre_start = t_c.saturating_sub(bw);
+            let pre_slice = &rolling_curve[pre_start..t_c];
+            let pre_drift_baseline = if pre_slice.is_empty() {
+                rolling_curve[t_c]
+            } else {
+                pre_slice.iter().sum::<f64>() / pre_slice.len() as f64
+            };
+            let target = pre_drift_baseline - epsilon;
+            let seg_end = sorted_cps
+                .get(idx + 1)
+                .copied()
+                .unwrap_or(rolling_curve.len());
+
+            let mut post_drift_min = f64::INFINITY;
+            let mut dropped_at: Option<usize> = None;
+            let mut recovered_at: Option<usize> = None;
+
+            for (t, &acc) in rolling_curve.iter().enumerate().take(seg_end).skip(t_c) {
+                if acc < post_drift_min {
+                    post_drift_min = acc;
+                }
+                if dropped_at.is_none() {
+                    if acc < target {
+                        dropped_at = Some(t);
+                    }
+                } else if acc >= target {
+                    recovered_at = Some(t - t_c);
+                    break;
+                }
+            }
+
+            if !post_drift_min.is_finite() {
+                post_drift_min = pre_drift_baseline;
+            }
+            let recovery_steps = if dropped_at.is_none() {
+                Some(0)
+            } else {
+                recovered_at
+            };
+
+            events.push(RecoveryEvent {
+                change_point: t_c,
+                pre_drift_baseline,
+                post_drift_min,
+                recovery_steps,
+            });
+        }
+        events
+    }
+
+    /// Mean recovery time across recovered events (`None` if no event recovered).
+    pub fn mean_recovery_time(events: &[RecoveryEvent]) -> Option<f64> {
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        for ev in events {
+            if let Some(steps) = ev.recovery_steps {
+                sum += steps as f64;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            None
+        } else {
+            Some(sum / count as f64)
+        }
+    }
+
+    /// Fraction of change points that recovered within their segment.
+    pub fn recovery_rate(events: &[RecoveryEvent]) -> f64 {
+        if events.is_empty() {
+            return 1.0;
+        }
+        let ok = events.iter().filter(|e| e.recovery_steps.is_some()).count();
+        ok as f64 / events.len() as f64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_accuracy_tracker_fixed_window() {
+        let mut tracker = RollingAccuracyTracker::new(4);
+        assert_eq!(tracker.accuracy(), 0.0);
+        assert!(tracker.is_empty());
+        assert!(!tracker.is_full());
+
+        assert!((tracker.push(true) - 1.0).abs() < 1e-12);
+        assert!((tracker.push(false) - 0.5).abs() < 1e-12);
+        assert!((tracker.push(true) - (2.0 / 3.0)).abs() < 1e-12);
+        assert!((tracker.push(true) - 0.75).abs() < 1e-12);
+        assert!(tracker.is_full());
+
+        // Evicts first `true`, inserts `false` -> [false, false, true, true] = 0.5
+        assert!((tracker.push(false) - 0.5).abs() < 1e-12);
+        assert_eq!(tracker.len(), 4);
+        assert_eq!(tracker.total_steps(), 5);
+
+        tracker.reset();
+        assert!(tracker.is_empty());
+        assert_eq!(tracker.total_steps(), 0);
+    }
+
+    #[test]
+    fn recovery_time_metric_step_change_and_unrecovered() {
+        // Pre-drift baseline ~0.90 over steps 0..10;
+        // Change point 1 at t=10: drops to 0.40, climbs back to >=0.85 at t=15 (recovery = 5).
+        // Change point 2 at t=20: drops to 0.30 and stays at 0.50 (unrecovered => None).
+        let mut curve = vec![0.90; 10];
+        curve.extend_from_slice(&[0.70, 0.40, 0.55, 0.72, 0.80, 0.86, 0.90, 0.90, 0.90, 0.90]);
+        curve.extend_from_slice(&[0.50, 0.30, 0.40, 0.45, 0.50, 0.50]);
+
+        let events = RecoveryTimeMetric::compute(&curve, &[10, 20], 5, 0.05);
+        assert_eq!(events.len(), 2);
+
+        assert_eq!(events[0].change_point, 10);
+        assert!((events[0].pre_drift_baseline - 0.90).abs() < 1e-12);
+        assert!((events[0].post_drift_min - 0.40).abs() < 1e-12);
+        assert_eq!(events[0].recovery_steps, Some(5));
+
+        assert_eq!(events[1].change_point, 20);
+        assert!((events[1].pre_drift_baseline - 0.892).abs() < 1e-12);
+        assert!((events[1].post_drift_min - 0.30).abs() < 1e-12);
+        assert_eq!(events[1].recovery_steps, None);
+
+        assert_eq!(RecoveryTimeMetric::mean_recovery_time(&events), Some(5.0));
+        assert!((RecoveryTimeMetric::recovery_rate(&events) - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn recovery_time_metric_no_drop_returns_zero() {
+        let curve = vec![0.85; 20];
+        let events = RecoveryTimeMetric::compute(&curve, &[10], 5, 0.05);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].recovery_steps, Some(0));
+    }
 
     #[test]
     fn work_per_accuracy_includes_per_event_overhead() {
