@@ -4,29 +4,39 @@
 //! Spike reset / fan-out still serializes across ticks (F1 barrier). Thin ticks
 //! (few distinct target cells) stay sequential to avoid rayon overhead.
 
+use std::ops::Range;
+
 use binn_core::Csr;
 
 /// Minimum distinct target cells in a delta bucket before rayon is used.
 ///
 /// Below this threshold, in-place sequential integration is both faster and
-/// observationally identical. Empirically chosen against the U18 microbench
-/// where always-on rayon was slower than sequential on sparse event streams.
-pub const PARALLEL_CELL_THRESHOLD: usize = 8;
+/// observationally identical. Raised above the original 8-cell U18 value so
+/// thin ticks avoid cross-partition Rayon barrier overhead.
+pub const PARALLEL_CELL_THRESHOLD: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionPlan {
     owner: Vec<usize>,
+    cell_to_slot: Vec<u32>,
+    slot_to_cell: Vec<u32>,
+    partition_ranges: Vec<Range<usize>>,
     n_partitions: usize,
     cut_edges: usize,
+    plan_hash: u64,
 }
 
 impl PartitionPlan {
-    /// Greedy degree-balanced assignment in stable cell order.
+    /// Greedy degree-balanced assignment in stable cell order, together with a
+    /// deterministic cell permutation grouped into contiguous `[start..end)`
+    /// ranges per partition `0..P`.
     pub fn degree_balanced(conn: &Csr, n_partitions: usize) -> Self {
         assert!(n_partitions > 0);
-        let n_partitions = n_partitions.min(conn.nrows().max(1));
-        let mut owner = vec![0usize; conn.nrows()];
+        let n_cells = conn.nrows();
+        let n_partitions = n_partitions.min(n_cells.max(1));
+        let mut owner = vec![0usize; n_cells];
         let mut loads = vec![0usize; n_partitions];
+        let mut counts = vec![0usize; n_partitions];
         for (cell, slot) in owner.iter_mut().enumerate() {
             let partition = loads
                 .iter()
@@ -36,15 +46,43 @@ impl PartitionPlan {
                 .unwrap_or(0);
             *slot = partition;
             loads[partition] += conn.row_cols(cell).len().max(1);
+            counts[partition] += 1;
         }
+
+        let mut partition_ranges = Vec::with_capacity(n_partitions);
+        let mut cursors = Vec::with_capacity(n_partitions);
+        let mut offset = 0usize;
+        for &cnt in &counts {
+            let end = offset + cnt;
+            partition_ranges.push(offset..end);
+            cursors.push(offset);
+            offset = end;
+        }
+
+        let mut cell_to_slot = vec![0u32; n_cells];
+        let mut slot_to_cell = vec![0u32; n_cells];
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (n_partitions as u64);
+        for (cell, &part) in owner.iter().enumerate() {
+            let slot = cursors[part];
+            cursors[part] = slot + 1;
+            cell_to_slot[cell] = slot as u32;
+            slot_to_cell[slot] = cell as u32;
+            hash ^= (part as u64).wrapping_add((cell as u64) << 16);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+
         let cut_edges = conn
             .edges()
             .filter(|&(pre, post)| owner[pre as usize] != owner[post as usize])
             .count();
         Self {
             owner,
+            cell_to_slot,
+            slot_to_cell,
+            partition_ranges,
             n_partitions,
             cut_edges,
+            plan_hash: hash,
         }
     }
 
@@ -66,6 +104,48 @@ impl PartitionPlan {
     #[inline]
     pub fn n_cells(&self) -> usize {
         self.owner.len()
+    }
+
+    /// Map external `CellId` to its permuted storage slot.
+    #[inline]
+    pub fn slot_of(&self, cell: u32) -> usize {
+        self.cell_to_slot[cell as usize] as usize
+    }
+
+    /// Map a permuted storage slot back to its external `CellId`.
+    #[inline]
+    pub fn cell_at(&self, slot: usize) -> u32 {
+        self.slot_to_cell[slot]
+    }
+
+    /// Full external `CellId` -> permuted slot table.
+    #[inline]
+    pub fn cell_to_slot(&self) -> &[u32] {
+        &self.cell_to_slot
+    }
+
+    /// Full permuted slot -> external `CellId` table.
+    #[inline]
+    pub fn slot_to_cell(&self) -> &[u32] {
+        &self.slot_to_cell
+    }
+
+    /// Contiguous slot range `[start..end)` owned by `partition`.
+    #[inline]
+    pub fn partition_range(&self, partition: usize) -> Range<usize> {
+        self.partition_ranges[partition].clone()
+    }
+
+    /// Contiguous slot ranges `[start..end)` for all partitions `0..P`.
+    #[inline]
+    pub fn partition_ranges(&self) -> &[Range<usize>] {
+        &self.partition_ranges
+    }
+
+    /// Deterministic fingerprint of this plan's assignment for backend caching.
+    #[inline]
+    pub(crate) fn plan_hash(&self) -> u64 {
+        self.plan_hash
     }
 }
 
@@ -147,6 +227,19 @@ mod tests {
         assert_eq!(a.n_partitions(), 2);
         assert_eq!(a.n_cells(), 4);
         assert!(a.cut_edges() <= conn.nnz());
+
+        // Permutation is a bijection and partition ranges are contiguous and disjoint.
+        let mut cursor = 0usize;
+        for (p, range) in a.partition_ranges().iter().enumerate() {
+            assert_eq!(range.start, cursor);
+            for slot in range.clone() {
+                let cell = a.cell_at(slot);
+                assert_eq!(a.slot_of(cell), slot);
+                assert_eq!(a.owner(cell), p);
+            }
+            cursor = range.end;
+        }
+        assert_eq!(cursor, a.n_cells());
     }
 
     #[test]

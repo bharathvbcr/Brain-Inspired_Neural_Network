@@ -57,22 +57,26 @@ impl Event {
     }
 }
 
-#[derive(Clone, Debug)]
-struct Entry {
-    at: Tick,
-    event: Event,
+/// Partition-wheel payload pairing an [`Event`] with its deterministic global
+/// insertion sequence number so cross-partition spikes merge in exact FIFO
+/// order matching sequential [`crate::Engine::step_until`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TaggedEvent {
+    pub event: Event,
+    pub seq: u64,
 }
 
-/// Hierarchical timing wheel with O(1) append insert.
-///
-/// # Monotone time
-///
-/// `insert(at, _)` requires `at >= now()`, where `now` is the tick of the last
-/// popped event (or `0` when the queue is empty). This matches the event-driven
-/// engine, which only schedules at or after the current simulation time.
-pub struct TimingWheel {
+#[derive(Clone, Debug)]
+struct Entry<T> {
+    at: Tick,
+    event: T,
+}
+
+/// Generic hierarchical timing wheel shared by [`TimingWheel`] and the
+/// partition-owned wheels (`PartitionWheel = WheelCore<TaggedEvent>`).
+pub(crate) struct WheelCore<T> {
     /// Flat `LEVELS * SLOTS` bucket table indexed by `(level << SLOT_BITS) | slot`.
-    levels: Box<[VecDeque<Entry>]>,
+    levels: Box<[VecDeque<Entry<T>>]>,
     /// Minimum `at` per bucket (`u64::MAX` when empty), so `scan_earliest`
     /// reads dense `Tick` words for occupied slots instead of walking all
     /// `N` queued entries on every tick transition.
@@ -84,35 +88,18 @@ pub struct TimingWheel {
     earliest: Option<Tick>,
     /// Occupancy bitmask: bit `s` of `occupied[level][s / 64]` is set iff
     /// `levels[(level << SLOT_BITS) | s]` is non-empty.
-    ///
-    /// # Why this exists
-    ///
-    /// [`Self::scan_earliest`] used to walk all `LEVELS * SLOTS = 2048`
-    /// `VecDeque` headers and every queued entry on every tick transition. With
-    /// `occupied` + `slot_min`, `scan_earliest` visits only non-empty slot
-    /// minimums, found by `trailing_zeros` over 32 `u64` words. It computes the
-    /// exact same minimum over the same set of entries, so results are
-    /// bit-identical.
-    ///
-    /// # Invariant
-    ///
-    /// `bit(level, slot) == !bucket(level, slot).is_empty()` and
-    /// `slot_min[level][slot] == bucket.iter().map(|e| e.at).min().unwrap_or(u64::MAX)`,
-    /// maintained at the four sites that mutate `levels` after construction:
-    /// `schedule` (`push_back`), `pop_earliest` / `drain_earliest_into`
-    /// (`pop_front`), `cascade` (`mem::take`), and `clear`.
-    /// [`Self::assert_occupancy_invariant`] checks both; the proptests call it
-    /// after every operation.
     occupied: [[u64; SLOTS / 64]; LEVELS],
 }
 
-impl Default for TimingWheel {
+pub(crate) type PartitionWheel = WheelCore<TaggedEvent>;
+
+impl<T> Default for WheelCore<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl TimingWheel {
+impl<T> WheelCore<T> {
     /// Empty wheel at tick 0.
     pub fn new() -> Self {
         let levels = (0..LEVELS * SLOTS)
@@ -198,12 +185,6 @@ impl TimingWheel {
         }
     }
 
-    /// Assert the occupancy mask and `slot_min` agree with the actual buckets.
-    ///
-    /// Test-only and deliberately O(LEVELS * SLOTS + N): it is the check the
-    /// mask and `slot_min` exist to avoid, so it must not run on the hot path.
-    /// Drift would make `scan_earliest` silently miss or misorder events, so
-    /// the proptests call this after every single operation.
     #[cfg(test)]
     fn assert_occupancy_invariant(&self) {
         for level in 0..LEVELS {
@@ -242,18 +223,31 @@ impl TimingWheel {
     }
 
     /// Earliest queued tick without advancing the cursor.
-    ///
-    /// O(1) via a cache maintained on insert / pop (buckets are append-only).
+    #[inline]
     pub fn peek_earliest_tick(&self) -> Option<Tick> {
         self.earliest
     }
 
+    /// O(1) upper-bound hint on how many events sit in the earliest bucket.
+    #[inline]
+    pub fn peek_earliest_len_hint(&self) -> usize {
+        let Some(earliest) = self.earliest else {
+            return 0;
+        };
+        let delta = earliest.saturating_sub(self.now);
+        if delta < SLOTS as u64 {
+            let slot = (earliest & SLOT_MASK) as usize;
+            self.levels[slot].len()
+        } else {
+            let level = level_for(delta);
+            let shift = (level as u32) * SLOT_BITS;
+            let slot = ((earliest >> shift) as usize) & (SLOTS - 1);
+            self.levels[Self::bucket_idx(level, slot)].len()
+        }
+    }
+
     /// Schedule `ev` for delivery at tick `at`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `at < self.now()` (non-monotone insert).
-    pub fn insert(&mut self, at: Tick, ev: Event) {
+    pub fn insert(&mut self, at: Tick, ev: T) {
         assert!(
             at >= self.now,
             "TimingWheel::insert requires at >= now (at={at}, now={})",
@@ -268,14 +262,7 @@ impl TimingWheel {
     }
 
     /// Schedule a batch of events that all share the same delivery tick `at`.
-    ///
-    /// Resolves `(level, slot)` and updates occupancy / `slot_min` / `earliest`
-    /// once for the entire batch while preserving exact FIFO insertion order.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `at < self.now()` (even when `events` is empty).
-    pub fn insert_batch_at(&mut self, at: Tick, events: impl IntoIterator<Item = Event>) {
+    pub fn insert_batch_at(&mut self, at: Tick, events: impl IntoIterator<Item = T>) {
         let delta = at.checked_sub(self.now).unwrap_or_else(|| {
             panic!(
                 "TimingWheel::insert requires at >= now (at={at}, now={})",
@@ -314,9 +301,7 @@ impl TimingWheel {
     }
 
     /// Remove and return the earliest event, or `None` if empty.
-    ///
-    /// Equal-`Tick` events are returned in insertion order.
-    pub fn pop_earliest(&mut self) -> Option<(Tick, Event)> {
+    pub fn pop_earliest(&mut self) -> Option<(Tick, T)> {
         if self.len == 0 {
             return None;
         }
@@ -335,15 +320,12 @@ impl TimingWheel {
                         self.now = 0;
                         self.earliest = None;
                     } else if self.slot_min[0][slot] != entry.at {
-                        // Same-tick FIFO: remaining events at `now` stay in this
-                        // level-0 bucket. Refresh earliest only once `now` drains.
                         self.earliest = self.scan_earliest();
                     }
                     return Some((entry.at, entry.event));
                 } else if at < self.now {
                     unreachable!("missed event at {} while now={}", at, self.now);
                 }
-                // Same low bits, later revolution — leave for later.
             }
 
             self.advance_cursor();
@@ -352,7 +334,7 @@ impl TimingWheel {
 
     /// Drain every event at the current earliest tick into `out` in
     /// deterministic FIFO order without allocating a new `Vec` per tick.
-    pub fn drain_earliest_into(&mut self, out: &mut Vec<Event>) -> Option<Tick> {
+    pub fn drain_earliest_into(&mut self, out: &mut Vec<T>) -> Option<Tick> {
         out.clear();
         if self.len == 0 {
             return None;
@@ -393,26 +375,14 @@ impl TimingWheel {
         }
     }
 
-    /// Drain every event at the current earliest tick in deterministic FIFO
-    /// order. This is the delta bucket consumed by U18 parallel stepping.
-    pub fn pop_earliest_batch(&mut self) -> Option<(Tick, Vec<Event>)> {
+    /// Drain every event at the current earliest tick in deterministic FIFO order.
+    pub fn pop_earliest_batch(&mut self) -> Option<(Tick, Vec<T>)> {
         let mut events = Vec::new();
         let tick = self.drain_earliest_into(&mut events)?;
         Some((tick, events))
     }
 
-    /// Append into the hierarchical slot for `entry.at` (O(1)).
-    ///
-    /// Same-tick order is FIFO via `push_back`. Absolute tick order across a
-    /// coarser multi-tick slot is recovered on cascade into level-0, where each
-    /// current-window slot is a single absolute tick.
-    fn schedule(&mut self, entry: Entry) {
-        // Fail closed and loud. `Tick` is unsigned, so a cursor that has
-        // overtaken this entry underflows here. In debug that panics; in
-        // release `overflow-checks` is off, so it would silently wrap to a
-        // huge delta, file the event at the wrong level, and reorder delivery.
-        // An explicit check makes that corruption impossible to pass silently
-        // regardless of profile.
+    fn schedule(&mut self, entry: Entry<T>) {
         let delta = entry.at.checked_sub(self.now).unwrap_or_else(|| {
             panic!(
                 "TimingWheel cursor overtook a scheduled event: entry.at={} < now={}",
@@ -435,11 +405,6 @@ impl TimingWheel {
         }
     }
 
-    /// Minimum scheduled tick over all remaining entries (used when the cached
-    /// min is drained).
-    ///
-    /// Visits only non-empty slot minimums via `occupied` + `slot_min` (`<= 32`
-    /// `u64` mask words), avoiding an O(N) walk over every queued entry.
     fn scan_earliest(&self) -> Option<Tick> {
         let mut best = u64::MAX;
         let mut any = false;
@@ -460,8 +425,6 @@ impl TimingWheel {
         any.then_some(best)
     }
 
-    /// Brute-force reference for [`Self::scan_earliest`], used by tests to prove
-    /// the mask-guided version examines the same entry set.
     #[cfg(test)]
     fn scan_earliest_naive(&self) -> Option<Tick> {
         self.levels
@@ -471,27 +434,15 @@ impl TimingWheel {
             .min()
     }
 
-    /// Move `now` forward to the next tick that holds an event, cascading
-    /// coarser levels down as needed.
-    ///
-    /// The cursor must never pass a still-scheduled entry: `schedule` computes
-    /// `entry.at - self.now` on an unsigned `Tick`, so an overtaking cursor
-    /// underflows (debug) or wraps to a garbage delta and silently misfiles the
-    /// event (release, where `overflow-checks` is off). Every step below is
-    /// therefore bounded by `earliest`, the authoritative minimum over all
-    /// entries.
     fn advance_cursor(&mut self) {
         let slot = (self.now & SLOT_MASK) as usize;
 
-        // Prefer the next occupied level-0 slot in this window (O(SLOTS) = O(1)).
         if let Some(next) = self.next_occupied_level0(slot + 1) {
             let base = self.now & !SLOT_MASK;
             self.now = base + next as u64;
             return;
         }
 
-        // Exhausted this level-0 window: open the next one — but only if no
-        // event falls inside the window we are about to skip over.
         let base = self.now & !SLOT_MASK;
         let next_window = base.saturating_add(SLOTS as u64);
         if self.earliest.is_some_and(|e| e < next_window) {
@@ -501,32 +452,15 @@ impl TimingWheel {
         self.now = next_window;
         self.cascade(1);
 
-        // Events may already sit in level-0 for this window (scheduled earlier).
         if let Some(next) = self.next_occupied_level0(0) {
             let base = self.now & !SLOT_MASK;
             self.now = base + next as u64;
             return;
         }
 
-        // No level-0 work here — jump straight to the earliest scheduled tick.
         self.jump_to_earliest();
     }
 
-    /// Move `now` to the earliest still-scheduled tick and funnel that entry
-    /// down into level 0.
-    ///
-    /// This replaces a per-level forward slot scan that could not distinguish a
-    /// slot in the current wheel revolution from the same slot one revolution
-    /// later. `schedule` derives an entry's *level* from its delta but its
-    /// *slot* from the absolute tick, so a future entry can occupy a slot index
-    /// below the cursor's at the same level. The old scan read that as "level
-    /// empty", advanced `now` past the entry, and stranded it — the cursor
-    /// ended up ahead of a live event and the queue then delivered events out
-    /// of order (silently, in release).
-    ///
-    /// `earliest` is exact — `insert` folds each new tick into it and
-    /// `pop_earliest` refreshes it from `scan_earliest` — so jumping to it
-    /// lands on the true next event and cannot overshoot.
     fn jump_to_earliest(&mut self) {
         let Some(target) = self.earliest else {
             return;
@@ -537,8 +471,6 @@ impl TimingWheel {
             self.now
         );
         self.now = target;
-        // Coarse to fine: the entry at `target` re-schedules with `delta == 0`,
-        // so each cascade walks it down exactly one level into level 0.
         for level in (1..LEVELS).rev() {
             self.cascade(level);
         }
@@ -567,7 +499,6 @@ impl TimingWheel {
         None
     }
 
-    /// Cascade slot for `now` at `level` down into lower levels.
     fn cascade(&mut self, level: usize) {
         if level >= LEVELS {
             return;
@@ -578,8 +509,7 @@ impl TimingWheel {
         if self.slot_occupied(level, slot) {
             let idx = Self::bucket_idx(level, slot);
             let entries = std::mem::take(&mut self.levels[idx]);
-            // Mutation site 2 of 4: `take` leaves the bucket empty. `schedule`
-            // re-marks each entry's new (level, slot) and `slot_min` below.
+            // Mutation site 2 of 4: `take` leaves the bucket empty.
             self.mark_empty(level, slot);
             self.slot_min[level][slot] = u64::MAX;
             for entry in entries {
@@ -587,10 +517,112 @@ impl TimingWheel {
             }
         }
 
-        // When this level's slot wrapped to 0, pull from the next coarser level.
         if slot == 0 && level + 1 < LEVELS {
             self.cascade(level + 1);
         }
+    }
+}
+
+/// Hierarchical timing wheel with O(1) append insert.
+///
+/// # Monotone time
+///
+/// `insert(at, _)` requires `at >= now()`, where `now` is the tick of the last
+/// popped event (or `0` when the queue is empty). This matches the event-driven
+/// engine, which only schedules at or after the current simulation time.
+pub struct TimingWheel {
+    core: WheelCore<Event>,
+}
+
+impl Default for TimingWheel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TimingWheel {
+    /// Empty wheel at tick 0.
+    pub fn new() -> Self {
+        Self {
+            core: WheelCore::new(),
+        }
+    }
+
+    /// Reset the wheel to empty at tick 0 while retaining bucket allocations.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.core.clear();
+    }
+
+    /// Current time cursor (last popped tick, or `0` if empty).
+    #[inline]
+    pub fn now(&self) -> Tick {
+        self.core.now()
+    }
+
+    /// Number of queued events.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.core.len()
+    }
+
+    /// True when no events are queued.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.core.is_empty()
+    }
+
+    /// Earliest queued tick without advancing the cursor.
+    #[inline]
+    pub fn peek_earliest_tick(&self) -> Option<Tick> {
+        self.core.peek_earliest_tick()
+    }
+
+    /// Schedule `ev` for delivery at tick `at`.
+    #[inline]
+    pub fn insert(&mut self, at: Tick, ev: Event) {
+        self.core.insert(at, ev);
+    }
+
+    /// Schedule a batch of events that all share the same delivery tick `at`.
+    #[inline]
+    pub fn insert_batch_at(&mut self, at: Tick, events: impl IntoIterator<Item = Event>) {
+        self.core.insert_batch_at(at, events);
+    }
+
+    /// Remove and return the earliest event, or `None` if empty.
+    #[inline]
+    pub fn pop_earliest(&mut self) -> Option<(Tick, Event)> {
+        self.core.pop_earliest()
+    }
+
+    /// Drain every event at the current earliest tick into `out` in
+    /// deterministic FIFO order without allocating a new `Vec` per tick.
+    #[inline]
+    pub fn drain_earliest_into(&mut self, out: &mut Vec<Event>) -> Option<Tick> {
+        self.core.drain_earliest_into(out)
+    }
+
+    /// Drain every event at the current earliest tick in deterministic FIFO
+    /// order. This is the delta bucket consumed by U18 parallel stepping.
+    #[inline]
+    pub fn pop_earliest_batch(&mut self) -> Option<(Tick, Vec<Event>)> {
+        self.core.pop_earliest_batch()
+    }
+
+    #[cfg(test)]
+    fn assert_occupancy_invariant(&self) {
+        self.core.assert_occupancy_invariant();
+    }
+
+    #[cfg(test)]
+    fn scan_earliest(&self) -> Option<Tick> {
+        self.core.scan_earliest()
+    }
+
+    #[cfg(test)]
+    fn scan_earliest_naive(&self) -> Option<Tick> {
+        self.core.scan_earliest_naive()
     }
 }
 
@@ -1123,7 +1155,7 @@ mod tests {
         }
         wheel.insert(500, Event::new(99));
         wheel.insert(100_000, Event::new(100));
-        let cap_before = wheel.levels[10].capacity();
+        let cap_before = wheel.core.levels[10].capacity();
         assert!(cap_before >= 64);
 
         wheel.clear();
@@ -1132,7 +1164,7 @@ mod tests {
         assert_eq!(wheel.now(), 0);
         assert_eq!(wheel.peek_earliest_tick(), None);
         assert!(
-            wheel.levels[10].capacity() >= cap_before,
+            wheel.core.levels[10].capacity() >= cap_before,
             "clear() must retain VecDeque capacity across resets"
         );
 
