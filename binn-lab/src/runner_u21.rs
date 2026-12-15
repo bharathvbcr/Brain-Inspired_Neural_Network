@@ -9,7 +9,7 @@
 //! Exploratory post-G2 override only: Gate G2 FAIL (`c1-118207fbc3eaba53`) and Gate G3
 //! FAIL remain unchanged.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use binn_areas::{k_wta, wire, Area, AreaRole, Pos, WiringPrior};
 use binn_core::{Csr, Rng, Tick};
@@ -24,7 +24,7 @@ use binn_learn::{
     SpikingSleepConsolidator, SpikingTraceBuffer, ThreeFactor,
 };
 
-use crate::guards::Z_95;
+use crate::guards::{Degeneracy, StimulusProbe, CONSTANT_PREDICTOR_EPS, MIN_EVAL_SAMPLES, Z_95};
 use crate::runner::{clear_eligibility, mean_var, std_error};
 
 /// Hash prefix for spiking U21 configs (distinct from `c1-` and `c2-`).
@@ -214,6 +214,74 @@ impl U21SpikingArm {
     }
 }
 
+/// Multiclass readout degeneracy audit over final held-out probes.
+#[derive(Clone, Debug)]
+pub struct U21ReadoutAudit {
+    pub n_samples: usize,
+    pub n_distinct_predictions: usize,
+    pub n_distinct_states: usize,
+    pub majority_class_rate: f32,
+    pub defects: Vec<Degeneracy>,
+}
+
+impl U21ReadoutAudit {
+    pub fn from_trials(predictions: &[u32], truths: &[u32], probe: &StimulusProbe) -> Self {
+        assert_eq!(predictions.len(), truths.len());
+        let n_samples = predictions.len();
+        let n_correct = predictions
+            .iter()
+            .zip(truths.iter())
+            .filter(|(p, t)| p == t)
+            .count();
+        let accuracy = if n_samples == 0 {
+            0.0
+        } else {
+            n_correct as f32 / n_samples as f32
+        };
+
+        let mut truth_counts: BTreeMap<u32, usize> = BTreeMap::new();
+        for &t in truths {
+            *truth_counts.entry(t).or_insert(0) += 1;
+        }
+        let majority_class_rate = if n_samples == 0 {
+            0.0
+        } else {
+            truth_counts.values().copied().max().unwrap_or(0) as f32 / n_samples as f32
+        };
+
+        let distinct_preds: BTreeSet<u32> = predictions.iter().copied().collect();
+        let n_distinct_predictions = distinct_preds.len();
+        let n_distinct_states = probe.n_distinct_states();
+
+        let mut defects = Vec::new();
+        if n_samples < MIN_EVAL_SAMPLES {
+            defects.push(Degeneracy::UnderpoweredEvalSet);
+        }
+        if n_samples > 0 && truth_counts.len() <= 1 {
+            defects.push(Degeneracy::SingleClassEvalSet);
+        }
+        if n_samples > 0 && n_distinct_predictions <= 1 {
+            defects.push(Degeneracy::ConstantPrediction);
+        }
+        if n_samples > 0 && (accuracy - majority_class_rate).abs() <= CONSTANT_PREDICTOR_EPS {
+            defects.push(Degeneracy::EqualsMajorityClass);
+        }
+        if n_samples > 1 && n_distinct_states <= 1 {
+            defects.push(Degeneracy::StimulusNotDelivered);
+        }
+        defects.sort_unstable();
+        defects.dedup();
+
+        Self {
+            n_samples,
+            n_distinct_predictions,
+            n_distinct_states,
+            majority_class_rate,
+            defects,
+        }
+    }
+}
+
 /// Per-seed outcome for one spiking U21 arm.
 #[derive(Clone, Debug)]
 pub struct U21ArmSeedResult {
@@ -231,6 +299,7 @@ pub struct U21ArmSeedResult {
     pub max_erase_gate: f32,
     pub provenance_records: usize,
     pub buffer_class_counts: BTreeMap<usize, usize>,
+    pub readout_audit: U21ReadoutAudit,
 }
 
 /// Per-seed surgical revocation measurement on `SpikingSleepConsolidator::revoke_task_on_engine`.
@@ -267,6 +336,11 @@ pub struct U21ArmSummary {
     pub mean_provenance_records: f64,
     pub min_buffer_class_count: usize,
     pub max_buffer_class_count: usize,
+    pub mean_distinct_predictions: f32,
+    pub mean_distinct_states: f32,
+    pub constant_prediction_seeds: usize,
+    pub stimulus_not_delivered_seeds: usize,
+    pub readout_defects: Vec<Degeneracy>,
     pub seeds: Vec<U21ArmSeedResult>,
 }
 
@@ -454,6 +528,39 @@ impl U21SpikingRunner {
         }
         md.push('\n');
 
+        md.push_str("## Readout degeneracy audit\n\n");
+        md.push_str(
+            "| arm | eval samples/seed | mean distinct predictions | mean distinct states | constant-prediction seeds | observed defects |\n",
+        );
+        md.push_str("|---|---:|---:|---:|---:|---|\n");
+        for s in &report.arms {
+            let n_eval = s
+                .seeds
+                .first()
+                .map(|r| r.readout_audit.n_samples)
+                .unwrap_or(0);
+            let defects = if s.readout_defects.is_empty() {
+                "none".to_string()
+            } else {
+                s.readout_defects
+                    .iter()
+                    .map(|d| format!("{d:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            md.push_str(&format!(
+                "| {} | {} | {:.2} | {:.1} | {}/{} | {} |\n",
+                s.arm.as_str(),
+                n_eval,
+                s.mean_distinct_predictions,
+                s.mean_distinct_states,
+                s.constant_prediction_seeds,
+                s.seeds.len(),
+                defects
+            ));
+        }
+        md.push('\n');
+
         let rev = &report.revocation;
         md.push_str(
             "## Surgical revocation on `binn_engine::Engine` (`revoke_task_on_engine`)\n\n",
@@ -571,6 +678,39 @@ fn aggregate_arm(arm: U21SpikingArm, seeds: Vec<U21ArmSeedResult>) -> U21ArmSumm
         min_buf = 0;
     }
 
+    let mean_distinct_predictions = seeds
+        .iter()
+        .map(|s| s.readout_audit.n_distinct_predictions as f32)
+        .sum::<f32>()
+        / seeds.len().max(1) as f32;
+    let mean_distinct_states = seeds
+        .iter()
+        .map(|s| s.readout_audit.n_distinct_states as f32)
+        .sum::<f32>()
+        / seeds.len().max(1) as f32;
+    let constant_prediction_seeds = seeds
+        .iter()
+        .filter(|s| {
+            s.readout_audit
+                .defects
+                .contains(&Degeneracy::ConstantPrediction)
+        })
+        .count();
+    let stimulus_not_delivered_seeds = seeds
+        .iter()
+        .filter(|s| {
+            s.readout_audit
+                .defects
+                .contains(&Degeneracy::StimulusNotDelivered)
+        })
+        .count();
+    let mut readout_defects: Vec<Degeneracy> = seeds
+        .iter()
+        .flat_map(|s| s.readout_audit.defects.iter().copied())
+        .collect();
+    readout_defects.sort_unstable();
+    readout_defects.dedup();
+
     U21ArmSummary {
         arm,
         mean_forgetting,
@@ -589,6 +729,11 @@ fn aggregate_arm(arm: U21SpikingArm, seeds: Vec<U21ArmSeedResult>) -> U21ArmSumm
         mean_provenance_records,
         min_buffer_class_count: min_buf,
         max_buffer_class_count: max_buf,
+        mean_distinct_predictions,
+        mean_distinct_states,
+        constant_prediction_seeds,
+        stimulus_not_delivered_seeds,
+        readout_defects,
         seeds,
     }
 }
@@ -846,6 +991,7 @@ fn run_arm_seed(
             &mut t_cursor,
             homeo_eval,
             config.homeo_gain,
+            None,
         );
         total_spikes += probe_spikes;
         acc_after_learn[class] = acc_now;
@@ -864,6 +1010,7 @@ fn run_arm_seed(
                 &mut t_cursor,
                 homeo_eval,
                 config.homeo_gain,
+                None,
             );
             total_spikes += s_cnt;
             forgettings.push(Metrics::forgetting(initial as f64, after as f64) as f32);
@@ -874,13 +1021,14 @@ fn run_arm_seed(
         }
     }
 
-    // Final per-class evaluation on held-out probes.
+    // Final per-class evaluation on held-out probes with readout degeneracy audit.
     let homeo_final = if arm.uses_consolidator() && consolidator.homeostasis_enabled {
         Some(&consolidator.homeostasis)
     } else {
         None
     };
     let mut per_class_accuracy = Vec::with_capacity(n_classes);
+    let mut audit_acc = (Vec::new(), Vec::new(), StimulusProbe::new());
     for c in 0..n_classes {
         let p = stream.probe_class(c as u32);
         let (acc, s_cnt) = eval_spiking(
@@ -894,10 +1042,12 @@ fn run_arm_seed(
             &mut t_cursor,
             homeo_final,
             config.homeo_gain,
+            Some(&mut audit_acc),
         );
         total_spikes += s_cnt;
         per_class_accuracy.push(acc);
     }
+    let readout_audit = U21ReadoutAudit::from_trials(&audit_acc.0, &audit_acc.1, &audit_acc.2);
     let final_accuracy = per_class_accuracy.iter().sum::<f32>() / n_classes.max(1) as f32;
     let mean_forgetting = if forgettings.is_empty() {
         0.0
@@ -933,6 +1083,7 @@ fn run_arm_seed(
         max_erase_gate: consolidator.max_erase_gate,
         provenance_records: consolidator.provenance.total_records(),
         buffer_class_counts,
+        readout_audit,
     };
 
     // Surgical revocation verification on `SpikingSleepProvenance`.
@@ -958,6 +1109,7 @@ fn run_arm_seed(
                 &mut t_cursor,
                 homeo_after,
                 config.homeo_gain,
+                None,
             );
             per_class_after.push(acc);
         }
@@ -1015,7 +1167,9 @@ enum TrialPlasticity<'a> {
 }
 
 struct TrialOutput {
+    pred: u32,
     correct: bool,
+    hidden_v: Vec<f32>,
     spikes_emitted: u64,
     elig_updates: u64,
     trace: Option<SpikingEpisodicTrace>,
@@ -1033,6 +1187,7 @@ fn eval_spiking(
     t_cursor: &mut Tick,
     homeostasis: Option<&HomeostaticRenewal>,
     homeo_gain: f32,
+    mut audit_acc: Option<&mut (Vec<u32>, Vec<u32>, StimulusProbe)>,
 ) -> (f32, u64) {
     if probe.is_empty() {
         return (0.0, 0);
@@ -1054,6 +1209,11 @@ fn eval_spiking(
             homeostasis,
             homeo_gain,
         );
+        if let Some((preds, truths, stim_probe)) = audit_acc.as_deref_mut() {
+            preds.push(out.pred);
+            truths.push(ex.label);
+            stim_probe.observe_f32(&out.hidden_v);
+        }
         if out.correct {
             ok += 1;
         }
@@ -1116,6 +1276,7 @@ fn run_spiking_trial(
         _ => homeostasis,
     };
 
+    let mut hidden_v = Vec::with_capacity(hidden_cells.len());
     let scores: Vec<(CellId, f32)> = hidden_cells
         .iter()
         .map(|&cell| {
@@ -1126,6 +1287,7 @@ fn run_spiking_trial(
                     score += homeo_gain * (homeo.theta_rest - th);
                 }
             }
+            hidden_v.push(score);
             (cell, score)
         })
         .filter(|(_, v)| v.is_finite() && *v > 0.0)
@@ -1249,7 +1411,9 @@ fn run_spiking_trial(
 
     let spikes_after = eng.spikes().len() as u64;
     TrialOutput {
+        pred,
         correct: pred == label,
+        hidden_v,
         spikes_emitted: spikes_after.saturating_sub(spikes_before),
         elig_updates,
         trace: trace_out,
@@ -1461,6 +1625,11 @@ mod tests {
             );
             assert!(arm.mean_forgetting.is_finite());
             assert!(arm.mean_accuracy.is_finite());
+            assert!(
+                arm.mean_distinct_states > 1.0 && arm.stimulus_not_delivered_seeds == 0,
+                "arm {} failed stimulus delivery audit",
+                arm.arm.as_str()
+            );
         }
 
         let exact = report
@@ -1501,5 +1670,6 @@ mod tests {
         assert!(md.contains(&report.config_hash));
         assert!(md.contains("spiking-sleep-provenance"));
         assert!(md.contains("revoke_task_on_engine"));
+        assert!(md.contains("Readout degeneracy audit"));
     }
 }

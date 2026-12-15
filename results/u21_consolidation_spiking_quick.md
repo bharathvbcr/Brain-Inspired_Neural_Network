@@ -44,6 +44,20 @@
 | gate-disabled | 0.0 | 0.0 | 0.0000 | 0.0000 | 371.3 | [6, 6] |
 | homeostasis-disabled | 160.7 | 84.0 | 0.5720 | 1.0000 | 405.3 | [6, 6] |
 
+## Readout degeneracy audit
+
+| arm | eval samples/seed | mean distinct predictions | mean distinct states | constant-prediction seeds | observed defects |
+|---|---:|---:|---:|---:|---|
+| no-sleep | 48 | 1.67 | 48.0 | 2/3 | ConstantPrediction, EqualsMajorityClass, UnderpoweredEvalSet |
+| exact-replay | 48 | 3.00 | 48.0 | 0/3 | EqualsMajorityClass, UnderpoweredEvalSet |
+| generative-replay | 48 | 2.33 | 48.0 | 0/3 | EqualsMajorityClass, UnderpoweredEvalSet |
+| offline-local-consolidation | 48 | 1.00 | 48.0 | 3/3 | ConstantPrediction, EqualsMajorityClass, UnderpoweredEvalSet |
+| spiking-sleep-provenance | 48 | 1.00 | 48.0 | 3/3 | ConstantPrediction, EqualsMajorityClass, UnderpoweredEvalSet |
+| wake-only | 48 | 1.00 | 48.0 | 3/3 | ConstantPrediction, EqualsMajorityClass, UnderpoweredEvalSet |
+| shuffled-label | 48 | 1.00 | 48.0 | 3/3 | ConstantPrediction, EqualsMajorityClass, UnderpoweredEvalSet |
+| gate-disabled | 48 | 1.00 | 48.0 | 3/3 | ConstantPrediction, EqualsMajorityClass, UnderpoweredEvalSet |
+| homeostasis-disabled | 48 | 1.00 | 48.0 | 3/3 | ConstantPrediction, EqualsMajorityClass, UnderpoweredEvalSet |
+
 ## Surgical revocation on `binn_engine::Engine` (`revoke_task_on_engine`)
 
 Target class `0` is revoked from `engine.edge_w` and `engine.syn` after the final phase of `spiking-sleep-provenance`:

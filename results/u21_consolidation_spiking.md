@@ -44,6 +44,20 @@
 | gate-disabled | 0.0 | 0.0 | 0.0000 | 0.0000 | 1285.3 | [12, 13] |
 | homeostasis-disabled | 470.1 | 311.8 | 0.7190 | 1.0000 | 1722.6 | [12, 13] |
 
+## Readout degeneracy audit
+
+| arm | eval samples/seed | mean distinct predictions | mean distinct states | constant-prediction seeds | observed defects |
+|---|---:|---:|---:|---:|---|
+| no-sleep | 200 | 1.00 | 15.0 | 10/10 | ConstantPrediction, EqualsMajorityClass |
+| exact-replay | 200 | 2.40 | 61.5 | 6/10 | ConstantPrediction, EqualsMajorityClass |
+| generative-replay | 200 | 2.40 | 61.4 | 6/10 | ConstantPrediction, EqualsMajorityClass |
+| offline-local-consolidation | 200 | 1.00 | 16.5 | 10/10 | ConstantPrediction, EqualsMajorityClass |
+| spiking-sleep-provenance | 200 | 1.70 | 15.3 | 5/10 | ConstantPrediction, EqualsMajorityClass |
+| wake-only | 200 | 1.00 | 15.0 | 10/10 | ConstantPrediction, EqualsMajorityClass |
+| shuffled-label | 200 | 1.10 | 15.6 | 9/10 | ConstantPrediction, EqualsMajorityClass |
+| gate-disabled | 200 | 1.20 | 15.0 | 8/10 | ConstantPrediction, EqualsMajorityClass |
+| homeostasis-disabled | 200 | 1.30 | 19.5 | 7/10 | ConstantPrediction, EqualsMajorityClass |
+
 ## Surgical revocation on `binn_engine::Engine` (`revoke_task_on_engine`)
 
 Target class `0` is revoked from `engine.edge_w` and `engine.syn` after the final phase of `spiking-sleep-provenance`:
