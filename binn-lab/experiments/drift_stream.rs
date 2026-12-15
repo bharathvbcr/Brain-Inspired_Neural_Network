@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use binn_data::DriftRegime;
+use binn_lab::guards::{Degeneracy, ReadoutAudit};
 use binn_lab::{
     parse_seed_spec, write_report, DriftRunConfig, DriftRunner, DriftSuite, DRIFT_PROTOCOL_VERSION,
 };
@@ -187,6 +188,29 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    let fatal_defects: Vec<(u64, &str, Vec<Degeneracy>)> = report
+        .seeds
+        .iter()
+        .flat_map(|s| {
+            [
+                (s.seed, s.local.arm.as_str(), &s.local.audit),
+                (s.seed, s.sgd.arm.as_str(), &s.sgd.audit),
+                (s.seed, s.bptt.arm.as_str(), &s.bptt.audit),
+            ]
+        })
+        .filter_map(|(seed, arm, audit): (u64, &str, &ReadoutAudit)| {
+            let defects = audit.fatal_defects();
+            if defects.is_empty() {
+                None
+            } else {
+                Some((seed, arm, defects))
+            }
+        })
+        .collect();
+    for (seed, arm, defects) in &fatal_defects {
+        eprintln!("readout audit degeneracy on seed={seed} arm={arm}: {defects:?}");
+    }
+
     println!(
         "mean accuracy: local={:.4} sgd={:.4} bptt={:.4}",
         report.mean_acc_local, report.mean_acc_sgd, report.mean_acc_bptt
@@ -196,8 +220,10 @@ fn main() -> ExitCode {
         report.mean_sparsity_local, report.mean_sparsity_sgd, report.mean_sparsity_bptt
     );
     println!(
-        "param_parity_passed={} audits_non_degenerate={}",
-        report.all_param_parity_passed, report.all_audits_non_degenerate
+        "param_parity_passed={} audits_non_degenerate={} fatal_degeneracy_arms={}",
+        report.all_param_parity_passed,
+        report.all_audits_non_degenerate,
+        fatal_defects.len()
     );
     println!("report written to {}", md_path.display());
     println!("traces written to {}", jsonl_path.display());

@@ -1115,9 +1115,9 @@ fn build_drift_sparse_csr(
     }
 
     // Guarantee every input has at least one efferent edge into hidden.
-    for i in 0..n_in {
-        if rows[i].is_empty() {
-            rows[i].push((n_in + (i % n_hidden)) as u32);
+    for (i, row) in rows.iter_mut().enumerate().take(n_in) {
+        if row.is_empty() {
+            row.push((n_in + (i % n_hidden)) as u32);
         }
     }
 
