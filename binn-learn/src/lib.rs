@@ -42,8 +42,8 @@ pub use consolidation::{
     replay_schedule, ConsolidationBudget, ConsolidationMode, DecoupledConsolidationGate,
     ExactReplayBuffer, GenerativeReplay, HomeostaticRenewal, ProvenanceRecord, ProvenanceTable,
     ReplayItem, ReplaySource, RevocationSummary, SleepConsolidationLearner, SpikingEpisodicTrace,
-    SpikingSleepConsolidator, SpikingSynapseEvent, SynapseAudit, LAYER_FAST_TO_SLOW,
-    LAYER_IN_TO_SLOW,
+    SpikingSleepConsolidator, SpikingSynapseEvent, SpikingTraceBuffer, SynapseAudit,
+    LAYER_FAST_TO_SLOW, LAYER_IN_TO_SLOW,
 };
 pub use contrastive::ContrastiveWakeSleepLearner;
 pub use credit::{

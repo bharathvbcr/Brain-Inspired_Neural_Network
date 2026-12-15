@@ -9,15 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use binn_core::{Csr, Rng};
-use binn_data::{ClassIncConfig, ClassIncrementalStream, Metrics};
 use binn_engine::{
     characterize, matched_null, simulate_resting, Engine, RestingConfig, RestingNull, RestingRaster,
 };
-use binn_lab::mean;
-use binn_learn::{
-    prune, replay_schedule, ConsolidationBudget, ConsolidationMode, ExactReplayBuffer,
-    GenerativeReplay, PruningStrategy, ReplayItem, ReplaySource, SleepConsolidationLearner,
-};
+use binn_lab::{U21SpikingConfig, U21SpikingRunner};
+use binn_learn::{prune, PruningStrategy};
 
 const G2_HASH: &str = "c1-118207fbc3eaba53";
 
@@ -51,7 +47,7 @@ fn main() -> ExitCode {
     let suffix = if quick { "_quick" } else { "" };
     let outputs = [
         (
-            out_dir.join(format!("u21_consolidation{suffix}.md")),
+            out_dir.join(format!("u21_consolidation_spiking{suffix}.md")),
             consolidation_note(quick),
         ),
         (
@@ -80,206 +76,15 @@ fn write_note(path: &Path, note: &str) -> std::io::Result<()> {
     fs::write(path, note)
 }
 
-#[derive(Clone)]
-struct LocalLearner {
-    n_classes: usize,
-    n_features: usize,
-    weights: Vec<f32>,
-    eta: f32,
-}
-
-impl LocalLearner {
-    fn new(n_classes: usize, n_features: usize) -> Self {
-        Self {
-            n_classes,
-            n_features,
-            weights: vec![0.0; n_classes * n_features],
-            eta: 0.2,
-        }
-    }
-
-    fn predict(&self, features: &[f32]) -> u32 {
-        (0..self.n_classes)
-            .max_by(|&a, &b| {
-                self.score(a, features)
-                    .partial_cmp(&self.score(b, features))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| b.cmp(&a))
-            })
-            .unwrap_or(0) as u32
-    }
-
-    fn score(&self, class: usize, features: &[f32]) -> f32 {
-        (0..self.n_features)
-            .map(|i| self.weights[class * self.n_features + i] * features[i])
-            .sum()
-    }
-
-    fn observe(&mut self, item: &ReplayItem, use_label: bool) {
-        let class = if use_label {
-            item.label as usize
-        } else {
-            self.predict(&item.features) as usize
-        };
-        for weight in &mut self.weights {
-            *weight *= 0.999;
-        }
-        for (i, &feature) in item.features.iter().enumerate() {
-            let index = class * self.n_features + i;
-            self.weights[index] += self.eta * feature;
-        }
-        // Shared per-feature capacity creates measurable class interference.
-        for feature in 0..self.n_features {
-            let norm: f32 = (0..self.n_classes)
-                .map(|class| self.weights[class * self.n_features + feature].abs())
-                .sum();
-            if norm > 1.0 {
-                for class in 0..self.n_classes {
-                    self.weights[class * self.n_features + feature] /= norm;
-                }
-            }
-        }
-    }
-
-    fn accuracy(&self, items: &[ReplayItem]) -> f32 {
-        if items.is_empty() {
-            return 0.0;
-        }
-        items
-            .iter()
-            .filter(|item| self.predict(&item.features) == item.label)
-            .count() as f32
-            / items.len() as f32
-    }
-}
-
 fn consolidation_note(quick: bool) -> String {
-    let seeds = if quick { 3 } else { 10 };
-    let mut mode_forgetting = Vec::new();
-    let mut mode_accuracy = Vec::new();
-    let modes = [
-        ConsolidationMode::NoSleep,
-        ConsolidationMode::ExactReplay,
-        ConsolidationMode::GenerativeReplay,
-        ConsolidationMode::OfflineLocal,
-        ConsolidationMode::SleepProvenance,
-    ];
-    for mode in modes {
-        let mut forgettings = Vec::new();
-        let mut accuracies = Vec::new();
-        for seed_index in 0..seeds {
-            let stream_config = if quick {
-                ClassIncConfig::quick(0x2100 + seed_index as u64)
-            } else {
-                ClassIncConfig::scientific(0x2100 + seed_index as u64)
-            };
-            let n_classes = stream_config.n_classes;
-            let n_features = stream_config.n_features;
-            let budget = ConsolidationBudget {
-                max_items: if quick { 24 } else { 64 },
-                offline_updates: if quick { 24 } else { 64 },
-            };
-            let mut stream = ClassIncrementalStream::new(stream_config);
-            let mut learner = LocalLearner::new(n_classes, n_features);
-            let mut sleep_learner = SleepConsolidationLearner::new(n_classes, n_features);
-            let mut exact = ExactReplayBuffer::new(budget.max_items);
-            let mut generator = GenerativeReplay::new();
-            let mut learned_accuracy = vec![0.0; n_classes];
-            while !stream.exhausted() {
-                let class = stream.phase();
-                for example in stream.drain_phase_train() {
-                    let item = ReplayItem {
-                        features: example.flat_features(),
-                        label: example.label,
-                        source: ReplaySource::Train,
-                    };
-                    if mode == ConsolidationMode::SleepProvenance {
-                        sleep_learner.observe_wake(&item);
-                    } else {
-                        learner.observe(&item, true);
-                    }
-                    exact.observe(item.clone());
-                    generator.observe(&item);
-                }
-                let probe = probe_items(&stream, class as u32);
-                learned_accuracy[class] = if mode == ConsolidationMode::SleepProvenance {
-                    sleep_learner.accuracy(&probe)
-                } else {
-                    learner.accuracy(&probe)
-                };
-                let replays =
-                    replay_schedule(mode, &exact, &generator, budget, 0x51EE_0000 + class as u64);
-                if mode == ConsolidationMode::SleepProvenance {
-                    sleep_learner.consolidate_sleep(&replays);
-                } else {
-                    for replay in replays {
-                        learner.observe(&replay, mode != ConsolidationMode::OfflineLocal);
-                    }
-                }
-                if !stream.advance_phase() {
-                    break;
-                }
-            }
-            let mut final_acc = Vec::new();
-            let mut forgetting = Vec::new();
-            for (class, &initial_accuracy) in learned_accuracy.iter().enumerate() {
-                let probes = probe_items(&stream, class as u32);
-                let accuracy = if mode == ConsolidationMode::SleepProvenance {
-                    sleep_learner.accuracy(&probes)
-                } else {
-                    learner.accuracy(&probes)
-                };
-                final_acc.push(accuracy);
-                forgetting
-                    .push(Metrics::forgetting(initial_accuracy as f64, accuracy as f64) as f32);
-            }
-            accuracies.push(mean(&final_acc));
-            forgettings.push(mean(&forgetting));
-        }
-        mode_accuracy.push((mode, mean(&accuracies)));
-        mode_forgetting.push((mode, mean(&forgettings)));
-    }
-    let mut table = String::new();
-    for (mode, forgetting) in &mode_forgetting {
-        let accuracy = mode_accuracy
-            .iter()
-            .find(|(candidate, _)| candidate == mode)
-            .map(|(_, value)| *value)
-            .unwrap_or(0.0);
-        table.push_str(&format!(
-            "| {} | {:.4} | {:.4} |\n",
-            mode.as_str(),
-            forgetting,
-            accuracy
-        ));
-    }
-    format!(
-        "# U21 — offline consolidation / replay\n\n\
-         **Exploratory post-G2 override.** `{G2_HASH}` remains a FAIL.\n\n\
-         - schedule: {}\n- seeds: {seeds}\n\
-         - exact and generated arms use the same replay/update budget\n\
-         - test examples are rejected by replay storage and generation\n\n\
-         | arm | mean forgetting | final mean accuracy |\n|---|---:|---:|\n{table}\n\
-         `offline-local-consolidation` and `sleep-provenance-consolidation` drop replay \
-         labels and reinforce the locally predicted assembly (`sleep-provenance-consolidation` \
-         adds decoupled coordinate-wise erase/write gating, homeostatic dormancy renewal, \
-         and bipartite episodic provenance); the other replay arms disclose supervised \
-         labels. The comparison identifies whether offline local consolidation \
-         adds value beyond matched replay without changing the C1 decision.\n",
-        if quick { "PILOT" } else { "scientific" }
-    )
-}
-
-fn probe_items(stream: &ClassIncrementalStream, class: u32) -> Vec<ReplayItem> {
-    stream
-        .probe_class(class)
-        .into_iter()
-        .map(|example| ReplayItem {
-            features: example.flat_features(),
-            label: example.label,
-            source: ReplaySource::Test,
-        })
-        .collect()
+    let config = if quick {
+        U21SpikingConfig::u21_quick()
+    } else {
+        U21SpikingConfig::u21_default()
+    };
+    let mut runner = U21SpikingRunner::new();
+    let report = runner.run(&config);
+    U21SpikingRunner::render_markdown(&report, &config)
 }
 
 fn pruning_note(quick: bool) -> String {
