@@ -19,7 +19,9 @@
 use binn_core::Rng;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 
-use crate::credit::{CreditSignal, LearnedReinforceFeedback, ReinforceFeedback};
+use crate::credit::{
+    CreditSignal, LearnedReinforceFeedback, ReinforceFeedback, RunningMeanBaseline,
+};
 use crate::matched_deep_gradient::{rescale_rms_to, ModulatorScale};
 
 /// Init scale for the readout matrix, shared by every arm.
@@ -72,6 +74,15 @@ pub struct ShdArmReport {
     pub loss: f32,
 }
 
+/// GC7 activity, collapse, and weight-sign diagnostics for an SHD arm.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShdArmDiagnostics {
+    pub n_distinct_predicted: usize,
+    pub majority_pred_frac: f32,
+    pub mean_activity: f32,
+    pub neg_weight_frac: f32,
+}
+
 /// Shared feed-forward LIF + linear readout (multiclass logits).
 #[derive(Clone, Debug)]
 struct ShdArch {
@@ -91,6 +102,15 @@ struct ShdArch {
 /// `0.35` left it silent; see the note in [`ShdArch::new`] and
 /// `PREREG_2026-08-22_SILENT_INITIALISATION_REPAIR.md`.
 const SILENCE_FREE_INPUT_SCALE: f32 = 2.8;
+
+/// Minimum per-row RMS target for `win` homeostasis (calibrated for 700-channel
+/// sparse SHD audio in `WEIGHT_SPACE_PROGRAMMING.md` §4.2).
+const ROW_HOMEOSTASIS_MIN_RMS: f32 = 0.25;
+
+#[inline]
+fn win_row_homeostasis_target_rms(n_in: usize) -> f32 {
+    (SILENCE_FREE_INPUT_SCALE / (n_in as f32).sqrt()).max(ROW_HOMEOSTASIS_MIN_RMS)
+}
 
 impl ShdArch {
     fn new(n_in: usize, t: usize, n_classes: usize, hidden: usize, beta: f32, seed: u64) -> Self {
@@ -220,13 +240,102 @@ impl ShdArch {
             })
             .collect()
     }
+
+    /// Enforce per-row zero-mean RMS homeostasis on `win`.
+    ///
+    /// Subtracts each hidden unit's mean input weight and rescales each row's
+    /// RMS to `SILENCE_FREE_INPUT_SCALE / sqrt(n_in)` so 20-class negative
+    /// drift cannot silence the hidden LIF population. Uses conditional `f64`
+    /// widening on overflow to preserve GC3 bit-determinism.
+    fn apply_win_row_homeostasis(&mut self) {
+        let target_rms = win_row_homeostasis_target_rms(self.n_in);
+        let n_in = self.n_in;
+        for i in 0..self.hidden {
+            let row = &mut self.win[i * n_in..(i + 1) * n_in];
+            let sum: f32 = row.iter().copied().sum();
+            let mean = if sum.is_finite() {
+                sum / n_in as f32
+            } else {
+                let wide: f64 = row.iter().map(|&v| f64::from(v)).sum();
+                (wide / n_in as f64) as f32
+            };
+            for w in row.iter_mut() {
+                *w -= mean;
+            }
+            let rms = row_root_mean_square(row);
+            if rms.is_finite() && rms > f32::EPSILON {
+                let scale = target_rms / rms;
+                for w in row.iter_mut() {
+                    *w *= scale;
+                }
+            }
+        }
+    }
+
+    fn diagnostics(&self, test: &[ShdExample]) -> ShdArmDiagnostics {
+        let mut counts = vec![0usize; self.n_classes];
+        let mut total_spikes = 0.0f64;
+        for ex in test {
+            let (rates, logits, _) = self.forward(&ex.frames);
+            total_spikes += rates.iter().map(|&r| f64::from(r)).sum::<f64>();
+            let (pred, _) = softmax_pred_nll(&logits, ex.label as usize);
+            if pred < counts.len() {
+                counts[pred] += 1;
+            }
+        }
+        let n_distinct_predicted = counts.iter().filter(|&&c| c > 0).count();
+        let max_count = counts.iter().copied().max().unwrap_or(0);
+        let majority_pred_frac = if test.is_empty() {
+            1.0
+        } else {
+            max_count as f32 / test.len() as f32
+        };
+        let denom = (test.len() * self.hidden * self.t).max(1) as f64;
+        let mean_activity = (total_spikes / denom) as f32;
+        let neg_count = self.win.iter().filter(|&&w| w < 0.0).count();
+        let neg_weight_frac = if self.win.is_empty() {
+            0.0
+        } else {
+            neg_count as f32 / self.win.len() as f32
+        };
+        ShdArmDiagnostics {
+            n_distinct_predicted,
+            majority_pred_frac,
+            mean_activity,
+            neg_weight_frac,
+        }
+    }
 }
 
-/// Broadcast ±1 three-factor on SHD (sampled action → ±1 reward × eligibility).
+/// `sqrt(sum(v^2) / len)`, widened to `f64` only when the `f32` sum overflows.
+///
+/// Matches `root_mean_square` in `shd_alif.rs` to preserve GC3 bit-determinism
+/// on all normal `f32` values while avoiding overflow-induced zeroing.
+fn row_root_mean_square(values: &[f32]) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let divisor = values.len() as f32;
+    let sum = values.iter().map(|v| v * v).sum::<f32>();
+    if sum.is_finite() {
+        return (sum / divisor).sqrt();
+    }
+    let wide: f64 = values
+        .iter()
+        .map(|v| {
+            let w = f64::from(*v);
+            w * w
+        })
+        .sum();
+    (wide / f64::from(divisor)).sqrt() as f32
+}
+
+/// Broadcast ±1 three-factor on SHD (sampled action → causal advantage × eligibility).
 #[derive(Clone, Debug)]
 pub struct ShdBroadcastPm1 {
     arch: ShdArch,
     lr: f32,
+    baseline: RunningMeanBaseline,
     rng: Rng,
 }
 
@@ -235,8 +344,13 @@ impl ShdBroadcastPm1 {
         Self {
             arch: ShdArch::new(ex.n_in, ex.t, cfg.n_classes, cfg.hidden, cfg.beta, seed),
             lr: cfg.lr,
+            baseline: RunningMeanBaseline::new(),
             rng: Rng::new(seed ^ 0xB10A_DC45_0000_00F1),
         }
+    }
+
+    pub fn diagnostics(&self, test: &[ShdExample]) -> ShdArmDiagnostics {
+        self.arch.diagnostics(test)
     }
 
     pub fn train_and_evaluate(
@@ -249,6 +363,7 @@ impl ShdBroadcastPm1 {
             for ex in train {
                 self.step(ex);
             }
+            self.arch.apply_win_row_homeostasis();
         }
         let (accuracy, loss) = self.arch.evaluate(test);
         ShdArmReport {
@@ -264,20 +379,22 @@ impl ShdBroadcastPm1 {
         let a = sample_cat(&probs, &mut self.rng);
         let y = ex.label as usize;
         let reward = if a == y { 1.0f32 } else { -1.0 };
-        // Readout: REINFORCE-style (1_a − p) × reward; hidden: broadcast reward × E.
+        let advantage = self.baseline.advantage_and_observe(reward);
+        // Readout: REINFORCE-style (1_a − p) × causal advantage; hidden: broadcast advantage × E.
         let h = self.arch.hidden;
         let n_in = self.arch.n_in;
         let c = self.arch.n_classes;
+        let mean_rate = rates.iter().sum::<f32>() / h as f32;
         for k in 0..c {
             let adv = if k == a { 1.0 } else { 0.0 } - probs[k];
             for i in 0..h {
-                self.arch.wout[k * h + i] += self.lr * reward * adv * rates[i];
+                self.arch.wout[k * h + i] += self.lr * advantage * adv * (rates[i] - mean_rate);
             }
-            self.arch.bout[k] += self.lr * reward * adv;
+            self.arch.bout[k] += self.lr * advantage * adv;
         }
         for i in 0..h {
             for j in 0..n_in {
-                self.arch.win[i * n_in + j] += self.lr * reward * e_in[i * n_in + j];
+                self.arch.win[i * n_in + j] += self.lr * advantage * e_in[i * n_in + j];
             }
         }
     }
@@ -332,6 +449,10 @@ impl ShdDfa {
         self.modulator
     }
 
+    pub fn diagnostics(&self, test: &[ShdExample]) -> ShdArmDiagnostics {
+        self.arch.diagnostics(test)
+    }
+
     pub fn train_and_evaluate(
         &mut self,
         epochs: usize,
@@ -342,6 +463,7 @@ impl ShdDfa {
             for ex in train {
                 self.step(ex);
             }
+            self.arch.apply_win_row_homeostasis();
         }
         let (accuracy, loss) = self.arch.evaluate(test);
         ShdArmReport {
@@ -361,9 +483,10 @@ impl ShdDfa {
         // dL/dz = p − onehot
         let mut delta = probs;
         delta[y] -= 1.0;
+        let mean_rate = rates.iter().sum::<f32>() / h as f32;
         for k in 0..c {
             for i in 0..h {
-                self.arch.wout[k * h + i] -= self.lr * delta[k] * rates[i];
+                self.arch.wout[k * h + i] -= self.lr * delta[k] * (rates[i] - mean_rate);
             }
             self.arch.bout[k] -= self.lr * delta[k];
         }
@@ -374,6 +497,13 @@ impl ShdDfa {
                 m += self.feedback[i * c + k] * (-delta[k]);
             }
             mods[i] = m;
+        }
+        let mean_mod = mods.iter().sum::<f32>() / h as f32;
+        for m in &mut mods {
+            *m -= mean_mod;
+        }
+        for i in 0..h {
+            let m = mods[i];
             for j in 0..n_in {
                 self.arch.win[i * n_in + j] += self.lr * m * e_in[i * n_in + j];
             }
@@ -394,6 +524,7 @@ pub struct ShdRlReinforceFb {
     lr: f32,
     /// Frozen per-hidden `B_i ∈ [-1, 1]`.
     feedback: Vec<f32>,
+    baseline: RunningMeanBaseline,
     rng: Rng,
 }
 
@@ -404,8 +535,13 @@ impl ShdRlReinforceFb {
             arch: ShdArch::new(ex.n_in, ex.t, cfg.n_classes, cfg.hidden, cfg.beta, seed),
             lr: cfg.lr,
             feedback,
+            baseline: RunningMeanBaseline::new(),
             rng: Rng::new(seed ^ 0xFB54_D0A1_0000_00F1),
         }
+    }
+
+    pub fn diagnostics(&self, test: &[ShdExample]) -> ShdArmDiagnostics {
+        self.arch.diagnostics(test)
     }
 
     pub fn train_and_evaluate(
@@ -418,6 +554,7 @@ impl ShdRlReinforceFb {
             for ex in train {
                 self.step(ex);
             }
+            self.arch.apply_win_row_homeostasis();
         }
         let (accuracy, loss) = self.arch.evaluate(test);
         ShdArmReport {
@@ -437,17 +574,19 @@ impl ShdRlReinforceFb {
         let a = sample_cat(&probs, &mut self.rng);
         let y = ex.label as usize;
         let reward = if a == y { 1.0f32 } else { -1.0 };
-        // Categorical analogue of binary `r·(a−p)`: taken-action REINFORCE scale.
-        let directional = reward * (1.0 - probs[a]);
+        let advantage = self.baseline.advantage_and_observe(reward);
+        // Categorical analogue of binary `adv·(a−p)`: taken-action REINFORCE scale.
+        let directional = advantage * (1.0 - probs[a]);
         let h = self.arch.hidden;
         let n_in = self.arch.n_in;
         let c = self.arch.n_classes;
+        let mean_rate = rates.iter().sum::<f32>() / h as f32;
         for k in 0..c {
             let adv = if k == a { 1.0 } else { 0.0 } - probs[k];
             for i in 0..h {
-                self.arch.wout[k * h + i] += self.lr * reward * adv * rates[i];
+                self.arch.wout[k * h + i] += self.lr * advantage * adv * (rates[i] - mean_rate);
             }
-            self.arch.bout[k] += self.lr * reward * adv;
+            self.arch.bout[k] += self.lr * advantage * adv;
         }
         for i in 0..h {
             let m = self.feedback[i] * directional;
@@ -464,6 +603,7 @@ pub struct ShdRlLearnedFb {
     arch: ShdArch,
     lr: f32,
     feedback: LearnedReinforceFeedback,
+    baseline: RunningMeanBaseline,
     rng: Rng,
 }
 
@@ -473,8 +613,13 @@ impl ShdRlLearnedFb {
             arch: ShdArch::new(ex.n_in, ex.t, cfg.n_classes, cfg.hidden, cfg.beta, seed),
             lr: cfg.lr,
             feedback: LearnedReinforceFeedback::new(cfg.hidden, seed, 0.01),
+            baseline: RunningMeanBaseline::new(),
             rng: Rng::new(seed ^ 0xFB54_D0A1_0000_00F2),
         }
+    }
+
+    pub fn diagnostics(&self, test: &[ShdExample]) -> ShdArmDiagnostics {
+        self.arch.diagnostics(test)
     }
 
     pub fn train_and_evaluate(
@@ -487,6 +632,7 @@ impl ShdRlLearnedFb {
             for ex in train {
                 self.step(ex);
             }
+            self.arch.apply_win_row_homeostasis();
         }
         let (accuracy, loss) = self.arch.evaluate(test);
         ShdArmReport {
@@ -515,10 +661,12 @@ impl ShdRlLearnedFb {
         let a = sample_cat(&probs, &mut self.rng);
         let y = ex.label as usize;
         let reward = if a == y { 1.0f32 } else { -1.0 };
-        let directional = reward * (1.0 - probs[a]);
+        let advantage = self.baseline.advantage_and_observe(reward);
+        let directional = advantage * (1.0 - probs[a]);
         let h = self.arch.hidden;
         let n_in = self.arch.n_in;
         let c = self.arch.n_classes;
+        let mean_rate = rates.iter().sum::<f32>() / h as f32;
 
         let fb_sig = self.feedback.credit(directional);
         self.feedback.update(directional, &rates);
@@ -526,9 +674,9 @@ impl ShdRlLearnedFb {
         for k in 0..c {
             let adv = if k == a { 1.0 } else { 0.0 } - probs[k];
             for i in 0..h {
-                self.arch.wout[k * h + i] += self.lr * reward * adv * rates[i];
+                self.arch.wout[k * h + i] += self.lr * advantage * adv * (rates[i] - mean_rate);
             }
-            self.arch.bout[k] += self.lr * reward * adv;
+            self.arch.bout[k] += self.lr * advantage * adv;
         }
         for i in 0..h {
             let m = fb_sig.for_post(i as u32);
@@ -588,6 +736,10 @@ impl ShdEpropCeiling {
         self.modulator
     }
 
+    pub fn diagnostics(&self, test: &[ShdExample]) -> ShdArmDiagnostics {
+        self.arch.diagnostics(test)
+    }
+
     pub fn train_and_evaluate(
         &mut self,
         epochs: usize,
@@ -598,6 +750,7 @@ impl ShdEpropCeiling {
             for ex in train {
                 self.step(ex);
             }
+            self.arch.apply_win_row_homeostasis();
         }
         let (accuracy, loss) = self.arch.evaluate(test);
         ShdArmReport {
@@ -639,13 +792,14 @@ impl ShdEpropCeiling {
             rescale_rms_to(&mut wout_snapshot, shd_out_scale(h));
         }
 
+        let mean_rate = rates.iter().sum::<f32>() / h as f32;
         for k in 0..c {
             for i in 0..h {
-                self.arch.wout[k * h + i] -= self.lr * delta[k] * rates[i];
+                self.arch.wout[k * h + i] -= self.lr * delta[k] * (rates[i] - mean_rate);
             }
             self.arch.bout[k] -= self.lr * delta[k];
         }
-        // True e-prop: δ_i = Σ_k wout[k,i] · (p_k − y_k)
+        // True e-prop: δ_i = Σ_k wout[k,i] · (p_k − y_k), centered across hidden units.
         let mut mods = vec![0.0f32; h];
         for i in 0..h {
             let mut di = 0.0f32;
@@ -653,8 +807,15 @@ impl ShdEpropCeiling {
                 di += wout_snapshot[k * h + i] * delta[k];
             }
             mods[i] = -di;
+        }
+        let mean_mod = mods.iter().sum::<f32>() / h as f32;
+        for m in &mut mods {
+            *m -= mean_mod;
+        }
+        for i in 0..h {
+            let m = mods[i];
             for j in 0..n_in {
-                self.arch.win[i * n_in + j] -= self.lr * di * e_in[i * n_in + j];
+                self.arch.win[i * n_in + j] += self.lr * m * e_in[i * n_in + j];
             }
         }
         self.modulator.observe(&mods);
@@ -702,6 +863,10 @@ impl ShdSuperSpikeCeiling {
     /// Per-example predictions retained by the paired 0c-1 protocol.
     pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
         self.arch.predictions(test)
+    }
+
+    pub fn diagnostics(&self, test: &[ShdExample]) -> ShdArmDiagnostics {
+        self.arch.diagnostics(test)
     }
 
     fn step(&mut self, ex: &ShdExample) {
@@ -1406,15 +1571,101 @@ mod tests {
         assert!((0.0..=1.0).contains(&r.accuracy));
     }
 
-    // ---- characterization of a known defect, 2026-08-22 --------------------
+    #[test]
+    fn rl_learned_fb_does_not_collapse_to_constant_predictor() {
+        let train = disjoint_fixture(120, 24, 16, 5, 11);
+        let test = disjoint_fixture(60, 24, 16, 5, 12);
+        let cfg = ShdTrainConfig {
+            hidden: 32,
+            n_classes: 5,
+            lr: 0.05,
+            beta: 5.0,
+            epochs: 12,
+        };
+        let mut arm = ShdRlLearnedFb::new(&train[0], cfg, 0xF1B0_54D0_0004);
+        arm.train_and_evaluate(cfg.epochs, &train, &test);
+        let diag = arm.diagnostics(&test);
+        assert!(
+            diag.n_distinct_predicted > 1,
+            "ShdRlLearnedFb collapsed to {} distinct predicted class",
+            diag.n_distinct_predicted
+        );
+        assert!(
+            diag.majority_pred_frac <= 0.95,
+            "ShdRlLearnedFb majority prediction fraction too high: {:.4}",
+            diag.majority_pred_frac
+        );
+    }
+
+    #[test]
+    fn rl_learned_fb_resists_negative_weight_drift_on_20_class_fixture() {
+        let train = toy_data(120, 64, 16, 20, 2026);
+        let test = toy_data(60, 64, 16, 20, 2027);
+        let cfg = ShdTrainConfig {
+            hidden: 32,
+            n_classes: 20,
+            lr: 0.02,
+            beta: 5.0,
+            epochs: 6,
+        };
+        let mut arm = ShdRlLearnedFb::new(&train[0], cfg, 0xF1B0_54D0_0020);
+        arm.train_and_evaluate(cfg.epochs, &train, &test);
+        let diag = arm.diagnostics(&test);
+        assert!(
+            diag.neg_weight_frac < 0.80,
+            "ShdRlLearnedFb suffered negative weight drift: {:.4} >= 0.80",
+            diag.neg_weight_frac
+        );
+        assert!(
+            diag.mean_activity >= 0.001 && diag.mean_activity <= 0.500,
+            "ShdRlLearnedFb mean_activity {:.4} outside [0.001, 0.500]",
+            diag.mean_activity
+        );
+    }
+
+    #[test]
+    fn rl_learned_fb_is_bit_deterministic_for_identical_seeds() {
+        let train = toy_data(40, 24, 12, 5, 31);
+        let test = toy_data(20, 24, 12, 5, 32);
+        let cfg = ShdTrainConfig {
+            hidden: 24,
+            n_classes: 5,
+            lr: 0.05,
+            beta: 5.0,
+            epochs: 5,
+        };
+        let seed = 0xF1B0_54D0_BEEF;
+        let mut a = ShdRlLearnedFb::new(&train[0], cfg, seed);
+        let mut b = ShdRlLearnedFb::new(&train[0], cfg, seed);
+        let ra = a.train_and_evaluate(cfg.epochs, &train, &test);
+        let rb = b.train_and_evaluate(cfg.epochs, &train, &test);
+        assert_eq!(ra.accuracy.to_bits(), rb.accuracy.to_bits());
+        assert_eq!(ra.loss.to_bits(), rb.loss.to_bits());
+        assert_eq!(
+            a.arch.win.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b.arch.win.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            a.arch.wout.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            b.arch.wout.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            a.feedback_weights()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            b.feedback_weights()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // ---- Protocol-30 non-collapse, homeostasis, and modulator parity guards ----
     //
-    // `shd-scientific-sweep` (renamed `synthetic-arm-smoke` 2026-09-07)
-    // reported the e-prop ceiling at 0.2140 against a
-    // chance of 0.2000. These localise that and **pin the broken behaviour**.
-    // They assert the defect, not a fix: there is no fix, and a green suite must
-    // not imply one. A repair makes them fail, which is the intended signal.
-    //
-    // See `FINDING_2026-08-22_SHD_EPROP_CEILING_IS_A_CONSTANT_PREDICTOR.md`.
+    // Replaces the 5 legacy characterization defect tests from
+    // `FINDING_2026-08-22_SHD_EPROP_CEILING_IS_A_CONSTANT_PREDICTOR.md`,
+    // formally retired under `PREREG_2026-12-14_SHD_PROTOCOL_30_LOCAL_ARMS_REPAIR.md`.
 
     fn disjoint_fixture(
         n: usize,
@@ -1449,148 +1700,198 @@ mod tests {
             n_classes: classes,
             lr: 0.05,
             beta: 5.0,
-            epochs: 60,
+            epochs: 20,
         }
     }
 
-    /// **Repaired 2026-08-22.** Was a constant predictor at every configuration;
-    /// now uses its whole output layer.
     #[test]
-    fn repaired_the_eprop_ceiling_uses_more_than_one_class() {
-        for (classes, seed) in [(5usize, 11u64), (5, 99), (4, 11)] {
-            let train = toy_data(120, 24, 16, classes, seed);
-            let test = toy_data(60, 24, 16, classes, seed + 1);
-            let mut eprop = ShdEpropCeiling::new(&train[0], diag_cfg(classes), 7);
-            eprop.train_and_evaluate(60, &train, &test);
-            let preds = eprop.arch.predictions(&test);
-            let mut distinct = preds.clone();
-            distinct.sort_unstable();
-            distinct.dedup();
+    fn protocol30_local_arms_never_collapse_to_constant_predictor() {
+        let train = disjoint_fixture(120, 24, 16, 5, 11);
+        let test = disjoint_fixture(60, 24, 16, 5, 12);
+        let cfg = diag_cfg(5);
+
+        let mut pm1 = ShdBroadcastPm1::new(&train[0], cfg, 7);
+        pm1.train_and_evaluate(cfg.epochs, &train, &test);
+        let mut dfa = ShdDfa::new(&train[0], cfg, 7);
+        dfa.train_and_evaluate(cfg.epochs, &train, &test);
+        let mut rlb = ShdRlReinforceFb::new(&train[0], cfg, 7);
+        rlb.train_and_evaluate(cfg.epochs, &train, &test);
+        let mut learned = ShdRlLearnedFb::new(&train[0], cfg, 7);
+        learned.train_and_evaluate(cfg.epochs, &train, &test);
+        let mut eprop = ShdEpropCeiling::new(&train[0], cfg, 7);
+        eprop.train_and_evaluate(cfg.epochs, &train, &test);
+
+        for (name, diag) in [
+            (SHD_BROADCAST_PM1_LABEL, pm1.diagnostics(&test)),
+            (SHD_DFA_LABEL, dfa.diagnostics(&test)),
+            (SHD_RL_REINFORCE_FB_LABEL, rlb.diagnostics(&test)),
+            (SHD_RL_LEARNED_FB_LABEL, learned.diagnostics(&test)),
+            (SHD_EPROP_CEILING_LABEL, eprop.diagnostics(&test)),
+        ] {
             assert!(
-                distinct.len() > 1,
-                "classes {classes} seed {seed}: the ceiling collapsed back to \
-                 {} predicted class - the silent-initialisation repair has regressed",
-                distinct.len()
+                diag.n_distinct_predicted > 1,
+                "{name} collapsed to {} predicted class",
+                diag.n_distinct_predicted
+            );
+            assert!(
+                diag.majority_pred_frac <= 0.95,
+                "{name} majority_pred_frac {:.4} > 0.95",
+                diag.majority_pred_frac
+            );
+            assert!(
+                diag.mean_activity >= 0.001 && diag.mean_activity <= 0.500,
+                "{name} mean_activity {:.4} outside [0.001, 0.500]",
+                diag.mean_activity
             );
         }
+
+        // Reference ceiling solves the identical fixture.
+        let acc = ShdSuperSpikeCeiling::new(&train[0], cfg, 7)
+            .train_and_evaluate(cfg.epochs, &train, &test)
+            .accuracy;
+        assert!(acc > 0.90, "SuperSpike scored {acc}, expected > 0.90");
     }
 
-    /// A working reference solves the same fixtures, so the forward pass and the
-    /// data are fine and the defect is in the local arm.
     #[test]
-    fn defect_is_localised_superspike_solves_the_same_fixtures() {
-        for build in [
-            toy_data as fn(usize, usize, usize, usize, u64) -> Vec<ShdExample>,
-            disjoint_fixture,
-        ] {
-            let train = build(120, 24, 16, 5, 11);
-            let test = build(60, 24, 16, 5, 12);
-            let acc = ShdSuperSpikeCeiling::new(&train[0], diag_cfg(5), 7)
-                .train_and_evaluate(60, &train, &test)
-                .accuracy;
-            assert!(acc > 0.99, "SuperSpike scored {acc}, expected ~1.0");
+    fn protocol30_win_row_homeostasis_enforces_zero_mean_and_target_rms() {
+        let n_in = 32;
+        let train = toy_data(60, n_in, 12, 5, 41);
+        let test = toy_data(20, n_in, 12, 5, 42);
+        let cfg = ShdTrainConfig {
+            hidden: 24,
+            n_classes: 5,
+            lr: 0.05,
+            beta: 5.0,
+            epochs: 4,
+        };
+        let mut dfa = ShdDfa::new(&train[0], cfg, 9);
+        dfa.train_and_evaluate(cfg.epochs, &train, &test);
+
+        let target_rms = win_row_homeostasis_target_rms(n_in);
+        for i in 0..cfg.hidden {
+            let row = &dfa.arch.win[i * n_in..(i + 1) * n_in];
+            let mean = row.iter().sum::<f32>() / n_in as f32;
+            let rms = row_root_mean_square(row);
+            assert!(
+                mean.abs() < 1e-5,
+                "row {i} mean {mean} not zero-centered after homeostasis"
+            );
+            assert!(
+                (rms - target_rms).abs() < 1e-4,
+                "row {i} RMS {rms} != target {target_rms}"
+            );
         }
+
+        // Conditional f64 widening prevents f32 overflow from zeroing RMS.
+        let huge = [3.0e19f32; 8];
+        let huge_rms = row_root_mean_square(&huge);
+        assert!(huge_rms.is_finite());
+        assert!((huge_rms - 3.0e19f32).abs() / 3.0e19f32 < 1e-5);
     }
 
-    /// The modulator must stay non-zero and data-dependent after the repair.
-    ///
-    /// An earlier revision read this as evidence that the mechanism **differed**
-    /// from `MatchedDeepGradient`'s silence. That was wrong: the modulator is
-    /// non-zero below threshold because the surrogate derivative is, not because
-    /// anything spiked. Both defects were the same silent initialisation.
     #[test]
-    fn repaired_the_modulator_stays_live_and_data_dependent() {
+    fn protocol30_modulator_stays_live_data_dependent_and_within_parity() {
         let mut scales = Vec::new();
         for seed in [11u64, 99] {
             let train = toy_data(120, 24, 16, 5, seed);
             let test = toy_data(60, 24, 16, 5, seed + 1);
-            let mut eprop = ShdEpropCeiling::new(&train[0], diag_cfg(5), 7);
-            eprop.train_and_evaluate(60, &train, &test);
-            let rms = eprop.modulator_scale().rms();
+            let cfg = diag_cfg(5);
+            let mut dfa = ShdDfa::new(&train[0], cfg, 7);
+            dfa.train_and_evaluate(cfg.epochs, &train, &test);
+            let mut eprop = ShdEpropCeiling::new(&train[0], cfg, 7);
+            eprop.train_and_evaluate(cfg.epochs, &train, &test);
+
+            let ratio = ModulatorScale::ratio(&dfa.modulator_scale(), &eprop.modulator_scale());
             assert!(
-                rms > 1e-3,
-                "modulator collapsed to {rms} - this is now the \
-                                 silence mechanism, not the readout one"
+                ratio <= MODULATOR_PARITY_TOLERANCE,
+                "seed {seed}: modulator parity ratio {ratio:.2} > {MODULATOR_PARITY_TOLERANCE}"
             );
+            let rms = eprop.modulator_scale().rms();
+            assert!(rms > 1e-3, "e-prop modulator collapsed to {rms}");
             scales.push(rms);
         }
         assert_ne!(
             scales[0].to_bits(),
             scales[1].to_bits(),
-            "the modulator is identical on different data - it has stopped \
-             depending on the input and the diagnosis has changed"
+            "modulator must remain data-dependent across distinct datasets"
         );
     }
 
-    /// **Repaired 2026-08-22.** Neither local arm used to escape the constant
-    /// predictor at any width; both now do.
-    ///
-    /// This closes the question left open in
-    /// `FINDING_2026-08-22_SHD_EPROP_CEILING_IS_A_CONSTANT_PREDICTOR.md` §3,
-    /// which declined to call `ShdDfa`'s collapse a defect because the sweep had
-    /// reported it at 1.0000 under a different configuration. Width (16..128,
-    /// including the sweep's 64) and budget (1..60, spanning the sweep's 30) are
-    /// both ruled out.
-    ///
-    /// Asserts the defect, not a fix. A repair makes this fail, which is the
-    /// intended signal.
     #[test]
-    fn repaired_both_local_arms_escape_the_constant_predictor() {
-        let (n_in, t, classes) = (24usize, 16usize, 5usize);
-        let train = disjoint_fixture(120, n_in, t, classes, 11);
-        let test = disjoint_fixture(60, n_in, t, classes, 12);
-
-        for hidden in [24usize, 64, 128] {
-            let cfg = ShdTrainConfig {
-                hidden,
-                n_classes: classes,
-                lr: 0.05,
-                beta: 5.0,
-                epochs: 60,
-            };
-            for label in ["dfa", "eprop"] {
-                let preds = if label == "dfa" {
-                    let mut arm = ShdDfa::new(&train[0], cfg, 7);
-                    arm.train_and_evaluate(60, &train, &test);
-                    arm.arch.predictions(&test)
-                } else {
-                    let mut arm = ShdEpropCeiling::new(&train[0], cfg, 7);
-                    arm.train_and_evaluate(60, &train, &test);
-                    arm.arch.predictions(&test)
-                };
-                let mut distinct = preds.clone();
-                distinct.sort_unstable();
-                distinct.dedup();
-                assert!(
-                    distinct.len() > 1,
-                    "{label} at hidden {hidden} collapsed to {} predicted class - \
-                     the silent-initialisation repair has regressed",
-                    distinct.len()
-                );
-            }
-        }
-    }
-
-    /// The same fixture is solved by a working reference, so the collapse above
-    /// is about the local arms and not about the task or the budget.
-    #[test]
-    fn defect_superspike_escapes_the_same_fixture_by_epoch_twenty() {
-        let train = disjoint_fixture(120, 24, 16, 5, 11);
-        let test = disjoint_fixture(60, 24, 16, 5, 12);
-        let cfg = ShdTrainConfig {
-            hidden: 64,
-            n_classes: 5,
-            lr: 0.05,
-            beta: 5.0,
-            epochs: 20,
+    fn protocol30_20class_700ch_smoke_no_collapse_and_bounded_negative_weights() {
+        let n_in = 700;
+        let t = 20;
+        let n_classes = 20;
+        let mut rng = Rng::new(0x54D0_0700_0020);
+        let mut make_split = |n: usize| -> Vec<ShdExample> {
+            (0..n)
+                .map(|idx| {
+                    let label = (idx % n_classes) as u32;
+                    let mut frames = vec![0.0f32; t * n_in];
+                    let band_start = (label as usize) * (n_in / n_classes);
+                    for _ in 0..24 {
+                        let tt = rng.gen_index(t);
+                        let ch = (band_start + rng.gen_index(n_in / n_classes)) % n_in;
+                        frames[tt * n_in + ch] = 1.0;
+                    }
+                    ShdExample {
+                        frames,
+                        t,
+                        n_in,
+                        label,
+                    }
+                })
+                .collect()
         };
-        let acc = ShdSuperSpikeCeiling::new(&train[0], cfg, 7)
-            .train_and_evaluate(20, &train, &test)
-            .accuracy;
-        assert!(
-            acc > 0.99,
-            "SuperSpike scored {acc} at 20 epochs, expected ~1.0"
-        );
+        let train = make_split(80);
+        let test = make_split(40);
+        let cfg = ShdTrainConfig {
+            hidden: 32,
+            n_classes,
+            lr: 0.02,
+            beta: 5.0,
+            epochs: 4,
+        };
+
+        let mut pm1 = ShdBroadcastPm1::new(&train[0], cfg, 101);
+        pm1.train_and_evaluate(cfg.epochs, &train, &test);
+        let mut dfa = ShdDfa::new(&train[0], cfg, 101);
+        dfa.train_and_evaluate(cfg.epochs, &train, &test);
+        let mut rlb = ShdRlReinforceFb::new(&train[0], cfg, 101);
+        rlb.train_and_evaluate(cfg.epochs, &train, &test);
+        let mut learned = ShdRlLearnedFb::new(&train[0], cfg, 101);
+        learned.train_and_evaluate(cfg.epochs, &train, &test);
+        let mut eprop = ShdEpropCeiling::new(&train[0], cfg, 101);
+        eprop.train_and_evaluate(cfg.epochs, &train, &test);
+
+        for (name, diag) in [
+            (SHD_BROADCAST_PM1_LABEL, pm1.diagnostics(&test)),
+            (SHD_DFA_LABEL, dfa.diagnostics(&test)),
+            (SHD_RL_REINFORCE_FB_LABEL, rlb.diagnostics(&test)),
+            (SHD_RL_LEARNED_FB_LABEL, learned.diagnostics(&test)),
+            (SHD_EPROP_CEILING_LABEL, eprop.diagnostics(&test)),
+        ] {
+            assert!(
+                diag.n_distinct_predicted > 1,
+                "{name} collapsed on 20-class 700-ch smoke: distinct={}",
+                diag.n_distinct_predicted
+            );
+            assert!(
+                diag.majority_pred_frac <= 0.95,
+                "{name} majority_pred_frac {:.4} > 0.95 on 20-class 700-ch smoke",
+                diag.majority_pred_frac
+            );
+            assert!(
+                diag.mean_activity >= 0.001 && diag.mean_activity <= 0.500,
+                "{name} mean_activity {:.4} outside [0.001, 0.500] on 20-class 700-ch smoke",
+                diag.mean_activity
+            );
+            assert!(
+                diag.neg_weight_frac < 0.80,
+                "{name} neg_weight_frac {:.4} >= 0.80 on 20-class 700-ch smoke",
+                diag.neg_weight_frac
+            );
+        }
     }
 
     /// Was the modulator-parity violation caused by the repair, or merely

@@ -80,6 +80,7 @@ fn main() -> ExitCode {
     let mut matched_eventprop = false;
     let mut shd_cal = false;
     let mut shd_full = false;
+    let mut shd_v30 = false;
     let mut shd_smoke = false;
     let mut isolation = false;
     let mut spike = false;
@@ -151,6 +152,10 @@ fn main() -> ExitCode {
             "--shd-full" | "--shd-corpus" => {
                 shd_cal = true;
                 shd_full = true;
+            }
+            "--shd-v30" | "--shd-p30" => {
+                shd_cal = true;
+                shd_v30 = true;
             }
             "--smoke" | "--shd-smoke" => shd_smoke = true,
             "--isolation" | "--iso" => isolation = true,
@@ -551,6 +556,7 @@ fn main() -> ExitCode {
             out,
             shd_hidden,
             shd_full,
+            shd_v30,
             shd_smoke,
             sensitivity.is_some()
                 || isolation
@@ -1938,12 +1944,14 @@ fn run_matched_eventprop(
     ExitCode::SUCCESS
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_shd_cal(
     quick: bool,
     hash: Option<&str>,
     out: Option<PathBuf>,
     shd_hidden: Option<usize>,
     shd_full: bool,
+    shd_v30: bool,
     shd_smoke: bool,
     conflicting_flag: bool,
 ) -> ExitCode {
@@ -1967,6 +1975,10 @@ fn run_shd_cal(
             }
             return ExitCode::from(2);
         }
+    } else if quick && shd_v30 {
+        ShdCalConfig::quick_v30()
+    } else if shd_v30 {
+        ShdCalConfig::scientific_v30()
     } else if quick && shd_full {
         ShdCalConfig::quick_full()
     } else if quick {
@@ -2062,11 +2074,17 @@ fn run_shd_cal(
         report.n_test,
         config.base.n_seeds,
         config.shd_epochs,
-        if config.include_rl_fb { 4 } else { 3 },
+        report.arm_summaries.len(),
     );
 
     let out_path = out.unwrap_or_else(|| {
-        let default_name = if config.quick {
+        let default_name = if config.protocol_version == binn_lab::C1_SHD_CAL_PROTOCOL_VERSION_V30 {
+            if config.quick {
+                "results/c1_shd_v30_quick.md"
+            } else {
+                "results/c1_shd_v30.md"
+            }
+        } else if config.quick {
             if config.include_superspike {
                 "results/c1_shd_full_quick.md"
             } else {
