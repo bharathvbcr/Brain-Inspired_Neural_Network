@@ -333,5 +333,65 @@ class TheManuscriptCarriesThisTable(unittest.TestCase):
             DCI.paper_table([broken])
 
 
+class Wave29AndHierarchicalBootstrap(unittest.TestCase):
+    """Wave 29 spike-dropout-p90 CI, conditional single-mask tagging, and multi-mask bootstrap."""
+
+    def test_wave29_spike_dropout_row_matches_analyse_wave29(self):
+        cells, _ = DCI.W29.index(DCI.W29_DIR)
+        expected_did, _below_plus, _below_minus, expected_n = DCI.W29.did(cells, 90)
+        row = find(128, *ANCHOR, "d32l4", 400, "spike-dropout-p90")
+        self.assertEqual(row.stats["n"], expected_n)
+        self.assertAlmostEqual(row.stats["did"], expected_did, delta=1e-12)
+        self.assertAlmostEqual(row.stats["did"], -0.0467, delta=1e-4)
+        lo, hi = row.stats["did_ci"]
+        self.assertLessEqual(lo, row.stats["did"])
+        self.assertLessEqual(row.stats["did"], hi)
+        self.assertEqual(row.stats["bootstrap_mode"], "conditional")
+        self.assertEqual(row.stats["n_masks"], 1)
+
+    def test_single_mask_rows_are_labeled_conditional_on_temporal_seed(self):
+        row = find(128, *ANCHOR, "d32l4", 400, "spike-dropout-p90")
+        table, _ = DCI.render([row])
+        self.assertIn("conditional on temporal_seed", table[-1])
+
+        # Multi-mask row is NOT tagged as conditional on a single temporal_seed.
+        multi = DCI.Row(
+            128, *ANCHOR, "d32l4", 400, "synthetic-multi-mask",
+            quads={s: (0.12, 0.02, 0.10) for s in range(6)},
+            temporal_seeds={s: 1000 + s for s in range(6)},
+        )
+        DCI.compute([multi], resamples=200)
+        table_multi, _ = DCI.render([multi])
+        self.assertEqual(multi.stats["bootstrap_mode"], "hierarchical")
+        self.assertEqual(multi.stats["n_masks"], 6)
+        self.assertNotIn("conditional on temporal_seed", table_multi[-1])
+
+    def test_hierarchical_bootstrap_captures_between_mask_variance(self):
+        # 4 distinct mask clusters, 3 seeds each: strong cluster-level shift (+0.10 vs +0.30).
+        quads = {}
+        t_seeds = {}
+        for m in range(4):
+            mask_val = 0.10 if m < 2 else 0.30
+            for j in range(3):
+                s = m * 10 + j
+                quads[s] = (mask_val + 0.001 * j, 0.0, mask_val + 0.001 * j)
+                t_seeds[s] = 5000 + m
+
+        hier_a = DCI.bootstrap(quads, random.Random(42), resamples=2000, temporal_seeds=t_seeds)
+        hier_b = DCI.bootstrap(quads, random.Random(42), resamples=2000, temporal_seeds=t_seeds)
+        self.assertEqual(hier_a, hier_b, "hierarchical bootstrap must be deterministic")
+        self.assertEqual(hier_a["bootstrap_mode"], "hierarchical")
+        self.assertEqual(hier_a["n_masks"], 4)
+        self.assertEqual(hier_a["n"], 12)
+        self.assertAlmostEqual(hier_a["did"], 0.201, delta=1e-12)
+
+        # Flat i.i.d. bootstrap underestimates uncertainty compared to cluster resampling.
+        flat = DCI.bootstrap(quads, random.Random(42), resamples=2000, temporal_seeds=None)
+        hier_width = hier_a["did_ci"][1] - hier_a["did_ci"][0]
+        flat_width = flat["did_ci"][1] - flat["did_ci"][0]
+        self.assertGreater(hier_width, flat_width,
+                           f"expected hierarchical CI width ({hier_width:.4f}) > flat ({flat_width:.4f})")
+
+
 if __name__ == "__main__":
     unittest.main()

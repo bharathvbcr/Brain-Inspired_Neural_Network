@@ -258,5 +258,186 @@ class ReadoutPatch(unittest.TestCase):
             load_harness_patch().apply(wrong / "datasets.py")
 
 
+class MaskPaddingPatchTest(unittest.TestCase):
+    """Standalone unit tests for `mask_padding = True` in `readout_patch.py` (no external checkout needed)."""
+
+    STUB_SNN_DELAYS = (
+        "import torch\n"
+        "from utils import set_seed\n\n"
+        "class Base:\n"
+        "    def __init__(self, config):\n"
+        "        self.weights = []\n\n"
+        "class _OutCell:\n"
+        "    def __init__(self):\n"
+        "        self.v_seq = None\n\n"
+        "class SnnDelays(Base):\n"
+        "    def __init__(self, config):\n"
+        "        super().__init__(config)\n\n"
+        "        self.config = config\n"
+        "        self.blocks = [(None, (_OutCell(),))]\n\n"
+        "    def forward(self, x):\n"
+        "        # Finally, we apply same transforms for the output layer\n"
+        "        x = x.permute(1,2,0)\n"
+        "        self.blocks[-1][1][0].v_seq = torch.zeros(\n"
+        "            (x.shape[2], x.shape[0], self.config.n_outputs), dtype=x.dtype, device=x.device)\n"
+        "        if True:\n"
+        "            if True:\n"
+        "                out = self.blocks[-1][1][0].v_seq\n\n"
+        "        return out\n"
+    )
+
+    STUB_DATASETS = (
+        "from torch.utils.data import DataLoader\n"
+        "import torch\n\n"
+        "def _collate(batch):\n"
+        "    max_t = max(x.shape[0] for x, _ in batch)\n"
+        "    n_in = batch[0][0].shape[1]\n"
+        "    xs = torch.zeros((len(batch), max_t, n_in), dtype=torch.float32)\n"
+        "    ys = torch.tensor([y for _, y in batch], dtype=torch.long)\n"
+        "    lengths = torch.tensor([x.shape[0] for x, _ in batch], dtype=torch.long)\n"
+        "    for i, (arr, _) in enumerate(batch):\n"
+        "        xs[i, :arr.shape[0]] = torch.as_tensor(arr, dtype=torch.float32)\n"
+        "    return xs, ys, lengths\n\n"
+        "def SHD_dataloaders(config):\n"
+        "  train_dataset = config._train_dataset\n"
+        "  test_dataset = config._test_dataset\n"
+        "  train_loader = DataLoader(train_dataset, batch_size=config.batch_size, shuffle=False, num_workers=0, collate_fn=_collate)\n"
+        "  test_loader = DataLoader(test_dataset, batch_size=config.batch_size, shuffle=False, num_workers=0, collate_fn=_collate)\n"
+        "  return train_loader, test_loader\n\n"
+        "def SSC_dataloaders(config):\n"
+        "  return None, None\n"
+    )
+
+    def _load_patched_modules(self):
+        import types
+        import torch
+        patched_snn = readout_patch.patch_text(self.STUB_SNN_DELAYS)
+        patched_ds = readout_patch.patch_datasets_text(self.STUB_DATASETS)
+
+        ns_utils = types.ModuleType("utils")
+        ns_utils.set_seed = lambda s: None
+        sys.modules["utils"] = ns_utils
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+
+        snn_mod = types.ModuleType("_stub_snn_delays")
+        exec(compile(patched_snn, "_stub_snn_delays.py", "exec"), snn_mod.__dict__)
+        ds_mod = types.ModuleType("_stub_datasets")
+        exec(compile(patched_ds, "_stub_datasets.py", "exec"), ds_mod.__dict__)
+        return snn_mod, ds_mod
+
+    def test_mask_padding_produces_identical_logits_at_t84_vs_t124(self) -> None:
+        import torch
+        import attention_readout as ar
+
+        snn_mod, ds_mod = self._load_patched_modules()
+        rng = np.random.default_rng(5170001)
+        valid_len = 60
+        sample0 = (rng.random((valid_len, 16)) < 0.1).astype(np.float32)
+
+        def run_with_companion_len(companion_len: int):
+            ar.reset_pending_lengths()
+            comp = (rng.random((companion_len, 16)) < 0.1).astype(np.float32)
+
+            class _Cfg:
+                attention_readout = True
+                mask_padding = True
+                shuffle_test = False
+                stateful_synapse = False
+                loss = "sum"
+                n_hidden_neurons = 16
+                n_outputs = 20
+                seed = 5170001
+                max_delay = 1
+                batch_size = 2
+                _train_dataset = [(sample0, 0), (comp, 1)]
+                _test_dataset = [(sample0, 0), (comp, 1)]
+
+            train_loader, _ = ds_mod.SHD_dataloaders(_Cfg)
+            model = snn_mod.SnnDelays(_Cfg)
+            # Non-zero W_o so attention blocks are genuinely exercised.
+            with torch.no_grad():
+                for layer in range(model.attention_readout.layers):
+                    model.attention_readout.w_o[layer].fill_(0.05)
+            x, _y, _lens = next(iter(train_loader))
+            self.assertEqual(x.shape[1], companion_len)
+            with torch.no_grad():
+                out = model.forward(x.permute(1, 0, 2))
+            return out[0, 0]  # logits of sample 0
+
+        logits_84 = run_with_companion_len(84)
+        logits_124 = run_with_companion_len(124)
+        diff = float((logits_84 - logits_124).abs().max())
+        self.assertLessEqual(diff, 1e-6, f"mask_padding=True logits differed between T_in=84 and T_in=124: {diff:.3e}")
+
+    def test_deterministic_test_shuffle_and_fixed_t124_and_disabled_identity(self) -> None:
+        import torch
+        import attention_readout as ar
+
+        snn_mod, ds_mod = self._load_patched_modules()
+        # Class-sorted synthetic test dataset (classes 0..19 in ascending order).
+        items = [(np.ones((40 + i, 16), dtype=np.float32), i) for i in range(20)]
+
+        # Disabled: no wrappers, no module attached, global RNG untouched.
+        torch.manual_seed(99)
+        rng_before = torch.get_rng_state().clone()
+
+        class _DisabledCfg:
+            attention_readout = False
+            mask_padding = False
+            hidden_shuffle = False
+            stateful_synapse = False
+            loss = "sum"
+            n_hidden_neurons = 16
+            n_outputs = 20
+            seed = 5170001
+            max_delay = 1
+            batch_size = 4
+            _train_dataset = items
+            _test_dataset = items
+
+        _, test_loader_disabled = ds_mod.SHD_dataloaders(_DisabledCfg)
+        model_disabled = snn_mod.SnnDelays(_DisabledCfg)
+        self.assertIsNone(model_disabled.attention_readout)
+        self.assertIs(test_loader_disabled.dataset, items)
+        self.assertTrue(torch.equal(rng_before, torch.get_rng_state()))
+
+        # Enabled mask_padding with deterministic test shuffling + fixed T_in = 124.
+        ar.reset_pending_lengths()
+
+        class _MaskedCfg(_DisabledCfg):
+            attention_readout = True
+            mask_padding = True
+            fixed_test_length = 124
+
+        _, test_loader_a = ds_mod.SHD_dataloaders(_MaskedCfg)
+        _, test_loader_b = ds_mod.SHD_dataloaders(_MaskedCfg)
+        self.assertTrue(torch.equal(rng_before, torch.get_rng_state()),
+                        "DeterministicShuffleDataset must not touch torch's global RNG")
+
+        labels_a = []
+        for x, y, _ in test_loader_a:
+            self.assertEqual(x.shape[1], 124, "fixed_test_length=124 must pad every test batch to T_in=124")
+            raw_lengths = ar.take_batch_lengths(x.shape[0])
+            self.assertTrue(all(40 <= l < 60 for l in raw_lengths),
+                            f"LengthRecorder must record true unpadded lengths, got {raw_lengths}")
+            labels_a.extend(y.tolist())
+        labels_b = []
+        for x, y, _ in test_loader_b:
+            ar.take_batch_lengths(x.shape[0])
+            labels_b.extend(y.tolist())
+
+        self.assertEqual(labels_a, labels_b, "test shuffle must be deterministic")
+        self.assertNotEqual(labels_a, list(range(20)), "test shuffle must break class-sorted order")
+        self.assertEqual(sorted(labels_a), list(range(20)))
+
+        # Refusal: mask_padding without attention_readout.
+        class _BadCfg(_DisabledCfg):
+            mask_padding = True
+
+        with self.assertRaises(RuntimeError):
+            snn_mod.SnnDelays(_BadCfg)
+
+
 if __name__ == "__main__":
     unittest.main()

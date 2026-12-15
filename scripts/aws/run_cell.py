@@ -80,6 +80,8 @@ def train_command(binary: str, spec: dict, weights: Path, orders: Path,
                   "--probe-out", str(work / "probe.jsonl")]
         if spec.get("probe_max_samples") is not None:
             train += ["--probe-max-samples", str(spec["probe_max_samples"])]
+        if spec.get("probe_split") is not None:
+            train += ["--probe-split", str(spec["probe_split"])]
     # Speaker-held-out validation split. The sidecar is fetched by bootstrap.sh
     # and its absence is NOT silently tolerated: a plan that asked for a split
     # and ran without one would produce a healthy cell carrying no

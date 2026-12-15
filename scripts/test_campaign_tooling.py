@@ -3484,5 +3484,73 @@ class NumericsPlanAndLauncherTest(unittest.TestCase):
                             (wanted, problems))
 
 
+class PerSeedTemporalMaskPlanTest(unittest.TestCase):
+    """Per-seed perturbation masks are opt-in and preserve archived plans byte-identically."""
+
+    def test_archived_wave_plans_remain_fixed_and_byte_identical(self):
+        # Every archived wave with manipulated cells keeps temporal_seed=5170001
+        # and emits no `ts...` token in its cell id.
+        for name, generator in plan_cells.WAVES.items():
+            for entry in generator():
+                if entry["temporal"] != "intact":
+                    self.assertEqual(entry["temporal_seed"], 5170001, f"{name}: {entry['id']}")
+                    self.assertNotIn("__ts", entry["id"], f"{name}: {entry['id']}")
+        # Explicit fixed mode matches the default byte-for-byte.
+        default_entry = cell("w1", "ff+fixed+attn", 128, 400, 5170001,
+                             attn_dim=32, attn_layers=1, temporal="bin-shuffled")
+        fixed_entry = cell("w1", "ff+fixed+attn", 128, 400, 5170001,
+                           attn_dim=32, attn_layers=1, temporal="bin-shuffled",
+                           temporal_seed_mode="fixed")
+        self.assertEqual(json.dumps(default_entry, sort_keys=True),
+                         json.dumps(fixed_entry, sort_keys=True))
+
+    def test_per_seed_mode_assigns_distinct_temporal_seeds_and_tags_id(self):
+        entries = [
+            cell("w30", "ff+fixed+attn", 128, 400, s,
+                 attn_dim=32, attn_layers=4, temporal="bin-shuffled",
+                 temporal_seed_mode="per-seed")
+            for s in plan_cells.SEEDS
+        ]
+        t_seeds = [e["temporal_seed"] for e in entries]
+        self.assertEqual(len(set(t_seeds)), len(plan_cells.SEEDS))
+        for e in entries:
+            self.assertNotEqual(e["temporal_seed"], 5170001)
+            self.assertIn(f"__ts{e['temporal_seed']}__", e["id"])
+            self.assertTrue(e["id"].endswith(f"__s{e['seed']}"))
+
+        # Intact cells under per-seed mode carry no temporal_seed and no ts token.
+        intact = cell("w30", "ff+fixed+attn", 128, 400, 5170001,
+                      attn_dim=32, attn_layers=4, temporal="intact",
+                      temporal_seed_mode="per-seed")
+        self.assertIsNone(intact["temporal_seed"])
+        self.assertNotIn("__ts", intact["id"])
+
+    def test_confirmatory_cell_defaults_to_per_seed_and_val_speakers(self):
+        c1 = plan_cells.confirmatory_cell("w30", "ff+fixed+attn", 128, 400, 5170001,
+                                          attn_dim=32, attn_layers=4, temporal="spike-dropout-p90")
+        c2 = plan_cells.confirmatory_cell("w30", "ff+fixed+attn", 128, 400, 5170002,
+                                          attn_dim=32, attn_layers=4, temporal="spike-dropout-p90")
+        self.assertNotEqual(c1["temporal_seed"], c2["temporal_seed"])
+        self.assertEqual(c1["val_speakers"], list(plan_cells.DEFAULT_VAL_SPEAKERS))
+        self.assertIn("__val6-7__", c1["id"])
+
+    def test_invalid_modes_are_refused_and_probe_split_is_forwarded(self):
+        import run_cell
+        with self.assertRaises(ValueError):
+            cell("w30", "ff+fixed", 128, 10, 5170001, temporal_seed_mode="random")
+        with self.assertRaises(ValueError):
+            cell("w30", "ff+fixed", 128, 10, 5170001, probe_split="train")
+
+        base = cell("w30", "ff+fixed+attn", 128, 10, 5170001,
+                    attn_dim=32, attn_layers=1, probe_epochs=[1, 5])
+        with_split = cell("w30", "ff+fixed+attn", 128, 10, 5170001,
+                          attn_dim=32, attn_layers=1, probe_epochs=[1, 5],
+                          probe_split="validation")
+        cmd_base = run_cell.train_command("bin", base, Path("w"), Path("o"), Path("work"), "ev", base["id"])
+        cmd_split = run_cell.train_command("bin", with_split, Path("w"), Path("o"), Path("work"), "ev", with_split["id"])
+        self.assertNotIn("--probe-split", cmd_base)
+        self.assertEqual(cmd_split[cmd_split.index("--probe-split") + 1], "validation")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

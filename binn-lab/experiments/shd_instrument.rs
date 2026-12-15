@@ -93,6 +93,7 @@ fn print_help() {
            --attn-dim N      attention width, even (default 32)\n\
            --attn-layers N   attention blocks (default 1)\n\
            --attn-readout V  default|no-position|qk-norm|no-position+qk-norm\n\
+                             |centered-position|centered-position+qk-norm\n\
                              (default: default). Anything but `default` is a\n\
                              different instrument at every width, not a lever;\n\
                              its cells cannot be paired against the corpus.\n\
@@ -124,6 +125,8 @@ fn print_help() {
                                read-out diagnostics (attention arms only)\n\
            --probe-out FILE    where those diagnostics go, one JSON line each\n\
            --probe-max-samples N  evaluation samples each probe reads (default 256)\n\
+           --probe-split S     test|validation (default: validation when\n\
+                               --val-speakers is set, otherwise test)\n\
            --train-speakers FILE  speaker sidecar for the training cache\n\
            --val-speakers a,b     hold every trial from these speakers out of\n\
                                training and report val_accuracy on them. SHD's\n\
@@ -626,6 +629,7 @@ const TRAIN_CELL_FLAGS: &[&str] = &[
     "--probe-epochs",
     "--probe-out",
     "--probe-max-samples",
+    "--probe-split",
     "--train-speakers",
     "--val-speakers",
     "--tau-m",
@@ -805,6 +809,7 @@ fn train_cell(args: &[String]) -> Result<(), String> {
     let probe_out = optional_path(args, "--probe-out")?;
     let probe_max_samples =
         optional_usize(args, "--probe-max-samples")?.unwrap_or(DEFAULT_PROBE_SAMPLES);
+    let requested_probe_split = optional_probe_split(args)?;
     match (probe_epochs.is_empty(), &probe_out) {
         (true, None) => {}
         (false, Some(_)) => {}
@@ -837,6 +842,14 @@ fn train_cell(args: &[String]) -> Result<(), String> {
     // sets structurally the same object right up to the point they are used
     // differently.
     let (train, validation) = partition_by_speaker(args, &train_events, train)?;
+    let probe_split = match requested_probe_split {
+        Some(ProbeSplit::Validation) if validation.is_empty() => {
+            return Err("--probe-split validation requires --val-speakers".into());
+        }
+        Some(split) => split,
+        None if !validation.is_empty() => ProbeSplit::Validation,
+        None => ProbeSplit::Test,
+    };
     let test: Vec<MatchedShdSample> = test_raw
         .iter()
         .map(|sample| to_matched(&frame_events(sample, contract, geometry)))
@@ -1113,7 +1126,11 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         // value, so it cannot perturb the run it observes -- which
         // `probing_does_not_change_the_cell` asserts rather than assumes.
         if probe_epochs.contains(&(epoch_index + 1)) {
-            let probe = probe_readout(&weights, &test, probe_max_samples, tau_m)?;
+            let probe_samples = match probe_split {
+                ProbeSplit::Validation => &validation,
+                ProbeSplit::Test => &test,
+            };
+            let probe = probe_readout(&weights, probe_samples, probe_max_samples, tau_m)?;
             probe_lines.push(probe_line(epoch_index + 1, &probe));
         }
     }
@@ -1185,6 +1202,11 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         Some(seed) => format!(",\"seed\":{seed}"),
         None => String::new(),
     };
+    let temporal_seed_fields = if condition.is_identity() {
+        String::new()
+    } else {
+        format!(",\"temporal_seed\":{temporal_seed}")
+    };
     // Absent for every cell that did not ask for a split, so Gate F's explicit
     // field list and all 784 recorded cells are unaffected.
     let validation_fields = match validation_accuracy {
@@ -1220,7 +1242,7 @@ fn train_cell(args: &[String]) -> Result<(), String> {
          \"mean_firing_rate\":{:.9},\"silent_fraction\":{:.9},\"saturated_fraction\":{:.9},\
          \"mean_loss\":{},\"mean_gradient_norm\":{},\"mean_update_rms\":{},\
          \"non_finite_events\":{},\"non_finite_forward\":{},\"surrogate_scale\":{:.9},\"clip_grad_norm\":{},\"clipped_steps\":{},\"unclippable_steps\":{},\"clip_sample_grad_norm\":{},\"clipped_samples\":{},\"temporal_condition\":\"{}\",\"temporal_audit\":{{\"samples\":{},\"counts_preserved\":{},\"relocated_fraction\":{:.9},\"mean_bin_displacement\":{:.9},\"occupied_bins_before\":{:.9},\"occupied_bins_after\":{:.9},\"max_bin_displacement\":{:.9},\"mean_steps\":{:.9},\"count_before\":{:.1},\"count_after\":{:.1},\"hidden_permutation_relocated\":{:.9}}},\"epoch_mean_loss\":{},\"epoch_mean_gradient_norm\":{},\"epoch_max_gradient_norm\":{},\"epoch_max_gradient_step\":{},\"tail_loss_improvement\":{},\"mechanical_status\":\"COMPLETE\",\
-         \"scientific_status\":\"{}\",\"wall_secs\":{:.6},\"emitted_unix_s\":{},\"emitted_utc\":\"{}\",\"tau_m\":{:.9}{}{}{}{}}}\n",
+         \"scientific_status\":\"{}\",\"wall_secs\":{:.6},\"emitted_unix_s\":{},\"emitted_utc\":\"{}\",\"tau_m\":{:.9}{}{}{}{}{}}}\n",
         weights.arm.label(),
         contract.id(),
         geometry.id(),
@@ -1284,6 +1306,7 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         tau_m,
         attention_fields,
         provenance_fields,
+        temporal_seed_fields,
         validation_fields,
         // Appended after everything else and emitted unconditionally, so a
         // reader can tell an exact cell from one that predates the flag only by
@@ -1962,12 +1985,42 @@ fn to_matched(sample: &FramedShdSample) -> MatchedShdSample {
 /// plan entry naming the read-out cannot be half-applied: `--attn-qk-norm` with
 /// a typo in a second flag would have produced a cell that ran one variant and
 /// was scored as another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeSplit {
+    Test,
+    Validation,
+}
+
+fn optional_probe_split(args: &[String]) -> Result<Option<ProbeSplit>, String> {
+    let Some(index) = args.iter().position(|value| value == "--probe-split") else {
+        return Ok(None);
+    };
+    let value = args
+        .get(index + 1)
+        .ok_or_else(|| "--probe-split requires a value".to_string())?;
+    match value.as_str() {
+        "test" => Ok(Some(ProbeSplit::Test)),
+        "validation" => Ok(Some(ProbeSplit::Validation)),
+        other => Err(format!(
+            "unknown --probe-split {other:?}; expected test or validation"
+        )),
+    }
+}
+
 fn readout_label(variant: ReadoutVariant) -> &'static str {
-    match (variant.no_position, variant.qk_norm) {
-        (false, false) => "default",
-        (true, false) => "no-position",
-        (false, true) => "qk-norm",
-        (true, true) => "no-position+qk-norm",
+    match (
+        variant.no_position,
+        variant.qk_norm,
+        variant.centered_position,
+    ) {
+        (false, false, false) => "default",
+        (true, false, false) => "no-position",
+        (false, true, false) => "qk-norm",
+        (true, true, false) => "no-position+qk-norm",
+        (false, false, true) => "centered-position",
+        (false, true, true) => "centered-position+qk-norm",
+        (true, false, true) => "no-position+centered-position",
+        (true, true, true) => "no-position+qk-norm+centered-position",
     }
 }
 
@@ -1983,18 +2036,31 @@ fn optional_readout(args: &[String]) -> Result<ReadoutVariant, String> {
         "no-position" => Ok(ReadoutVariant {
             no_position: true,
             qk_norm: false,
+            centered_position: false,
         }),
         "qk-norm" => Ok(ReadoutVariant {
             no_position: false,
             qk_norm: true,
+            centered_position: false,
         }),
         "no-position+qk-norm" => Ok(ReadoutVariant {
             no_position: true,
             qk_norm: true,
+            centered_position: false,
+        }),
+        "centered-position" => Ok(ReadoutVariant {
+            no_position: false,
+            qk_norm: false,
+            centered_position: true,
+        }),
+        "centered-position+qk-norm" => Ok(ReadoutVariant {
+            no_position: false,
+            qk_norm: true,
+            centered_position: true,
         }),
         other => Err(format!(
             "unknown --attn-readout {other:?}; expected default, no-position, \
-             qk-norm or no-position+qk-norm"
+             qk-norm, no-position+qk-norm, centered-position or centered-position+qk-norm"
         )),
     }
 }
@@ -3740,5 +3806,180 @@ mod tests {
                 arm.label()
             );
         }
+    }
+
+    /// `--probe-epochs` defaults to `&validation` when `--val-speakers` is set,
+    /// honours explicit `--probe-split test`, and refuses `--probe-split validation`
+    /// without `--val-speakers`. Manipulated cells also record `"temporal_seed"`.
+    #[test]
+    fn probe_epochs_defaults_to_validation_when_val_speakers_is_set() {
+        let directory = std::env::temp_dir().join("shd-instrument-probe-val-split");
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let train = directory.join("train.bin");
+        let test = directory.join("test.bin");
+        write_event_cache(&train, 30);
+        write_event_cache(&test, 4);
+        // 30 train trials across 3 speakers -> speaker 2 holds out 10 validation trials.
+        let speakers: Vec<u16> = (0..30).map(|index| (index % 3) as u16).collect();
+        let sidecar = directory.join("train.speakers");
+        write_speaker_sidecar(&sidecar, &speakers);
+
+        let weights = directory.join("w.bin");
+        let orders = directory.join("o.bin");
+        init(&owned(&[
+            "--n-inputs",
+            "140",
+            "--hidden",
+            "8",
+            "--classes",
+            "4",
+            "--seed",
+            "5170001",
+            "--epochs",
+            "1",
+            "--n-train",
+            "20",
+            "--weights",
+            weights.to_str().unwrap(),
+            "--orders",
+            orders.to_str().unwrap(),
+            "--arm",
+            "ff+fixed+attn",
+            "--attn-dim",
+            "4",
+            "--attn-layers",
+            "1",
+            "--attn-readout",
+            "centered-position",
+        ]))
+        .unwrap();
+
+        let out = directory.join("cell.json");
+        let probe_val = directory.join("probe_val.jsonl");
+        train_cell(&owned(&[
+            "--train-events",
+            train.to_str().unwrap(),
+            "--test-events",
+            test.to_str().unwrap(),
+            "--contract",
+            "published-2ms",
+            "--geometry",
+            "adjacent-sum-5",
+            "--epochs",
+            "1",
+            "--weights",
+            weights.to_str().unwrap(),
+            "--orders",
+            orders.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--arm",
+            "ff+fixed+attn",
+            "--train-speakers",
+            sidecar.to_str().unwrap(),
+            "--val-speakers",
+            "2",
+            "--probe-epochs",
+            "1",
+            "--probe-out",
+            probe_val.to_str().unwrap(),
+            "--temporal",
+            "bin-shuffled",
+            "--temporal-seed",
+            "15170001",
+        ]))
+        .unwrap();
+        let probe_text = fs::read_to_string(&probe_val).unwrap();
+        assert!(
+            probe_text.contains("\"samples\":10,"),
+            "expected probe to read 10 validation samples, got: {probe_text}"
+        );
+        let cell_text = fs::read_to_string(&out).unwrap();
+        assert!(
+            cell_text.contains("\"temporal_seed\":15170001"),
+            "expected temporal_seed in manipulated cell JSON: {cell_text}"
+        );
+        assert!(
+            cell_text.contains("\"attn_readout\":\"centered-position\""),
+            "expected centered-position readout label: {cell_text}"
+        );
+
+        // Explicit `--probe-split test` probes the 4-sample test split.
+        let probe_test = directory.join("probe_test.jsonl");
+        train_cell(&owned(&[
+            "--train-events",
+            train.to_str().unwrap(),
+            "--test-events",
+            test.to_str().unwrap(),
+            "--contract",
+            "published-2ms",
+            "--geometry",
+            "adjacent-sum-5",
+            "--epochs",
+            "1",
+            "--weights",
+            weights.to_str().unwrap(),
+            "--orders",
+            orders.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--arm",
+            "ff+fixed+attn",
+            "--train-speakers",
+            sidecar.to_str().unwrap(),
+            "--val-speakers",
+            "2",
+            "--probe-epochs",
+            "1",
+            "--probe-out",
+            probe_test.to_str().unwrap(),
+            "--probe-split",
+            "test",
+        ]))
+        .unwrap();
+        let probe_test_text = fs::read_to_string(&probe_test).unwrap();
+        assert!(
+            probe_test_text.contains("\"samples\":4,"),
+            "expected explicit --probe-split test to read 4 test samples, got: {probe_test_text}"
+        );
+        let intact_cell = fs::read_to_string(&out).unwrap();
+        assert!(
+            !intact_cell.contains("\"temporal_seed\""),
+            "intact cell must not emit temporal_seed: {intact_cell}"
+        );
+
+        // Refusal: `--probe-split validation` without `--val-speakers`.
+        let err = train_cell(&owned(&[
+            "--train-events",
+            train.to_str().unwrap(),
+            "--test-events",
+            test.to_str().unwrap(),
+            "--contract",
+            "published-2ms",
+            "--geometry",
+            "adjacent-sum-5",
+            "--epochs",
+            "1",
+            "--weights",
+            weights.to_str().unwrap(),
+            "--orders",
+            orders.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--arm",
+            "ff+fixed+attn",
+            "--probe-epochs",
+            "1",
+            "--probe-out",
+            probe_test.to_str().unwrap(),
+            "--probe-split",
+            "validation",
+        ]))
+        .unwrap_err();
+        assert!(
+            err.contains("--probe-split validation requires --val-speakers"),
+            "unexpected error: {err}"
+        );
     }
 }

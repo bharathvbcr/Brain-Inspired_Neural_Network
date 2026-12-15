@@ -2615,14 +2615,27 @@ mod tests {
             ReadoutVariant {
                 no_position: true,
                 qk_norm: false,
+                centered_position: false,
             },
             ReadoutVariant {
                 no_position: false,
                 qk_norm: true,
+                centered_position: false,
             },
             ReadoutVariant {
                 no_position: true,
                 qk_norm: true,
+                centered_position: false,
+            },
+            ReadoutVariant {
+                no_position: false,
+                qk_norm: false,
+                centered_position: true,
+            },
+            ReadoutVariant {
+                no_position: false,
+                qk_norm: true,
+                centered_position: true,
             },
         ] {
             let path = directory.join(format!("weights-{}.bin", variant.code()));
@@ -2668,6 +2681,7 @@ mod tests {
             ReadoutVariant {
                 no_position: true,
                 qk_norm: false,
+                centered_position: false,
             },
         )
         .unwrap();
