@@ -330,23 +330,27 @@ impl Engine {
         let mut produced = SpikeLog::new();
         self.clear_last_step_charge();
 
+        let mut batch_events = std::mem::take(&mut self.scratch.batch_events);
         while self
             .queue
             .peek_earliest_tick()
             .is_some_and(|at| at <= until)
         {
-            let (at, ev) = self
+            let at = self
                 .queue
-                .pop_earliest()
+                .drain_earliest_into(&mut batch_events)
                 .expect("peek reported a queued event");
             self.t = at;
-            let (cell, branch, amount, forced) = decode_event(ev);
-            self.work.cell_updates = self.work.cell_updates.saturating_add(1);
-            if !forced {
-                self.work.synaptic_deliveries = self.work.synaptic_deliveries.saturating_add(1);
+            for &ev in &batch_events {
+                let (cell, branch, amount, forced) = decode_event(ev);
+                self.work.cell_updates = self.work.cell_updates.saturating_add(1);
+                if !forced {
+                    self.work.synaptic_deliveries = self.work.synaptic_deliveries.saturating_add(1);
+                }
+                self.deliver(cell, branch, amount, forced, at, &mut produced);
             }
-            self.deliver(cell, branch, amount, forced, at, &mut produced);
         }
+        self.scratch.batch_events = batch_events;
 
         self.t = until;
         produced
@@ -1143,5 +1147,78 @@ mod tests {
             assert_eq!(eng.cell(id).v.to_bits(), fresh.cell(id).v.to_bits());
             assert_eq!(eng.cell(id).theta.to_bits(), fresh.cell(id).theta.to_bits());
         }
+    }
+
+    #[test]
+    fn step_until_matches_partitioned_across_multilevel_cascades_and_ties() {
+        use crate::parallel::PartitionPlan;
+
+        let n = 32usize;
+        let rows: Vec<Vec<u32>> = (0..n)
+            .map(|r| vec![((r + 1) % n) as u32, ((r + 7) % n) as u32])
+            .collect();
+        let conn = Csr::from_adjacency(&rows);
+        let weights: Vec<f32> = (0..conn.nnz())
+            .map(|i| 0.45 + 0.1 * ((i % 4) as f32))
+            .collect();
+        let plan = PartitionPlan::degree_balanced(&conn, 4);
+
+        let mut seq = Engine::with_cells(n);
+        seq.set_connectivity(conn.clone(), weights.clone());
+        let mut par = Engine::with_cells(n);
+        par.set_connectivity(conn, weights);
+
+        // Assign non-uniform synaptic delays across level 0 and level 1 boundaries.
+        for (i, syn) in seq.syn.as_mut_slice().iter_mut().enumerate() {
+            syn.delay = match i % 4 {
+                0 => 1,
+                1 => 3,
+                2 => 257,
+                _ => 520,
+            };
+        }
+        for (i, syn) in par.syn.as_mut_slice().iter_mut().enumerate() {
+            syn.delay = match i % 4 {
+                0 => 1,
+                1 => 3,
+                2 => 257,
+                _ => 520,
+            };
+        }
+
+        // Schedule bursts across level-0, level-1 (256..), and level-2 (65_536..)
+        // boundaries with equal-tick ties and mixed forced/weighted events.
+        let burst_ticks: &[Tick] = &[1, 2, 255, 256, 512, 1_024, 65_536, 65_537, 70_000];
+        for (b_idx, &tick) in burst_ticks.iter().enumerate() {
+            for k in 0..20usize {
+                let cell = ((b_idx * 5 + k * 3) % n) as CellId;
+                let branch = (k % K) as u8;
+                let amount = 0.55 + 0.05 * ((k % 5) as f32);
+                if k % 6 == 0 {
+                    seq.force_spike(cell, tick);
+                    par.force_spike(cell, tick);
+                } else {
+                    seq.inject_weighted(cell, branch, tick, amount);
+                    par.inject_weighted(cell, branch, tick, amount);
+                }
+            }
+        }
+
+        for &until in &[300u64, 2_000, 71_000] {
+            let seq_spikes = seq.step_until(until);
+            let par_spikes = par.step_until_partitioned(until, &plan);
+            assert_eq!(seq_spikes, par_spikes);
+            assert_eq!(seq.spikes(), par.spikes());
+            assert_eq!(seq.work(), par.work());
+            for c in 0..n as CellId {
+                assert_eq!(
+                    seq.last_step_charge(c).to_bits(),
+                    par.last_step_charge(c).to_bits()
+                );
+                assert_eq!(seq.cell(c).v.to_bits(), par.cell(c).v.to_bits());
+                assert_eq!(seq.cell(c).theta.to_bits(), par.cell(c).theta.to_bits());
+            }
+        }
+        assert!(!seq.spikes().is_empty());
     }
 }

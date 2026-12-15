@@ -100,10 +100,13 @@ pub struct TimingWheel {
     /// `slot_min[level][slot] == bucket.iter().map(|e| e.at).min().unwrap_or(u64::MAX)`,
     /// maintained at the four sites that mutate `levels` after construction:
     /// `schedule` (`push_back`), `pop_earliest` / `drain_earliest_into`
-    /// (`pop_front`), `cascade` (`mem::take`), and `clear`.
+    /// (`pop_front`), `cascade` (`drain`), and `clear`.
     /// [`Self::assert_occupancy_invariant`] checks both; the proptests call it
     /// after every operation.
     occupied: [[u64; SLOTS / 64]; LEVELS],
+    /// Reusable scratch buffer for [`Self::cascade`] so cascading drains a
+    /// bucket in-place without dropping its `VecDeque` ring buffer.
+    cascade_buf: Vec<Entry>,
 }
 
 impl Default for TimingWheel {
@@ -129,6 +132,7 @@ impl TimingWheel {
             len: 0,
             earliest: None,
             occupied: [[0; SLOTS / 64]; LEVELS],
+            cascade_buf: Vec::new(),
         }
     }
 
@@ -159,6 +163,7 @@ impl TimingWheel {
             }
             self.len = 0;
         }
+        self.cascade_buf.clear();
         self.now = 0;
         self.earliest = None;
     }
@@ -438,9 +443,27 @@ impl TimingWheel {
     /// Minimum scheduled tick over all remaining entries (used when the cached
     /// min is drained).
     ///
-    /// Visits only non-empty slot minimums via `occupied` + `slot_min` (`<= 32`
-    /// `u64` mask words), avoiding an O(N) walk over every queued entry.
+    /// Fast-paths the current tick, `now + 1`, and the remainder of the current
+    /// level-0 window before falling back to scanning all 32 occupancy words
+    /// across the 8 wheel levels.
     fn scan_earliest(&self) -> Option<Tick> {
+        if self.len == 0 {
+            return None;
+        }
+        let slot = (self.now & SLOT_MASK) as usize;
+        if self.slot_occupied(0, slot) && self.slot_min[0][slot] == self.now {
+            return Some(self.now);
+        }
+        if let Some(next_tick) = self.now.checked_add(1) {
+            let next_slot = (next_tick & SLOT_MASK) as usize;
+            if self.slot_occupied(0, next_slot) && self.slot_min[0][next_slot] == next_tick {
+                return Some(next_tick);
+            }
+        }
+        if let Some(next) = self.next_occupied_level0(slot + 1) {
+            return Some((self.now & !SLOT_MASK) + next as u64);
+        }
+
         let mut best = u64::MAX;
         let mut any = false;
         for level in 0..LEVELS {
@@ -577,14 +600,18 @@ impl TimingWheel {
 
         if self.slot_occupied(level, slot) {
             let idx = Self::bucket_idx(level, slot);
-            let entries = std::mem::take(&mut self.levels[idx]);
-            // Mutation site 2 of 4: `take` leaves the bucket empty. `schedule`
-            // re-marks each entry's new (level, slot) and `slot_min` below.
+            let mut buf = std::mem::take(&mut self.cascade_buf);
+            buf.clear();
+            buf.extend(self.levels[idx].drain(..));
+            // Mutation site 2 of 4: `drain(..)` empties the bucket while
+            // retaining its ring-buffer capacity. `schedule` re-marks each
+            // entry's new (level, slot) and `slot_min` below.
             self.mark_empty(level, slot);
             self.slot_min[level][slot] = u64::MAX;
-            for entry in entries {
+            for entry in buf.drain(..) {
                 self.schedule(entry);
             }
+            self.cascade_buf = buf;
         }
 
         // When this level's slot wrapped to 0, pull from the next coarser level.
@@ -1145,6 +1172,147 @@ mod tests {
         wheel.assert_occupancy_invariant();
         assert_eq!(wheel.pop_earliest(), Some((260, Event::new(9))));
         wheel.assert_occupancy_invariant();
+    }
+
+    #[test]
+    fn cascade_retains_bucket_capacity_and_handles_same_slot_reschedule() {
+        let mut wheel = TimingWheel::new();
+        let level1_slot1 = TimingWheel::bucket_idx(1, 1);
+        for i in 0..64u64 {
+            wheel.insert(256 + (i % 16), Event::new(i));
+        }
+        // Keep a far-future anchor so draining [256, 271] does not empty the wheel.
+        wheel.insert(1_100, Event::new(1_000));
+        let cap_slot1_before = wheel.levels[level1_slot1].capacity();
+        assert!(cap_slot1_before >= 64);
+
+        let mut drained = 0usize;
+        while wheel.peek_earliest_tick().is_some_and(|t| t < 512) {
+            let _ = wheel.pop_earliest().expect("expected event in [256, 271]");
+            drained += 1;
+        }
+        assert_eq!(drained, 64);
+        assert!(
+            wheel.levels[level1_slot1].capacity() >= cap_slot1_before,
+            "cascade() must retain VecDeque capacity for cascaded bucket"
+        );
+        assert!(
+            wheel.cascade_buf.capacity() >= 64,
+            "cascade_buf must retain capacity across cascades"
+        );
+        wheel.assert_occupancy_invariant();
+
+        // Advance cursor to 1_100 (inside level-1 slot 4: [1_024, 1_279]) while
+        // keeping the wheel non-empty with a later event at 1_250.
+        wheel.insert(1_250, Event::new(1_001));
+        assert_eq!(wheel.pop_earliest(), Some((1_100, Event::new(1_000))));
+        assert_eq!(wheel.now(), 1_100);
+
+        // At now = 1_100, 66_560 (= 65_536 + 1_024) has delta = 65_460 < 65_536,
+        // so it lands in (level=1, slot=4) for the next revolution.
+        let level1_slot4 = TimingWheel::bucket_idx(1, 4);
+        wheel.insert(66_560, Event::new(5_001));
+        wheel.insert(66_560, Event::new(5_002));
+        assert!(wheel.slot_occupied(1, 4));
+        wheel.assert_occupancy_invariant();
+
+        // Trigger cascade(1) directly while now = 1_100: both 66_560 entries
+        // still have delta = 65_460 < 65_536 and reschedule right back into
+        // (level=1, slot=4) in FIFO order.
+        wheel.cascade(1);
+        assert!(wheel.slot_occupied(1, 4));
+        assert_eq!(wheel.levels[level1_slot4].len(), 2);
+        wheel.assert_occupancy_invariant();
+
+        // Drain the rest and verify exact tick and FIFO order.
+        let mut remaining = Vec::new();
+        while let Some(item) = wheel.pop_earliest() {
+            remaining.push(item);
+            wheel.assert_occupancy_invariant();
+            assert_eq!(wheel.scan_earliest(), wheel.scan_earliest_naive());
+        }
+        assert_eq!(
+            remaining,
+            vec![
+                (1_250, Event::new(1_001)),
+                (66_560, Event::new(5_001)),
+                (66_560, Event::new(5_002)),
+            ]
+        );
+
+        wheel.clear();
+        assert!(wheel.cascade_buf.is_empty());
+        assert!(wheel.cascade_buf.capacity() >= 64);
+    }
+
+    #[test]
+    fn parity_multilevel_cascades_ties_and_drain_vs_ref_queue() {
+        let mut wheel_pop = TimingWheel::new();
+        let mut wheel_drain = TimingWheel::new();
+        let mut refer = RefQueue::new();
+
+        // Schedule events spanning level 0, 1, 2, 3, and u64::MAX boundary,
+        // with repeated equal-tick ties and window boundaries (255 -> 256).
+        let schedule: &[(Tick, u64)] = &[
+            (0, 1),
+            (0, 2),
+            (1, 3),
+            (255, 4),
+            (255, 5),
+            (256, 6),
+            (256, 7),
+            (257, 8),
+            (512, 9),
+            (70_000, 10),
+            (70_000, 11),
+            (70_001, 12),
+            (20_000_000, 13),
+            (5_000_000_000, 14),
+            (u64::MAX - 2, 15),
+            (u64::MAX - 1, 16),
+            (u64::MAX, 17),
+            (u64::MAX, 18),
+        ];
+
+        for &(at, id) in schedule {
+            let ev = Event::new(id);
+            wheel_pop.insert(at, ev);
+            wheel_drain.insert(at, ev);
+            refer.insert(at, ev);
+        }
+
+        // Verify pop_earliest parity, occupancy invariant, and scan_earliest parity.
+        let mut pop_seq = Vec::new();
+        while let Some(item) = wheel_pop.pop_earliest() {
+            assert_eq!(Some(item), refer.pop_earliest());
+            wheel_pop.assert_occupancy_invariant();
+            assert_eq!(wheel_pop.scan_earliest(), wheel_pop.scan_earliest_naive());
+            assert_eq!(
+                wheel_pop.peek_earliest_tick(),
+                wheel_pop.scan_earliest_naive()
+            );
+            pop_seq.push(item);
+        }
+        assert_eq!(refer.pop_earliest(), None);
+
+        // Verify drain_earliest_into produces the exact same flattened sequence.
+        let mut drain_seq = Vec::new();
+        let mut buf = Vec::new();
+        while let Some(tick) = wheel_drain.drain_earliest_into(&mut buf) {
+            for &ev in &buf {
+                drain_seq.push((tick, ev));
+            }
+            wheel_drain.assert_occupancy_invariant();
+            assert_eq!(
+                wheel_drain.scan_earliest(),
+                wheel_drain.scan_earliest_naive()
+            );
+            assert_eq!(
+                wheel_drain.peek_earliest_tick(),
+                wheel_drain.scan_earliest_naive()
+            );
+        }
+        assert_eq!(drain_seq, pop_seq);
     }
 
     #[test]
