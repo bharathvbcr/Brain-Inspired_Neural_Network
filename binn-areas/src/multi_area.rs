@@ -10,7 +10,7 @@ use binn_core::sparse::Csr;
 use binn_engine::{CellId, Engine};
 
 use crate::area::{ActivityLog, Area};
-use crate::wta::{k_wta_in_place, soft_k_wta};
+use crate::wta::{k_wta_in_place, soft_k_wta_in_place};
 
 /// Directed projection layer connecting source area `src` to destination area `dst`.
 #[derive(Clone, Debug)]
@@ -51,6 +51,7 @@ pub struct MultiAreaNetwork {
     pub activity_logs: Vec<ActivityLog>,
     dst_charge_scratch: Vec<f32>,
     scores_scratch: Vec<(CellId, f32)>,
+    soft_wta_keys_scratch: Vec<(CellId, f64)>,
 }
 
 impl MultiAreaNetwork {
@@ -75,6 +76,7 @@ impl MultiAreaNetwork {
             activity_logs,
             dst_charge_scratch: Vec::with_capacity(cells_per_area),
             scores_scratch: Vec::with_capacity(cells_per_area),
+            soft_wta_keys_scratch: Vec::with_capacity(cells_per_area),
         }
     }
 
@@ -161,11 +163,12 @@ impl MultiAreaNetwork {
         }
 
         let winners = if opts.temperature > 0.0 {
-            soft_k_wta(
+            soft_k_wta_in_place(
                 &self.scores_scratch,
                 effective_k,
                 opts.temperature,
                 opts.seed,
+                &mut self.soft_wta_keys_scratch,
             )
         } else {
             k_wta_in_place(&mut self.scores_scratch, effective_k)
@@ -257,6 +260,27 @@ mod tests {
             InterAreaStepOpts::new(0.0, 0).with_bias(&bias),
         );
         assert_eq!(w2, vec![19, 23, 28]); // 16 + {3, 7, 12}
+        assert_eq!(net.dst_charge_scratch.as_ptr(), charge_ptr_1);
+        assert_eq!(net.scores_scratch.as_ptr(), scores_ptr_1);
+
+        // Soft k-WTA steps at T = 1.0 must also reuse all scratch buffers
+        // including `soft_wta_keys_scratch` without reallocating.
+        let soft_keys_ptr_0 = net.soft_wta_keys_scratch.as_ptr();
+        let ws1 =
+            net.fused_inter_area_step(&mut eng, 0, 1, &[0, 1], InterAreaStepOpts::new(1.0, 42));
+        let soft_keys_ptr_1 = net.soft_wta_keys_scratch.as_ptr();
+        assert_eq!(ws1.len(), 3);
+        assert_eq!(soft_keys_ptr_1, soft_keys_ptr_0);
+        assert_eq!(net.dst_charge_scratch.as_ptr(), charge_ptr_1);
+        assert_eq!(net.scores_scratch.as_ptr(), scores_ptr_1);
+
+        let ws2 =
+            net.fused_inter_area_step(&mut eng, 0, 1, &[0, 1], InterAreaStepOpts::new(1.0, 42));
+        assert_eq!(
+            ws1, ws2,
+            "same-seed soft inter-area step must be deterministic"
+        );
+        assert_eq!(net.soft_wta_keys_scratch.as_ptr(), soft_keys_ptr_1);
         assert_eq!(net.dst_charge_scratch.as_ptr(), charge_ptr_1);
         assert_eq!(net.scores_scratch.as_ptr(), scores_ptr_1);
     }
