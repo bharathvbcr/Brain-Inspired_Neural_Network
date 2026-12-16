@@ -12,10 +12,11 @@ use binn_data::{
 use binn_lab::guards::CeilingHealth;
 use binn_lab::{
     mean_or_nan, temporal_order_to_dense_examples, temporal_order_to_shd_examples, write_report,
+    TuningCertificate, ValidationTuner, DEFAULT_ADAM_LR_GRID,
 };
 use binn_learn::{
-    random_feedback, train_bptt, train_feedback, train_learned_feedback, InputRateClassifier,
-    InputRateConfig, SharedTemporalNet,
+    random_feedback, train_bptt_with_lr, train_feedback, train_learned_feedback,
+    InputRateClassifier, InputRateConfig, SharedTemporalNet,
 };
 
 const CALIBRATION_PROTOCOL: u64 = 144;
@@ -91,9 +92,15 @@ fn run() -> Result<(), String> {
 fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
     let n_seeds = if quick { 1 } else { 3 };
     let n_train = if quick { 40 } else { 200 };
+    let n_val = if quick { 20 } else { 80 };
     let n_test = if quick { 20 } else { 100 };
     let epochs = if quick { 3 } else { 20 };
     let hidden = if quick { 16 } else { 64 };
+    let lr_grid: &[f32] = if quick {
+        &[1e-3, 3e-3]
+    } else {
+        &DEFAULT_ADAM_LR_GRID
+    };
     let mut results = Vec::new();
     for difficulty in TEMPORAL_DIFFICULTIES {
         let mut rfb = Vec::new();
@@ -105,9 +112,9 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
                 ^ (seed_index as u64).wrapping_mul(0x1000_009D)
                 ^ ((difficulty.jitter_radius as u64) << 32)
                 ^ difficulty.distractor_events as u64;
-            let split = TemporalOrderSplit::generate(n_train, n_test, difficulty, seed)?;
-            let train = temporal_order_to_dense_examples(&split.train);
-            let test = temporal_order_to_dense_examples(&split.test);
+            let sealed =
+                TemporalOrderSplit::generate_sealed(n_train, n_val, n_test, difficulty, seed)?;
+            let train = temporal_order_to_dense_examples(sealed.train());
             let initial = SharedTemporalNet::new(
                 TEMPORAL_ORDER_N_IN,
                 TEMPORAL_ORDER_T,
@@ -123,14 +130,26 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
             if treatment.forward(&train[0]) != ceiling.forward(&train[0]) {
                 return Err("shared-forward clone parity failed".into());
             }
+
+            let tuner = ValidationTuner::new(seed ^ 0xCA11_7001);
+            let (best_lr, cert): (f32, TuningCertificate) = tuner.select(
+                &sealed,
+                lr_grid,
+                |lr| format!("adam_lr={lr}"),
+                |tr_raw, va_raw, &lr, _cand_seed| {
+                    let tr = temporal_order_to_dense_examples(tr_raw);
+                    let va = temporal_order_to_dense_examples(va_raw);
+                    let mut cand = initial.clone();
+                    train_bptt_with_lr(&mut cand, &tr, epochs, lr);
+                    cand.accuracy(&va)
+                },
+            );
+
             let feedback = random_feedback(&initial, seed);
             train_feedback(&mut treatment, &feedback, &train, epochs, 0.005);
-            train_bptt(&mut ceiling, &train, epochs);
-            rfb.push(treatment.accuracy(&test));
-            bptt.push(ceiling.accuracy(&test));
+            train_bptt_with_lr(&mut ceiling, &train, epochs, best_lr);
 
-            let raw_train = temporal_order_to_shd_examples(&split.train);
-            let raw_test = temporal_order_to_shd_examples(&split.test);
+            let raw_train = temporal_order_to_shd_examples(sealed.train());
             let mut raw_model = InputRateClassifier::new(
                 InputRateConfig {
                     n_in: TEMPORAL_ORDER_N_IN,
@@ -140,15 +159,27 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
                 },
                 seed,
             );
-            raw.push(raw_model.train_and_evaluate(&raw_train, &raw_test).accuracy);
-
             let shuffled_train =
-                temporal_order_to_dense_examples(&time_shuffle(&split.train, seed ^ 0x715A));
-            let shuffled_test =
-                temporal_order_to_dense_examples(&time_shuffle(&split.test, seed ^ 0x7E57));
+                temporal_order_to_dense_examples(&time_shuffle(sealed.train(), seed ^ 0x715A));
             let mut shuffled_model = initial.clone();
-            train_bptt(&mut shuffled_model, &shuffled_train, epochs);
-            shuffled.push(shuffled_model.accuracy(&shuffled_test));
+            train_bptt_with_lr(&mut shuffled_model, &shuffled_train, epochs, best_lr);
+
+            let (t_acc, c_acc, r_acc, s_acc) = sealed.evaluate_once(&cert, |test_raw| {
+                let test = temporal_order_to_dense_examples(test_raw);
+                let raw_test = temporal_order_to_shd_examples(test_raw);
+                let shuffled_test =
+                    temporal_order_to_dense_examples(&time_shuffle(test_raw, seed ^ 0x7E57));
+                (
+                    treatment.accuracy(&test),
+                    ceiling.accuracy(&test),
+                    raw_model.train_and_evaluate(&raw_train, &raw_test).accuracy,
+                    shuffled_model.accuracy(&shuffled_test),
+                )
+            });
+            rfb.push(t_acc);
+            bptt.push(c_acc);
+            raw.push(r_acc);
+            shuffled.push(s_acc);
         }
         results.push(CalibrationResult {
             difficulty,
@@ -240,19 +271,26 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
     let difficulty = read_freeze(Path::new(FREEZE_PATH))?;
     let n_seeds = if quick { 1 } else { 10 };
     let n_train = if quick { 40 } else { 1_000 };
+    let n_val = if quick { 20 } else { 200 };
     let n_test = if quick { 20 } else { 500 };
     let epochs = if quick { 3 } else { 40 };
     let width = if quick { 16 } else { 128 };
+    let lr_grid: &[f32] = if quick {
+        &[1e-3, 3e-3]
+    } else {
+        &DEFAULT_ADAM_LR_GRID
+    };
     let mut rows = String::new();
+    let mut tuning_ledgers = String::new();
     let mut any_inversion = false;
     for depth in 1..=4 {
         let mut treatment_acc = Vec::new();
         let mut ceiling_acc = Vec::new();
         for seed_index in 0..n_seeds {
             let seed = SCIENTIFIC_MASTER_SEED ^ (seed_index as u64).wrapping_mul(0x1000_00D5);
-            let split = TemporalOrderSplit::generate(n_train, n_test, difficulty, seed)?;
-            let train = temporal_order_to_dense_examples(&split.train);
-            let test = temporal_order_to_dense_examples(&split.test);
+            let sealed =
+                TemporalOrderSplit::generate_sealed(n_train, n_val, n_test, difficulty, seed)?;
+            let train = temporal_order_to_dense_examples(sealed.train());
             let widths = vec![width; depth];
             let initial = SharedTemporalNet::new(
                 TEMPORAL_ORDER_N_IN,
@@ -264,13 +302,36 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
                 5.0,
                 seed,
             );
+            let tuner = ValidationTuner::new(seed ^ (depth as u64) ^ 0xDE97_7001);
+            let (best_lr, cert): (f32, TuningCertificate) = tuner.select(
+                &sealed,
+                lr_grid,
+                |lr| format!("adam_lr={lr}"),
+                |tr_raw, va_raw, &lr, _cand_seed| {
+                    let tr = temporal_order_to_dense_examples(tr_raw);
+                    let va = temporal_order_to_dense_examples(va_raw);
+                    let mut cand = initial.clone();
+                    train_bptt_with_lr(&mut cand, &tr, epochs, lr);
+                    cand.accuracy(&va)
+                },
+            );
+            if seed_index == 0 {
+                tuning_ledgers.push_str(&format!(
+                    "\n### Depth {depth} validation tuning ledger (seed 0)\n\n{}",
+                    cert.render_markdown_ledger()
+                ));
+            }
             let mut treatment = initial.clone();
             let mut ceiling = initial.clone();
             let mut feedback = random_feedback(&initial, seed);
             train_learned_feedback(&mut treatment, &mut feedback, &train, epochs, 0.005, 0.01);
-            train_bptt(&mut ceiling, &train, epochs);
-            treatment_acc.push(treatment.accuracy(&test));
-            ceiling_acc.push(ceiling.accuracy(&test));
+            train_bptt_with_lr(&mut ceiling, &train, epochs, best_lr);
+            let (t_acc, c_acc) = sealed.evaluate_once(&cert, |test_raw| {
+                let test = temporal_order_to_dense_examples(test_raw);
+                (treatment.accuracy(&test), ceiling.accuracy(&test))
+            });
+            treatment_acc.push(t_acc);
+            ceiling_acc.push(c_acc);
         }
         let treatment = mean_or_nan(&treatment_acc);
         let ceiling = mean_or_nan(&ceiling_acc);
@@ -298,7 +359,9 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
          **Verdict:** **{verdict}**\n\n\
          | Depth | Widths | Learned feedback | True BPTT | Ceiling health |\n\
          |---:|---|---:|---:|---|\n\
-         {rows}",
+         {rows}\n\
+         ## Validation tuning ledgers\n\
+         {tuning_ledgers}",
         if quick {
             "QUICK / non-citable"
         } else {

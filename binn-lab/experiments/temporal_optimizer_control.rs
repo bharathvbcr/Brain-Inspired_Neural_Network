@@ -59,10 +59,13 @@ use binn_data::{
     TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
 use binn_lab::guards::{wilson_interval, Z_95};
-use binn_lab::{mean, std_error, temporal_order_to_dense_examples};
+use binn_lab::{
+    mean, std_error, temporal_order_to_dense_examples, TuningCertificate, ValidationTuner,
+    DEFAULT_ADAM_LR_GRID,
+};
 use binn_learn::{
-    mean_step_rms, random_feedback, train_bptt, train_bptt_sgd, train_feedback, SharedTemporalNet,
-    ADAM_LR,
+    mean_step_rms, random_feedback, train_bptt_sgd, train_bptt_with_lr, train_feedback,
+    SharedTemporalNet,
 };
 
 const PROTOCOL_VERSION: u64 = 147;
@@ -242,103 +245,143 @@ fn main() -> ExitCode {
     println!("========================================================================\n");
 
     let mut cells: Vec<Cell> = Vec::new();
+    let n_val = (n_test / 2).max(16);
 
     for accessibility in [RateAccessibility::Accessible, RateAccessibility::Immune] {
         for arm in [Arm::FeedbackSgd, Arm::BpttSgd, Arm::BpttAdam] {
             for budget in &budgets {
-                // Both arms of the `if` must yield the same type, so the
-                // single-element branch has to be a `Vec` too.
-                #[allow(clippy::useless_vec)]
                 let arm_lrs: Vec<f32> = if arm.uses_lr() {
                     lrs.clone()
+                } else if quick {
+                    vec![1e-3, 3e-3]
                 } else {
-                    vec![ADAM_LR]
+                    DEFAULT_ADAM_LR_GRID.to_vec()
                 };
-                for &lr in &arm_lrs {
-                    let t0 = Instant::now();
-                    let mut accs = Vec::with_capacity(n_seeds);
-                    // Fixed length (`CHECKPOINTS` is a const) and only ever indexed
-                    // and iterated, so an array is a drop-in with identical arithmetic.
-                    let mut curve_acc = [0.0f32; CHECKPOINTS];
-                    let mut step_total = 0.0f32;
-                    let mut mod_total = 0.0f32;
+                let t0 = Instant::now();
+                let mut accs = Vec::with_capacity(n_seeds);
+                let mut curve_acc = [0.0f32; CHECKPOINTS];
+                let mut step_total = 0.0f32;
+                let mut mod_total = 0.0f32;
+                let mut selected_lrs = Vec::with_capacity(n_seeds);
 
-                    for s in 0..n_seeds {
-                        let seed = MASTER_SEED ^ (s as u64).wrapping_mul(0x1000_009D);
-                        let split = match TemporalOrderSplit::generate_with_rate_accessibility(
-                            budget.n_train,
-                            n_test,
-                            DIFFICULTY,
-                            seed,
-                            accessibility,
-                        ) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                eprintln!("split generation failed: {e}");
-                                return ExitCode::from(1);
-                            }
-                        };
-                        let train = temporal_order_to_dense_examples(&split.train);
-                        let test = temporal_order_to_dense_examples(&split.test);
-
-                        let mut model = SharedTemporalNet::new(
-                            TEMPORAL_ORDER_N_IN,
-                            TEMPORAL_ORDER_T,
-                            binn_data::TEMPORAL_ORDER_N_CLASSES,
-                            &[hidden],
-                            0.9,
-                            1.0,
-                            5.0,
-                            seed,
-                        );
-                        let feedback = random_feedback(&model, seed);
-
-                        // Train in chunks so the learning curve is observable.
-                        let chunk = (budget.epochs / CHECKPOINTS).max(1);
-                        let mut diagnostics = Vec::new();
-                        #[allow(clippy::needless_range_loop)]
-                        for c in 0..CHECKPOINTS {
-                            let mut d = match arm {
-                                Arm::FeedbackSgd => {
-                                    train_feedback(&mut model, &feedback, &train, chunk, lr)
-                                }
-                                Arm::BpttSgd => train_bptt_sgd(&mut model, &train, chunk, lr),
-                                Arm::BpttAdam => train_bptt(&mut model, &train, chunk),
-                            };
-                            diagnostics.append(&mut d);
-                            curve_acc[c] += model.accuracy(&test);
+                for s in 0..n_seeds {
+                    let seed = MASTER_SEED ^ (s as u64).wrapping_mul(0x1000_009D);
+                    let sealed = match TemporalOrderSplit::generate_sealed_with_rate_accessibility(
+                        budget.n_train,
+                        n_val,
+                        n_test,
+                        DIFFICULTY,
+                        seed,
+                        accessibility,
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("split generation failed: {e}");
+                            return ExitCode::from(1);
                         }
+                    };
+                    let train = temporal_order_to_dense_examples(sealed.train());
+                    let tuner = ValidationTuner::new(seed ^ 0x0971_7001);
+                    let (best_lr, cert): (f32, TuningCertificate) = tuner.select(
+                        &sealed,
+                        &arm_lrs,
+                        |lr| format!("lr={lr}"),
+                        |tr_raw, va_raw, &lr, _cand_seed| {
+                            let tr = temporal_order_to_dense_examples(tr_raw);
+                            let va = temporal_order_to_dense_examples(va_raw);
+                            let mut model = SharedTemporalNet::new(
+                                TEMPORAL_ORDER_N_IN,
+                                TEMPORAL_ORDER_T,
+                                binn_data::TEMPORAL_ORDER_N_CLASSES,
+                                &[hidden],
+                                0.9,
+                                1.0,
+                                5.0,
+                                seed,
+                            );
+                            let feedback = random_feedback(&model, seed);
+                            match arm {
+                                Arm::FeedbackSgd => {
+                                    train_feedback(&mut model, &feedback, &tr, budget.epochs, lr);
+                                }
+                                Arm::BpttSgd => {
+                                    train_bptt_sgd(&mut model, &tr, budget.epochs, lr);
+                                }
+                                Arm::BpttAdam => {
+                                    train_bptt_with_lr(&mut model, &tr, budget.epochs, lr);
+                                }
+                            }
+                            model.accuracy(&va)
+                        },
+                    );
+                    selected_lrs.push(best_lr);
 
-                        accs.push(model.accuracy(&test));
-                        step_total += mean_step_rms(&diagnostics);
-                        mod_total += mean(&model.feedback_modulator_rms(&test, &feedback));
+                    let mut model = SharedTemporalNet::new(
+                        TEMPORAL_ORDER_N_IN,
+                        TEMPORAL_ORDER_T,
+                        binn_data::TEMPORAL_ORDER_N_CLASSES,
+                        &[hidden],
+                        0.9,
+                        1.0,
+                        5.0,
+                        seed,
+                    );
+                    let feedback = random_feedback(&model, seed);
+                    let val_examples = temporal_order_to_dense_examples(sealed.val());
+
+                    // Train in chunks so the validation learning curve is observable without touching test.
+                    let chunk = (budget.epochs / CHECKPOINTS).max(1);
+                    let mut diagnostics = Vec::new();
+                    #[allow(clippy::needless_range_loop)]
+                    for c in 0..CHECKPOINTS {
+                        let mut d = match arm {
+                            Arm::FeedbackSgd => {
+                                train_feedback(&mut model, &feedback, &train, chunk, best_lr)
+                            }
+                            Arm::BpttSgd => train_bptt_sgd(&mut model, &train, chunk, best_lr),
+                            Arm::BpttAdam => train_bptt_with_lr(&mut model, &train, chunk, best_lr),
+                        };
+                        diagnostics.append(&mut d);
+                        curve_acc[c] += model.accuracy(&val_examples);
                     }
 
-                    let n = n_seeds as f32;
-                    let cell = Cell {
-                        accessibility,
-                        arm,
-                        budget: *budget,
-                        lr,
-                        accs,
-                        curve: curve_acc.iter().map(|v| v / n).collect(),
-                        step_rms: step_total / n,
-                        modulator_rms: mod_total / n,
-                        wall_secs: t0.elapsed().as_secs_f64(),
-                    };
-                    println!(
-                        "  {:<11} {:<22} n={:<5} ep={:<4} lr={:<7.4} acc={:.4} step_rms={:.3e} ({:.1}s)",
-                        accessibility_label(accessibility),
-                        arm.label(),
-                        budget.n_train,
-                        budget.epochs,
-                        lr,
-                        cell.mean_acc(),
-                        cell.step_rms,
-                        cell.wall_secs
-                    );
-                    cells.push(cell);
+                    let (test_acc, mod_rms) = sealed.evaluate_once(&cert, |test_raw| {
+                        let test = temporal_order_to_dense_examples(test_raw);
+                        (
+                            model.accuracy(&test),
+                            mean(&model.feedback_modulator_rms(&test, &feedback)),
+                        )
+                    });
+                    accs.push(test_acc);
+                    step_total += mean_step_rms(&diagnostics);
+                    mod_total += mod_rms;
                 }
+
+                let n = n_seeds as f32;
+                let rep_lr = selected_lrs.first().copied().unwrap_or(0.0);
+                let cell = Cell {
+                    accessibility,
+                    arm,
+                    budget: *budget,
+                    lr: rep_lr,
+                    accs,
+                    curve: curve_acc.iter().map(|v| v / n).collect(),
+                    step_rms: step_total / n,
+                    modulator_rms: mod_total / n,
+                    wall_secs: t0.elapsed().as_secs_f64(),
+                };
+                println!(
+                    "  {:<11} {:<22} n={:<5} ep={:<4} tuned_lr={:<7.4} acc={:.4} step_rms={:.3e} ({:.1}s)",
+                    accessibility_label(accessibility),
+                    arm.label(),
+                    budget.n_train,
+                    budget.epochs,
+                    rep_lr,
+                    cell.mean_acc(),
+                    cell.step_rms,
+                    cell.wall_secs
+                );
+                cells.push(cell);
             }
         }
     }

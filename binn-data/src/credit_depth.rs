@@ -119,6 +119,37 @@ impl CreditDepthTask {
     pub fn next_example(&mut self) -> CreditDepthExample {
         draw_example(&mut self.rng, self.config.depth, self.config.n_states)
     }
+
+    /// Generate a [`crate::SealedEvaluationSplit`] of compositional credit-depth
+    /// examples with disjoint deterministic ChaCha12 train, validation, and test
+    /// streams.
+    pub fn generate_sealed(
+        config: &CreditDepthConfig,
+        n_train: usize,
+        n_val: usize,
+        n_test: usize,
+    ) -> crate::SealedEvaluationSplit<CreditDepthExample> {
+        let depth = config.depth.max(1);
+        let n_states = config.n_states.max(1);
+        let depth_tag = (depth as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
+        let mut train_rng = Rng::new(config.seed ^ depth_tag);
+        let mut val_rng = Rng::new(
+            config.seed ^ (depth as u64).wrapping_mul(0x5A1D_476D_1CE4_E5B9) ^ 0x5A1D_0001,
+        );
+        let mut test_rng =
+            Rng::new(config.seed ^ (depth as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+
+        let train = (0..n_train)
+            .map(|_| draw_example(&mut train_rng, depth, n_states))
+            .collect();
+        let val = (0..n_val)
+            .map(|_| draw_example(&mut val_rng, depth, n_states))
+            .collect();
+        let test = (0..n_test)
+            .map(|_| draw_example(&mut test_rng, depth, n_states))
+            .collect();
+        crate::SealedEvaluationSplit::new(train, val, test, config.seed ^ depth_tag)
+    }
 }
 
 /// Draw a single example (shared by harnesses that own their own RNG).

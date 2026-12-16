@@ -1303,6 +1303,152 @@ fn run_local_assembly(config: &Config, seed: u64, split: &FrozenSplit) -> CondOu
     run_spiking_condition(config, seed, true, false, split, None)
 }
 
+/// Per-seed result of a validation-tuned C1 backprop/eligibility baseline run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TunedC1SeedResult {
+    pub seed: u64,
+    pub selected_gradient_lr: f32,
+    pub gradient_accuracy: f32,
+    pub gradient_certificate: crate::tuning::TuningCertificate,
+    pub selected_eligibility_lr: f32,
+    pub eligibility_accuracy: f32,
+    pub eligibility_certificate: crate::tuning::TuningCertificate,
+}
+
+/// Aggregated report for [`Runner::run_c1_tuned`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TunedC1Report {
+    pub config_hash: String,
+    pub seeds: Vec<TunedC1SeedResult>,
+    pub mean_gradient_accuracy: f32,
+    pub mean_eligibility_accuracy: f32,
+}
+
+impl Runner {
+    /// Run C1 gradient and eligibility baselines on a [`crate::tuning::SealedEvaluationSplit`]
+    /// with learning rates selected on `split.val()` via [`crate::tuning::ValidationTuner`].
+    ///
+    /// Legacy [`Runner::run_c1`] and [`Config::c1_default()`] remain untouched.
+    pub fn run_c1_tuned(&mut self, config: &Config, lr_grid: &[f32]) -> TunedC1Report {
+        assert_eq!(
+            config.sequence_len, REFERENCE_SEQUENCE_LEN,
+            "C1 tuned baselines require sequence_len={REFERENCE_SEQUENCE_LEN}"
+        );
+        assert!(
+            !lr_grid.is_empty(),
+            "run_c1_tuned requires a non-empty lr_grid"
+        );
+        let n_val = (config.n_test / 2).max(4);
+        let mut seeds = Vec::with_capacity(config.n_seeds);
+
+        for seed in config.seeds() {
+            let split_grad = crate::tuning::freeze_sealed_trials(config, n_val, seed);
+            let split_grad = split_grad.map(|(seq, label)| {
+                let mut x1 = [0.0f32; REFERENCE_SEQUENCE_LEN];
+                let mut x2 = [0.0f32; REFERENCE_SEQUENCE_LEN];
+                for (t, sample) in seq.iter().take(REFERENCE_SEQUENCE_LEN).enumerate() {
+                    x1[t] = sample.values[0];
+                    x2[t] = sample.values[1];
+                }
+                (x1, x2, label as f32)
+            });
+
+            let tuner_grad = crate::tuning::ValidationTuner::new(seed ^ 0xC1_6AAD_0001);
+            let (selected_gradient_lr, gradient_certificate) = tuner_grad.select(
+                &split_grad,
+                lr_grid,
+                |lr| format!("lr={lr}"),
+                |train, val, &lr, cand_seed| {
+                    if config.use_surrogate_lif_reference {
+                        let mut r = SurrogateLifReference::new(
+                            config.n_hidden,
+                            lr,
+                            config.surrogate_beta,
+                            cand_seed,
+                        );
+                        r.train_and_evaluate(config.bptt_epochs, train, val)
+                            .accuracy
+                    } else {
+                        let mut r = BpttBaseline::new(lr, cand_seed);
+                        r.train_and_evaluate(config.bptt_epochs, train, val)
+                            .accuracy
+                    }
+                },
+            );
+            let train_grad = split_grad.train().to_vec();
+            let gradient_accuracy = split_grad.evaluate_once(&gradient_certificate, |test| {
+                if config.use_surrogate_lif_reference {
+                    let mut r = SurrogateLifReference::new(
+                        config.n_hidden,
+                        selected_gradient_lr,
+                        config.surrogate_beta,
+                        seed,
+                    );
+                    r.train_and_evaluate(config.bptt_epochs, &train_grad, test)
+                        .accuracy
+                } else {
+                    let mut r = BpttBaseline::new(selected_gradient_lr, seed);
+                    r.train_and_evaluate(config.bptt_epochs, &train_grad, test)
+                        .accuracy
+                }
+            });
+
+            let split_elig = crate::tuning::freeze_sealed_trials(config, n_val, seed);
+            let split_elig = split_elig.map(|(seq, label)| {
+                let mut x1 = [0.0f32; REFERENCE_SEQUENCE_LEN];
+                let mut x2 = [0.0f32; REFERENCE_SEQUENCE_LEN];
+                for (t, sample) in seq.iter().take(REFERENCE_SEQUENCE_LEN).enumerate() {
+                    x1[t] = sample.values[0];
+                    x2[t] = sample.values[1];
+                }
+                (x1, x2, label as f32)
+            });
+            let tuner_elig = crate::tuning::ValidationTuner::new(seed ^ 0xE700_4EF1);
+            let (selected_eligibility_lr, eligibility_certificate) = tuner_elig.select(
+                &split_elig,
+                lr_grid,
+                |lr| format!("lr={lr}"),
+                |train, val, &lr, cand_seed| {
+                    let mut r =
+                        EpropReference::new(config.n_hidden, lr, config.surrogate_beta, cand_seed);
+                    r.train_and_evaluate(config.bptt_epochs, train, val)
+                        .accuracy
+                },
+            );
+            let train_elig = split_elig.train().to_vec();
+            let eligibility_accuracy = split_elig.evaluate_once(&eligibility_certificate, |test| {
+                let mut r = EpropReference::new(
+                    config.n_hidden,
+                    selected_eligibility_lr,
+                    config.surrogate_beta,
+                    seed ^ 0xE700_4EF1,
+                );
+                r.train_and_evaluate(config.bptt_epochs, &train_elig, test)
+                    .accuracy
+            });
+
+            seeds.push(TunedC1SeedResult {
+                seed,
+                selected_gradient_lr,
+                gradient_accuracy,
+                gradient_certificate,
+                selected_eligibility_lr,
+                eligibility_accuracy,
+                eligibility_certificate,
+            });
+        }
+
+        let grad_vals: Vec<f32> = seeds.iter().map(|s| s.gradient_accuracy).collect();
+        let elig_vals: Vec<f32> = seeds.iter().map(|s| s.eligibility_accuracy).collect();
+        TunedC1Report {
+            config_hash: config.hash_string(),
+            seeds,
+            mean_gradient_accuracy: mean(&grad_vals),
+            mean_eligibility_accuracy: mean(&elig_vals),
+        }
+    }
+}
+
 /// Positive/sanity control: same local-assembly pipeline on a trivially
 /// separable task.
 ///

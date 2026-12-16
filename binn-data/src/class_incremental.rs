@@ -249,6 +249,45 @@ impl ClassIncrementalStream {
         out
     }
 
+    /// Build a [`crate::SealedEvaluationSplit`] for class-incremental streams with
+    /// deterministic ChaCha12 train, validation, and test partitions.
+    ///
+    /// Training examples are ordered by class phase (`0..n_classes`); validation
+    /// and test partitions contain `val_per_class` and `config.test_per_class`
+    /// held-out examples per class respectively, drawn from disjoint seeds.
+    pub fn generate_sealed(
+        config: ClassIncConfig,
+        val_per_class: usize,
+    ) -> crate::SealedEvaluationSplit<ClassIncExample> {
+        assert!(val_per_class > 0, "val_per_class must be > 0");
+        let seed = config.seed;
+        let n_classes = config.n_classes;
+        let mut stream = Self::new(config.clone());
+        let mut train = Vec::with_capacity(n_classes * config.train_per_class);
+        while !stream.exhausted() {
+            train.extend(stream.drain_phase_train());
+            if !stream.advance_phase() {
+                break;
+            }
+        }
+        let mut val = Vec::with_capacity(n_classes * val_per_class);
+        let mut test = Vec::with_capacity(n_classes * config.test_per_class);
+        for class in 0..n_classes {
+            let mut val_rng = Rng::new(
+                config.seed ^ 0x5A1D_B80B ^ (class as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+            );
+            for _ in 0..val_per_class {
+                val.push(Self::draw_labeled_static(
+                    &config,
+                    &mut val_rng,
+                    class as u32,
+                ));
+            }
+            test.extend(stream.probe_class(class as u32));
+        }
+        crate::SealedEvaluationSplit::new(train, val, test, seed)
+    }
+
     fn draw_labeled_static(config: &ClassIncConfig, rng: &mut Rng, label: u32) -> ClassIncExample {
         let n_f = config.n_features;
         let n_c = config.n_classes;

@@ -133,6 +133,53 @@ impl TemporalOrderSplit {
         Ok(split)
     }
 
+    /// Generate a type-enforced [`crate::SealedEvaluationSplit`] with disjoint
+    /// deterministic train, validation, and test partitions.
+    ///
+    /// Preserves [`Self::generate`] untouched so legacy hashes and splits stay
+    /// byte-identical.
+    pub fn generate_sealed(
+        n_train: usize,
+        n_val: usize,
+        n_test: usize,
+        difficulty: TemporalDifficulty,
+        seed: u64,
+    ) -> Result<crate::SealedEvaluationSplit<TemporalOrderExample>, String> {
+        validate_size(n_train)?;
+        validate_size(n_val)?;
+        validate_size(n_test)?;
+        if difficulty.jitter_radius > 3 {
+            return Err("temporal-order jitter radius must be <= 3".into());
+        }
+        if difficulty.distractor_events > 16 {
+            return Err("temporal-order distractors must be <= 16".into());
+        }
+        let train = generate_examples(n_train, difficulty, seed ^ 0x7A11_0000_0000_0001);
+        let val = generate_examples(n_val, difficulty, seed ^ 0x5A1D_0000_0000_0001);
+        let test = generate_examples(n_test, difficulty, seed ^ 0x7E57_0000_0000_0001);
+        Ok(crate::SealedEvaluationSplit::new(train, val, test, seed))
+    }
+
+    /// Generate a [`crate::SealedEvaluationSplit`] for the shortcut-accessibility contrast.
+    pub fn generate_sealed_with_rate_accessibility(
+        n_train: usize,
+        n_val: usize,
+        n_test: usize,
+        difficulty: TemporalDifficulty,
+        seed: u64,
+        accessibility: RateAccessibility,
+    ) -> Result<crate::SealedEvaluationSplit<TemporalOrderExample>, String> {
+        let split = Self::generate_sealed(n_train, n_val, n_test, difficulty, seed)?;
+        if accessibility == RateAccessibility::Accessible {
+            Ok(split.map(|mut example| {
+                add_rate_marker(&mut example);
+                example
+            }))
+        } else {
+            Ok(split)
+        }
+    }
+
     /// Stable FNV-1a fingerprint of public config plus all examples.
     pub fn fingerprint(&self) -> u64 {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;

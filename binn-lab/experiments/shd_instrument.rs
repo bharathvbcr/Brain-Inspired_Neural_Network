@@ -1418,6 +1418,32 @@ fn partition_by_speaker(
     Ok((kept, validation))
 }
 
+/// Construct a speaker-held-out [`binn_data::SealedEvaluationSplit`] from the
+/// CLI speaker flags (`--train-speakers` / `--val-speakers`) and a held-out
+/// test set.
+#[allow(dead_code)]
+fn sealed_speaker_split(
+    args: &[String],
+    train_events: &Path,
+    train: Vec<MatchedShdSample>,
+    test: Vec<MatchedShdSample>,
+    seed: u64,
+) -> Result<binn_data::SealedEvaluationSplit<MatchedShdSample>, String> {
+    let (kept, validation) = partition_by_speaker(args, train_events, train)?;
+    if validation.is_empty() {
+        return Err(
+            "sealed_speaker_split requires --train-speakers and --val-speakers to hold out validation speakers"
+                .into(),
+        );
+    }
+    if test.is_empty() {
+        return Err("sealed_speaker_split requires a non-empty test split".into());
+    }
+    Ok(binn_data::SealedEvaluationSplit::new(
+        kept, validation, test, seed,
+    ))
+}
+
 /// Report the speaker inventory of an event cache and the sizes a split gives.
 ///
 /// A plan needs the post-split `--n-train` before `init` can generate an order

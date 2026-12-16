@@ -114,9 +114,101 @@ pub struct C2Report {
 #[derive(Default)]
 pub struct C2Runner;
 
+/// Per-seed result of a validation-tuned C2 replay baseline run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TunedC2SeedResult {
+    pub seed: u64,
+    pub selected_lr: f32,
+    pub final_accuracy_baseline: f32,
+    pub certificate: crate::tuning::TuningCertificate,
+}
+
+/// Aggregated report for [`C2Runner::run_c2_tuned`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TunedC2Report {
+    pub config_hash: String,
+    pub seeds: Vec<TunedC2SeedResult>,
+    pub mean_final_accuracy_baseline: f32,
+}
+
 impl C2Runner {
     pub fn new() -> Self {
         Self
+    }
+
+    /// Run the C2 replay baseline on a [`crate::tuning::SealedEvaluationSplit`]
+    /// with learning rate selected on `split.val()` via [`crate::tuning::ValidationTuner`].
+    pub fn run_c2_tuned(&mut self, config: &C2Config, lr_grid: &[f32]) -> TunedC2Report {
+        assert!(
+            config.kill_gate_override,
+            "C2Runner::run_c2_tuned requires kill_gate_override (CLI --enable-c2)"
+        );
+        assert!(
+            !lr_grid.is_empty(),
+            "run_c2_tuned requires non-empty lr_grid"
+        );
+        let n_in = config.stream.n_features;
+        let n_classes = config.stream.n_classes;
+        let val_per_class = (config.stream.test_per_class / 2).max(2);
+        let mut seeds = Vec::with_capacity(config.n_seeds);
+
+        for seed in config.seeds() {
+            let mut stream_cfg = config.stream.clone();
+            stream_cfg.seed ^= seed;
+            let split = ClassIncrementalStream::generate_sealed(stream_cfg, val_per_class);
+            let tuner = crate::tuning::ValidationTuner::new(seed ^ 0xC2_7001);
+            let (selected_lr, certificate) = tuner.select(
+                &split,
+                lr_grid,
+                |lr| format!("lr={lr}"),
+                |train, val, &lr, cand_seed| {
+                    let mut b = C2ReplayBaseline::new(
+                        n_in,
+                        n_classes,
+                        lr,
+                        config.baseline_replay_capacity,
+                        cand_seed,
+                    );
+                    for ex in train {
+                        b.observe(&ex.flat_features(), ex.label);
+                    }
+                    let val_pairs: Vec<_> =
+                        val.iter().map(|e| (e.flat_features(), e.label)).collect();
+                    b.accuracy(&val_pairs)
+                },
+            );
+            let train = split.train().to_vec();
+            let final_accuracy_baseline = split.evaluate_once(&certificate, |test| {
+                let mut baseline = C2ReplayBaseline::new(
+                    n_in,
+                    n_classes,
+                    selected_lr,
+                    config.baseline_replay_capacity,
+                    seed,
+                );
+                for ex in &train {
+                    baseline.observe(&ex.flat_features(), ex.label);
+                }
+                let test_pairs: Vec<_> =
+                    test.iter().map(|e| (e.flat_features(), e.label)).collect();
+                baseline.accuracy(&test_pairs)
+            });
+
+            seeds.push(TunedC2SeedResult {
+                seed,
+                selected_lr,
+                final_accuracy_baseline,
+                certificate,
+            });
+        }
+
+        let mean_final_accuracy_baseline =
+            mean_f32(seeds.iter().map(|s| s.final_accuracy_baseline));
+        TunedC2Report {
+            config_hash: config.hash_string(),
+            seeds,
+            mean_final_accuracy_baseline,
+        }
     }
 
     /// Run the full C2 schedule for `config`.
