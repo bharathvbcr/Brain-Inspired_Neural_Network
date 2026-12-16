@@ -90,9 +90,220 @@ pub fn k_wta_range(
     k_wta_in_place_finite(&mut scores, k)
 }
 
+/// Reusable scratch buffers for [`soft_k_wta_in_place`].
+#[derive(Clone, Debug, Default)]
+pub struct SoftWtaScratch {
+    weights: Vec<f64>,
+    tree: Vec<f64>,
+    picked: Vec<bool>,
+}
+
+impl SoftWtaScratch {
+    /// Create empty scratch buffers.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create scratch buffers pre-allocated for `capacity` items.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            weights: Vec::with_capacity(capacity),
+            tree: Vec::with_capacity(capacity + 1),
+            picked: Vec::with_capacity(capacity),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffer_ptrs(&self) -> (*const f64, *const f64, *const bool) {
+        (
+            self.weights.as_ptr(),
+            self.tree.as_ptr(),
+            self.picked.as_ptr(),
+        )
+    }
+}
+
+/// Build unnormalized softmax weights and a 1-indexed `f64` Fenwick tree in `O(N)`
+/// over all unpicked items, anchored at their maximum score.
+fn fenwick_build(
+    items: &[(CellId, f32)],
+    temperature: f32,
+    scratch: &mut SoftWtaScratch,
+) -> (f64, Option<usize>) {
+    let n = items.len();
+    let mut max_s = f32::NEG_INFINITY;
+    for (i, &(_, s)) in items.iter().enumerate() {
+        if !scratch.picked[i] && s > max_s {
+            max_s = s;
+        }
+    }
+
+    scratch.weights.clear();
+    scratch.weights.resize(n, 0.0);
+    let temp_f64 = temperature as f64;
+    let mut total = 0.0f64;
+    let mut last_positive = None;
+    for (i, &(_, s)) in items.iter().enumerate() {
+        if !scratch.picked[i] {
+            let w = ((s - max_s) as f64 / temp_f64).exp().max(0.0);
+            if w > 0.0 && w.is_finite() {
+                scratch.weights[i] = w;
+                total += w;
+                last_positive = Some(i);
+            }
+        }
+    }
+
+    scratch.tree.clear();
+    scratch.tree.resize(n + 1, 0.0);
+    for i in 1..=n {
+        scratch.tree[i] += scratch.weights[i - 1];
+        let parent = i + i.isolate_lowest_one();
+        if parent <= n {
+            scratch.tree[parent] += scratch.tree[i];
+        }
+    }
+
+    (total, last_positive)
+}
+
+/// Point-update a 1-indexed Fenwick tree at 0-based index `idx_0` in `O(log N)`.
+#[inline]
+fn fenwick_add(tree: &mut [f64], idx_0: usize, delta: f64) {
+    let n = tree.len() - 1;
+    let mut i = idx_0 + 1;
+    while i <= n {
+        tree[i] += delta;
+        i += i.isolate_lowest_one();
+    }
+}
+
+/// Binary-lifting search on a 1-indexed Fenwick tree returning the 0-based
+/// index of the first slot whose cumulative weight strictly exceeds `target`.
+#[inline]
+fn fenwick_select(tree: &[f64], target: f64) -> usize {
+    let n = tree.len() - 1;
+    let mut bit = 1usize << (usize::BITS - 1 - n.leading_zeros());
+    let mut pos = 0usize;
+    let mut acc = 0.0f64;
+    while bit > 0 {
+        let next = pos + bit;
+        if next <= n && acc + tree[next] <= target {
+            acc += tree[next];
+            pos = next;
+        }
+        bit >>= 1;
+    }
+    pos
+}
+
+fn soft_k_wta_in_place_finite(
+    items: &[(CellId, f32)],
+    k: usize,
+    temperature: f32,
+    seed: u64,
+    scratch: &mut SoftWtaScratch,
+) -> Vec<CellId> {
+    let n = items.len();
+    let take = k.min(n);
+    if take == n {
+        let mut winners: Vec<CellId> = items.iter().map(|&(id, _)| id).collect();
+        winners.sort_unstable();
+        winners.dedup();
+        return winners;
+    }
+
+    scratch.picked.clear();
+    scratch.picked.resize(n, false);
+    let (mut remaining_total, mut last_positive) = fenwick_build(items, temperature, scratch);
+
+    let mut rng = Rng::new(seed ^ 0x50F7_A7A0_0001);
+    let mut winners = Vec::with_capacity(take);
+    for _ in 0..take {
+        if remaining_total <= 0.0 || !remaining_total.is_finite() || last_positive.is_none() {
+            // Re-anchor max_s on unpicked items and rebuild the tree once if
+            // tiny temperature underflowed remaining weights.
+            let (rebuilt_total, rebuilt_last) = fenwick_build(items, temperature, scratch);
+            remaining_total = rebuilt_total;
+            last_positive = rebuilt_last;
+            if remaining_total <= 0.0 || !remaining_total.is_finite() || last_positive.is_none() {
+                // Still degenerate: finish with hard select on remaining unpicked items.
+                let mut remaining: Vec<(CellId, f32)> = items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &item)| (!scratch.picked[i]).then_some(item))
+                    .collect();
+                let rest = k_wta_in_place_finite(&mut remaining, take - winners.len());
+                winners.extend(rest);
+                break;
+            }
+        }
+
+        let last_pos = last_positive.expect("last_positive is Some after degeneracy check");
+        let u = rng.next_f32() as f64;
+        let target = u * remaining_total;
+        let mut picked_idx = fenwick_select(&scratch.tree, target).min(last_pos);
+        if scratch.picked[picked_idx] || scratch.weights[picked_idx] <= 0.0 {
+            let mut probe = picked_idx;
+            while probe < last_pos && (scratch.picked[probe] || scratch.weights[probe] <= 0.0) {
+                probe += 1;
+            }
+            picked_idx = probe;
+        }
+
+        winners.push(items[picked_idx].0);
+        let w = scratch.weights[picked_idx];
+        scratch.picked[picked_idx] = true;
+        scratch.weights[picked_idx] = 0.0;
+        fenwick_add(&mut scratch.tree, picked_idx, -w);
+        remaining_total -= w;
+        if picked_idx == last_pos {
+            last_positive = (0..last_pos)
+                .rev()
+                .find(|&j| !scratch.picked[j] && scratch.weights[j] > 0.0);
+        }
+    }
+
+    winners.sort_unstable();
+    winners.dedup();
+    winners
+}
+
+/// Soft/relaxed k-WTA operating in-place on a mutable `(cell, score)` scratch
+/// buffer and reusable [`SoftWtaScratch`], avoiding per-call allocations.
+///
+/// Samples up to `k` distinct winners without replacement from the Plackett-Luce
+/// distribution proportional to `softmax(score / temperature)` in `O(N + k log N)`
+/// time using a 1-indexed `f64` Fenwick tree.
+///
+/// When `temperature <= 0` or non-finite, falls back to hard [`k_wta_in_place`].
+/// Deterministic given `seed` (GC3).
+pub fn soft_k_wta_in_place(
+    items: &mut Vec<(CellId, f32)>,
+    k: usize,
+    temperature: f32,
+    seed: u64,
+    scratch: &mut SoftWtaScratch,
+) -> Vec<CellId> {
+    if k == 0 || items.is_empty() {
+        items.clear();
+        return Vec::new();
+    }
+    if !temperature.is_finite() || temperature <= 0.0 {
+        return k_wta_in_place(items, k);
+    }
+    items.retain(|&(_, s)| s.is_finite());
+    if items.is_empty() {
+        return Vec::new();
+    }
+    soft_k_wta_in_place_finite(items, k, temperature, seed, scratch)
+}
+
 /// Soft/relaxed k-WTA: sample up to `k` distinct winners with probability
 /// proportional to `softmax(score / temperature)`.
 ///
+/// Uses single-pass `exp()` evaluation and a 1-indexed `f64` Fenwick tree for
+/// `O(N + k log N)` Plackett-Luce sampling without replacement.
 /// When `temperature <= 0` or non-finite, falls back to hard [`k_wta`].
 /// Deterministic given `seed`. Used by live C1 protocol 21 (one disclosed T).
 pub fn soft_k_wta(scores: &[(CellId, f32)], k: usize, temperature: f32, seed: u64) -> Vec<CellId> {
@@ -102,7 +313,7 @@ pub fn soft_k_wta(scores: &[(CellId, f32)], k: usize, temperature: f32, seed: u6
     if !temperature.is_finite() || temperature <= 0.0 {
         return k_wta(scores, k);
     }
-    let mut pool: Vec<(CellId, f32)> = scores
+    let pool: Vec<(CellId, f32)> = scores
         .iter()
         .copied()
         .filter(|(_, s)| s.is_finite())
@@ -110,44 +321,8 @@ pub fn soft_k_wta(scores: &[(CellId, f32)], k: usize, temperature: f32, seed: u6
     if pool.is_empty() {
         return Vec::new();
     }
-    let take = k.min(pool.len());
-    let mut rng = Rng::new(seed ^ 0x50F7_A7A0_0001);
-    let mut winners = Vec::with_capacity(take);
-    let mut weights = Vec::with_capacity(pool.len());
-    for _ in 0..take {
-        let max_s = pool
-            .iter()
-            .map(|(_, s)| *s)
-            .fold(f32::NEG_INFINITY, f32::max);
-        weights.clear();
-        let mut total = 0.0f32;
-        for (_, s) in &pool {
-            let w = ((s - max_s) / temperature).exp().max(0.0);
-            total += w;
-            weights.push(w);
-        }
-        if total <= 0.0 || !total.is_finite() {
-            // Degenerate: finish with hard select on remaining.
-            let rest = k_wta(&pool, take - winners.len());
-            winners.extend(rest);
-            break;
-        }
-        let mut draw = rng.next_f32() * total;
-        let mut picked = 0usize;
-        for (i, w) in weights.iter().enumerate() {
-            draw -= *w;
-            if draw <= 0.0 {
-                picked = i;
-                break;
-            }
-            picked = i;
-        }
-        winners.push(pool[picked].0);
-        pool.swap_remove(picked);
-    }
-    winners.sort_unstable();
-    winners.dedup();
-    winners
+    let mut scratch = SoftWtaScratch::with_capacity(pool.len());
+    soft_k_wta_in_place_finite(&pool, k, temperature, seed, &mut scratch)
 }
 
 /// Straight-through k-WTA: hard winners for forward dynamics,
@@ -373,6 +548,119 @@ mod tests {
         assert_ne!(a, c);
         let hardish = soft_k_wta(&scores, 2, 0.0, 1);
         assert_eq!(hardish, k_wta(&scores, 2));
+    }
+
+    #[test]
+    fn soft_k_wta_gc3_same_seed_bit_identical() {
+        let scores: Vec<(CellId, f32)> = (0..128u32)
+            .map(|i| (i, ((i.wrapping_mul(2_654_435_761) >> 8) as f32) * 1e-7))
+            .collect();
+        let mut scratch = SoftWtaScratch::with_capacity(scores.len());
+        for seed in [0u64, 1, 42, 0xDEAD_BEEF_CAFE_BABE] {
+            let w1 = soft_k_wta(&scores, 16, 0.75, seed);
+            let w2 = soft_k_wta(&scores, 16, 0.75, seed);
+            assert_eq!(w1, w2, "soft_k_wta must be bit-identical for seed={seed}");
+            assert_eq!(w1.len(), 16);
+
+            let mut buf = scores.clone();
+            let w_in_place = soft_k_wta_in_place(&mut buf, 16, 0.75, seed, &mut scratch);
+            assert_eq!(
+                w_in_place, w1,
+                "soft_k_wta_in_place must match soft_k_wta for seed={seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn soft_k_wta_matches_reference_plackett_luce_distribution() {
+        fn reference_soft_k_wta(
+            scores: &[(CellId, f32)],
+            k: usize,
+            temperature: f32,
+            seed: u64,
+        ) -> Vec<CellId> {
+            let mut pool: Vec<(CellId, f32)> = scores
+                .iter()
+                .copied()
+                .filter(|(_, s)| s.is_finite())
+                .collect();
+            let take = k.min(pool.len());
+            let mut rng = Rng::new(seed ^ 0x50F7_A7A0_0001);
+            let mut winners = Vec::with_capacity(take);
+            let mut weights = Vec::with_capacity(pool.len());
+            for _ in 0..take {
+                let max_s = pool
+                    .iter()
+                    .map(|(_, s)| *s)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                weights.clear();
+                let mut total = 0.0f64;
+                for &(_, s) in &pool {
+                    let w = ((s - max_s) as f64 / temperature as f64).exp().max(0.0);
+                    total += w;
+                    weights.push(w);
+                }
+                let mut draw = (rng.next_f32() as f64) * total;
+                let mut picked = 0usize;
+                for (i, &w) in weights.iter().enumerate() {
+                    draw -= w;
+                    if draw <= 0.0 {
+                        picked = i;
+                        break;
+                    }
+                    picked = i;
+                }
+                winners.push(pool[picked].0);
+                pool.swap_remove(picked);
+            }
+            winners.sort_unstable();
+            winners.dedup();
+            winners
+        }
+
+        let scores = [(0, 0.2), (1, 1.5), (2, 2.3), (3, 0.8), (4, 1.9), (5, 0.1)];
+        let n_trials = 6_000u64;
+        let k = 2usize;
+        let temp = 1.0f32;
+        let mut counts_fenwick = [0usize; 6];
+        let mut counts_ref = [0usize; 6];
+
+        for seed in 0..n_trials {
+            for id in soft_k_wta(&scores, k, temp, seed) {
+                counts_fenwick[id as usize] += 1;
+            }
+            for id in reference_soft_k_wta(&scores, k, temp, seed) {
+                counts_ref[id as usize] += 1;
+            }
+        }
+
+        for i in 0..scores.len() {
+            let p_fenwick = counts_fenwick[i] as f64 / n_trials as f64;
+            let p_ref = counts_ref[i] as f64 / n_trials as f64;
+            assert!(
+                (p_fenwick - p_ref).abs() < 0.025,
+                "cell {i} inclusion frequency mismatch: fenwick={p_fenwick:.4} vs ref={p_ref:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn soft_k_wta_small_temperature_reanchors_without_degenerate_failure() {
+        // At T = 1e-5, exp(-2.0 / 1e-5) underflows to 0.0 in f64 on the first pass,
+        // so after picking the top score (10.0), remaining_total becomes 0.0 and
+        // the sampler must re-anchor max_s on unpicked items.
+        let scores = [(0, 10.0), (1, 5.0), (2, 2.0), (3, 1.0), (4, 0.0)];
+        let winners = soft_k_wta(&scores, 3, 1e-5, 123);
+        assert_eq!(winners, vec![0, 1, 2]);
+
+        // Edge cases: k == 0, empty, all non-finite, k >= len, non-finite/non-positive T.
+        assert!(soft_k_wta(&scores, 0, 1.0, 1).is_empty());
+        assert!(soft_k_wta(&[], 3, 1.0, 1).is_empty());
+        assert!(soft_k_wta(&[(0, f32::NAN), (1, f32::INFINITY)], 2, 1.0, 1).is_empty());
+        assert_eq!(soft_k_wta(&scores, 10, 1.0, 1), vec![0, 1, 2, 3, 4]);
+        assert_eq!(soft_k_wta(&scores, 3, -1.0, 1), k_wta(&scores, 3));
+        assert_eq!(soft_k_wta(&scores, 3, f32::NAN, 1), k_wta(&scores, 3));
+        assert_eq!(soft_k_wta(&scores, 3, f32::INFINITY, 1), k_wta(&scores, 3));
     }
 
     #[test]

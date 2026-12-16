@@ -10,7 +10,7 @@ use binn_core::sparse::Csr;
 use binn_engine::{CellId, Engine};
 
 use crate::area::{ActivityLog, Area};
-use crate::wta::{k_wta_in_place, soft_k_wta};
+use crate::wta::{k_wta_in_place, soft_k_wta_in_place, SoftWtaScratch};
 
 /// Directed projection layer connecting source area `src` to destination area `dst`.
 #[derive(Clone, Debug)]
@@ -51,6 +51,7 @@ pub struct MultiAreaNetwork {
     pub activity_logs: Vec<ActivityLog>,
     dst_charge_scratch: Vec<f32>,
     scores_scratch: Vec<(CellId, f32)>,
+    soft_wta_scratch: SoftWtaScratch,
 }
 
 impl MultiAreaNetwork {
@@ -75,6 +76,7 @@ impl MultiAreaNetwork {
             activity_logs,
             dst_charge_scratch: Vec::with_capacity(cells_per_area),
             scores_scratch: Vec::with_capacity(cells_per_area),
+            soft_wta_scratch: SoftWtaScratch::with_capacity(cells_per_area),
         }
     }
 
@@ -161,11 +163,12 @@ impl MultiAreaNetwork {
         }
 
         let winners = if opts.temperature > 0.0 {
-            soft_k_wta(
-                &self.scores_scratch,
+            soft_k_wta_in_place(
+                &mut self.scores_scratch,
                 effective_k,
                 opts.temperature,
                 opts.seed,
+                &mut self.soft_wta_scratch,
             )
         } else {
             k_wta_in_place(&mut self.scores_scratch, effective_k)
@@ -259,5 +262,33 @@ mod tests {
         assert_eq!(w2, vec![19, 23, 28]); // 16 + {3, 7, 12}
         assert_eq!(net.dst_charge_scratch.as_ptr(), charge_ptr_1);
         assert_eq!(net.scores_scratch.as_ptr(), scores_ptr_1);
+
+        // Positive-temperature (T=1.0) steps must reuse all scratch buffers
+        // including SoftWtaScratch without reallocating and stay deterministic.
+        let soft_ptrs_init = net.soft_wta_scratch.buffer_ptrs();
+        let w3 = net.fused_inter_area_step(
+            &mut eng,
+            0,
+            1,
+            &[0, 1],
+            InterAreaStepOpts::new(1.0, 42).with_bias(&bias),
+        );
+        let soft_ptrs_1 = net.soft_wta_scratch.buffer_ptrs();
+        assert_eq!(w3.len(), 3);
+        assert_eq!(net.dst_charge_scratch.as_ptr(), charge_ptr_1);
+        assert_eq!(net.scores_scratch.as_ptr(), scores_ptr_1);
+        assert_eq!(soft_ptrs_1, soft_ptrs_init);
+
+        let w4 = net.fused_inter_area_step(
+            &mut eng,
+            0,
+            1,
+            &[0, 1],
+            InterAreaStepOpts::new(1.0, 42).with_bias(&bias),
+        );
+        assert_eq!(w4, w3);
+        assert_eq!(net.dst_charge_scratch.as_ptr(), charge_ptr_1);
+        assert_eq!(net.scores_scratch.as_ptr(), scores_ptr_1);
+        assert_eq!(net.soft_wta_scratch.buffer_ptrs(), soft_ptrs_1);
     }
 }
