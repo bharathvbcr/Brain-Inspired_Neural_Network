@@ -15,9 +15,12 @@ use binn_data::{
     ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample,
 };
 use binn_engine::{CellId, Engine};
-use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL};
+use binn_learn::{
+    C2ReplayBaseline, EvalPredictions, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL,
+};
 
 use crate::c2_config::C2Config;
+use crate::guards::{AuditedAccuracy, AuditedSummary, StimulusProbe};
 use crate::runner::clear_eligibility;
 
 /// Preregistered overlap interventions (U14): mechanistic, not correlation alone.
@@ -90,6 +93,10 @@ pub struct C2SeedResult {
     pub final_accuracy_local: f32,
     /// Final mean accuracy on all classes (baseline).
     pub final_accuracy_baseline: f32,
+    /// Sealed readout audit for the local arm's final evaluation.
+    pub final_audit_local: AuditedAccuracy,
+    /// Sealed readout audit for the baseline arm's final evaluation.
+    pub final_audit_baseline: AuditedAccuracy,
 }
 
 /// Aggregated C2 report.
@@ -107,6 +114,8 @@ pub struct C2Report {
     pub mean_forgetting_shuffle: f32,
     pub intervention_direction_ok: bool,
     pub below_baseline: bool,
+    pub local_final_audit: AuditedSummary,
+    pub baseline_final_audit: AuditedSummary,
     pub verdict: GateG3Verdict,
 }
 
@@ -144,9 +153,23 @@ impl C2Runner {
         let intervention_direction_ok = mean_forgetting_high > mean_forgetting_low + 1e-6;
         let below_baseline = mean_forgetting_local < mean_forgetting_baseline - 1e-6;
 
+        let local_final_audit = AuditedSummary::from_seeds(
+            &seeds
+                .iter()
+                .map(|s| s.final_audit_local.clone())
+                .collect::<Vec<_>>(),
+        );
+        let baseline_final_audit = AuditedSummary::from_seeds(
+            &seeds
+                .iter()
+                .map(|s| s.final_audit_baseline.clone())
+                .collect::<Vec<_>>(),
+        );
+
         let verdict = if config.quick || config.n_seeds < config.scientific_n_seeds {
             GateG3Verdict::Pilot
-        } else if below_baseline && intervention_direction_ok {
+        } else if below_baseline && intervention_direction_ok && !local_final_audit.is_degenerate()
+        {
             GateG3Verdict::Pass
         } else {
             GateG3Verdict::Fail
@@ -165,6 +188,8 @@ impl C2Runner {
             mean_forgetting_shuffle,
             intervention_direction_ok,
             below_baseline,
+            local_final_audit,
+            baseline_final_audit,
             verdict,
         }
     }
@@ -237,6 +262,15 @@ impl C2Runner {
             ));
         }
         md.push('\n');
+        md.push_str("## Readout degeneracy audit\n\n");
+        md.push_str(AuditedSummary::markdown_header());
+        md.push_str(&report.local_final_audit.markdown_row("local (final)"));
+        md.push_str(
+            &report
+                .baseline_final_audit
+                .markdown_row("replay baseline (final)"),
+        );
+        md.push('\n');
         md.push_str(
             "## Preregistered interventions\n\n\
              - `force-high` / `force-low`: bias k-WTA toward / away from earlier class assemblies \
@@ -281,15 +315,17 @@ fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
         mean_assembly_overlap: natural.mean_overlap,
         n_params_local: natural.n_params,
         n_params_baseline: baseline.n_params,
-        final_accuracy_local: natural.final_accuracy,
-        final_accuracy_baseline: baseline.final_accuracy,
+        final_accuracy_local: natural.final_audit.accuracy(),
+        final_accuracy_baseline: baseline.final_audit.accuracy(),
+        final_audit_local: natural.final_audit,
+        final_audit_baseline: baseline.final_audit,
     }
 }
 
 struct ContinualOutcome {
     mean_forgetting: f32,
     mean_overlap: f32,
-    final_accuracy: f32,
+    final_audit: AuditedAccuracy,
     n_params: usize,
 }
 
@@ -334,18 +370,24 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
         }
     }
 
-    let mut final_acc = 0.0f32;
+    let mut final_preds = Vec::new();
+    let mut final_truths = Vec::new();
+    let mut final_probe = StimulusProbe::new();
     for c in 0..n_classes {
         let p = stream.probe_class(c as u32);
-        let pairs: Vec<_> = p.iter().map(|e| (e.flat_features(), e.label)).collect();
-        final_acc += baseline.accuracy(&pairs);
+        for ex in &p {
+            let feats = ex.flat_features();
+            final_probe.observe_f32(&feats);
+            final_preds.push(baseline.predict(&feats));
+            final_truths.push(ex.label);
+        }
     }
-    final_acc /= n_classes.max(1) as f32;
+    let final_audit = AuditedAccuracy::new_multiclass(&final_preds, &final_truths, &final_probe);
 
     ContinualOutcome {
         mean_forgetting: mean_f32(forgettings.into_iter()),
         mean_overlap: 0.0,
-        final_accuracy: final_acc,
+        final_audit,
         n_params: baseline.n_params(),
     }
 }
@@ -397,7 +439,7 @@ fn run_local_continual(
                 config.k_wta,
                 &mut intervention_rng,
             );
-            let (active, _) = run_multiclass_trial(
+            let (active, _, _) = run_multiclass_trial(
                 &mut eng,
                 &mut learner,
                 &mut area,
@@ -466,21 +508,32 @@ fn run_local_continual(
         }
     }
 
-    let mut final_acc = 0.0f32;
+    let mut final_preds = Vec::new();
+    let mut final_truths = Vec::new();
+    let mut final_probe = StimulusProbe::new();
     for c in 0..n_classes {
         let p = stream.probe_class(c as u32);
-        final_acc += eval_local(
-            &mut eng,
-            &mut learner,
-            &mut area,
-            &enc,
-            &p,
-            readout0,
-            n_classes,
-            &mut t_cursor,
-        );
+        for ex in &p {
+            let (_active, pred, digest) = run_multiclass_trial(
+                &mut eng,
+                &mut learner,
+                &mut area,
+                &enc,
+                &ex.sequence,
+                ex.label,
+                readout0,
+                n_classes,
+                t_cursor,
+                false,
+                None,
+            );
+            final_probe.observe_digest(digest);
+            final_preds.push(pred);
+            final_truths.push(ex.label);
+            t_cursor = eng.time() + 20;
+        }
     }
-    final_acc /= n_classes.max(1) as f32;
+    let final_audit = AuditedAccuracy::new_multiclass(&final_preds, &final_truths, &final_probe);
 
     let mut overlaps = Vec::new();
     for i in 0..n_classes {
@@ -494,7 +547,7 @@ fn run_local_continual(
     ContinualOutcome {
         mean_forgetting: mean_f32(forgettings.into_iter()),
         mean_overlap: mean_f32(overlaps.into_iter()),
-        final_accuracy: final_acc,
+        final_audit,
         n_params: nnz,
     }
 }
@@ -564,9 +617,11 @@ fn eval_local(
     if probe.is_empty() {
         return 0.0;
     }
-    let mut ok = 0usize;
+    let mut preds = Vec::with_capacity(probe.len());
+    let mut truths = Vec::with_capacity(probe.len());
+    let mut stim_probe = StimulusProbe::new();
     for ex in probe {
-        let (_active, correct) = run_multiclass_trial(
+        let (_active, pred, digest) = run_multiclass_trial(
             eng,
             learner,
             area,
@@ -579,12 +634,12 @@ fn eval_local(
             false,
             None,
         );
-        if correct {
-            ok += 1;
-        }
+        stim_probe.observe_digest(digest);
+        preds.push(pred);
+        truths.push(ex.label);
         *t_cursor = eng.time() + 20;
     }
-    ok as f32 / probe.len() as f32
+    AuditedAccuracy::new_multiclass(&preds, &truths, &stim_probe).accuracy()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -600,7 +655,7 @@ fn run_multiclass_trial(
     t0: Tick,
     train: bool,
     reserved: Option<&ReservedPolicy>,
-) -> (Vec<CellId>, bool) {
+) -> (Vec<CellId>, u32, u64) {
     let frame_stride = enc.max_delay().saturating_add(1);
     let hidden_cells: Vec<CellId> = area.cells.clone().collect();
     let saved_thresholds: Vec<f32> = hidden_cells
@@ -732,7 +787,9 @@ fn run_multiclass_trial(
     }
     eng.close_inhibited_cycle();
 
-    (active_cells, pred == label)
+    let state_digest =
+        EvalPredictions::digest_f32(&charges) ^ EvalPredictions::digest_indices(&active_cells);
+    (active_cells, pred, state_digest)
 }
 
 fn boost_readouts(eng: &mut Engine, readout0: CellId, n_classes: usize, boost: f32) {

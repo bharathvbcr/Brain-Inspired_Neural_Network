@@ -22,7 +22,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use binn_lab::guards::{gap_closed_clamped, gap_closed_exceeds_ceiling, CeilingHealth, Verdict};
+use binn_lab::guards::{
+    gap_closed_clamped, gap_closed_exceeds_ceiling, AuditedAccuracy, AuditedSummary, CeilingHealth,
+    Verdict,
+};
 use binn_lab::{freeze_trials, mean, samples_to_gradient_examples, std_error, Config};
 use binn_learn::{
     MatchedGradient, MatchedRlFlat, MatchedRlLearnedFb, MatchedRlReinforceFb, DEFAULT_MATCHED_BETA,
@@ -46,10 +49,10 @@ const MIN_REFERENCE_GAP: f32 = 0.15;
 struct TransferSeedResult {
     #[allow(dead_code)]
     seed: u64,
-    flat_acc: f32,
-    frozen_rfb_acc: f32,
-    learned_rfb_acc: f32,
-    gradient_acc: f32,
+    flat: AuditedAccuracy,
+    frozen_rfb: AuditedAccuracy,
+    learned_rfb: AuditedAccuracy,
+    gradient: AuditedAccuracy,
 }
 
 fn main() -> ExitCode {
@@ -139,10 +142,10 @@ fn main() -> ExitCode {
 
         results.push(TransferSeedResult {
             seed,
-            flat_acc: r_flat.accuracy,
-            frozen_rfb_acc: r_frozen.accuracy,
-            learned_rfb_acc: r_learned.accuracy,
-            gradient_acc: r_grad.accuracy,
+            flat: AuditedAccuracy::from_eval(&r_flat.eval),
+            frozen_rfb: AuditedAccuracy::from_eval(&r_frozen.eval),
+            learned_rfb: AuditedAccuracy::from_eval(&r_learned.eval),
+            gradient: AuditedAccuracy::from_eval(&r_grad.eval),
         });
 
         println!(
@@ -156,20 +159,25 @@ fn main() -> ExitCode {
         );
     }
 
-    let flat_accs: Vec<f32> = results.iter().map(|r| r.flat_acc).collect();
-    let frozen_accs: Vec<f32> = results.iter().map(|r| r.frozen_rfb_acc).collect();
-    let learned_accs: Vec<f32> = results.iter().map(|r| r.learned_rfb_acc).collect();
-    let grad_accs: Vec<f32> = results.iter().map(|r| r.gradient_acc).collect();
+    let flat_v: Vec<AuditedAccuracy> = results.iter().map(|r| r.flat.clone()).collect();
+    let frozen_v: Vec<AuditedAccuracy> = results.iter().map(|r| r.frozen_rfb.clone()).collect();
+    let learned_v: Vec<AuditedAccuracy> = results.iter().map(|r| r.learned_rfb.clone()).collect();
+    let grad_v: Vec<AuditedAccuracy> = results.iter().map(|r| r.gradient.clone()).collect();
 
-    let m_flat = mean(&flat_accs);
-    let m_frozen = mean(&frozen_accs);
-    let m_learned = mean(&learned_accs);
-    let m_grad = mean(&grad_accs);
+    let flat_summary = AuditedSummary::from_seeds(&flat_v);
+    let frozen_summary = AuditedSummary::from_seeds(&frozen_v);
+    let learned_summary = AuditedSummary::from_seeds(&learned_v);
+    let grad_summary = AuditedSummary::from_seeds(&grad_v);
 
-    let se_flat = std_error(&flat_accs);
-    let se_frozen = std_error(&frozen_accs);
-    let se_learned = std_error(&learned_accs);
-    let se_grad = std_error(&grad_accs);
+    let m_flat = flat_summary.mean();
+    let m_frozen = frozen_summary.mean();
+    let m_learned = learned_summary.mean();
+    let m_grad = grad_summary.mean();
+
+    let se_flat = flat_summary.std_err();
+    let se_frozen = frozen_summary.std_err();
+    let se_learned = learned_summary.std_err();
+    let se_grad = grad_summary.std_err();
 
     // Gap-closed is clamped to [0, 1] and gated on reference separation, matching
     // the C1 runner. The unclamped `(acc - 0.5) / (grad - 0.5).max(1e-4)` this
@@ -179,13 +187,17 @@ fn main() -> ExitCode {
     let mut gap_unidentifiable = 0usize;
     let mut gap_exceeded_ceiling = 0usize;
     for r in &results {
-        if gap_closed_exceeds_ceiling(r.learned_rfb_acc, DENSE_CHANCE, r.gradient_acc) {
+        if gap_closed_exceeds_ceiling(
+            r.learned_rfb.accuracy(),
+            DENSE_CHANCE,
+            r.gradient.accuracy(),
+        ) {
             gap_exceeded_ceiling += 1;
         }
         match gap_closed_clamped(
-            r.learned_rfb_acc,
+            r.learned_rfb.accuracy(),
             DENSE_CHANCE,
-            r.gradient_acc,
+            r.gradient.accuracy(),
             MIN_REFERENCE_GAP,
         ) {
             Some(g) => gap_learned.push(g),
@@ -200,44 +212,53 @@ fn main() -> ExitCode {
     // learned — no seed can exceed a ceiling the arm is also below. The reference
     // is now tested against chance before it is allowed to bound anything.
     let ceiling_health = CeilingHealth::evaluate(m_grad, m_learned, DENSE_CHANCE);
-    let harness_valid = gap_exceeded_ceiling == 0 && ceiling_health.is_usable();
+    let harness_valid =
+        gap_exceeded_ceiling == 0 && ceiling_health.is_usable() && !grad_summary.is_degenerate();
 
-    let v_flat = Verdict::evaluate_mean(
-        m_flat,
+    let v_flat =
+        Verdict::evaluate_summary(&flat_summary, ACCURACY_FLOOR, REQUIRED_SEEDS, harness_valid);
+    let v_frozen = Verdict::evaluate_summary(
+        &frozen_summary,
         ACCURACY_FLOOR,
-        n_seeds,
         REQUIRED_SEEDS,
         harness_valid,
     );
-    let v_frozen = Verdict::evaluate_mean(
-        m_frozen,
+    let v_learned_floor = Verdict::evaluate_summary(
+        &learned_summary,
         ACCURACY_FLOOR,
-        n_seeds,
         REQUIRED_SEEDS,
         harness_valid,
     );
-    let v_learned_floor = Verdict::evaluate_mean(
-        m_learned,
-        ACCURACY_FLOOR,
-        n_seeds,
-        REQUIRED_SEEDS,
-        harness_valid,
-    );
-    let v_learned_gap = Verdict::evaluate_mean(
-        gap_learned_lcb,
-        GAP_LCB_THRESHOLD + f32::EPSILON,
-        n_seeds,
-        REQUIRED_SEEDS,
-        harness_valid,
-    );
+    let v_learned_gap = if !harness_valid {
+        Verdict::InvalidHarness
+    } else if n_seeds < REQUIRED_SEEDS {
+        Verdict::Underpowered
+    } else if learned_summary.is_degenerate() {
+        Verdict::Degenerate
+    } else if gap_learned_lcb > GAP_LCB_THRESHOLD {
+        Verdict::Pass
+    } else {
+        Verdict::Fail
+    };
     let learned_overall =
         if v_learned_floor.is_citable_as_positive() && v_learned_gap.is_citable_as_positive() {
             Verdict::Pass
-        } else if harness_valid {
-            Verdict::Fail
-        } else {
+        } else if !harness_valid {
             Verdict::InvalidHarness
+        } else if learned_summary.is_degenerate() {
+            Verdict::Degenerate
+        } else {
+            Verdict::Fail
         };
+
+    let audit_table = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        AuditedSummary::markdown_header(),
+        flat_summary.markdown_row("Baseline Flat (±1 Broadcast)"),
+        frozen_summary.markdown_row("Frozen REINFORCE×B_i (v12)"),
+        learned_summary.markdown_row("Online Learned B_i Alignment"),
+        grad_summary.markdown_row("Gradient Reference Ceiling"),
+    );
 
     let matched_threshold_note = match learned_overall {
         Verdict::Pass => {
@@ -288,6 +309,8 @@ fn main() -> ExitCode {
         | Gradient Reference Ceiling | {m_grad:.4} | {se_grad:.4} | 1.0000 | 1.0000 | reference | reference |\n\n\
         ## Harness health\n\n\
         {harness_note}\n\n\
+        ### Readout degeneracy audit\n\n\
+        {audit_table}\n\n\
         ## Scientific Verdict\n\n\
         - Accuracy floor (≥{ACCURACY_FLOOR}): **{}**\n\
         - Gap-closed LCB (>{GAP_LCB_THRESHOLD}): **{}**\n\

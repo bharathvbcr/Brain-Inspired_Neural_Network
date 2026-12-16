@@ -58,8 +58,8 @@ use binn_data::{
     RateAccessibility, TemporalDifficulty, TemporalOrderSplit, TEMPORAL_ORDER_CHANCE,
     TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
-use binn_lab::guards::{wilson_interval, Z_95};
-use binn_lab::{mean, std_error, temporal_order_to_dense_examples};
+use binn_lab::guards::{wilson_interval, AuditedAccuracy, AuditedSummary, Z_95};
+use binn_lab::{mean, temporal_order_to_dense_examples};
 use binn_learn::{
     mean_step_rms, random_feedback, train_bptt, train_bptt_sgd, train_feedback, SharedTemporalNet,
     ADAM_LR,
@@ -108,7 +108,7 @@ struct Cell {
     arm: Arm,
     budget: Budget,
     lr: f32,
-    accs: Vec<f32>,
+    audited: Vec<AuditedAccuracy>,
     curve: Vec<f32>,
     step_rms: f32,
     modulator_rms: f32,
@@ -116,11 +116,15 @@ struct Cell {
 }
 
 impl Cell {
+    fn summary(&self) -> AuditedSummary {
+        AuditedSummary::from_seeds(&self.audited)
+    }
     fn mean_acc(&self) -> f32 {
-        mean(&self.accs)
+        self.summary().mean()
     }
     fn learns(&self) -> bool {
-        self.mean_acc() >= TEMPORAL_ORDER_CHANCE + LEARNS_MARGIN
+        let s = self.summary();
+        !s.is_degenerate() && s.mean() >= TEMPORAL_ORDER_CHANCE + LEARNS_MARGIN
     }
 }
 
@@ -256,7 +260,7 @@ fn main() -> ExitCode {
                 };
                 for &lr in &arm_lrs {
                     let t0 = Instant::now();
-                    let mut accs = Vec::with_capacity(n_seeds);
+                    let mut audited = Vec::with_capacity(n_seeds);
                     // Fixed length (`CHECKPOINTS` is a const) and only ever indexed
                     // and iterated, so an array is a drop-in with identical arithmetic.
                     let mut curve_acc = [0.0f32; CHECKPOINTS];
@@ -309,7 +313,9 @@ fn main() -> ExitCode {
                             curve_acc[c] += model.accuracy(&test);
                         }
 
-                        accs.push(model.accuracy(&test));
+                        audited.push(AuditedAccuracy::from_eval(
+                            &model.evaluate_predictions(&test),
+                        ));
                         step_total += mean_step_rms(&diagnostics);
                         mod_total += mean(&model.feedback_modulator_rms(&test, &feedback));
                     }
@@ -320,7 +326,7 @@ fn main() -> ExitCode {
                         arm,
                         budget: *budget,
                         lr,
-                        accs,
+                        audited,
                         curve: curve_acc.iter().map(|v| v / n).collect(),
                         step_rms: step_total / n,
                         modulator_rms: mod_total / n,
@@ -375,6 +381,7 @@ fn render(cells: &[Cell], n_seeds: usize, n_test: usize, hidden: usize, quick: b
             .map(|v| format!("{v:.3}"))
             .collect::<Vec<_>>()
             .join(" → ");
+        let summary = c.summary();
         let _ = writeln!(
             rows,
             "| {} | {} | {} | {} | {:.4} | {:.4} | {:.4} | {curve} | {:.3e} | {:.3e} |",
@@ -383,8 +390,8 @@ fn render(cells: &[Cell], n_seeds: usize, n_test: usize, hidden: usize, quick: b
             c.budget.n_train,
             c.budget.epochs,
             c.lr,
-            c.mean_acc(),
-            std_error(&c.accs),
+            summary.mean(),
+            summary.std_err(),
             c.step_rms,
             c.modulator_rms,
         );

@@ -69,9 +69,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 
-use binn_lab::{
-    freeze_trials, mean_or_nan, samples_to_gradient_examples, DfaMatchConfig, RlMatchConfig,
-};
+use binn_lab::guards::{AuditedAccuracy, AuditedSummary};
+use binn_lab::{freeze_trials, samples_to_gradient_examples, DfaMatchConfig, RlMatchConfig};
 use binn_learn::{
     GradientExample, MatchedBroadcastErr, MatchedDfa, MatchedGradient, MatchedRlFlat,
     MatchedRlGraded, MatchedRlReinforceFb, DEFAULT_MATCHED_BETA,
@@ -254,22 +253,24 @@ impl Substrate {
     /// Train the arms once per seed at the canonical budget. They do not depend
     /// on the swept reference budget, so computing them once is both correct and
     /// what keeps the sweep affordable.
-    fn arm_accuracies(&self, index: usize) -> ArmRow {
+    fn arm_accuracies(&self, index: usize) -> ArmRowAudited {
         let (train, test) = &self.splits[index];
         let seed = self.seeds[index];
         match self.suite {
             Suite::Dfa => {
                 let mut arm =
                     MatchedDfa::new(self.n_hidden, self.eta, self.lambda, self.beta, seed);
-                let arm_acc = arm
-                    .train_and_evaluate(self.arm_epochs, train, test)
-                    .accuracy;
+                let arm_acc = AuditedAccuracy::from_eval(
+                    &arm.train_and_evaluate(self.arm_epochs, train, test).eval,
+                );
                 let mut control =
                     MatchedBroadcastErr::new(self.n_hidden, self.eta, self.lambda, self.beta, seed);
-                let control_acc = control
-                    .train_and_evaluate(self.arm_epochs, train, test)
-                    .accuracy;
-                ArmRow {
+                let control_acc = AuditedAccuracy::from_eval(
+                    &control
+                        .train_and_evaluate(self.arm_epochs, train, test)
+                        .eval,
+                );
+                ArmRowAudited {
                     arm: arm_acc,
                     control: control_acc,
                     third: None,
@@ -283,20 +284,20 @@ impl Substrate {
                     self.beta,
                     seed,
                 );
-                let arm_acc = arm
-                    .train_and_evaluate(self.arm_epochs, train, test)
-                    .accuracy;
+                let arm_acc = AuditedAccuracy::from_eval(
+                    &arm.train_and_evaluate(self.arm_epochs, train, test).eval,
+                );
                 let mut graded =
                     MatchedRlGraded::new(self.n_hidden, self.eta, self.lambda, self.beta, seed);
-                let graded_acc = graded
-                    .train_and_evaluate(self.arm_epochs, train, test)
-                    .accuracy;
+                let graded_acc = AuditedAccuracy::from_eval(
+                    &graded.train_and_evaluate(self.arm_epochs, train, test).eval,
+                );
                 let mut flat =
                     MatchedRlFlat::new(self.n_hidden, self.eta, self.lambda, self.beta, seed);
-                let flat_acc = flat
-                    .train_and_evaluate(self.arm_epochs, train, test)
-                    .accuracy;
-                ArmRow {
+                let flat_acc = AuditedAccuracy::from_eval(
+                    &flat.train_and_evaluate(self.arm_epochs, train, test).eval,
+                );
+                ArmRowAudited {
                     arm: arm_acc,
                     control: graded_acc,
                     third: Some(flat_acc),
@@ -306,7 +307,7 @@ impl Substrate {
     }
 
     /// Train the gradient reference at one budget for one seed.
-    fn reference_accuracy(&self, index: usize, budget: Budget) -> f32 {
+    fn reference_accuracy(&self, index: usize, budget: Budget) -> AuditedAccuracy {
         let (train, test) = &self.splits[index];
         let mut gradient = MatchedGradient::new_feedforward(
             self.n_hidden,
@@ -314,29 +315,25 @@ impl Substrate {
             self.beta,
             self.seeds[index],
         );
-        gradient
-            .train_and_evaluate(budget.epochs, train, test)
-            .accuracy
+        AuditedAccuracy::from_eval(&gradient.train_and_evaluate(budget.epochs, train, test).eval)
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
+struct ArmRowAudited {
+    arm: AuditedAccuracy,
+    control: AuditedAccuracy,
+    third: Option<AuditedAccuracy>,
+}
+
+#[derive(Clone, Debug)]
 struct ArmRow {
     arm: f32,
     control: f32,
     third: Option<f32>,
-}
-
-/// Standard error of the mean. Reported so a reader can tell an ordering flip
-/// from sampling noise instead of guessing.
-fn standard_error(values: &[f32]) -> f32 {
-    let n = values.len();
-    if n < 2 {
-        return f32::NAN;
-    }
-    let m = mean_or_nan(values);
-    let variance = values.iter().map(|v| (v - m) * (v - m)).sum::<f32>() / (n - 1) as f32;
-    (variance / n as f32).sqrt()
+    arm_audit: AuditedSummary,
+    control_audit: AuditedSummary,
+    third_audit: Option<AuditedSummary>,
 }
 
 /// Run `tasks` across `jobs` OS threads and return results in input order.
@@ -373,8 +370,8 @@ struct SuiteResult {
     arm_epochs: usize,
     canonical: Budget,
     arms: ArmRow,
-    /// Budget -> (mean reference, SE, per-seed accuracies).
-    references: Vec<(Budget, f32, f32)>,
+    /// Budget -> (mean reference, SE, audited summary).
+    references: Vec<(Budget, f32, f32, AuditedSummary)>,
 }
 
 fn run_suite(
@@ -399,20 +396,32 @@ fn run_suite(
     let arm_rows = parallel_map((0..n).collect::<Vec<_>>(), jobs, |&i| {
         Some(substrate.arm_accuracies(i))
     });
-    let arm_rows: Vec<ArmRow> = arm_rows.into_iter().map(|r| r.expect("arm row")).collect();
+    let arm_rows: Vec<ArmRowAudited> = arm_rows.into_iter().map(|r| r.expect("arm row")).collect();
+    let arm_audit =
+        AuditedSummary::from_seeds(&arm_rows.iter().map(|r| r.arm.clone()).collect::<Vec<_>>());
+    let control_audit = AuditedSummary::from_seeds(
+        &arm_rows
+            .iter()
+            .map(|r| r.control.clone())
+            .collect::<Vec<_>>(),
+    );
+    let third_audit = if arm_rows.iter().all(|r| r.third.is_some()) {
+        Some(AuditedSummary::from_seeds(
+            &arm_rows
+                .iter()
+                .map(|r| r.third.clone().expect("third arm"))
+                .collect::<Vec<_>>(),
+        ))
+    } else {
+        None
+    };
     let arms = ArmRow {
-        arm: mean_or_nan(&arm_rows.iter().map(|r| r.arm).collect::<Vec<_>>()),
-        control: mean_or_nan(&arm_rows.iter().map(|r| r.control).collect::<Vec<_>>()),
-        third: if arm_rows.iter().all(|r| r.third.is_some()) {
-            Some(mean_or_nan(
-                &arm_rows
-                    .iter()
-                    .map(|r| r.third.expect("third arm"))
-                    .collect::<Vec<_>>(),
-            ))
-        } else {
-            None
-        },
+        arm: arm_audit.mean(),
+        control: control_audit.mean(),
+        third: third_audit.as_ref().map(|a| a.mean()),
+        arm_audit,
+        control_audit,
+        third_audit,
     };
 
     // References: one task per (budget, seed).
@@ -425,7 +434,7 @@ fn run_suite(
         Some(substrate.reference_accuracy(i, budgets[b]))
     });
 
-    let mut per_budget: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+    let mut per_budget: BTreeMap<usize, Vec<AuditedAccuracy>> = BTreeMap::new();
     for ((b, _), acc) in tasks.iter().zip(accuracies) {
         per_budget
             .entry(*b)
@@ -437,7 +446,13 @@ fn run_suite(
         .enumerate()
         .map(|(b, budget)| {
             let values = per_budget.get(&b).cloned().unwrap_or_default();
-            (*budget, mean_or_nan(&values), standard_error(&values))
+            let summary = AuditedSummary::from_seeds(&values);
+            let se = if values.len() < 2 {
+                f32::NAN
+            } else {
+                summary.std_err()
+            };
+            (*budget, summary.mean(), se, summary)
         })
         .collect();
 
@@ -497,7 +512,7 @@ fn render(results: &[SuiteResult], quick: bool) -> String {
 
         md.push_str("| reference budget | reference mean | SE | vs arm | vs control |\n");
         md.push_str("|---|---|---|---|---|\n");
-        for (budget, mean_ref, se) in &result.references {
+        for (budget, mean_ref, se, _) in &result.references {
             let canonical_mark = if *budget == result.canonical {
                 " *(canonical)*"
             } else {
@@ -526,15 +541,34 @@ fn render(results: &[SuiteResult], quick: bool) -> String {
         }
         md.push('\n');
 
+        md.push_str("### Readout degeneracy audit\n\n");
+        md.push_str(AuditedSummary::markdown_header());
+        md.push_str(&result.arms.arm_audit.markdown_row(result.suite.arm_label()));
+        md.push_str(
+            &result
+                .arms
+                .control_audit
+                .markdown_row(result.suite.control_label()),
+        );
+        if let (Some(label), Some(audit)) =
+            (result.suite.third_label(), result.arms.third_audit.as_ref())
+        {
+            md.push_str(&audit.markdown_row(label));
+        }
+        for (budget, _, _, ref_audit) in &result.references {
+            md.push_str(&ref_audit.markdown_row(&format!("ref {}", budget.label())));
+        }
+        md.push('\n');
+
         // Harness self-check first: if the canonical row does not reproduce the
         // published reference, nothing else in this table is interpretable.
         let canonical_row = result
             .references
             .iter()
-            .find(|(b, _, _)| *b == result.canonical);
+            .find(|(b, _, _, _)| *b == result.canonical);
         let published = result.suite.published_reference();
         match canonical_row {
-            Some((_, mean_ref, _)) => {
+            Some((_, mean_ref, _, _)) => {
                 let drift = (mean_ref - published).abs();
                 if drift <= 0.02 {
                     let _ = writeln!(
@@ -560,7 +594,7 @@ fn render(results: &[SuiteResult], quick: bool) -> String {
             .references
             .iter()
             .max_by(|a, b| a.1.total_cmp(&b.1))
-            .copied();
+            .map(|(b, m, se, _)| (*b, *m, *se));
         match best {
             Some((budget, mean_ref, _)) if mean_ref > result.arms.arm => {
                 let _ = writeln!(

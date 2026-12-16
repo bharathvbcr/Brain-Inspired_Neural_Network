@@ -71,6 +71,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use binn_data::{default_shd_dir, load_fixture, load_shd_split_capped, SHD_CHANCE};
+use binn_lab::guards::{AuditedAccuracy, AuditedSummary};
 use binn_lab::{mean_or_nan, shd_sample_to_example};
 use binn_learn::shd_attention::AttentionConfig;
 use binn_learn::{AlifEval, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdExample};
@@ -98,18 +99,26 @@ struct Cell {
     rule: ShdAlifRule,
     attention: bool,
     evals: Vec<AlifEval>,
+    audited: Vec<AuditedAccuracy>,
     wall_secs: f64,
 }
 
 impl Cell {
+    fn audited_summary(&self) -> AuditedSummary {
+        AuditedSummary::from_seeds(&self.audited)
+    }
     fn accuracies(&self) -> Vec<f32> {
-        self.evals.iter().map(|e| e.accuracy).collect()
+        self.audited.iter().map(AuditedAccuracy::accuracy).collect()
     }
     fn mean_acc(&self) -> f32 {
-        mean_or_nan(&self.accuracies())
+        self.audited_summary().mean()
     }
     fn degenerate(&self) -> usize {
-        self.evals.iter().filter(|e| e.is_degenerate()).count()
+        self.evals
+            .iter()
+            .zip(&self.audited)
+            .filter(|(e, a)| e.is_degenerate() || a.is_degenerate())
+            .count()
     }
     fn label(&self) -> String {
         format!(
@@ -295,17 +304,21 @@ fn main() -> ExitCode {
             let cfg = ShdAlifConfig::feedforward_fixed(hidden, n_classes, DEFAULT_LR, epochs)
                 .with_frozen_attention(if use_attention { Some(attention) } else { None });
             let mut evals = Vec::with_capacity(seeds);
+            let mut audited = Vec::with_capacity(seeds);
             for seed_index in 0..seeds {
                 // Seeds are shared between the two arms of a pair, so the
                 // contrast is paired rather than merely matched in distribution.
                 let seed = 5_170_001 + seed_index as u64;
                 let mut arm = ShdAlifArm::new(&train[0], &cfg, rule, seed);
-                evals.push(arm.train_and_evaluate_detailed(epochs, &train, &test));
+                let eval = arm.train_and_evaluate_detailed(epochs, &train, &test);
+                audited.push(AuditedAccuracy::from_eval(&eval.eval));
+                evals.push(eval);
             }
             let cell = Cell {
                 rule,
                 attention: use_attention,
                 evals,
+                audited,
                 wall_secs: started.elapsed().as_secs_f64(),
             };
             println!(
@@ -418,6 +431,13 @@ fn render(
                 }
             }
         }
+    }
+    report.push_str("\n### Readout degeneracy audit\n\n");
+    report.push_str(AuditedSummary::markdown_header());
+    report.push('\n');
+    for cell in cells {
+        report.push_str(&cell.audited_summary().markdown_row(&cell.label()));
+        report.push('\n');
     }
     report
 }

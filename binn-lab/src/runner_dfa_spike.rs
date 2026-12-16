@@ -19,6 +19,7 @@ use binn_learn::{CreditSignal, FixedRandomFeedback, PostSynapticCredit, ThreeFac
 use crate::dfa_spike_config::{
     DfaSpikeArm, DfaSpikeConfig, DFA_SPIKE_CHANCE_BASELINE, DFA_SPIKE_PROTOCOL_VERSION,
 };
+use crate::guards::{AuditedAccuracy, AuditedSummary, StimulusProbe};
 use crate::runner::{
     boost_readout_incoming, build_sparse_assembly, clear_eligibility, edge_index, freeze_trials,
     mean, mean_var, reset_c1_dynamic_state, run_positive_control, FrozenSplit, GateG2Verdict,
@@ -48,6 +49,9 @@ pub struct DfaSpikeSeedResult {
     pub true_dfa_updates: u64,
     pub hybrid_stdp_dfa_updates: u64,
     pub surrogate_gradient_updates: u64,
+    pub audited_true_dfa: AuditedAccuracy,
+    pub audited_hybrid_stdp_dfa: AuditedAccuracy,
+    pub audited_surrogate_gradient: AuditedAccuracy,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +113,9 @@ impl DfaSpikeRunner {
                 true_dfa_updates: true_out.training_updates,
                 hybrid_stdp_dfa_updates: hybrid_out.training_updates,
                 surrogate_gradient_updates: grad_out.training_updates,
+                audited_true_dfa: true_out.audited,
+                audited_hybrid_stdp_dfa: hybrid_out.audited,
+                audited_surrogate_gradient: grad_out.audited,
             });
             positive_controls.push(run_positive_control(&config.base, seed));
         }
@@ -118,16 +125,23 @@ impl DfaSpikeRunner {
             .map(|arm| summarize_arm(config, &seeds, arm))
             .collect();
 
-        let true_accs: Vec<f32> = seeds.iter().map(|s| s.true_dfa_accuracy).collect();
-        let hybrid_accs: Vec<f32> = seeds.iter().map(|s| s.hybrid_stdp_dfa_accuracy).collect();
-        let grad_accs: Vec<f32> = seeds
+        let true_audits: Vec<AuditedAccuracy> =
+            seeds.iter().map(|s| s.audited_true_dfa.clone()).collect();
+        let hybrid_audits: Vec<AuditedAccuracy> = seeds
             .iter()
-            .map(|s| s.surrogate_gradient_accuracy)
+            .map(|s| s.audited_hybrid_stdp_dfa.clone())
             .collect();
+        let grad_audits: Vec<AuditedAccuracy> = seeds
+            .iter()
+            .map(|s| s.audited_surrogate_gradient.clone())
+            .collect();
+        let true_summary = AuditedSummary::from_seeds(&true_audits);
+        let hybrid_summary = AuditedSummary::from_seeds(&hybrid_audits);
+        let grad_summary = AuditedSummary::from_seeds(&grad_audits);
         let gaps: Vec<f32> = seeds.iter().map(|s| s.gap_closed_dfa).collect();
-        let (mean_true_dfa, _) = mean_var(&true_accs);
-        let (mean_hybrid_stdp_dfa, _) = mean_var(&hybrid_accs);
-        let (mean_surrogate_gradient, _) = mean_var(&grad_accs);
+        let mean_true_dfa = true_summary.mean();
+        let mean_hybrid_stdp_dfa = hybrid_summary.mean();
+        let mean_surrogate_gradient = grad_summary.mean();
         let (mean_gap_closed_dfa, variance_gap_closed_dfa) = mean_var(&gaps);
         let n = gaps.len();
         let gap_closed_dfa_lower_95 = if n > 1 {
@@ -142,8 +156,8 @@ impl DfaSpikeRunner {
         let mean_activity_sparsity = mean(&sparsities);
         let verdict = decide_verdict(
             config,
-            mean_true_dfa,
-            mean_surrogate_gradient,
+            &true_summary,
+            &grad_summary,
             gap_closed_dfa_lower_95,
             positive_control_mean,
             mean_activity_sparsity,
@@ -273,6 +287,7 @@ impl DfaSpikeRunner {
 
 struct ArmOutcome {
     accuracy: f32,
+    audited: AuditedAccuracy,
     activity_sparsity: f32,
     training_updates: u64,
 }
@@ -625,18 +640,24 @@ fn run_arm(
             ));
         }
     }
-    let mut correct = 0usize;
+    let mut predictions = Vec::with_capacity(split.test.len());
+    let mut truths = Vec::with_capacity(split.test.len());
+    let mut probe = StimulusProbe::new();
     let mut active = 0usize;
     let mut population = 0usize;
     for (sequence, label) in &split.test {
         let trace = graph.forward(sequence, *label);
-        correct += usize::from(trace.prediction == *label);
+        probe.observe_f32(&[trace.charge_0, trace.charge_1]);
+        predictions.push(trace.prediction);
+        truths.push(*label);
         active += trace.winners.len();
         population += graph.n_hidden;
         let _ = graph.finish_trial(trace, arm, false, config.surrogate_beta);
     }
+    let audited = AuditedAccuracy::new_multiclass(&predictions, &truths, &probe);
     ArmOutcome {
-        accuracy: correct as f32 / split.test.len().max(1) as f32,
+        accuracy: audited.accuracy(),
+        audited,
         activity_sparsity: Metrics::sparsity(active.min(population), population.max(1)),
         training_updates,
     }
@@ -647,28 +668,28 @@ fn summarize_arm(
     seeds: &[DfaSpikeSeedResult],
     arm: DfaSpikeArm,
 ) -> DfaSpikeArmSummary {
-    let values: Vec<f32> = seeds
+    let audits: Vec<AuditedAccuracy> = seeds
         .iter()
         .map(|seed| match arm {
-            DfaSpikeArm::TrueDfa => seed.true_dfa_accuracy,
-            DfaSpikeArm::HybridStdpDfa => seed.hybrid_stdp_dfa_accuracy,
-            DfaSpikeArm::SurrogateGradient => seed.surrogate_gradient_accuracy,
+            DfaSpikeArm::TrueDfa => seed.audited_true_dfa.clone(),
+            DfaSpikeArm::HybridStdpDfa => seed.audited_hybrid_stdp_dfa.clone(),
+            DfaSpikeArm::SurrogateGradient => seed.audited_surrogate_gradient.clone(),
         })
         .collect();
-    let (mean_accuracy, variance_accuracy) = mean_var(&values);
+    let summary = AuditedSummary::from_seeds(&audits);
     DfaSpikeArmSummary {
         arm,
         config_hash: config.hash_string_for_arm(arm),
         protocol_version: DFA_SPIKE_PROTOCOL_VERSION,
-        mean_accuracy,
-        variance_accuracy,
+        mean_accuracy: summary.mean(),
+        variance_accuracy: summary.variance(),
     }
 }
 
 fn decide_verdict(
     config: &DfaSpikeConfig,
-    mean_dfa: f32,
-    mean_gradient: f32,
+    dfa: &AuditedSummary,
+    gradient: &AuditedSummary,
     gap_lcb: f32,
     positive_control_mean: f32,
     mean_activity_sparsity: f32,
@@ -684,8 +705,8 @@ fn decide_verdict(
     // Then the shared rule, which adds the ceiling-inversion check this block
     // never had. The reference floor it did check is preserved inside it.
     crate::guards::decide_matched_verdict(
-        mean_gradient,
-        mean_dfa,
+        gradient,
+        dfa,
         gap_lcb,
         config.chance_baseline,
         config.base.g2_min_accuracy,

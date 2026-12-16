@@ -38,7 +38,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use binn_core::Rng;
-use binn_lab::{mean, std_error};
+use binn_lab::guards::{AuditedAccuracy, AuditedSummary};
 use binn_learn::{
     ShdBroadcastPm1, ShdDfa, ShdEpropCeiling, ShdExample, ShdRlLearnedFb, ShdRlReinforceFb,
     ShdTrainConfig,
@@ -147,11 +147,11 @@ fn main() -> ExitCode {
         epochs,
     };
 
-    let mut bcast_accs = Vec::new();
-    let mut dfa_accs = Vec::new();
-    let mut rfb_accs = Vec::new();
-    let mut learned_accs = Vec::new();
-    let mut eprop_accs = Vec::new();
+    let mut bcast_accs: Vec<AuditedAccuracy> = Vec::new();
+    let mut dfa_accs: Vec<AuditedAccuracy> = Vec::new();
+    let mut rfb_accs: Vec<AuditedAccuracy> = Vec::new();
+    let mut learned_accs: Vec<AuditedAccuracy> = Vec::new();
+    let mut eprop_accs: Vec<AuditedAccuracy> = Vec::new();
 
     for s_idx in 0..n_seeds {
         let seed = master_seed ^ ((s_idx as u64) * 0x1000_0005_u64);
@@ -173,28 +173,44 @@ fn main() -> ExitCode {
         let mut eprop = ShdEpropCeiling::new(&train[0], cfg, seed);
         let r_eprop = eprop.train_and_evaluate(epochs, &train, &test);
 
-        bcast_accs.push(r_bcast.accuracy);
-        dfa_accs.push(r_dfa.accuracy);
-        rfb_accs.push(r_rfb.accuracy);
-        learned_accs.push(r_learned.accuracy);
-        eprop_accs.push(r_eprop.accuracy);
+        bcast_accs.push(AuditedAccuracy::from_eval(&r_bcast.eval));
+        dfa_accs.push(AuditedAccuracy::from_eval(&r_dfa.eval));
+        rfb_accs.push(AuditedAccuracy::from_eval(&r_rfb.eval));
+        learned_accs.push(AuditedAccuracy::from_eval(&r_learned.eval));
+        eprop_accs.push(AuditedAccuracy::from_eval(&r_eprop.eval));
 
         println!("Seed {:2}/{}: Bcast={:.4} | DFA={:.4} | FrozenRFB={:.4} | LearnedFB={:.4} | Eprop={:.4}",
             s_idx + 1, n_seeds,
             r_bcast.accuracy, r_dfa.accuracy, r_rfb.accuracy, r_learned.accuracy, r_eprop.accuracy);
     }
 
-    let m_bcast = mean(&bcast_accs);
-    let m_dfa = mean(&dfa_accs);
-    let m_rfb = mean(&rfb_accs);
-    let m_learned = mean(&learned_accs);
-    let m_eprop = mean(&eprop_accs);
+    let s_bcast = AuditedSummary::from_seeds(&bcast_accs);
+    let s_dfa = AuditedSummary::from_seeds(&dfa_accs);
+    let s_rfb = AuditedSummary::from_seeds(&rfb_accs);
+    let s_learned = AuditedSummary::from_seeds(&learned_accs);
+    let s_eprop = AuditedSummary::from_seeds(&eprop_accs);
 
-    let se_bcast = std_error(&bcast_accs);
-    let se_dfa = std_error(&dfa_accs);
-    let se_rfb = std_error(&rfb_accs);
-    let se_learned = std_error(&learned_accs);
-    let se_eprop = std_error(&eprop_accs);
+    let m_bcast = s_bcast.mean();
+    let m_dfa = s_dfa.mean();
+    let m_rfb = s_rfb.mean();
+    let m_learned = s_learned.mean();
+    let m_eprop = s_eprop.mean();
+
+    let se_bcast = s_bcast.std_err();
+    let se_dfa = s_dfa.std_err();
+    let se_rfb = s_rfb.std_err();
+    let se_learned = s_learned.std_err();
+    let se_eprop = s_eprop.std_err();
+
+    let audit_table = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        AuditedSummary::markdown_header(),
+        s_bcast.markdown_row("Broadcast ±1 Three-Factor"),
+        s_dfa.markdown_row("Graded DFA"),
+        s_rfb.markdown_row("Frozen REINFORCE×B_i"),
+        s_learned.markdown_row("Online Learned FB Alignment"),
+        s_eprop.markdown_row("True E-prop Ceiling"),
+    );
 
     let chance = 1.0 / n_classes as f32;
 
@@ -219,7 +235,9 @@ fn main() -> ExitCode {
         | **Online Learned FB Alignment** | **{m_learned:.4}** | **{se_learned:.4}** | **{}** |\n\
         | True E-prop Ceiling | {m_eprop:.4} | {se_eprop:.4} | ✓ |\n\n\
         ## Verdict\n\n\
-        - Online Learned FB Alignment: {}\n",
+        - Online Learned FB Alignment: {}\n\n\
+        ### Readout degeneracy audit\n\n\
+        {audit_table}\n",
         if quick {
             "QUICK / PILOT"
         } else {

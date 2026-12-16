@@ -41,8 +41,8 @@ const VERDICT_LITERALS: &[&str] = &[
 
 const OPT_OUT: &str = "verdict-literal-ok";
 
-fn experiments_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("experiments")
+fn manifest_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
 }
 
 /// Strip markdown emphasis and whitespace from a table cell.
@@ -67,14 +67,24 @@ fn contains_placeholder(cell: &str) -> bool {
     cell.contains('{') && cell.contains('}')
 }
 
-fn collect_sources(dir: &Path) -> Vec<PathBuf> {
+fn collect_sources() -> Vec<PathBuf> {
+    let root = manifest_dir();
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        panic!("cannot read experiments dir: {}", dir.display());
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+    for (dir, runners_only) in [(root.join("experiments"), false), (root.join("src"), true)] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            panic!("cannot read dir: {}", dir.display());
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            if runners_only {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !name.starts_with("runner") {
+                    continue;
+                }
+            }
             out.push(path);
         }
     }
@@ -84,12 +94,11 @@ fn collect_sources(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn no_hardcoded_verdicts_in_report_templates() {
-    let dir = experiments_dir();
-    let sources = collect_sources(&dir);
+    let sources = collect_sources();
     assert!(
-        !sources.is_empty(),
-        "found no experiment sources under {}",
-        dir.display()
+        sources.len() > 20,
+        "found only {} sources under experiments/ and src/runner*.rs",
+        sources.len()
     );
 
     let mut violations: Vec<String> = Vec::new();

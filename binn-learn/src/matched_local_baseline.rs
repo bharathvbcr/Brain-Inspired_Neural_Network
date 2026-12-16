@@ -53,6 +53,7 @@ use binn_core::Rng;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 
 pub use crate::bptt_baseline::{GradientExample, GradientReferenceReport, REFERENCE_SEQUENCE_LEN};
+use crate::EvalPredictions;
 
 const N_IN: usize = 2;
 const T: usize = REFERENCE_SEQUENCE_LEN;
@@ -267,20 +268,38 @@ impl MatchedArch {
     }
 
     pub(crate) fn evaluate(&self, test: &[GradientExample]) -> (f32, f32) {
+        let (acc, loss, _) = self.evaluate_with_eval(test);
+        (acc, loss)
+    }
+
+    pub(crate) fn evaluate_with_eval(
+        &self,
+        test: &[GradientExample],
+    ) -> (f32, f32, crate::eval_predictions::EvalPredictions) {
         let mut correct = 0usize;
         let mut loss_sum = 0.0f32;
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut state_digests = Vec::with_capacity(test.len());
         for (x1, x2, y) in test {
             let cache = self.forward(x1, x2);
+            state_digests.push(crate::eval_predictions::EvalPredictions::digest_f32(
+                &cache.rates,
+            ));
             let p = sigmoid(cache.logit);
             loss_sum += bce(p, *y);
-            let pred = if p >= 0.5 { 1.0 } else { 0.0 };
-            if (pred - y).abs() < 0.5 {
+            let pred_u32 = u32::from(p >= 0.5);
+            let truth_u32 = u32::from(*y >= 0.5);
+            predictions.push(pred_u32);
+            truths.push(truth_u32);
+            if pred_u32 == truth_u32 {
                 correct += 1;
             }
         }
         (
             correct as f32 / test.len().max(1) as f32,
             loss_sum / test.len().max(1) as f32,
+            crate::eval_predictions::EvalPredictions::new(predictions, truths, state_digests),
         )
     }
 }
@@ -330,16 +349,21 @@ impl MatchedGradient {
                 self.backward_step(&cache, dlogit);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate_with_eval(test);
         GradientReferenceReport {
             label: MATCHED_GRADIENT_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 
     pub fn evaluate(&self, test: &[GradientExample]) -> f32 {
         self.arch.evaluate(test).0
+    }
+
+    pub fn evaluate_predictions(&self, test: &[GradientExample]) -> EvalPredictions {
+        self.arch.evaluate_with_eval(test).2
     }
 
     fn backward_step(&mut self, cache: &ForwardCache, dlogit: f32) {
@@ -445,11 +469,12 @@ impl MatchedLocal {
                 self.local_step(x1, x2, *y);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate_with_eval(test);
         GradientReferenceReport {
             label: MATCHED_LOCAL_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 

@@ -14,10 +14,10 @@ use binn_lab::{authorize_campaign, CampaignKind};
 use rayon::prelude::*;
 
 use binn_lab::gradient_clip::{clip_by_global_norm, ClipOutcome};
+use binn_lab::guards::{AuditedAccuracy, StimulusProbe};
 use binn_lab::timestamp::{iso8601_utc, unix_seconds};
 use binn_learn::shd_attention::{AttentionConfig, AttentionParams, AttentionProbe, ReadoutVariant};
 use binn_learn::shd_matched_arms::ArmAdam;
-use binn_learn::Numerics;
 use binn_learn::{apply_temporal, TemporalAudit, TemporalCondition};
 use binn_learn::{
     load_epoch_orders, one_cycle_lr, shd_matched_forward_arm_tau,
@@ -25,6 +25,7 @@ use binn_learn::{
     MatchedArm, MatchedShdSample, PortableRng, ShdArmGradient, ShdArmWeightLayout, ShdArmWeights,
     ShdArmWorkspace, ShdMatchedWeights,
 };
+use binn_learn::{EvalPredictions, Numerics};
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -1844,6 +1845,8 @@ fn ordered_sample_gradients(
 
 struct Evaluation {
     accuracy: f64,
+    #[allow(dead_code)]
+    audited: AuditedAccuracy,
     classes_predicted: usize,
     majority_prediction: f64,
     mean_firing_rate: f64,
@@ -1881,6 +1884,9 @@ fn evaluate(
 ) -> Result<Evaluation, String> {
     let mut correct = 0usize;
     let mut predictions = vec![0usize; weights.base.n_classes];
+    let mut pred_vec: Vec<u32> = Vec::with_capacity(samples.len());
+    let mut truth_vec: Vec<u32> = Vec::with_capacity(samples.len());
+    let mut probe = StimulusProbe::new();
     let mut unit_rate = vec![0.0_f64; weights.base.hidden];
     let weight_layout = ShdArmWeightLayout::prepare(weights);
     // Same discipline as the training loop: evaluate in parallel, accumulate in
@@ -1911,6 +1917,9 @@ fn evaluate(
             if !logits_finite {
                 non_finite_forward += 1;
             }
+            probe.observe_digest(EvalPredictions::digest_f32(&rates));
+            pred_vec.push(prediction as u32);
+            truth_vec.push(sample.label);
             correct += usize::from(prediction == sample.label as usize);
             predictions[prediction] += 1;
             for (unit, rate) in unit_rate.iter_mut().zip(rates) {
@@ -1918,6 +1927,7 @@ fn evaluate(
             }
         }
     }
+    let audited = AuditedAccuracy::new_multiclass(&pred_vec, &truth_vec, &probe);
     for rate in &mut unit_rate {
         *rate /= samples.len() as f64;
     }
@@ -1931,6 +1941,7 @@ fn evaluate(
         unit_rate.iter().filter(|&&rate| rate >= 0.95).count() as f64 / weights.base.hidden as f64;
     Ok(Evaluation {
         accuracy: correct as f64 / samples.len() as f64,
+        audited,
         classes_predicted,
         majority_prediction,
         mean_firing_rate,

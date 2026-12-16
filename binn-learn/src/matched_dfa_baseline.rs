@@ -101,11 +101,12 @@ impl MatchedBroadcastErr {
             self.lambda,
             None,
         );
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate_with_eval(test);
         GradientReferenceReport {
             label: MATCHED_BROADCAST_ERR_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 }
@@ -168,11 +169,12 @@ impl MatchedDfa {
             self.lambda,
             Some(fb.as_slice()),
         );
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate_with_eval(test);
         GradientReferenceReport {
             label: MATCHED_DFA_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 

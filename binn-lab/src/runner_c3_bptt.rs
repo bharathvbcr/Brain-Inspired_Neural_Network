@@ -14,7 +14,8 @@ use binn_engine::{Cell, CellId, Engine};
 use binn_learn::{PostSynapticCredit, ThreeFactor};
 
 use crate::c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_PROTOCOL_VERSION};
-use crate::runner::{clear_eligibility, mean_var};
+use crate::guards::{AuditedAccuracy, AuditedSummary, StimulusProbe};
+use crate::runner::clear_eligibility;
 
 pub const C3_BPTT_SUPERSPIKE_REFERENCE: &str = "C3_SUPERSPIKE_SURROGATE_BPTT_REFERENCE";
 pub const C3_BPTT_ORACLE_PULSES_CONTRAST: &str = "C3_ORACLE_TARGET_PULSES_NOT_BPTT";
@@ -26,6 +27,7 @@ pub struct C3BpttDepthResult {
     pub mean_accuracy: f32,
     pub variance_accuracy: f32,
     pub seed_accuracies: Vec<f32>,
+    pub audit: AuditedSummary,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,7 +82,7 @@ impl C3BpttRunner {
 
         let mut depth_results = Vec::new();
         for depth in config.min_depth..=config.max_depth {
-            let mut per_arm: BTreeMap<&'static str, Vec<f32>> = C3BpttArm::ALL
+            let mut per_arm: BTreeMap<&'static str, Vec<AuditedAccuracy>> = C3BpttArm::ALL
                 .into_iter()
                 .map(|arm| (arm.as_str(), Vec::with_capacity(config.n_seeds)))
                 .collect();
@@ -91,18 +93,20 @@ impl C3BpttRunner {
                     per_arm
                         .get_mut(arm.as_str())
                         .expect("arm accumulator")
-                        .push(outcome.accuracy);
+                        .push(outcome.audited);
                 }
             }
             for arm in C3BpttArm::ALL {
-                let values = per_arm.remove(arm.as_str()).expect("arm values");
-                let (mean_accuracy, variance_accuracy) = mean_var(&values);
+                let audited = per_arm.remove(arm.as_str()).expect("arm values");
+                let audit = AuditedSummary::from_seeds(&audited);
+                let values: Vec<f32> = audited.iter().map(|a| a.accuracy()).collect();
                 depth_results.push(C3BpttDepthResult {
                     arm,
                     depth,
-                    mean_accuracy,
-                    variance_accuracy,
+                    mean_accuracy: audit.mean(),
+                    variance_accuracy: audit.variance(),
                     seed_accuracies: values,
+                    audit,
                 });
             }
         }
@@ -202,6 +206,16 @@ impl C3BpttRunner {
                 result.mean_accuracy,
                 result.variance_accuracy
             ));
+        }
+
+        md.push_str("\n## Readout degeneracy audit\n\n");
+        md.push_str(AuditedSummary::markdown_header());
+        for result in &report.depth_results {
+            md.push_str(&result.audit.markdown_row(&format!(
+                "d={} {}",
+                result.depth,
+                result.arm.as_str()
+            )));
         }
 
         md.push_str(
@@ -486,7 +500,7 @@ struct DepthTrace {
 }
 
 struct ArmOutcome {
-    accuracy: f32,
+    audited: AuditedAccuracy,
 }
 
 fn run_arm(
@@ -501,14 +515,20 @@ fn run_arm(
         let trace = graph.forward(example);
         let _ = graph.learn_and_finish(trace, arm, true, config.surrogate_beta);
     }
-    let mut correct = 0usize;
+    let mut preds = Vec::with_capacity(split.test.len());
+    let mut truths = Vec::with_capacity(split.test.len());
+    let mut probe = StimulusProbe::new();
     for example in &split.test {
         let trace = graph.forward(example);
-        correct += usize::from(trace.prediction == example.target);
+        if let Some(last) = trace.layers.last() {
+            probe.observe_f32(&last.scores);
+        }
+        preds.push(trace.prediction as u32);
+        truths.push(example.target as u32);
         let _ = graph.learn_and_finish(trace, arm, false, config.surrogate_beta);
     }
     ArmOutcome {
-        accuracy: correct as f32 / split.test.len().max(1) as f32,
+        audited: AuditedAccuracy::new_multiclass(&preds, &truths, &probe),
     }
 }
 

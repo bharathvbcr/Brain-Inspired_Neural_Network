@@ -12,6 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use binn_lab::guards::{AuditedAccuracy, AuditedSummary};
 use binn_lab::{
     CreditArm, CreditConfig, CreditRunner, DfaSpikeArm, DfaSpikeConfig, DfaSpikeRunner,
     EpropTrueArm, EpropTrueConfig, EpropTrueRunner, DFA_SPIKE_PROTOCOL_VERSION,
@@ -264,10 +265,18 @@ fn main() -> ExitCode {
         report.mean_activity_sparsity, report.positive_control_mean
     );
     for summary in &report.summaries {
+        let seed_audits: Vec<AuditedAccuracy> = report
+            .seeds
+            .iter()
+            .map(|s| s.outcome(summary.arm).audited.clone())
+            .collect();
+        let audit = AuditedSummary::from_seeds(&seed_audits);
         println!(
-            "{} accuracy={:.4} gap_lcb={:.4} verdict={}",
+            "{} accuracy={:.4} (degen={}/{}) gap_lcb={:.4} verdict={}",
             summary.arm.as_str(),
-            summary.mean_accuracy,
+            audit.mean(),
+            audit.n_degenerate_seeds(),
+            audit.n_seeds(),
             summary.gap_closed_lower_95,
             summary.verdict.as_str()
         );
@@ -340,10 +349,20 @@ fn run_true_eprop(quick: bool, hash: Option<String>, out: Option<PathBuf>) -> Ex
     }
 
     for summary in &report.summaries {
+        let seed_audits: Vec<AuditedAccuracy> = report
+            .seeds
+            .iter()
+            .map(|s| match summary.arm {
+                EpropTrueArm::TrueSurrogate => s.audited_true_surrogate.clone(),
+                EpropTrueArm::HybridStdp => s.audited_hybrid_stdp.clone(),
+            })
+            .collect();
+        let audited = AuditedSummary::from_seeds(&seed_audits);
         println!(
-            "{} accuracy={:.4}",
+            "{} accuracy={:.4} degenerate={}",
             summary.arm.as_str(),
-            summary.mean_accuracy
+            audited.mean(),
+            audited.is_degenerate(),
         );
     }
     println!("results note: {}", out_path.display());
@@ -428,10 +447,21 @@ fn run_dfa_spike(quick: bool, hash: Option<String>, out: Option<PathBuf>) -> Exi
         report.mean_activity_sparsity, report.positive_control_mean
     );
     for summary in &report.summaries {
+        let seed_audits: Vec<AuditedAccuracy> = report
+            .seeds
+            .iter()
+            .map(|s| match summary.arm {
+                DfaSpikeArm::TrueDfa => s.audited_true_dfa.clone(),
+                DfaSpikeArm::HybridStdpDfa => s.audited_hybrid_stdp_dfa.clone(),
+                DfaSpikeArm::SurrogateGradient => s.audited_surrogate_gradient.clone(),
+            })
+            .collect();
+        let audited = AuditedSummary::from_seeds(&seed_audits);
         println!(
-            "{} accuracy={:.4}",
+            "{} accuracy={:.4} degenerate={}",
             summary.arm.as_str(),
-            summary.mean_accuracy
+            audited.mean(),
+            audited.is_degenerate(),
         );
     }
     println!("results note: {}", out_path.display());

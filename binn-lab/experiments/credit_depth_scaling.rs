@@ -40,10 +40,8 @@ use rayon::prelude::*;
 use binn_core::Rng;
 use binn_data::credit_depth::CreditDepthConfig;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST};
-use binn_lab::guards::{CeilingHealth, Verdict};
-use binn_lab::{
-    credit_depth_chance, credit_depth_examples, credit_depth_input_width, mean, std_error,
-};
+use binn_lab::guards::{AuditedAccuracy, AuditedSummary, CeilingHealth, Verdict};
+use binn_lab::{credit_depth_chance, credit_depth_examples, credit_depth_input_width, mean};
 use binn_learn::{
     random_feedback, train_bptt, train_learned_feedback_adam, DenseTemporalExample,
     SharedTemporalNet, DEFAULT_MATCHED_BETA, MAJORITY_PRED_MAX,
@@ -93,9 +91,9 @@ fn build_model(
 }
 
 /// What one arm produced at one depth and seed.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug)]
 struct ArmOutcome {
-    accuracy: f32,
+    audited: AuditedAccuracy,
     /// Distinct classes the arm actually predicted.
     classes_predicted: usize,
     /// Share of predictions falling in the single most-predicted class.
@@ -107,20 +105,17 @@ struct ArmOutcome {
 /// An accuracy alone cannot distinguish a learner from a constant predictor, and
 /// this workspace has repeatedly published the latter as the former.
 fn score(model: &SharedTemporalNet, test: &[DenseTemporalExample], n_classes: usize) -> ArmOutcome {
+    let eval = model.evaluate_predictions(test);
     let mut histogram = vec![0usize; n_classes];
-    let mut correct = 0usize;
-    for example in test {
-        let prediction = model.forward(example).prediction as usize;
-        if prediction < n_classes {
-            histogram[prediction] += 1;
-        }
-        if prediction as u32 == example.label {
-            correct += 1;
+    for &p in &eval.predictions {
+        if (p as usize) < n_classes {
+            histogram[p as usize] += 1;
         }
     }
     let top = histogram.iter().copied().max().unwrap_or(0);
+    let audited = AuditedAccuracy::from_eval(&eval);
     ArmOutcome {
-        accuracy: correct as f32 / test.len() as f32,
+        audited,
         classes_predicted: histogram.iter().filter(|&&c| c > 0).count(),
         majority_prediction: top as f32 / test.len() as f32,
     }
@@ -134,8 +129,11 @@ fn readout_defects(outcome: &ArmOutcome) -> Vec<&'static str> {
     } else if outcome.majority_prediction > MAJORITY_PRED_MAX {
         defects.push("NEAR-COLLAPSED (>95% of predictions in one class)");
     }
-    if !outcome.accuracy.is_finite() {
+    if !outcome.audited.accuracy().is_finite() {
         defects.push("NON-FINITE ACCURACY");
+    }
+    if outcome.audited.is_degenerate() && defects.is_empty() {
+        defects.push("DEGENERATE READOUT AUDIT");
     }
     defects
 }
@@ -185,10 +183,6 @@ fn job_grid() -> Vec<Job> {
 struct Arm {
     treatment: Vec<ArmOutcome>,
     ceiling: Vec<ArmOutcome>,
-}
-
-fn accuracies(outcomes: &[ArmOutcome]) -> Vec<f32> {
-    outcomes.iter().map(|o| o.accuracy).collect()
 }
 
 fn main() -> ExitCode {
@@ -263,8 +257,8 @@ fn main() -> ExitCode {
     for outcomes in &per_seed {
         for (job, outcome) in jobs.iter().zip(outcomes) {
             match *job {
-                Job::Treatment { depth_idx } => arms[depth_idx].treatment.push(*outcome),
-                Job::Ceiling { depth_idx } => arms[depth_idx].ceiling.push(*outcome),
+                Job::Treatment { depth_idx } => arms[depth_idx].treatment.push(outcome.clone()),
+                Job::Ceiling { depth_idx } => arms[depth_idx].ceiling.push(outcome.clone()),
             }
         }
     }
@@ -276,9 +270,16 @@ fn main() -> ExitCode {
     let mut ceilings = Vec::new();
 
     for (d, &depth) in DEPTHS.iter().enumerate() {
-        let t = accuracies(&arms[d].treatment);
-        let c = accuracies(&arms[d].ceiling);
-        let (t_mean, c_mean) = (mean(&t), mean(&c));
+        let t_seeds: Vec<AuditedAccuracy> = arms[d]
+            .treatment
+            .iter()
+            .map(|o| o.audited.clone())
+            .collect();
+        let c_seeds: Vec<AuditedAccuracy> =
+            arms[d].ceiling.iter().map(|o| o.audited.clone()).collect();
+        let t_summary = AuditedSummary::from_seeds(&t_seeds);
+        let c_summary = AuditedSummary::from_seeds(&c_seeds);
+        let (t_mean, c_mean) = (t_summary.mean(), c_summary.mean());
         gaps.push(t_mean - c_mean);
         ceilings.push(c_mean);
 
@@ -286,18 +287,18 @@ fn main() -> ExitCode {
         // V-2: a ceiling with no headroom voids the reading at this depth. v136
         // lacked this gate and reported gaps against a reference at 1.0000.
         let saturated = c_mean > HEADROOM_MAX;
-        let usable = health.is_usable() && !saturated;
+        let usable = health.is_usable() && !saturated && !c_summary.is_degenerate();
         if !usable {
             any_defect = true;
         }
 
         let verdict =
-            Verdict::evaluate_mean(t_mean, chance + EFFECT_BAR, n_seeds, REQUIRED_SEEDS, usable);
+            Verdict::evaluate_summary(&t_summary, chance + EFFECT_BAR, REQUIRED_SEEDS, usable);
         rows.push_str(&format!(
             "| {depth} | {hidden} x {depth} | {t_mean:.4} | {:.4} | {c_mean:.4} | {:.4} | \
              {:+.4} | {} | {} | {} |\n",
-            std_error(&t),
-            std_error(&c),
+            t_summary.std_err(),
+            c_summary.std_err(),
             t_mean - c_mean,
             if saturated { "**SATURATED**" } else { "ok" },
             health.label(),

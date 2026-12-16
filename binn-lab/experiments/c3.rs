@@ -20,6 +20,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use binn_lab::guards::AuditedSummary;
 use binn_lab::{C3Config, C3Runner};
 
 fn main() -> ExitCode {
@@ -162,9 +163,17 @@ fn main() -> ExitCode {
             .unwrap_or_else(|| "none".into())
     );
     for r in &report.depth_results {
+        let local_audit: &AuditedSummary = &r.audit_local;
+        let oracle_audit: &AuditedSummary = &r.audit_gradient;
         println!(
-            "  depth {}: tabular-local={:.4} oracle={:.4}",
-            r.depth, r.mean_accuracy_local, r.mean_accuracy_gradient
+            "  depth {}: tabular-local={:.4} (degen={}/{}) oracle={:.4} (degen={}/{})",
+            r.depth,
+            local_audit.mean(),
+            local_audit.n_degenerate_seeds(),
+            local_audit.n_seeds(),
+            oracle_audit.mean(),
+            oracle_audit.n_degenerate_seeds(),
+            oracle_audit.n_seeds(),
         );
     }
     println!("results note: {}", out_path.display());

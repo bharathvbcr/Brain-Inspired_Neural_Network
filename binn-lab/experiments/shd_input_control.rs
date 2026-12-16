@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use binn_data::{default_shd_dir, load_fixture, load_shd_split_capped, SHD_CHANCE};
-use binn_lab::{mean_or_nan, shd_sample_to_example};
+use binn_lab::guards::{AuditedAccuracy, AuditedSummary};
+use binn_lab::shd_sample_to_example;
 use binn_learn::{
     hierarchical_bootstrap, shuffle_labels, InputRateClassifier, InputRateConfig,
     PairedPredictions, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdExample, ShdSuperSpikeCeiling,
@@ -74,9 +75,9 @@ impl Comparison {
 #[derive(Clone, Debug)]
 struct SeedRecord {
     seed: u64,
-    input_accuracy: f32,
-    hidden_accuracy: f32,
-    shuffled_label_accuracy: f32,
+    input_audited: AuditedAccuracy,
+    hidden_audited: AuditedAccuracy,
+    shuffled_audited: AuditedAccuracy,
     input_predictions: Vec<u32>,
     hidden_predictions: Vec<u32>,
 }
@@ -211,7 +212,7 @@ fn run_comparison(
             return Err("input-only evaluation mutated parameters".into());
         }
 
-        let (hidden_accuracy, hidden_predictions) = match comparison {
+        let (hidden_audited, hidden_predictions) = match comparison {
             Comparison::CappedAlif => {
                 let config = ShdAlifConfig::feedforward_fixed(
                     hidden,
@@ -225,7 +226,7 @@ fn run_comparison(
                 if predictions != hidden_model.predictions(&test) {
                     return Err("ALIF test prediction replay failed".into());
                 }
-                (report.accuracy, predictions)
+                (AuditedAccuracy::from_eval(&report.eval), predictions)
             }
             Comparison::FullSuperSpike => {
                 let config = ShdTrainConfig {
@@ -241,20 +242,20 @@ fn run_comparison(
                 if predictions != hidden_model.predictions(&test) {
                     return Err("SuperSpike test prediction replay failed".into());
                 }
-                (report.accuracy, predictions)
+                (AuditedAccuracy::from_eval(&report.eval), predictions)
             }
         };
 
         let shuffled_train = shuffle_labels(&train, seed ^ 0x5A1F);
         let mut shuffled_input = InputRateClassifier::new(input_cfg, seed);
-        let shuffled_label_accuracy = shuffled_input
-            .train_and_evaluate(&shuffled_train, &test)
-            .accuracy;
+        let shuffled_report = shuffled_input.train_and_evaluate(&shuffled_train, &test);
+        let input_audited = AuditedAccuracy::from_eval(&input_report.eval);
+        let shuffled_audited = AuditedAccuracy::from_eval(&shuffled_report.eval);
         records.push(SeedRecord {
             seed,
-            input_accuracy: input_report.accuracy,
-            hidden_accuracy,
-            shuffled_label_accuracy,
+            input_audited,
+            hidden_audited,
+            shuffled_audited,
             input_predictions: input_report.predictions,
             hidden_predictions,
         });
@@ -281,13 +282,32 @@ fn run_comparison(
         .iter()
         .flat_map(|record| record.hidden_predictions.iter().copied())
         .collect();
-    let input_degenerate = degeneracy(&input_predictions, split.n_classes);
-    let hidden_degenerate = degeneracy(&hidden_predictions, split.n_classes);
-    let shuffled_label_mean = mean_or_nan(
-        &records
-            .iter()
-            .map(|record| record.shuffled_label_accuracy)
-            .collect::<Vec<_>>(),
+    let input_v: Vec<AuditedAccuracy> = records
+        .iter()
+        .map(|record| record.input_audited.clone())
+        .collect();
+    let hidden_v: Vec<AuditedAccuracy> = records
+        .iter()
+        .map(|record| record.hidden_audited.clone())
+        .collect();
+    let shuffled_v: Vec<AuditedAccuracy> = records
+        .iter()
+        .map(|record| record.shuffled_audited.clone())
+        .collect();
+    let input_summary = AuditedSummary::from_seeds(&input_v);
+    let hidden_summary = AuditedSummary::from_seeds(&hidden_v);
+    let shuffled_summary = AuditedSummary::from_seeds(&shuffled_v);
+    let input_degenerate =
+        degeneracy(&input_predictions, split.n_classes) || input_summary.is_degenerate();
+    let hidden_degenerate =
+        degeneracy(&hidden_predictions, split.n_classes) || hidden_summary.is_degenerate();
+    let shuffled_label_mean = shuffled_summary.mean();
+    let audit_table = format!(
+        "{}\n{}\n{}\n{}",
+        AuditedSummary::markdown_header(),
+        input_summary.markdown_row("input-only"),
+        hidden_summary.markdown_row("hidden"),
+        shuffled_summary.markdown_row("shuffled-label control"),
     );
     let validity = !input_degenerate
         && !hidden_degenerate
@@ -327,7 +347,9 @@ fn run_comparison(
          Shuffled-label input control: {:.4}. Input degenerate: {}. Hidden degenerate: {}.  \n\
          No test-time updates and deterministic prediction replay: **yes**.\n\n\
          Equivalence requires mean < 0.02 and upper 95% bound < 0.05. \
-         The unregistered pilot is not used in this verdict.\n",
+         The unregistered pilot is not used in this verdict.\n\n\
+         ### Readout degeneracy audit\n\n\
+         {audit_table}\n",
         comparison.name(),
         effective_lr,
         if split.fixture {
@@ -335,18 +357,8 @@ fn run_comparison(
         } else {
             "official SHD"
         },
-        mean_or_nan(
-            &records
-                .iter()
-                .map(|record| record.input_accuracy)
-                .collect::<Vec<_>>()
-        ),
-        mean_or_nan(
-            &records
-                .iter()
-                .map(|record| record.hidden_accuracy)
-                .collect::<Vec<_>>()
-        ),
+        input_summary.mean(),
+        hidden_summary.mean(),
         summary.mean_hidden_minus_input,
         summary.lower_95,
         summary.upper_95,

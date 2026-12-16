@@ -1,5 +1,6 @@
 //! Protocol-v147 local temporal-eligibility mechanism diagnostic.
 
+use binn_lab::guards::{AuditedAccuracy, AuditedSummary};
 use binn_lab::{mean_or_nan, temporal_order_to_dense_examples, write_report};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -38,14 +39,15 @@ struct ScaleSummary {
     readout_step_rms: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct PredictionHealth {
+    audited: AuditedAccuracy,
     accuracy: f32,
     classes: usize,
     majority: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct SeedResult {
     seed: u64,
     rfb_train: f32,
@@ -165,18 +167,30 @@ fn run() -> Result<(), String> {
     }
 
     let mean_rfb_train = mean(results.iter().map(|result| result.rfb_train));
-    let mean_rfb_test = mean(results.iter().map(|result| result.rfb_test.accuracy));
+    let rfb_seeds: Vec<AuditedAccuracy> = results
+        .iter()
+        .map(|result| result.rfb_test.audited.clone())
+        .collect();
+    let rfb_test_summary = AuditedSummary::from_seeds(&rfb_seeds);
+    let mean_rfb_test = rfb_test_summary.mean();
     let mean_bptt_train = mean(results.iter().map(|result| result.bptt_train));
-    let mean_bptt_test = mean(results.iter().map(|result| result.bptt_test.accuracy));
-    let all_healthy = results.iter().all(|result| {
-        result.rfb_test.classes == TEMPORAL_ORDER_N_CLASSES
-            && result.rfb_test.majority < 0.95
-            && result.bptt_test.classes == TEMPORAL_ORDER_N_CLASSES
-            && result.bptt_test.majority < 0.95
-            && scales_are_live(result.rfb_scale)
-            && scales_are_live(result.bptt_scale)
-            && result.replay
-    });
+    let bptt_seeds: Vec<AuditedAccuracy> = results
+        .iter()
+        .map(|result| result.bptt_test.audited.clone())
+        .collect();
+    let bptt_test_summary = AuditedSummary::from_seeds(&bptt_seeds);
+    let mean_bptt_test = bptt_test_summary.mean();
+    let all_healthy = !rfb_test_summary.is_degenerate()
+        && !bptt_test_summary.is_degenerate()
+        && results.iter().all(|result| {
+            result.rfb_test.classes == TEMPORAL_ORDER_N_CLASSES
+                && result.rfb_test.majority < 0.95
+                && result.bptt_test.classes == TEMPORAL_ORDER_N_CLASSES
+                && result.bptt_test.majority < 0.95
+                && scales_are_live(result.rfb_scale)
+                && scales_are_live(result.bptt_scale)
+                && result.replay
+        });
     let learns = overfit_gate
         && all_healthy
         && mean_rfb_test >= LEARNING_FLOOR
@@ -288,16 +302,17 @@ fn prediction_health(
     examples: &[DenseTemporalExample],
 ) -> PredictionHealth {
     let before = model.parameter_fingerprint();
+    let eval = model.evaluate_predictions(examples);
+    let audited = AuditedAccuracy::from_eval(&eval);
     let mut counts = [0usize; TEMPORAL_ORDER_N_CLASSES];
-    let mut correct = 0usize;
-    for example in examples {
-        let prediction = model.forward(example).prediction as usize;
-        counts[prediction] += 1;
-        correct += usize::from(prediction == example.label as usize);
+    for &prediction in &eval.predictions {
+        counts[prediction as usize] += 1;
     }
     assert_eq!(before, model.parameter_fingerprint());
+    let accuracy = audited.accuracy();
     PredictionHealth {
-        accuracy: correct as f32 / examples.len() as f32,
+        audited,
+        accuracy,
         classes: counts.iter().filter(|&&count| count > 0).count(),
         majority: counts.iter().copied().max().unwrap_or(0) as f32 / examples.len() as f32,
     }

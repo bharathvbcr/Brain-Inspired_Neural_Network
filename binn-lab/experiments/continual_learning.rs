@@ -9,6 +9,7 @@
 
 use std::process::ExitCode;
 
+use binn_lab::guards::AuditedAccuracy;
 use binn_lab::{freeze_trials, samples_to_gradient_examples, Config};
 use binn_learn::{MatchedGradient, MatchedRlLearnedFb, DEFAULT_MATCHED_BETA};
 
@@ -46,24 +47,30 @@ fn main() -> ExitCode {
 
         let r_fb = learned_fb.train_and_evaluate(epochs_per_task, &train_data, &test_data);
         let r_bptt = bptt.train_and_evaluate(epochs_per_task, &train_data, &test_data);
+        let a_fb = AuditedAccuracy::from_eval(&r_fb.eval);
+        let a_bptt = AuditedAccuracy::from_eval(&r_bptt.eval);
 
         println!(
-            "Task {}: Train Acc -> LearnedFB={:.4} | BPTT={:.4}",
+            "Task {}: Eval Acc -> LearnedFB={:.4} (degen={}) | BPTT={:.4} (degen={})",
             t_idx + 1,
-            r_fb.accuracy,
-            r_bptt.accuracy
+            a_fb.accuracy(),
+            a_fb.is_degenerate(),
+            a_bptt.accuracy(),
+            a_bptt.is_degenerate(),
         );
 
         // Evaluate retention on previous tasks
         for (prev_t, split) in splits.iter().enumerate().take(t_idx + 1) {
             let prev_test = samples_to_gradient_examples(&split.test);
-            let acc_fb = learned_fb.evaluate(&prev_test);
-            let acc_bptt = bptt.evaluate(&prev_test);
+            let ret_fb = AuditedAccuracy::from_eval(&learned_fb.evaluate_predictions(&prev_test));
+            let ret_bptt = AuditedAccuracy::from_eval(&bptt.evaluate_predictions(&prev_test));
             println!(
-                "   -> Retention on Task {}: LearnedFB={:.4} | BPTT={:.4}",
+                "   -> Retention on Task {}: LearnedFB={:.4} (degen={}) | BPTT={:.4} (degen={})",
                 prev_t + 1,
-                acc_fb,
-                acc_bptt
+                ret_fb.accuracy(),
+                ret_fb.is_degenerate(),
+                ret_bptt.accuracy(),
+                ret_bptt.is_degenerate(),
             );
         }
     }

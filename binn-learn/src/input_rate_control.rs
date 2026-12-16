@@ -8,6 +8,7 @@
 
 use binn_core::Rng;
 
+use crate::eval_predictions::EvalPredictions;
 use crate::shd_eprop_baseline::ShdExample;
 
 /// Stable protocol label.
@@ -32,6 +33,7 @@ pub struct InputRateReport {
     pub n_distinct_predicted: usize,
     pub majority_pred_frac: f32,
     pub no_test_update: bool,
+    pub eval: EvalPredictions,
 }
 
 /// Linear softmax readout over raw input rates.
@@ -72,21 +74,26 @@ impl InputRateClassifier {
         assert!(!test.is_empty());
         let before = self.parameter_fingerprint();
         let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut state_digests = Vec::with_capacity(test.len());
         let mut loss = 0.0;
         let mut correct = 0usize;
         let mut counts = vec![0usize; self.cfg.n_classes];
         for ex in test {
             let features = rate_features(ex, self.cfg.n_in);
+            state_digests.push(EvalPredictions::digest_f32(&features));
             let logits = self.logits(&features);
             let probs = softmax(&logits);
             let pred = argmax(&probs);
             predictions.push(pred as u32);
+            truths.push(ex.label);
             counts[pred] += 1;
             correct += usize::from(pred == ex.label as usize);
             loss += -probs[ex.label as usize].max(1e-12).ln();
         }
         let after = self.parameter_fingerprint();
         let n = test.len() as f32;
+        let eval = EvalPredictions::new(predictions.clone(), truths, state_digests);
         InputRateReport {
             label: INPUT_RATE_CONTROL_LABEL,
             accuracy: correct as f32 / n,
@@ -95,6 +102,7 @@ impl InputRateClassifier {
             n_distinct_predicted: counts.iter().filter(|&&count| count > 0).count(),
             majority_pred_frac: counts.iter().copied().max().unwrap_or(0) as f32 / n,
             no_test_update: before == after,
+            eval,
         }
     }
 

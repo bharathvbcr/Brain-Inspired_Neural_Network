@@ -34,7 +34,7 @@ use crate::credit::{
 use crate::matched_local_baseline::{
     ForwardCache, GradientExample, GradientReferenceReport, MatchedArch, MatchedForward,
 };
-use crate::REFERENCE_SEQUENCE_LEN;
+use crate::{EvalPredictions, REFERENCE_SEQUENCE_LEN};
 use binn_core::Rng;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 
@@ -118,11 +118,12 @@ impl MatchedRlFlat {
             RlHiddenRule::Flat,
             None,
         );
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate_with_eval(test);
         GradientReferenceReport {
             label: MATCHED_RL_FLAT_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 }
@@ -180,11 +181,12 @@ impl MatchedRlGraded {
             RlHiddenRule::Graded,
             None,
         );
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate_with_eval(test);
         GradientReferenceReport {
             label: MATCHED_RL_GRADED_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 }
@@ -249,11 +251,12 @@ impl MatchedRlReinforceFb {
             RlHiddenRule::ReinforceFb,
             Some(fb.as_slice()),
         );
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate_with_eval(test);
         GradientReferenceReport {
             label: MATCHED_RL_REINFORCE_FB_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 
@@ -301,11 +304,12 @@ impl MatchedRlRpe {
             self.eta,
             self.lambda,
         );
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate_with_eval(test);
         GradientReferenceReport {
             label: MATCHED_RL_RPE_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 }
@@ -374,16 +378,21 @@ impl MatchedRlLearnedFb {
             self.eta,
             self.lambda,
         );
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate_with_eval(test);
         GradientReferenceReport {
             label: MATCHED_RL_LEARNED_FB_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 
     pub fn evaluate(&self, test: &[GradientExample]) -> f32 {
         self.arch.evaluate(test).0
+    }
+
+    pub fn evaluate_predictions(&self, test: &[GradientExample]) -> EvalPredictions {
+        self.arch.evaluate_with_eval(test).2
     }
 
     pub fn feedback_weights(&self) -> &[f32] {
@@ -550,6 +559,9 @@ impl MatchedRlDeepLearnedFb {
 
         // Evaluate
         let mut correct = 0;
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut state_digests = Vec::with_capacity(test.len());
         for (x1, x2, label) in test {
             let mut u1 = vec![0.0f32; self.hidden1];
             let mut s1 = vec![0.0f32; self.hidden1];
@@ -581,12 +593,16 @@ impl MatchedRlDeepLearnedFb {
                     }
                 }
             }
+            state_digests.push(crate::eval_predictions::EvalPredictions::digest_f32(&s2));
             let mut logit = 0.0f32;
             for j in 0..self.hidden2 {
                 logit += self.w_out[j] * (s2[j] / T as f32);
             }
-            let pred = if logit >= 0.0 { 1.0 } else { 0.0 };
-            if (pred - *label).abs() < 0.5 {
+            let pred_u32 = u32::from(logit >= 0.0);
+            let truth_u32 = u32::from(*label >= 0.5);
+            predictions.push(pred_u32);
+            truths.push(truth_u32);
+            if pred_u32 == truth_u32 {
                 correct += 1;
             }
         }
@@ -596,6 +612,7 @@ impl MatchedRlDeepLearnedFb {
             label: "MATCHED_RL_DEEP_LEARNED_FB",
             accuracy,
             loss: 0.0,
+            eval: crate::eval_predictions::EvalPredictions::new(predictions, truths, state_digests),
         }
     }
 }
@@ -802,6 +819,9 @@ impl MatchedRl3LayerLearnedFb {
 
         // Evaluate
         let mut correct = 0;
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut state_digests = Vec::with_capacity(test.len());
         for (x1, x2, label) in test {
             let mut u1 = vec![0.0f32; self.hidden1];
             let mut s1 = vec![0.0f32; self.hidden1];
@@ -846,12 +866,16 @@ impl MatchedRl3LayerLearnedFb {
                     }
                 }
             }
+            state_digests.push(crate::eval_predictions::EvalPredictions::digest_f32(&s3));
             let mut logit = 0.0f32;
             for k in 0..self.hidden3 {
                 logit += self.w_out[k] * (s3[k] / T as f32);
             }
-            let pred = if logit >= 0.0 { 1.0 } else { 0.0 };
-            if (pred - *label).abs() < 0.5 {
+            let pred_u32 = u32::from(logit >= 0.0);
+            let truth_u32 = u32::from(*label >= 0.5);
+            predictions.push(pred_u32);
+            truths.push(truth_u32);
+            if pred_u32 == truth_u32 {
                 correct += 1;
             }
         }
@@ -861,6 +885,7 @@ impl MatchedRl3LayerLearnedFb {
             label: "MATCHED_RL_3LAYER_LEARNED_FB",
             accuracy,
             loss: 0.0,
+            eval: crate::eval_predictions::EvalPredictions::new(predictions, truths, state_digests),
         }
     }
 }
@@ -1111,6 +1136,9 @@ impl MatchedRl4LayerLearnedFb {
 
         // Evaluate
         let mut correct = 0;
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut state_digests = Vec::with_capacity(test.len());
         for (x1, x2, label) in test {
             let mut u1 = vec![0.0f32; self.hidden1];
             let mut s1 = vec![0.0f32; self.hidden1];
@@ -1168,12 +1196,16 @@ impl MatchedRl4LayerLearnedFb {
                     }
                 }
             }
+            state_digests.push(crate::eval_predictions::EvalPredictions::digest_f32(&s4));
             let mut logit = 0.0f32;
             for l in 0..self.hidden4 {
                 logit += self.w_out[l] * (s4[l] / T as f32);
             }
-            let pred = if logit >= 0.0 { 1.0 } else { 0.0 };
-            if (pred - *label).abs() < 0.5 {
+            let pred_u32 = u32::from(logit >= 0.0);
+            let truth_u32 = u32::from(*label >= 0.5);
+            predictions.push(pred_u32);
+            truths.push(truth_u32);
+            if pred_u32 == truth_u32 {
                 correct += 1;
             }
         }
@@ -1183,6 +1215,7 @@ impl MatchedRl4LayerLearnedFb {
             label: "MATCHED_RL_4LAYER_LEARNED_FB",
             accuracy,
             loss: 0.0,
+            eval: crate::eval_predictions::EvalPredictions::new(predictions, truths, state_digests),
         }
     }
 }

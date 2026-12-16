@@ -65,8 +65,8 @@ use std::process::ExitCode;
 use rayon::prelude::*;
 
 use binn_engine::{DEFAULT_TAU_M, THETA_REST};
-use binn_lab::guards::{CeilingHealth, Verdict};
-use binn_lab::{freeze_trials, mean, samples_to_dense_temporal_examples, std_error, Config};
+use binn_lab::guards::{AuditedAccuracy, AuditedSummary, CeilingHealth, Verdict};
+use binn_lab::{freeze_trials, mean, samples_to_dense_temporal_examples, Config};
 use binn_learn::{
     random_feedback, train_bptt, train_bptt_sgd, train_learned_feedback,
     train_learned_feedback_adam, DenseTemporalExample, SharedTemporalNet, DEFAULT_MATCHED_BETA,
@@ -109,9 +109,9 @@ enum Job {
 }
 
 /// What one job produced.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug)]
 struct JobOutcome {
-    accuracy: f32,
+    audited: AuditedAccuracy,
     /// Realised RMS of the credit modulator reaching the **input** layer.
     /// Zero for the ceiling arms, which do not project through a feedback matrix.
     input_modulator_rms: f32,
@@ -151,7 +151,7 @@ impl Job {
                 // an attenuating transport shows up.
                 let rms = model.feedback_modulator_rms(test, &feedback);
                 JobOutcome {
-                    accuracy: model.accuracy(test),
+                    audited: AuditedAccuracy::from_eval(&model.evaluate_predictions(test)),
                     input_modulator_rms: rms.first().copied().unwrap_or(0.0),
                 }
             }
@@ -159,7 +159,7 @@ impl Job {
                 let mut model = build_model(DEPTHS[depth_idx], hidden, seed);
                 train_bptt(&mut model, train, epochs);
                 JobOutcome {
-                    accuracy: model.accuracy(test),
+                    audited: AuditedAccuracy::from_eval(&model.evaluate_predictions(test)),
                     input_modulator_rms: 0.0,
                 }
             }
@@ -175,7 +175,7 @@ impl Job {
                     FEEDBACK_LR,
                 );
                 JobOutcome {
-                    accuracy: model.accuracy(test),
+                    audited: AuditedAccuracy::from_eval(&model.evaluate_predictions(test)),
                     input_modulator_rms: 0.0,
                 }
             }
@@ -183,7 +183,7 @@ impl Job {
                 let mut model = build_model(DEPTHS[depth_idx], hidden, seed);
                 train_bptt_sgd(&mut model, train, epochs, LR_LADDER[lr_idx]);
                 JobOutcome {
-                    accuracy: model.accuracy(test),
+                    audited: AuditedAccuracy::from_eval(&model.evaluate_predictions(test)),
                     input_modulator_rms: 0.0,
                 }
             }
@@ -208,15 +208,15 @@ fn job_grid() -> Vec<Job> {
 /// Accuracies for one `(depth, lr)` SGD diagnostic cell across seeds.
 #[derive(Clone, Debug, Default)]
 struct SgdCell {
-    treatment: Vec<f32>,
-    ceiling: Vec<f32>,
+    treatment: Vec<AuditedAccuracy>,
+    ceiling: Vec<AuditedAccuracy>,
 }
 
 /// The headline Adam pair at one depth, across seeds.
 #[derive(Clone, Debug, Default)]
 struct AdamArm {
-    treatment: Vec<f32>,
-    ceiling: Vec<f32>,
+    treatment: Vec<AuditedAccuracy>,
+    ceiling: Vec<AuditedAccuracy>,
     treatment_modulator: Vec<f32>,
 }
 
@@ -304,17 +304,19 @@ fn main() -> ExitCode {
         for (job, outcome) in jobs.iter().zip(outcomes) {
             match *job {
                 Job::TreatmentAdam { depth_idx } => {
-                    adam[depth_idx].treatment.push(outcome.accuracy);
+                    adam[depth_idx].treatment.push(outcome.audited.clone());
                     adam[depth_idx]
                         .treatment_modulator
                         .push(outcome.input_modulator_rms);
                 }
-                Job::CeilingAdam { depth_idx } => adam[depth_idx].ceiling.push(outcome.accuracy),
-                Job::TreatmentSgd { depth_idx, lr_idx } => {
-                    sgd[depth_idx][lr_idx].treatment.push(outcome.accuracy)
+                Job::CeilingAdam { depth_idx } => {
+                    adam[depth_idx].ceiling.push(outcome.audited.clone())
                 }
+                Job::TreatmentSgd { depth_idx, lr_idx } => sgd[depth_idx][lr_idx]
+                    .treatment
+                    .push(outcome.audited.clone()),
                 Job::CeilingSgd { depth_idx, lr_idx } => {
-                    sgd[depth_idx][lr_idx].ceiling.push(outcome.accuracy)
+                    sgd[depth_idx][lr_idx].ceiling.push(outcome.audited.clone())
                 }
             }
         }
@@ -326,8 +328,9 @@ fn main() -> ExitCode {
         .map(|d| {
             (0..LR_LADDER.len())
                 .max_by(|&a, &b| {
-                    mean(&sgd[d][a].ceiling)
-                        .partial_cmp(&mean(&sgd[d][b].ceiling))
+                    AuditedSummary::from_seeds(&sgd[d][a].ceiling)
+                        .mean()
+                        .partial_cmp(&AuditedSummary::from_seeds(&sgd[d][b].ceiling).mean())
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .expect("the ladder is non-empty")
@@ -336,27 +339,25 @@ fn main() -> ExitCode {
 
     let mut headline_rows = String::new();
     let mut ladder_rows = String::new();
+    let mut audit_rows = String::new();
     let mut any_treatment_pass = false;
     let mut any_ceiling_defect = false;
 
     for (d, &depth) in DEPTHS.iter().enumerate() {
         let arm = &adam[d];
-        let t_mean = mean(&arm.treatment);
-        let t_se = std_error(&arm.treatment);
-        let c_mean = mean(&arm.ceiling);
-        let c_se = std_error(&arm.ceiling);
+        let t_summary = AuditedSummary::from_seeds(&arm.treatment);
+        let c_summary = AuditedSummary::from_seeds(&arm.ceiling);
+        let t_mean = t_summary.mean();
+        let t_se = t_summary.std_err();
+        let c_mean = c_summary.mean();
+        let c_se = c_summary.std_err();
 
         let health = CeilingHealth::evaluate(c_mean, t_mean, CHANCE);
-        if !health.is_usable() {
+        let usable = health.is_usable() && !c_summary.is_degenerate();
+        if !usable {
             any_ceiling_defect = true;
         }
-        let verdict = Verdict::evaluate_mean(
-            t_mean,
-            ACCURACY_FLOOR,
-            n_seeds,
-            REQUIRED_SEEDS,
-            health.is_usable(),
-        );
+        let verdict = Verdict::evaluate_summary(&t_summary, ACCURACY_FLOOR, REQUIRED_SEEDS, usable);
         if verdict.is_citable_as_positive() {
             any_treatment_pass = true;
         }
@@ -369,12 +370,14 @@ fn main() -> ExitCode {
             health.label(),
             verdict.label(),
         ));
+        audit_rows.push_str(&t_summary.markdown_row(&format!("d={depth} treatment")));
+        audit_rows.push_str(&c_summary.markdown_row(&format!("d={depth} ceiling")));
 
         for (l, lr) in LR_LADDER.iter().enumerate() {
             ladder_rows.push_str(&format!(
                 "| {depth} | {lr:.0e} | {:.4} | {:.4} | {} |\n",
-                mean(&sgd[d][l].treatment),
-                mean(&sgd[d][l].ceiling),
+                AuditedSummary::from_seeds(&sgd[d][l].treatment).mean(),
+                AuditedSummary::from_seeds(&sgd[d][l].ceiling).mean(),
                 if l == best_rung[d] { "best rung" } else { "" },
             ));
         }
@@ -382,17 +385,14 @@ fn main() -> ExitCode {
 
     let deepest = DEPTHS.len() - 1;
     let deepest_arm = &adam[deepest];
-    let deepest_health = CeilingHealth::evaluate(
-        mean(&deepest_arm.ceiling),
-        mean(&deepest_arm.treatment),
-        CHANCE,
-    );
-    let overall = Verdict::evaluate_mean(
-        mean(&deepest_arm.treatment),
+    let deepest_t = AuditedSummary::from_seeds(&deepest_arm.treatment);
+    let deepest_c = AuditedSummary::from_seeds(&deepest_arm.ceiling);
+    let deepest_health = CeilingHealth::evaluate(deepest_c.mean(), deepest_t.mean(), CHANCE);
+    let overall = Verdict::evaluate_summary(
+        &deepest_t,
         ACCURACY_FLOOR,
-        n_seeds,
         REQUIRED_SEEDS,
-        deepest_health.is_usable(),
+        deepest_health.is_usable() && !deepest_c.is_degenerate(),
     );
 
     // A defect banner is emitted before any number, so a reader who stops at the
@@ -442,6 +442,8 @@ fn main() -> ExitCode {
         | Depth | SGD lr | Treatment | Ceiling | |\n\
         |---:|---:|---:|---:|---|\n\
         {ladder_rows}\n\
+        ## Readout degeneracy audit\n\n\
+        {}{audit_rows}\n\
         ## Verdict\n\n\
         - Deepest ({}-layer) learned feedback alignment: **{}**\n\
         - Any depth clearing the floor: **{}**\n\n\
@@ -465,6 +467,7 @@ fn main() -> ExitCode {
         } else {
             "FULL SCIENTIFIC"
         },
+        AuditedSummary::markdown_header(),
         DEPTHS[deepest],
         overall.label(),
         if any_treatment_pass { "yes" } else { "no" },

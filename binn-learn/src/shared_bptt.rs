@@ -509,18 +509,30 @@ impl SharedTemporalNet {
     }
 
     pub fn accuracy(&self, examples: &[DenseTemporalExample]) -> f32 {
+        self.evaluate_predictions(examples).accuracy()
+    }
+
+    pub fn evaluate_predictions(
+        &self,
+        examples: &[DenseTemporalExample],
+    ) -> crate::EvalPredictions {
         assert!(!examples.is_empty());
         let before = self.parameter_fingerprint();
-        let correct = examples
-            .iter()
-            .filter(|example| self.forward(example).prediction == example.label)
-            .count();
+        let mut predictions = Vec::with_capacity(examples.len());
+        let mut truths = Vec::with_capacity(examples.len());
+        let mut digests = Vec::with_capacity(examples.len());
+        for example in examples {
+            let fwd = self.forward(example);
+            predictions.push(fwd.prediction);
+            truths.push(example.label);
+            digests.push(crate::EvalPredictions::digest_f32(&fwd.final_rates));
+        }
         assert_eq!(
             before,
             self.parameter_fingerprint(),
             "evaluation mutated shared-forward parameters"
         );
-        correct as f32 / examples.len() as f32
+        crate::EvalPredictions::new(predictions, truths, digests)
     }
 
     /// RMS of the immutable-feedback modulators at the model's current

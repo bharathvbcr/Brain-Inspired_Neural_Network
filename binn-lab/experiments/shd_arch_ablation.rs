@@ -40,7 +40,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use binn_data::{default_shd_dir, load_fixture, load_shd_split_capped, SHD_CHANCE};
-use binn_lab::guards::{wilson_interval, CeilingHealth, Verdict, Z_95};
+use binn_lab::guards::{
+    wilson_interval, AuditedAccuracy, AuditedSummary, CeilingHealth, Verdict, Z_95,
+};
 use binn_lab::{mean, shd_sample_to_example, std_error};
 use binn_learn::{
     shuffle_labels, AlifEval, ModulatorScale, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdExample,
@@ -105,14 +107,19 @@ struct Cell {
     rule: ShdAlifRule,
     lr: f32,
     accs: Vec<f32>,
+    audited: Vec<AuditedAccuracy>,
     evals: Vec<AlifEval>,
     modulator: ModulatorScale,
     wall_secs: f64,
 }
 
 impl Cell {
+    fn audited_summary(&self) -> AuditedSummary {
+        AuditedSummary::from_seeds(&self.audited)
+    }
+
     fn mean_acc(&self) -> f32 {
-        mean(&self.accs)
+        self.audited_summary().mean()
     }
 
     fn mean_activity(&self) -> f32 {
@@ -139,7 +146,7 @@ impl Cell {
     }
 
     fn is_degenerate(&self) -> bool {
-        !self.defects().is_empty()
+        !self.defects().is_empty() || self.audited_summary().is_degenerate()
     }
 
     fn defect_text(&self) -> String {
@@ -371,6 +378,7 @@ fn main() -> ExitCode {
                     rule,
                     lr,
                     accs: Vec::with_capacity(n_seeds),
+                    audited: Vec::with_capacity(n_seeds),
                     evals: Vec::with_capacity(n_seeds),
                     modulator: ModulatorScale::new(),
                     wall_secs: 0.0,
@@ -381,18 +389,24 @@ fn main() -> ExitCode {
                         0x00A1_1F00_0000_0001u64 ^ (s as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
                     let mut arm = ShdAlifArm::new(&train[0], &cfg, rule, seed);
                     let e = arm.train_and_evaluate_detailed(epochs, &train, &test);
+                    let audited = AuditedAccuracy::from_eval(&e.eval);
                     println!(
                         "  {:>9} lr={lr:<6.4} {:<24} seed {}/{}: acc={:.4} act={:.4} classes={} [{}]",
                         arch.label(),
                         rule.label(),
                         s + 1,
                         n_seeds,
-                        e.accuracy,
+                        audited.accuracy(),
                         e.mean_activity,
                         e.n_distinct_predicted,
-                        if e.is_degenerate() { "DEGENERATE" } else { "ok" }
+                        if e.is_degenerate() || audited.is_degenerate() {
+                            "DEGENERATE"
+                        } else {
+                            "ok"
+                        }
                     );
-                    cell.accs.push(e.accuracy);
+                    cell.accs.push(audited.accuracy());
+                    cell.audited.push(audited);
                     cell.evals.push(e);
                     cell.modulator.merge(&arm.modulator_scale());
                 }
@@ -459,12 +473,13 @@ fn main() -> ExitCode {
             let shuffled = shuffle_labels(&train, seed);
             let mut arm = ShdAlifArm::new(&train[0], &cfg, ShdAlifRule::Dfa, seed);
             let e = arm.train_and_evaluate_detailed(epochs, &shuffled, &test);
-            control_accs.push(e.accuracy);
+            let control_audited = AuditedAccuracy::from_eval(&e.eval);
+            control_accs.push(control_audited.accuracy());
             println!(
                 "  control seed {}/{}: acc={:.4}",
                 s + 1,
                 n_seeds,
-                e.accuracy
+                control_audited.accuracy()
             );
         }
     } else {

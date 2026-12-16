@@ -20,6 +20,7 @@ use binn_core::Rng;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 
 use crate::credit::{CreditSignal, LearnedReinforceFeedback, ReinforceFeedback};
+use crate::eval_predictions::EvalPredictions;
 use crate::matched_deep_gradient::{rescale_rms_to, ModulatorScale};
 
 /// Init scale for the readout matrix, shared by every arm.
@@ -70,6 +71,7 @@ pub struct ShdArmReport {
     pub label: &'static str,
     pub accuracy: f32,
     pub loss: f32,
+    pub eval: EvalPredictions,
 }
 
 /// Shared feed-forward LIF + linear readout (multiclass logits).
@@ -195,12 +197,18 @@ impl ShdArch {
         (rates, logits, u)
     }
 
-    fn evaluate(&self, test: &[ShdExample]) -> (f32, f32) {
+    fn evaluate(&self, test: &[ShdExample]) -> (f32, f32, EvalPredictions) {
         let mut correct = 0usize;
         let mut loss_sum = 0.0f32;
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut state_digests = Vec::with_capacity(test.len());
         for ex in test {
-            let (_r, logits, _) = self.forward(&ex.frames);
+            let (r, logits, _) = self.forward(&ex.frames);
+            state_digests.push(EvalPredictions::digest_f32(&r));
             let (pred, loss) = softmax_pred_nll(&logits, ex.label as usize);
+            predictions.push(pred as u32);
+            truths.push(ex.label);
             loss_sum += loss;
             if pred == ex.label as usize {
                 correct += 1;
@@ -209,6 +217,7 @@ impl ShdArch {
         (
             correct as f32 / test.len().max(1) as f32,
             loss_sum / test.len().max(1) as f32,
+            EvalPredictions::new(predictions, truths, state_digests),
         )
     }
 
@@ -250,11 +259,12 @@ impl ShdBroadcastPm1 {
                 self.step(ex);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate(test);
         ShdArmReport {
             label: SHD_BROADCAST_PM1_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 
@@ -343,11 +353,12 @@ impl ShdDfa {
                 self.step(ex);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate(test);
         ShdArmReport {
             label: SHD_DFA_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 
@@ -419,11 +430,12 @@ impl ShdRlReinforceFb {
                 self.step(ex);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate(test);
         ShdArmReport {
             label: SHD_RL_REINFORCE_FB_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 
@@ -488,11 +500,12 @@ impl ShdRlLearnedFb {
                 self.step(ex);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate(test);
         ShdArmReport {
             label: SHD_RL_LEARNED_FB_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 
@@ -599,11 +612,12 @@ impl ShdEpropCeiling {
                 self.step(ex);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate(test);
         ShdArmReport {
             label: SHD_EPROP_CEILING_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 
@@ -691,11 +705,12 @@ impl ShdSuperSpikeCeiling {
                 self.step(ex);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate(test);
         ShdArmReport {
             label: SHD_SUPERSPIKE_CEILING_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 

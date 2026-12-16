@@ -5,6 +5,7 @@
 //! reference, seed, and schedule. The sole intervention is whether class
 //! identity is available in the per-channel count vector.
 
+use binn_lab::guards::{AuditedAccuracy, AuditedSummary};
 use binn_lab::{
     mean as mean_of, temporal_order_to_dense_examples, temporal_order_to_shd_examples, write_report,
 };
@@ -61,8 +62,9 @@ impl Variant {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct PredictionHealth {
+    audited: AuditedAccuracy,
     accuracy: f32,
     classes: usize,
     majority: f32,
@@ -75,7 +77,7 @@ struct ActivitySummary {
     saturated_fraction: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct VariantResult {
     seed: u64,
     variant: Variant,
@@ -313,8 +315,11 @@ fn run_variant(
         seed,
     );
     let raw_rate_report = raw.train_and_evaluate(&raw_train, &raw_test);
+    let raw_audited = AuditedAccuracy::from_eval(&raw_rate_report.eval);
+    let raw_acc = raw_audited.accuracy();
     let raw_rate = PredictionHealth {
-        accuracy: raw_rate_report.accuracy,
+        audited: raw_audited,
+        accuracy: raw_acc,
         classes: raw_rate_report.n_distinct_predicted,
         majority: raw_rate_report.majority_pred_frac,
     };
@@ -373,20 +378,19 @@ fn run_variant(
 }
 
 fn aggregate(results: &[VariantResult], variant: Variant) -> VariantResult {
-    let selected: Vec<_> = results
+    let selected: Vec<&VariantResult> = results
         .iter()
-        .copied()
         .filter(|result| result.variant == variant)
         .collect();
     assert_eq!(selected.len(), N_SEEDS);
     VariantResult {
         seed: 0,
         variant,
-        raw_rate: aggregate_health(selected.iter().map(|result| result.raw_rate)),
-        local_train: aggregate_health(selected.iter().map(|result| result.local_train)),
-        local_test: aggregate_health(selected.iter().map(|result| result.local_test)),
-        bptt_train: aggregate_health(selected.iter().map(|result| result.bptt_train)),
-        bptt_test: aggregate_health(selected.iter().map(|result| result.bptt_test)),
+        raw_rate: aggregate_health(selected.iter().map(|result| &result.raw_rate)),
+        local_train: aggregate_health(selected.iter().map(|result| &result.local_train)),
+        local_test: aggregate_health(selected.iter().map(|result| &result.local_test)),
+        bptt_train: aggregate_health(selected.iter().map(|result| &result.bptt_train)),
+        bptt_test: aggregate_health(selected.iter().map(|result| &result.bptt_test)),
         local_activity: aggregate_activity(selected.iter().map(|result| result.local_activity)),
         bptt_activity: aggregate_activity(selected.iter().map(|result| result.bptt_activity)),
         end_modulator_rms: mean(selected.iter().map(|result| result.end_modulator_rms)),
@@ -396,10 +400,13 @@ fn aggregate(results: &[VariantResult], variant: Variant) -> VariantResult {
     }
 }
 
-fn aggregate_health(values: impl Iterator<Item = PredictionHealth>) -> PredictionHealth {
+fn aggregate_health<'a>(values: impl Iterator<Item = &'a PredictionHealth>) -> PredictionHealth {
     let values: Vec<_> = values.collect();
+    let audited_v: Vec<AuditedAccuracy> = values.iter().map(|v| v.audited.clone()).collect();
+    let summary = AuditedSummary::from_seeds(&audited_v);
     PredictionHealth {
-        accuracy: mean(values.iter().map(|value| value.accuracy)),
+        audited: values[0].audited.clone(),
+        accuracy: summary.mean(),
         classes: values.iter().map(|value| value.classes).min().unwrap_or(0),
         majority: mean(values.iter().map(|value| value.majority)),
     }
@@ -462,16 +469,17 @@ fn prediction_health(
     examples: &[DenseTemporalExample],
 ) -> PredictionHealth {
     let before = model.parameter_fingerprint();
+    let eval = model.evaluate_predictions(examples);
+    let audited = AuditedAccuracy::from_eval(&eval);
     let mut counts = [0usize; TEMPORAL_ORDER_N_CLASSES];
-    let mut correct = 0usize;
-    for example in examples {
-        let prediction = model.forward(example).prediction as usize;
-        counts[prediction] += 1;
-        correct += usize::from(prediction == example.label as usize);
+    for &prediction in &eval.predictions {
+        counts[prediction as usize] += 1;
     }
     assert_eq!(before, model.parameter_fingerprint());
+    let accuracy = audited.accuracy();
     PredictionHealth {
-        accuracy: correct as f32 / examples.len() as f32,
+        audited,
+        accuracy,
         classes: counts.iter().filter(|&&count| count > 0).count(),
         majority: counts.iter().copied().max().unwrap_or(0) as f32 / examples.len() as f32,
     }

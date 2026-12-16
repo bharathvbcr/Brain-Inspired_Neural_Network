@@ -14,6 +14,7 @@ use std::time::Instant;
 use binn_core::Csr;
 use binn_data::{Metrics, WorkCosts};
 use binn_engine::{Engine, ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
+use binn_lab::guards::AuditedSummary;
 use binn_lab::{ConditionLabel, Config, Runner};
 use binn_learn::forward_scan_training;
 
@@ -80,8 +81,9 @@ fn main() -> ExitCode {
         .collect();
     let matched_accuracy = (!matched_values.is_empty())
         .then(|| matched_values.iter().sum::<f32>() / matched_values.len() as f32);
+    let local_audited: &AuditedSummary = &report.local_audited;
     let accuracy_matched = matched_accuracy
-        .map(|accuracy| report.summary.mean_local + 1e-6 >= accuracy)
+        .map(|accuracy| !local_audited.is_degenerate() && local_audited.mean() + 1e-6 >= accuracy)
         .unwrap_or(false);
     let work_better = matched
         .map(|budget| local.work_per_accuracy < budget.work_per_accuracy)
@@ -154,7 +156,10 @@ fn main() -> ExitCode {
          Modeled work uses disjoint source-spike, delivery, cell-update, and \
          plasticity-update counters. It is a work proxy, **not hardware energy**. \
          Gate G5 requires lower work/accuracy at matched accuracy and disclosed sparsity. \
-         F5 ratio ≫ 1 means sparse activity understates event/queue work.\n",
+         F5 ratio ≫ 1 means sparse activity understates event/queue work.\n\n\
+         ### Readout degeneracy audit\n\n\
+         {}\n\
+         {}\n",
         if quick { "PILOT" } else { "scientific" },
         config.hash_string(),
         if quick {
@@ -233,6 +238,8 @@ fn main() -> ExitCode {
         matched
             .map(|b| b.work.synaptic_deliveries.to_string())
             .unwrap_or_else(|| "not-run".into()),
+        AuditedSummary::markdown_header(),
+        local_audited.markdown_row("local assembly"),
     );
     if let Some(parent) = out.parent() {
         let _ = fs::create_dir_all(parent);

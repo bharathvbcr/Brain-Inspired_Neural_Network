@@ -125,9 +125,13 @@ pub struct MicroTrace {
     pub final_thresholds: Vec<f32>,
 }
 
+use crate::guards::{AuditedAccuracy, StimulusProbe};
+use binn_learn::EvalPredictions;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TransferEval {
     pub accuracy: f32,
+    pub audited: AuditedAccuracy,
     pub predictions: Vec<u32>,
     pub n_distinct_predicted: usize,
     pub majority_pred_frac: f32,
@@ -175,18 +179,22 @@ impl TransferModel {
         assert!(!examples.is_empty());
         let before = self.parameter_fingerprint();
         let mut predictions = Vec::with_capacity(examples.len());
+        let mut truths = Vec::with_capacity(examples.len());
+        let mut probe = StimulusProbe::new();
         let mut counts = [0usize; TEMPORAL_ORDER_N_CLASSES];
-        let mut correct = 0usize;
         for example in examples {
             let forward = self.forward(example, pole);
+            probe.observe_digest(EvalPredictions::digest_f32(&forward.rates));
             let prediction = argmax(&forward.logits);
             predictions.push(prediction as u32);
+            truths.push(example.label);
             counts[prediction] += 1;
-            correct += usize::from(prediction == example.label as usize);
         }
+        let audited = AuditedAccuracy::new_multiclass(&predictions, &truths, &probe);
         let after = self.parameter_fingerprint();
         TransferEval {
-            accuracy: correct as f32 / examples.len() as f32,
+            accuracy: audited.accuracy(),
+            audited,
             predictions,
             n_distinct_predicted: counts.iter().filter(|&&count| count > 0).count(),
             majority_pred_frac: counts.iter().copied().max().unwrap_or(0) as f32

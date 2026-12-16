@@ -96,12 +96,19 @@ impl EpropReference {
 
         let mut correct = 0usize;
         let mut loss_sum = 0.0f32;
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut state_digests = Vec::with_capacity(test.len());
         for (x1, x2, y) in test {
-            let (logit, _) = self.forward_rates(x1, x2);
+            let (logit, rates) = self.forward_rates(x1, x2);
+            state_digests.push(crate::eval_predictions::EvalPredictions::digest_f32(&rates));
             let p = sigmoid(logit);
             loss_sum += bce(p, *y);
-            let pred = if p >= 0.5 { 1.0 } else { 0.0 };
-            if (pred - y).abs() < 0.5 {
+            let pred_u32 = u32::from(p >= 0.5);
+            let truth_u32 = u32::from(*y >= 0.5);
+            predictions.push(pred_u32);
+            truths.push(truth_u32);
+            if pred_u32 == truth_u32 {
                 correct += 1;
             }
         }
@@ -109,6 +116,7 @@ impl EpropReference {
             label: EPROP_REFERENCE_LABEL,
             accuracy: correct as f32 / test.len() as f32,
             loss: loss_sum / test.len() as f32,
+            eval: crate::eval_predictions::EvalPredictions::new(predictions, truths, state_digests),
         }
     }
 

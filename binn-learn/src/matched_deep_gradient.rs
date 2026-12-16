@@ -474,10 +474,20 @@ impl MatchedDeepGradient {
         }
 
         let mut correct = 0usize;
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut state_digests = Vec::with_capacity(test.len());
         for (x1, x2, label) in test {
-            let (_, _, _, logit) = self.forward(x1, x2);
-            let pred = if logit >= 0.0 { 1.0f32 } else { 0.0 };
-            if (pred - *label).abs() < 0.5 {
+            let (s, _, _, logit) = self.forward(x1, x2);
+            let last_layer = s.last().map(|v| v.as_slice()).unwrap_or(&[]);
+            state_digests.push(crate::eval_predictions::EvalPredictions::digest_f32(
+                last_layer,
+            ));
+            let pred_u32 = u32::from(logit >= 0.0);
+            let truth_u32 = u32::from(*label >= 0.5);
+            predictions.push(pred_u32);
+            truths.push(truth_u32);
+            if pred_u32 == truth_u32 {
                 correct += 1;
             }
         }
@@ -486,6 +496,7 @@ impl MatchedDeepGradient {
             label: MATCHED_DEEP_GRADIENT_LABEL,
             accuracy: correct as f32 / test.len() as f32,
             loss: 0.0,
+            eval: crate::eval_predictions::EvalPredictions::new(predictions, truths, state_digests),
         }
     }
 }
