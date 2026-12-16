@@ -20,6 +20,8 @@ pub struct Synapse {
     pub eligibility: f32,
     /// Tick of the last eligibility touch (for lazy decay in L5).
     pub last_elig_update: Tick,
+    /// Fast eligibility trace (decayed / STDP-updated by L5 for dual-timescale credit).
+    pub elig_fast: f32,
     /// Slow eligibility trace (decayed / STDP-updated by L5 for temporal context).
     pub elig_slow: f32,
 }
@@ -50,6 +52,7 @@ impl Synapse {
             delay,
             eligibility: 0.0,
             last_elig_update: 0,
+            elig_fast: 0.0,
             elig_slow: 0.0,
         }
     }
@@ -160,12 +163,14 @@ impl Synapses {
         if !is_clean_finite_weight(syn.weight) {
             self.weights_clean_finite = false;
         }
-        if syn.last_elig_update < self.elig_floor_tick && syn.eligibility.to_bits() == 0 {
+        let elig_dirty = syn.eligibility.to_bits() != 0
+            || syn.elig_fast.to_bits() != 0
+            || syn.elig_slow.to_bits() != 0;
+        if syn.last_elig_update < self.elig_floor_tick && !elig_dirty {
             syn.last_elig_update = self.elig_floor_tick;
         } else if syn.last_elig_update < self.elig_floor_tick {
             self.flush_elig_floor_tick();
         }
-        let elig_dirty = syn.eligibility.to_bits() != 0;
         self.elig_dirty_flag.push(u8::from(elig_dirty));
         if elig_dirty && !self.elig_all_dirty {
             self.dirty_elig_edges.push(id as u32);
@@ -305,7 +310,10 @@ impl Synapses {
             if !is_clean_finite_weight(syn.weight) {
                 clean = false;
             }
-            if syn.eligibility.to_bits() == 0 {
+            if syn.eligibility.to_bits() == 0
+                && syn.elig_fast.to_bits() == 0
+                && syn.elig_slow.to_bits() == 0
+            {
                 flags[idx] = 0;
             } else {
                 self.dirty_elig_edges[write_pos] = edge;
@@ -366,6 +374,12 @@ impl Synapses {
                 if syn.eligibility.to_bits() != 0 {
                     syn.eligibility = 0.0;
                 }
+                if syn.elig_fast.to_bits() != 0 {
+                    syn.elig_fast = 0.0;
+                }
+                if syn.elig_slow.to_bits() != 0 {
+                    syn.elig_slow = 0.0;
+                }
                 if !is_clean_finite_weight(syn.weight) {
                     clean = false;
                 }
@@ -383,8 +397,15 @@ impl Synapses {
             for edge in self.dirty_elig_edges.drain(..) {
                 let idx = edge as usize;
                 self.elig_dirty_flag[idx] = 0;
-                if self.items[idx].eligibility.to_bits() != 0 {
-                    self.items[idx].eligibility = 0.0;
+                let syn = &mut self.items[idx];
+                if syn.eligibility.to_bits() != 0 {
+                    syn.eligibility = 0.0;
+                }
+                if syn.elig_fast.to_bits() != 0 {
+                    syn.elig_fast = 0.0;
+                }
+                if syn.elig_slow.to_bits() != 0 {
+                    syn.elig_slow = 0.0;
                 }
             }
         }
@@ -426,6 +447,7 @@ impl Synapses {
                 delay,
                 eligibility: 0.0,
                 last_elig_update: 0,
+                elig_fast: 0.0,
                 elig_slow: 0.0,
             });
         }
@@ -443,6 +465,62 @@ impl Synapses {
             self.cached_max_delay.store(delay, Ordering::Relaxed);
             self.uniform_delay = Some(delay);
         }
+    }
+
+    /// Compact stored synapses in-place, retaining only entries where `keep[i]` is true.
+    ///
+    /// Flushes `elig_floor_tick` before filtering, preserves per-synapse state
+    /// (`weight`, `delay`, `eligibility`, `elig_fast`, `elig_slow`, `last_elig_update`),
+    /// rebuilds dirty-eligibility tracking, and recomputes delay caches.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `keep.len() != self.len()`.
+    pub fn retain_by_mask(&mut self, keep: &[bool]) {
+        assert_eq!(
+            keep.len(),
+            self.items.len(),
+            "keep mask length ({}) must equal synapse count ({})",
+            keep.len(),
+            self.items.len()
+        );
+        self.flush_elig_floor_tick();
+
+        let mut idx = 0usize;
+        self.items.retain(|_| {
+            let retain = keep[idx];
+            idx += 1;
+            retain
+        });
+
+        self.dirty_elig_edges.clear();
+        self.elig_dirty_flag.clear();
+        self.elig_dirty_flag.reserve(self.items.len());
+        let mut clean = true;
+        let mut max_delay: Tick = 0;
+        let mut uniform_delay: Option<Tick> = None;
+        for (new_idx, syn) in self.items.iter().enumerate() {
+            if !is_clean_finite_weight(syn.weight) {
+                clean = false;
+            }
+            let dirty = syn.eligibility.to_bits() != 0
+                || syn.elig_fast.to_bits() != 0
+                || syn.elig_slow.to_bits() != 0;
+            self.elig_dirty_flag.push(u8::from(dirty));
+            if dirty {
+                self.dirty_elig_edges.push(new_idx as u32);
+            }
+            max_delay = max_delay.max(syn.delay);
+            uniform_delay = match (new_idx == 0, uniform_delay) {
+                (true, _) => Some(syn.delay),
+                (false, Some(prev)) if prev == syn.delay => Some(prev),
+                _ => None,
+            };
+        }
+        self.elig_all_dirty = false;
+        self.weights_clean_finite = clean;
+        self.cached_max_delay.store(max_delay, Ordering::Relaxed);
+        self.uniform_delay = uniform_delay;
     }
 }
 
@@ -532,5 +610,86 @@ mod tests {
         s.flush_elig_floor_tick();
         assert_eq!(s.get(1).expect("syn 1").last_elig_update, 20);
         assert_eq!(s.get(3).expect("syn 3").last_elig_update, 20);
+    }
+
+    #[test]
+    fn synapse_layout_is_32_bytes() {
+        assert_eq!(std::mem::size_of::<Synapse>(), 32);
+    }
+
+    #[test]
+    fn zero_eligibilities_clears_fast_and_slow_traces() {
+        let mut s = Synapses::new();
+        s.rebuild_from_weights(&[0.2, 0.4, 0.6, 0.8], 1);
+        {
+            let syn = s.touch_elig(1);
+            syn.eligibility = 0.5;
+            syn.elig_fast = 0.7;
+            syn.elig_slow = 0.3;
+        }
+        s.zero_eligibilities();
+        let syn = s.get(1).expect("syn 1");
+        assert_eq!(syn.eligibility.to_bits(), 0);
+        assert_eq!(syn.elig_fast.to_bits(), 0);
+        assert_eq!(syn.elig_slow.to_bits(), 0);
+
+        // Also cover the all-dirty dense path.
+        {
+            let slice = s.as_mut_slice_keeping_delays();
+            slice[2].eligibility = -0.25;
+            slice[2].elig_fast = -0.5;
+            slice[2].elig_slow = 0.125;
+        }
+        s.zero_eligibilities();
+        let syn2 = s.get(2).expect("syn 2");
+        assert_eq!(syn2.eligibility.to_bits(), 0);
+        assert_eq!(syn2.elig_fast.to_bits(), 0);
+        assert_eq!(syn2.elig_slow.to_bits(), 0);
+    }
+
+    #[test]
+    fn retain_by_mask_compacts_state_flushes_floor_and_recomputes_delays() {
+        let mut s = Synapses::new();
+        s.rebuild_from_weights(&[0.1, 0.2, 0.3, 0.4], 2);
+        {
+            let syn = s.touch_elig(2);
+            syn.eligibility = 0.75;
+            syn.elig_fast = 0.9;
+            syn.elig_slow = 0.6;
+            syn.last_elig_update = 12;
+        }
+        // Advance floor tick via sparse weight apply.
+        s.apply_dirty_elig_weights(50, |_idx, _syn| {});
+        assert!(s.is_edge_w_synced());
+        // Touch synapse 2 at a tick newer than the floor (65 > 50).
+        s.touch_elig(2).last_elig_update = 65;
+
+        // Retain indices 1 (idle, should inherit floor tick 50) and 2 (dirty, keeps 65).
+        s.retain_by_mask(&[false, true, true, false]);
+        assert_eq!(s.len(), 2);
+        assert!(s.is_edge_w_synced());
+        assert_eq!(s.max_delay(), 2);
+        assert_eq!(s.uniform_delay(), Some(2));
+        assert!(!s.is_all_elig_dirty());
+        assert!(!s.is_elig_dirty(0));
+        assert!(s.is_elig_dirty(1));
+
+        let s0 = s.get(0).expect("kept 0");
+        assert!((s0.weight - 0.2).abs() < 1e-6);
+        assert_eq!(s0.last_elig_update, 50);
+
+        let s1 = s.get(1).expect("kept 1");
+        assert!((s1.weight - 0.3).abs() < 1e-6);
+        assert!((s1.eligibility - 0.75).abs() < 1e-6);
+        assert!((s1.elig_fast - 0.9).abs() < 1e-6);
+        assert!((s1.elig_slow - 0.6).abs() < 1e-6);
+        assert_eq!(s1.last_elig_update, 65);
+
+        // Retaining zero edges clears delay caches cleanly.
+        s.retain_by_mask(&[false, false]);
+        assert!(s.is_empty());
+        assert_eq!(s.max_delay(), 0);
+        assert_eq!(s.uniform_delay(), None);
+        assert!(s.is_edge_w_synced());
     }
 }

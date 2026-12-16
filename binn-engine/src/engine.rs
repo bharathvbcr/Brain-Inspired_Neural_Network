@@ -169,6 +169,78 @@ impl Engine {
         self.set_connectivity(conn, w);
     }
 
+    /// Physically remove edges where `keep[edge]` is false, compacting CSR,
+    /// CSC reverse adjacency, `edge_w`, and `syn` in lockstep.
+    ///
+    /// Surviving edges preserve their relative CSR order and all synapse state
+    /// (`weight`, `delay`, `eligibility`, `elig_fast`, `elig_slow`, and
+    /// `last_elig_update`). When all edges are removed (`keep` all false), the
+    /// resulting CSR has `nrows == num_cells()`, `nnz == 0`, and
+    /// `syn.uniform_delay() == None`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `keep.len() != self.conn.nnz()` or if `edge_w` / `syn` are out
+    /// of alignment with `conn.nnz()`.
+    pub fn compact_edges(&mut self, keep: &[bool]) {
+        let old_nnz = self.conn.nnz();
+        assert_eq!(
+            keep.len(),
+            old_nnz,
+            "keep mask length ({}) must equal conn.nnz() ({old_nnz})",
+            keep.len()
+        );
+        assert_eq!(
+            self.edge_w.len(),
+            old_nnz,
+            "edge_w length ({}) must equal conn.nnz() ({old_nnz})",
+            self.edge_w.len()
+        );
+        assert_eq!(
+            self.syn.len(),
+            old_nnz,
+            "syn length ({}) must equal conn.nnz() ({old_nnz})",
+            self.syn.len()
+        );
+
+        let nrows = self.conn.nrows();
+        let ncols = self.conn.ncols();
+        let retained = keep.iter().filter(|&&k| k).count();
+        let mut row_ptr = Vec::with_capacity(nrows + 1);
+        let mut col = Vec::with_capacity(retained);
+        let mut new_edge_w = Vec::with_capacity(retained);
+        row_ptr.push(0);
+
+        for r in 0..nrows {
+            let start = self.conn.row_ptr[r] as usize;
+            let end = self.conn.row_ptr[r + 1] as usize;
+            for (e, &post) in self.conn.col[start..end].iter().enumerate() {
+                let edge_idx = start + e;
+                if keep[edge_idx] {
+                    col.push(post);
+                    new_edge_w.push(self.edge_w[edge_idx]);
+                }
+            }
+            row_ptr.push(u32::try_from(col.len()).expect("compacted CSR offset overflowed u32"));
+        }
+
+        let new_conn = Csr::from_parts_with_ncols(row_ptr, col, ncols)
+            .expect("compacted CSR preserves sorted rows and valid column bounds");
+        self.conn_rev = Csc::from_csr(&new_conn);
+        self.conn = new_conn;
+        self.edge_w = new_edge_w;
+        self.syn.retain_by_mask(keep);
+
+        if self
+            .edge_w
+            .iter()
+            .zip(self.syn.as_slice())
+            .all(|(w, s)| w.to_bits() == s.weight.to_bits())
+        {
+            self.syn.mark_edge_w_synced();
+        }
+    }
+
     /// Potentiate one existing CSR edge while keeping both weight views aligned.
     pub fn potentiate_edge(&mut self, edge: usize, delta: f32) {
         assert!(edge < self.edge_w.len(), "edge index out of range");
@@ -1143,5 +1215,77 @@ mod tests {
             assert_eq!(eng.cell(id).v.to_bits(), fresh.cell(id).v.to_bits());
             assert_eq!(eng.cell(id).theta.to_bits(), fresh.cell(id).theta.to_bits());
         }
+    }
+
+    #[test]
+    fn compact_edges_rebuilds_csr_csc_weights_and_synapses_and_stops_delivery() {
+        let conn = Csr::from_adjacency(&[vec![1, 2], vec![2, 3], vec![3], vec![]]);
+        let weights = vec![1.5, 1.5, 0.4, 0.8, 1.2];
+        let mut eng = Engine::with_cells(4);
+        eng.set_connectivity(conn, weights);
+
+        {
+            let syns = eng.syn.as_mut_slice();
+            syns[1].delay = 2;
+            syns[1].eligibility = 0.6;
+            syns[1].elig_fast = 0.8;
+            syns[1].elig_slow = 0.4;
+            syns[1].last_elig_update = 17;
+            syns[3].delay = 3;
+            syns[3].eligibility = -0.25;
+            syns[3].elig_fast = -0.3;
+            syns[3].elig_slow = -0.2;
+            syns[3].last_elig_update = 29;
+        }
+
+        // Remove edges 0 (0->1), 2 (1->2), 4 (2->3). Keep edges 1 (0->2) and 3 (1->3).
+        eng.compact_edges(&[false, true, false, true, false]);
+        assert_eq!(eng.conn.nrows(), 4);
+        assert_eq!(eng.conn.nnz(), 2);
+        assert_eq!(eng.conn_rev.nnz(), 2);
+        assert_eq!(eng.edge_w, vec![1.5, 0.8]);
+        assert_eq!(eng.syn.len(), 2);
+        assert!(eng.syn.is_edge_w_synced());
+        assert_eq!(eng.syn.max_delay(), 3);
+        assert_eq!(eng.syn.uniform_delay(), None);
+
+        // Verify CSR & CSC topology.
+        assert_eq!(eng.conn.row_cols(0), &[2]);
+        assert_eq!(eng.conn.row_cols(1), &[3]);
+        assert_eq!(eng.conn.row_cols(2), &[] as &[u32]);
+        let inc_2: Vec<(u32, u32)> = eng.conn_rev.incoming(2).collect();
+        let inc_3: Vec<(u32, u32)> = eng.conn_rev.incoming(3).collect();
+        assert_eq!(inc_2, vec![(0, 0)]);
+        assert_eq!(inc_3, vec![(1, 1)]);
+
+        // Verify preserved synapse state.
+        let s0 = eng.syn.get(0).expect("kept edge 0");
+        assert_eq!(s0.delay, 2);
+        assert!((s0.eligibility - 0.6).abs() < 1e-6);
+        assert!((s0.elig_fast - 0.8).abs() < 1e-6);
+        assert!((s0.elig_slow - 0.4).abs() < 1e-6);
+        assert_eq!(s0.last_elig_update, 17);
+
+        // Forward spike from cell 0 should drive cell 2 (kept) but NOT cell 1 (removed).
+        eng.force_spike(0, 1);
+        let log = eng.step_until(5);
+        assert!(
+            log.as_slice().iter().any(|sp| sp.cell == 2),
+            "kept edge 0->2 must deliver spike"
+        );
+        assert!(
+            log.as_slice().iter().all(|sp| sp.cell != 1),
+            "removed edge 0->1 must not deliver spike"
+        );
+
+        // Compacting to zero edges yields empty CSR with nrows == num_cells() and uniform_delay == None.
+        eng.compact_edges(&[false, false]);
+        assert_eq!(eng.conn.nrows(), 4);
+        assert_eq!(eng.conn.nnz(), 0);
+        assert_eq!(eng.conn_rev.nnz(), 0);
+        assert!(eng.edge_w.is_empty());
+        assert!(eng.syn.is_empty());
+        assert_eq!(eng.syn.uniform_delay(), None);
+        assert_eq!(eng.syn.max_delay(), 0);
     }
 }
