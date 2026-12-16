@@ -81,7 +81,9 @@ pub use matched_rl_baseline::{
 };
 pub use modulators::Modulators;
 pub use numerics::{Numerics, BLAS_UNAVAILABLE};
-pub use pruning::{prune, PruneReport, PruningStrategy};
+pub use pruning::{
+    active_tap_utilization, prune, prune_weak_taps, PruneReport, PruningStrategy, TapUtilization,
+};
 pub use scan_training::{forward_scan_training, ScanTrainingTrace};
 pub use shared_bptt::{
     mean_step_rms, random_feedback, train_bptt, train_bptt_sgd, train_feedback,
@@ -131,4 +133,4 @@ pub use shd_temporal::{
 pub use surrogate_lif_baseline::{
     SurrogateLifReference, DEFAULT_SURROGATE_BETA, SURROGATE_LIF_REFERENCE_LABEL,
 };
-pub use three_factor::{CandidateSpike, Learner, ThreeFactor};
+pub use three_factor::{delay_aware_stdp, CandidateSpike, DelayDriftConfig, Learner, ThreeFactor};

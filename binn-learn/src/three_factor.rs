@@ -58,6 +58,150 @@ pub trait Learner {
     fn update(&mut self, engine: &mut Engine, m: Modulators);
 }
 
+/// Configuration for strictly local, forward-only bounded delay drift (`GC1`, `GC3`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DelayDriftConfig {
+    /// Local delay-drift learning rate `η_d` (ticks per unit timing-error trace).
+    pub eta_delay: f32,
+    /// Decay time constant (ticks) for the local arrival-timing drift kernel.
+    pub tau_delay: f32,
+    /// Global upper bound on synaptic delay in ticks (`>= 1`).
+    pub max_delay: Tick,
+    /// Maximum absolute arrival-timing error `|t_post - (t_pre + d)|` (ticks)
+    /// that contributes to local delay drift.
+    pub drift_window: f32,
+}
+
+impl DelayDriftConfig {
+    /// Construct a bounded local delay-drift configuration.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `eta_delay` is negative/non-finite, `tau_delay <= 0`, or `max_delay == 0`.
+    pub fn new(eta_delay: f32, tau_delay: f32, max_delay: Tick) -> Self {
+        assert!(
+            eta_delay.is_finite() && eta_delay >= 0.0,
+            "eta_delay must be finite and non-negative"
+        );
+        assert!(
+            tau_delay.is_finite() && tau_delay > 0.0,
+            "tau_delay must be finite and positive"
+        );
+        assert!(max_delay > 0, "max_delay must be >= 1");
+        Self {
+            eta_delay,
+            tau_delay,
+            max_delay,
+            drift_window: max_delay as f32,
+        }
+    }
+
+    /// Override the maximum absolute timing-error window for delay drift.
+    #[inline]
+    pub fn with_drift_window(mut self, drift_window: f32) -> Self {
+        assert!(
+            drift_window.is_finite() && drift_window > 0.0,
+            "drift_window must be finite and positive"
+        );
+        self.drift_window = drift_window;
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DelayDriftState {
+    config: DelayDriftConfig,
+    latent_delay: Vec<f32>,
+    windows: Vec<(Tick, Tick)>,
+    drift_trace: Vec<f32>,
+    dirty_drift_edges: Vec<u32>,
+    drift_dirty_flag: Vec<u8>,
+}
+
+impl DelayDriftState {
+    fn new(config: DelayDriftConfig, initial_delays: &[Tick], windows: Vec<(Tick, Tick)>) -> Self {
+        assert_eq!(
+            initial_delays.len(),
+            windows.len(),
+            "initial_delays and delay windows must have equal length"
+        );
+        let mut latent_delay = Vec::with_capacity(initial_delays.len());
+        for (&d, &(lo, hi)) in initial_delays.iter().zip(windows.iter()) {
+            assert!(d > 0, "Synapse delay must be >= 1 (got {d})");
+            assert!(
+                lo >= 1 && lo <= hi && hi <= config.max_delay,
+                "invalid delay window ({lo}, {hi}) for max_delay={}",
+                config.max_delay
+            );
+            latent_delay.push((d as f32).clamp(lo as f32, hi as f32));
+        }
+        let n = initial_delays.len();
+        Self {
+            config,
+            latent_delay,
+            windows,
+            drift_trace: vec![0.0; n],
+            dirty_drift_edges: Vec::new(),
+            drift_dirty_flag: vec![0; n],
+        }
+    }
+
+    #[inline]
+    fn record_timing_error(&mut self, edge: usize, dt_eff: f32) {
+        let drive = delay_drift_kernel(dt_eff, self.config.tau_delay, self.config.drift_window);
+        if drive == 0.0 {
+            return;
+        }
+        if self.drift_dirty_flag[edge] == 0 {
+            self.drift_dirty_flag[edge] = 1;
+            self.dirty_drift_edges.push(edge as u32);
+        }
+        self.drift_trace[edge] += drive;
+    }
+
+    fn clear_traces(&mut self) {
+        for edge in self.dirty_drift_edges.drain(..) {
+            let idx = edge as usize;
+            self.drift_dirty_flag[idx] = 0;
+            self.drift_trace[idx] = 0.0;
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.latent_delay.capacity() * std::mem::size_of::<f32>()
+            + self.windows.capacity() * std::mem::size_of::<(Tick, Tick)>()
+            + self.drift_trace.capacity() * std::mem::size_of::<f32>()
+            + self.dirty_drift_edges.capacity() * std::mem::size_of::<u32>()
+            + self.drift_dirty_flag.capacity() * std::mem::size_of::<u8>()
+    }
+}
+
+/// Delay-aware STDP kernel evaluated on arrival-relative `dt_eff = t_post - (t_pre + d)`.
+///
+/// Exact arrival coincidence (`dt_eff == 0`) produces peak causal LTP (`+A_PLUS`);
+/// early arrivals (`dt_eff > 0`) decay exponentially with `TAU_PLUS`; late
+/// arrivals (`dt_eff < 0`) produce LTD with `TAU_MINUS`.
+#[inline]
+pub fn delay_aware_stdp(dt_eff: f32) -> f32 {
+    if dt_eff >= 0.0 {
+        eligibility::A_PLUS * (-dt_eff / eligibility::TAU_PLUS).exp()
+    } else {
+        -eligibility::A_MINUS * (dt_eff / eligibility::TAU_MINUS).exp()
+    }
+}
+
+/// Smooth local delay-drift kernel on `dt_eff = t_post - (t_pre + d)`.
+///
+/// Positive when the presynaptic spike arrived early (drifts delay upward);
+/// negative when it arrived late (drifts delay downward); zero at exact coincidence.
+#[inline]
+fn delay_drift_kernel(dt_eff: f32, tau_delay: f32, drift_window: f32) -> f32 {
+    if dt_eff == 0.0 || dt_eff.abs() > drift_window {
+        return 0.0;
+    }
+    dt_eff * (-dt_eff.abs() / tau_delay).exp()
+}
+
 /// Online three-factor learner: eligibility × modulator − weight decay.
 #[derive(Clone, Debug)]
 pub struct ThreeFactor {
@@ -69,6 +213,8 @@ pub struct ThreeFactor {
     pub tau_e: f32,
     use_eligibility: bool,
     use_modulator: bool,
+    delay_aware_stdp: bool,
+    delay_drift: Option<DelayDriftState>,
     last_update: Tick,
     spike_cursor: usize,
     last_spike: Vec<Option<Tick>>,
@@ -86,11 +232,48 @@ impl ThreeFactor {
             tau_e,
             use_eligibility: true,
             use_modulator: true,
+            delay_aware_stdp: false,
+            delay_drift: None,
             last_update: 0,
             spike_cursor: 0,
             last_spike: Vec::new(),
             pending_candidates: Vec::new(),
         }
+    }
+
+    /// Enable arrival-time delay-aware STDP (`dt_eff = t_post - (t_pre + d)`).
+    #[inline]
+    pub fn with_delay_aware_stdp(mut self, enabled: bool) -> Self {
+        self.delay_aware_stdp = enabled;
+        self
+    }
+
+    /// Enable delay-aware STDP coupled with strictly local bounded latent delay drift.
+    ///
+    /// Each synapse's continuous `latent_delay` is clamped to its anchor window
+    /// `[lo, hi]` within `[1, config.max_delay]` and quantized deterministically
+    /// onto `engine.syn`'s SoA `delays` column during updates.
+    pub fn with_delay_drift(
+        mut self,
+        config: DelayDriftConfig,
+        initial_delays: &[Tick],
+        windows: Vec<(Tick, Tick)>,
+    ) -> Self {
+        self.delay_aware_stdp = true;
+        self.delay_drift = Some(DelayDriftState::new(config, initial_delays, windows));
+        self
+    }
+
+    /// Borrow per-edge continuous latent delays when local delay drift is enabled.
+    #[inline]
+    pub fn latent_delays(&self) -> Option<&[f32]> {
+        self.delay_drift.as_ref().map(|d| d.latent_delay.as_slice())
+    }
+
+    /// Borrow per-edge `[min_delay, max_delay]` anchor windows when delay drift is enabled.
+    #[inline]
+    pub fn delay_windows(&self) -> Option<&[(Tick, Tick)]> {
+        self.delay_drift.as_ref().map(|d| d.windows.as_slice())
     }
 
     /// Ablation: ignore eligibility (`e ≡ 0`).
@@ -112,6 +295,10 @@ impl ThreeFactor {
         std::mem::size_of::<Self>()
             + self.last_spike.capacity() * std::mem::size_of::<Option<Tick>>()
             + self.pending_candidates.capacity() * std::mem::size_of::<CandidateSpike>()
+            + self
+                .delay_drift
+                .as_ref()
+                .map_or(0, DelayDriftState::resident_bytes)
     }
 
     /// Number of cells tracked by the last-spike table.
@@ -135,6 +322,9 @@ impl ThreeFactor {
         // the trial ended without an absorb, it must not leak into the next one
         // and credit a cell for losing a competition that is already over.
         self.pending_candidates.clear();
+        if let Some(drift) = self.delay_drift.as_mut() {
+            drift.clear_traces();
+        }
     }
 
     /// Fully reset pairing state and spike cursor for clean trial boundaries.
@@ -190,6 +380,7 @@ impl ThreeFactor {
         let n = engine.num_cells();
         self.ensure_cells(n);
         let elig = Eligibility::new(self.tau_e);
+        let delay_aware = self.delay_aware_stdp;
 
         if self.pending_candidates.is_empty() {
             let (spike_log, conn, conn_rev, syn) = engine.spikes_and_topology_with_syn_mut();
@@ -207,6 +398,8 @@ impl ThreeFactor {
                         conn_rev,
                         &mut self.last_spike,
                         &elig,
+                        delay_aware,
+                        self.delay_drift.as_mut(),
                         sp.cell,
                         sp.t,
                     );
@@ -217,7 +410,17 @@ impl ThreeFactor {
                 tail.iter().map(|sp| (sp.cell, sp.t)).collect();
             new_spikes.sort_by_key(|&(_, t)| t);
             for (cell, t) in new_spikes {
-                apply_spike_stdp(syn, conn, conn_rev, &mut self.last_spike, &elig, cell, t);
+                apply_spike_stdp(
+                    syn,
+                    conn,
+                    conn_rev,
+                    &mut self.last_spike,
+                    &elig,
+                    delay_aware,
+                    self.delay_drift.as_mut(),
+                    cell,
+                    t,
+                );
             }
             return;
         }
@@ -259,9 +462,28 @@ impl ThreeFactor {
 
         for (t, is_candidate, cell, scale) in events {
             if is_candidate == 0 {
-                apply_spike_stdp(syn, conn, conn_rev, &mut self.last_spike, &elig, cell, t);
+                apply_spike_stdp(
+                    syn,
+                    conn,
+                    conn_rev,
+                    &mut self.last_spike,
+                    &elig,
+                    delay_aware,
+                    self.delay_drift.as_mut(),
+                    cell,
+                    t,
+                );
             } else {
-                apply_candidate_stdp(syn, conn_rev, &self.last_spike, &elig, cell, t, scale);
+                apply_candidate_stdp(
+                    syn,
+                    conn_rev,
+                    &self.last_spike,
+                    &elig,
+                    delay_aware,
+                    cell,
+                    t,
+                    scale,
+                );
             }
         }
         self.pending_candidates.clear();
@@ -365,6 +587,45 @@ impl ThreeFactor {
         n
     }
 
+    fn apply_delay_drift<S: CreditSignal>(&mut self, engine: &mut Engine, signal: &S) {
+        let Some(drift) = self.delay_drift.as_mut() else {
+            return;
+        };
+        assert_eq!(
+            drift.latent_delay.len(),
+            engine.syn.len(),
+            "delay drift state must align with engine synapses ({} vs {})",
+            drift.latent_delay.len(),
+            engine.syn.len()
+        );
+        let posts = &engine.conn.col;
+        let eta_d = drift.config.eta_delay;
+        let max_delay = drift.config.max_delay;
+        for edge in drift.dirty_drift_edges.drain(..) {
+            let idx = edge as usize;
+            drift.drift_dirty_flag[idx] = 0;
+            let trace = std::mem::take(&mut drift.drift_trace[idx]);
+            if !self.use_eligibility || trace == 0.0 || !trace.is_finite() {
+                continue;
+            }
+            let gate = if self.use_modulator {
+                signal.for_post(posts[idx])
+            } else {
+                0.0
+            };
+            if !gate.is_finite() || gate == 0.0 {
+                continue;
+            }
+            let (lo, hi) = drift.windows[idx];
+            let hi = hi.min(max_delay).max(lo);
+            let next_latent =
+                (drift.latent_delay[idx] + eta_d * trace * gate).clamp(lo as f32, hi as f32);
+            drift.latent_delay[idx] = next_latent;
+            let quantized = (next_latent.round() as Tick).clamp(lo, hi).max(1);
+            engine.syn.set_delay(idx, quantized);
+        }
+    }
+
     /// Absorb spikes, apply weights, and return synapse applications (~nnz).
     pub fn update_counted(&mut self, engine: &mut Engine, m: Modulators) -> u64 {
         self.update_with_credit_counted(engine, &m)
@@ -379,6 +640,7 @@ impl ThreeFactor {
         let now = engine.time();
         self.absorb_spikes(engine);
         let n = self.apply_weights(engine, signal, now);
+        self.apply_delay_drift(engine, signal);
         self.last_update = now;
         n
     }
@@ -400,18 +662,68 @@ impl Learner for ThreeFactor {
     }
 }
 
-#[allow(clippy::needless_range_loop)]
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 fn apply_spike_stdp(
     syns: &mut binn_engine::Synapses,
     conn: &Csr,
     conn_rev: &Csc,
     last_spike: &mut [Option<Tick>],
     elig: &Eligibility,
+    delay_aware: bool,
+    mut delay_drift: Option<&mut DelayDriftState>,
     cell: CellId,
     t: Tick,
 ) {
     let c = cell as usize;
     assert!(c < last_spike.len());
+
+    if delay_aware {
+        // Delay-aware STDP reads each synapse's SoA delay `d` to compute
+        // arrival-relative timing `dt_eff = t_post - (t_pre + d)`.
+        if c < conn.nrows() {
+            let start = conn.row_ptr[c] as usize;
+            let end = conn.row_ptr[c + 1] as usize;
+            for e in start..end {
+                let post = conn.col[e] as usize;
+                if let Some(t_post) = last_spike[post] {
+                    let d = syns.delay(e);
+                    let t_arr = t.saturating_add(d);
+                    let dt_eff = t_post as f32 - t_arr as f32;
+                    let syn = syns.touch_elig(e);
+                    elig.decay_to(syn, t);
+                    syn.eligibility += delay_aware_stdp(dt_eff);
+                } else if syns.is_elig_dirty(e) {
+                    let syn = syns.touch_elig(e);
+                    elig.decay_to(syn, t);
+                } else {
+                    syns.stamp_clean_elig_time(e, t);
+                }
+            }
+        }
+        if c < conn_rev.ncols() {
+            for (pre, edge) in conn_rev.incoming(c) {
+                let e = edge as usize;
+                if let Some(t_pre) = last_spike[pre as usize] {
+                    let d = syns.delay(e);
+                    let t_arr = t_pre.saturating_add(d);
+                    let dt_eff = t as f32 - t_arr as f32;
+                    let syn = syns.touch_elig(e);
+                    elig.decay_to(syn, t);
+                    syn.eligibility += delay_aware_stdp(dt_eff);
+                    if let Some(drift) = delay_drift.as_deref_mut() {
+                        drift.record_timing_error(e, dt_eff);
+                    }
+                } else if syns.is_elig_dirty(e) {
+                    let syn = syns.touch_elig(e);
+                    elig.decay_to(syn, t);
+                } else {
+                    syns.stamp_clean_elig_time(e, t);
+                }
+            }
+        }
+        last_spike[c] = Some(t);
+        return;
+    }
 
     if syns.is_all_elig_dirty() {
         let items = syns.as_mut_slice_for_all_dirty_elig();
@@ -495,12 +807,13 @@ fn apply_spike_stdp(
 ///
 /// What remains is exactly the counterfactual question: of the inputs that
 /// arrived, which ones would have been responsible had this cell won?
-#[allow(clippy::needless_range_loop)]
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 fn apply_candidate_stdp(
     syns: &mut binn_engine::Synapses,
     conn_rev: &Csc,
     last_spike: &[Option<Tick>],
     elig: &Eligibility,
+    delay_aware: bool,
     cell: CellId,
     t: Tick,
     scale: f32,
@@ -508,6 +821,25 @@ fn apply_candidate_stdp(
     debug_assert!(scale.is_finite() && scale > 0.0, "scale must be positive");
     let c = cell as usize;
     if c >= conn_rev.ncols() {
+        return;
+    }
+    if delay_aware {
+        for (pre, edge) in conn_rev.incoming(c) {
+            let e = edge as usize;
+            if let Some(t_pre) = last_spike[pre as usize] {
+                let d = syns.delay(e);
+                let t_arr = t_pre.saturating_add(d);
+                let dt_eff = t as f32 - t_arr as f32;
+                let syn = syns.touch_elig(e);
+                elig.decay_to(syn, t);
+                syn.eligibility += scale * delay_aware_stdp(dt_eff);
+            } else if syns.is_elig_dirty(e) {
+                let syn = syns.touch_elig(e);
+                elig.decay_to(syn, t);
+            } else {
+                syns.stamp_clean_elig_time(e, t);
+            }
+        }
         return;
     }
     if syns.is_all_elig_dirty() {
@@ -1253,5 +1585,132 @@ mod tests {
         learner.apply_weights(&mut fast_nan, &nan_mod, 25);
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
+    }
+
+    #[test]
+    fn hybrid_three_tap_bank_drifts_nearest_anchor_and_prunes_unused_taps() {
+        use crate::pruning::{active_tap_utilization, prune, PruningStrategy};
+        use binn_core::Csr;
+
+        // 3-tap bank for a single logical pair 0 -> 1 spanning [1, 15]:
+        //   tap 0: anchor 3, window [1, 5]
+        //   tap 1: anchor 6, window [6, 10]  (nearest to target arrival tick 9)
+        //   tap 2: anchor 13, window [11, 15]
+        let target_delay: Tick = 9;
+        let max_delay: Tick = 15;
+        let initial_delays = vec![3, 6, 13];
+        let windows = vec![(1, 5), (6, 10), (11, 15)];
+        let conn = Csr::from_adjacency(&[vec![1, 1, 1], vec![]]);
+        let mut eng = Engine::with_cells(2);
+        eng.set_connectivity_with_delays(conn, vec![0.1, 0.1, 0.1], initial_delays.clone());
+
+        let drift_cfg = DelayDriftConfig::new(0.45, 12.0, max_delay);
+        let mut learner = ThreeFactor::new(0.03, 0.01, 25.0).with_delay_drift(
+            drift_cfg,
+            &initial_delays,
+            windows,
+        );
+
+        // Present repeated causal pairings where post fires at t0 + target_delay.
+        for trial in 0..24u64 {
+            let t0 = 10 + trial * 40;
+            learner.reset_pairing_state();
+            eng.syn.zero_eligibilities();
+            eng.force_spike(0, t0);
+            eng.force_spike(1, t0 + target_delay);
+            eng.step_until(t0 + max_delay + 5);
+            learner.update(&mut eng, Modulators::reward(1.0));
+        }
+
+        // Nearest anchor (tap 1) must have drifted exactly to target_delay == 9,
+        // while taps 0 and 2 stayed bounded within their anchor windows.
+        assert_eq!(eng.syn.delay(1), target_delay);
+        assert!((1..=5).contains(&eng.syn.delay(0)));
+        assert!((11..=15).contains(&eng.syn.delay(2)));
+        assert!(
+            eng.edge_w[1] > eng.edge_w[0] && eng.edge_w[1] > eng.edge_w[2],
+            "winning tap 1 must have largest weight: {:?}",
+            eng.edge_w
+        );
+
+        // Prune the 2 unused anchor taps to weight == 0.0.
+        let report = prune(&mut eng, PruningStrategy::Magnitude, 2.0 / 3.0, 7);
+        assert_eq!(report.pruned, 2);
+        assert_eq!(report.active_after, 1);
+        assert_eq!(eng.edge_w[0], 0.0);
+        assert_eq!(eng.edge_w[2], 0.0);
+        assert!(eng.edge_w[1] > 0.0);
+        assert_eq!(eng.syn.delay(1), target_delay);
+        assert!(eng.syn.is_delays_synced());
+
+        let util = active_tap_utilization(&eng);
+        assert_eq!(util.total_edges, 3);
+        assert_eq!(util.active_edges, 1);
+        assert_eq!(util.unique_pairs, 1);
+        assert!((util.mean_active_taps_per_pair - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gc3_hybrid_delay_bank_plus_drift_is_seed_deterministic() {
+        use binn_core::{Csr, Rng};
+
+        fn run_fingerprint(seed: u64) -> u64 {
+            let mut rng = Rng::new(seed);
+            let n = 8usize;
+            let taps = 3usize;
+            let max_delay: Tick = 15;
+            let windows_tpl = [(1, 5), (6, 10), (11, 15)];
+            let mut rows = vec![Vec::new(); n];
+            let mut weights = Vec::new();
+            let mut delays = Vec::new();
+            let mut windows = Vec::new();
+            for pre in 0..4usize {
+                for post in 4..8usize {
+                    for &(lo, hi) in &windows_tpl {
+                        rows[pre].push(post as u32);
+                        weights.push(0.15 + 0.05 * rng.next_f32());
+                        let d = lo + (rng.gen_index((hi - lo + 1) as usize) as Tick);
+                        delays.push(d);
+                        windows.push((lo, hi));
+                    }
+                }
+            }
+            let conn = Csr::from_adjacency(&rows);
+            assert_eq!(conn.nnz(), 4 * 4 * taps);
+            let mut eng = Engine::with_cells(n);
+            eng.set_connectivity_with_delays(conn, weights, delays.clone());
+
+            let cfg = DelayDriftConfig::new(0.35, 10.0, max_delay);
+            let mut learner =
+                ThreeFactor::new(0.1, 0.01, 25.0).with_delay_drift(cfg, &delays, windows);
+
+            for trial in 0..10u64 {
+                let t0 = 10 + trial * 35;
+                let pre = (trial % 4) as CellId;
+                let post = 4 + ((trial + 1) % 4) as CellId;
+                eng.force_spike(pre, t0);
+                eng.force_spike(post, t0 + 8);
+                eng.step_until(t0 + max_delay + 4);
+                learner.update(&mut eng, Modulators::reward(1.0));
+            }
+
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for (&w, &d) in eng.edge_w.iter().zip(eng.syn.delays()) {
+                hash ^= w.to_bits() as u64;
+                hash = hash.wrapping_mul(0x100_0000_01b3);
+                hash ^= d;
+                hash = hash.wrapping_mul(0x100_0000_01b3);
+            }
+            hash
+        }
+
+        let a = run_fingerprint(0xD31A_5EED_0001);
+        let b = run_fingerprint(0xD31A_5EED_0001);
+        let c = run_fingerprint(0xD31A_5EED_0002);
+        assert_eq!(
+            a, b,
+            "same seed must yield identical hybrid delay-drift fingerprint"
+        );
+        assert_ne!(a, c, "different seeds should diverge");
     }
 }

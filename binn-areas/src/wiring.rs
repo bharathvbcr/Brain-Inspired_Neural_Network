@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use binn_core::{Csr, Rng};
+use binn_core::{Csr, Rng, Tick};
 use binn_engine::CellId;
 
 /// Functional role of an area in the wiring prior.
@@ -367,6 +367,167 @@ pub fn intra_area_event_fraction(
     }
 }
 
+/// Configuration for compact multi-tap coarse delay banks (`B` parallel CSR
+/// edges per logical `(pre, post)` pair spanning `[1, max_delay]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DelayBankConfig {
+    /// Number of parallel delay taps `B` per logical `(pre, post)` pair (`>= 1`).
+    pub taps: usize,
+    /// Upper bound of the delay window in ticks (`>= 1`).
+    pub max_delay: Tick,
+    /// Maximum symmetric ChaCha12 jitter (ticks) applied to each tap anchor within
+    /// its own `[min_delay, max_delay]` band (`0` = deterministic band midpoints).
+    pub anchor_jitter: Tick,
+    /// Initial synaptic weight per tap edge.
+    pub init_weight: f32,
+}
+
+impl DelayBankConfig {
+    /// Build a compact `taps`-bank configuration spanning `[1, max_delay]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `taps == 0` or `max_delay == 0`.
+    pub fn new(taps: usize, max_delay: Tick) -> Self {
+        assert!(taps > 0, "DelayBankConfig taps must be >= 1");
+        assert!(max_delay > 0, "DelayBankConfig max_delay must be >= 1");
+        Self {
+            taps,
+            max_delay,
+            anchor_jitter: 0,
+            init_weight: 1.0 / taps as f32,
+        }
+    }
+
+    /// Set symmetric random anchor jitter (in ticks) within each tap's band.
+    #[inline]
+    pub fn with_anchor_jitter(mut self, jitter: Tick) -> Self {
+        self.anchor_jitter = jitter;
+        self
+    }
+
+    /// Override the initial per-tap synaptic weight.
+    #[inline]
+    pub fn with_init_weight(mut self, init_weight: f32) -> Self {
+        assert!(init_weight.is_finite(), "init_weight must be finite");
+        self.init_weight = init_weight;
+        self
+    }
+
+    /// Return `(anchor, min_delay, max_delay)` for `tap_idx` in `0..self.taps`.
+    ///
+    /// The union of `[min_delay, max_delay]` across `0..self.taps` covers the
+    /// entire `[1, self.max_delay]` interval with `1 <= min_delay <= anchor <= max_delay`.
+    pub fn anchor_window(&self, tap_idx: usize) -> (Tick, Tick, Tick) {
+        assert!(
+            tap_idx < self.taps,
+            "tap_idx {tap_idx} out of range (taps={})",
+            self.taps
+        );
+        if self.taps == 1 {
+            let anchor = 1 + (self.max_delay - 1) / 2;
+            return (anchor, 1, self.max_delay);
+        }
+        let b = self.taps as u64;
+        let idx = tap_idx as u64;
+        let lo = (1 + (idx * self.max_delay) / b).clamp(1, self.max_delay);
+        let hi = if tap_idx + 1 == self.taps {
+            self.max_delay
+        } else {
+            (((idx + 1) * self.max_delay) / b).clamp(lo, self.max_delay)
+        };
+        let anchor = lo + (hi - lo) / 2;
+        (anchor, lo, hi)
+    }
+}
+
+/// Output of compact multi-tap delay-bank wiring.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DelayBankWiring {
+    /// CSR graph containing `B` parallel edges per logical `(pre, post)` pair.
+    pub conn: Csr,
+    /// Initial per-edge weights aligned with `conn.col`.
+    pub weights: Vec<f32>,
+    /// Initial per-edge delays (`>= 1`) aligned with `conn.col`.
+    pub delays: Vec<Tick>,
+    /// Inclusive `[min_delay, max_delay]` local drift window per edge.
+    pub delay_windows: Vec<(Tick, Tick)>,
+}
+
+/// Expand every logical `(pre, post)` edge in `base` into `cfg.taps` parallel
+/// CSR edges spanning `[1, cfg.max_delay]` using ChaCha12 (`binn_core::Rng`).
+///
+/// Preserves sorted CSR rows (duplicate columns sit contiguously) and yields
+/// bit-identical outputs for a given `(base, cfg, seed)` (`GC3`).
+pub fn expand_csr_with_delay_banks(base: &Csr, cfg: DelayBankConfig, seed: u64) -> DelayBankWiring {
+    let taps = cfg.taps;
+    let total_nnz = base
+        .nnz()
+        .checked_mul(taps)
+        .expect("delay-bank CSR nnz overflow");
+    u32::try_from(total_nnz).expect("delay-bank CSR nnz exceeds u32");
+
+    let mut rng = Rng::new(seed ^ 0xD31A_7B4A_0000_0001);
+    let windows: Vec<(Tick, Tick, Tick)> = (0..taps).map(|t| cfg.anchor_window(t)).collect();
+
+    let mut row_ptr = Vec::with_capacity(base.nrows() + 1);
+    let mut col = Vec::with_capacity(total_nnz);
+    let mut weights = Vec::with_capacity(total_nnz);
+    let mut delays = Vec::with_capacity(total_nnz);
+    let mut delay_windows = Vec::with_capacity(total_nnz);
+    row_ptr.push(0);
+
+    for pre in 0..base.nrows() {
+        for &post in base.row_cols(pre) {
+            for &(anchor, lo, hi) in &windows {
+                let d = if cfg.anchor_jitter == 0 || lo == hi {
+                    anchor
+                } else {
+                    let span = cfg.anchor_jitter.saturating_mul(2).saturating_add(1) as usize;
+                    let draw = rng.gen_index(span) as Tick;
+                    let shifted = anchor
+                        .saturating_add(draw)
+                        .saturating_sub(cfg.anchor_jitter);
+                    shifted.clamp(lo, hi)
+                };
+                col.push(post);
+                weights.push(cfg.init_weight);
+                delays.push(d);
+                delay_windows.push((lo, hi));
+            }
+        }
+        row_ptr.push(col.len() as u32);
+    }
+
+    let conn = Csr::from_parts_with_ncols(row_ptr, col, base.ncols())
+        .expect("delay-bank expansion produced valid sorted CSR");
+    DelayBankWiring {
+        conn,
+        weights,
+        delays,
+        delay_windows,
+    }
+}
+
+/// Generate a multi-area CSR via [`wire`] and expand each logical pair into a
+/// compact `cfg.taps`-tap coarse delay bank spanning `[1, cfg.max_delay]`.
+///
+/// Deterministic for a given `(role, pos, prior, cfg)` (`GC3`).
+pub fn wire_delay_banks(
+    role: AreaRole,
+    pos: Pos,
+    prior: &WiringPrior,
+    cfg: DelayBankConfig,
+) -> DelayBankWiring {
+    let base = wire(role, pos, prior);
+    let seed = prior.seed
+        ^ ((role as u64) << 48)
+        ^ ((pos.area_index as u64) << 32)
+        ^ ((cfg.taps as u64) << 16)
+        ^ cfg.max_delay;
+    expand_csr_with_delay_banks(&base, cfg, seed)
+}
+
 #[cfg(test)]
 mod parity_tests {
     use super::*;
@@ -485,5 +646,38 @@ mod parity_tests {
             }
         }
         assert_eq!(checked, 27);
+    }
+
+    #[test]
+    fn delay_bank_wiring_covers_full_window_and_is_gc3_deterministic() {
+        let areas = vec![0..16u32, 16..32u32];
+        let prior = WiringPrior::new(0x5EED_D31A, areas, 0.25, 0.1).with_max_fan_out(8);
+        let cfg = DelayBankConfig::new(4, 20)
+            .with_anchor_jitter(1)
+            .with_init_weight(0.25);
+
+        // Anchor windows partition [1, 20] completely with no gaps.
+        let mut covered = [false; 20];
+        for tap in 0..cfg.taps {
+            let (anchor, lo, hi) = cfg.anchor_window(tap);
+            assert!(1 <= lo && lo <= anchor && anchor <= hi && hi <= cfg.max_delay);
+            for d in lo..=hi {
+                covered[(d - 1) as usize] = true;
+            }
+        }
+        assert!(covered.iter().all(|&c| c));
+
+        let a = wire_delay_banks(AreaRole::Association, Pos::new(0), &prior, cfg);
+        let b = wire_delay_banks(AreaRole::Association, Pos::new(0), &prior, cfg);
+        assert_eq!(a, b, "delay-bank wiring must be GC3 deterministic");
+
+        let base = wire(AreaRole::Association, Pos::new(0), &prior);
+        assert_eq!(a.conn.nnz(), base.nnz() * cfg.taps);
+        assert_eq!(a.weights.len(), a.conn.nnz());
+        assert_eq!(a.delays.len(), a.conn.nnz());
+        assert_eq!(a.delay_windows.len(), a.conn.nnz());
+        for (&d, &(lo, hi)) in a.delays.iter().zip(&a.delay_windows) {
+            assert!(d >= 1 && d >= lo && d <= hi && hi <= cfg.max_delay);
+        }
     }
 }
