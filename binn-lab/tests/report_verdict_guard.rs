@@ -67,16 +67,34 @@ fn contains_placeholder(cell: &str) -> bool {
     cell.contains('{') && cell.contains('}')
 }
 
-fn collect_sources(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+fn suite_src_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .join("binn-suite")
+        .join("src")
+}
+
+fn collect_sources_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
-        panic!("cannot read experiments dir: {}", dir.display());
+        panic!("cannot read source dir: {}", dir.display());
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        if path.is_dir() {
+            collect_sources_recursive(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
             out.push(path);
         }
+    }
+}
+
+fn collect_sources(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    collect_sources_recursive(dir, &mut out);
+    let suite_dir = suite_src_dir();
+    if suite_dir.is_dir() {
+        collect_sources_recursive(&suite_dir, &mut out);
     }
     out.sort();
     out

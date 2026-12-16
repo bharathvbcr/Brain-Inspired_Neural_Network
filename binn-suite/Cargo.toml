@@ -1,0 +1,14 @@
+[package]
+name = "binn-suite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BINN compile-time enforced multi-domain benchmark suite, SOTA registry, and scorecard serializer"
+
+[dependencies]
+binn-core = { workspace = true }
+binn-engine = { workspace = true }
+binn-areas = { workspace = true }
+binn-learn = { workspace = true }
+binn-data = { workspace = true }
+binn-lab = { workspace = true }

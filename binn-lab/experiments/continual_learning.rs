@@ -1,18 +1,28 @@
-//! Class-Incremental Continual Learning Benchmark (Tier 3).
+//! Class-Incremental Continual Learning Benchmark (Tier 3) — compatibility shim.
 //!
-//! Evaluates forward transfer vs catastrophic forgetting rate when tasks are
-//! presented sequentially without experience replay memory.
-//!
-//! Compares:
-//! - Online Local Learning (Online Learned B_i Alignment)
-//! - Global BPTT without Replay Memory
+//! Canonical multi-domain execution now lives in `binn-suite`
+//! (`cargo run --locked --release -p binn-suite -- run --domain continual_learning`).
+//! This legacy shim preserves the `continual-learning` binary name and its
+//! matched feedforward arm/ceiling construction (`MatchedRlLearnedFb` vs
+//! `MatchedGradient::new_feedforward`), while auditing its readout through
+//! [`binn_lab::guards::ReadoutAudit`] and [`binn_lab::guards::Verdict::evaluate`].
 
 use std::process::ExitCode;
 
+use binn_lab::guards::{ReadoutAudit, StimulusProbe, Verdict};
 use binn_lab::{freeze_trials, samples_to_gradient_examples, Config};
 use binn_learn::{MatchedGradient, MatchedRlLearnedFb, DEFAULT_MATCHED_BETA};
 
 const EXPERIMENT_NAME: &str = "continual-learning";
+const RETENTION_FLOOR: f32 = 0.55;
+
+fn audit_predictions(preds: &[bool], truths: &[bool], rates: &[Vec<f32>]) -> ReadoutAudit {
+    let mut probe = StimulusProbe::new();
+    for r in rates {
+        probe.observe_f32(r);
+    }
+    ReadoutAudit::new(preds, truths, Some(&probe))
+}
 
 fn main() -> ExitCode {
     let n_tasks = 3;
@@ -40,9 +50,9 @@ fn main() -> ExitCode {
     let mut bptt =
         MatchedGradient::new_feedforward(hidden, 0.05, DEFAULT_MATCHED_BETA, master_seed);
 
-    for t_idx in 0..n_tasks {
-        let train_data = samples_to_gradient_examples(&splits[t_idx].train);
-        let test_data = samples_to_gradient_examples(&splits[t_idx].test);
+    for (t_idx, current_split) in splits.iter().enumerate() {
+        let train_data = samples_to_gradient_examples(&current_split.train);
+        let test_data = samples_to_gradient_examples(&current_split.test);
 
         let r_fb = learned_fb.train_and_evaluate(epochs_per_task, &train_data, &test_data);
         let r_bptt = bptt.train_and_evaluate(epochs_per_task, &train_data, &test_data);
@@ -57,17 +67,36 @@ fn main() -> ExitCode {
         // Evaluate retention on previous tasks
         for (prev_t, split) in splits.iter().enumerate().take(t_idx + 1) {
             let prev_test = samples_to_gradient_examples(&split.test);
-            let acc_fb = learned_fb.evaluate(&prev_test);
-            let acc_bptt = bptt.evaluate(&prev_test);
+            let (fb_p, fb_t, fb_r) = learned_fb.evaluate_predictions(&prev_test);
+            let (bp_p, bp_t, bp_r) = bptt.evaluate_predictions(&prev_test);
+            let fb_audit = audit_predictions(&fb_p, &fb_t, &fb_r);
+            let bp_audit = audit_predictions(&bp_p, &bp_t, &bp_r);
             println!(
                 "   -> Retention on Task {}: LearnedFB={:.4} | BPTT={:.4}",
                 prev_t + 1,
-                acc_fb,
-                acc_bptt
+                fb_audit.accuracy,
+                bp_audit.accuracy
             );
         }
     }
 
+    let all_tests: Vec<_> = splits
+        .iter()
+        .flat_map(|s| samples_to_gradient_examples(&s.test))
+        .collect();
+    let (fb_p, fb_t, fb_r) = learned_fb.evaluate_predictions(&all_tests);
+    let (bp_p, bp_t, bp_r) = bptt.evaluate_predictions(&all_tests);
+    let fb_audit = audit_predictions(&fb_p, &fb_t, &fb_r);
+    let bptt_audit = audit_predictions(&bp_p, &bp_t, &bp_r);
+    let fb_verdict = Verdict::evaluate(&fb_audit, RETENTION_FLOOR, true);
+    let bptt_verdict = Verdict::evaluate(&bptt_audit, RETENTION_FLOOR, true);
+
+    println!("\nPooled Retention Audit (n={}):", all_tests.len());
+    println!("  LearnedFB: {fb_audit} -> verdict={}", fb_verdict.label());
+    println!(
+        "  BPTT:      {bptt_audit} -> verdict={}",
+        bptt_verdict.label()
+    );
     println!("\nContinual Learning Evaluation Complete.");
     ExitCode::SUCCESS
 }
