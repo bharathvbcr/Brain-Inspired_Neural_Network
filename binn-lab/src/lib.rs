@@ -51,6 +51,7 @@ pub mod shd_dense;
 pub mod shd_sweep_runner;
 pub mod timestamp;
 pub mod transfer_harness;
+pub mod tuner;
 
 pub use c2_config::{C2Config, C2_EXPERIMENT, C2_HASH_PREFIX, C2_PROTOCOL_VERSION};
 pub use c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_HASH_PREFIX, C3_BPTT_PROTOCOL_VERSION};
@@ -73,7 +74,7 @@ pub use config::{
     C1_STRUCTURED_FB_FINTH_EXPERIMENT_PREFIX, C1_STRUCTURED_FB_FINTH_PROTOCOL_VERSION,
     C1_STRUCTURED_FB_PROTOCOL_VERSION, C1_STRUCTURED_FB_SOFT_EXPERIMENT_PREFIX,
     C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION, C1_STRUCTURED_FB_TEACH_EXPERIMENT_PREFIX,
-    C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION,
+    C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION, C1_TUNED_EXPERIMENT_PREFIX, C1_TUNED_PROTOCOL_VERSION,
 };
 pub use credit_config::{
     CreditArm, CreditConfig, CREDIT_DFA_PROTOCOL_VERSION, CREDIT_EPROP_PROTOCOL_VERSION,
@@ -147,10 +148,11 @@ pub use rl_match_config::{
     C1_RL_PROTOCOL_VERSION,
 };
 pub use runner::{
-    freeze_trials, mean, mean_or_nan, mean_var, samples_to_dense_temporal_examples,
-    samples_to_gradient_examples, std_error, temporal_order_to_dense_examples,
-    temporal_order_to_shd_examples, BudgetDisclosure, C1Report, ConditionLabel, FrozenSplit,
-    GateG2Verdict, MacProbeDiagnostics, PairedSummary, RunRecord, Runner, SeedResult,
+    freeze_trials, freeze_trials_with_val, mean, mean_or_nan, mean_var,
+    samples_to_dense_temporal_examples, samples_to_gradient_examples, std_error,
+    temporal_order_to_dense_examples, temporal_order_to_shd_examples, BudgetDisclosure, C1Report,
+    ConditionLabel, FrozenSplit, FrozenValSplit, GateG2Verdict, MacProbeDiagnostics, PairedSummary,
+    RunRecord, Runner, SeedResult,
 };
 pub use runner_c2::{C2Report, C2Runner, C2SeedResult, GateG3Verdict, OverlapIntervention};
 pub use runner_c3::{
@@ -206,4 +208,9 @@ pub use transfer_harness::{
     MicroTrace, Selection, ThresholdReset, Timing, TraceMode, TransferEval, TransferModel,
     TransferPole, MICRO_TOLERANCE, TRACE_TAU_E, TRANSFER_HASH_PREFIX, TRANSFER_K,
     TRANSFER_PROTOCOL_VERSION,
+};
+pub use tuner::{
+    add_work_counters, default_adam_lr_grid, default_lr_grid, default_shd_peak_lr_grid,
+    partition_stratified_train_val, partition_train_val, render_tuning_ledgers_markdown,
+    CandidateScore, TuningOutcome, TuningSelection, ValidationTuner, DEFAULT_VAL_FRACTION,
 };

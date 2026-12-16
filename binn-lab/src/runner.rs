@@ -221,12 +221,26 @@ pub struct C1Report {
     pub budgets: Vec<(ConditionLabel, BudgetDisclosure)>,
     pub emitted: Vec<RunRecord>,
     pub plot_notes: Vec<String>,
+    /// Validation-split tuning ledgers (populated only for opt-in tuned presets).
+    pub tuning_ledgers: Vec<crate::tuner::TuningOutcome<f32>>,
 }
 
 /// Frozen train/test identities shared by every condition for one seed.
 #[derive(Clone, Debug)]
 pub struct FrozenSplit {
     pub train: Vec<(Vec<Sample>, u32)>,
+    pub test: Vec<(Vec<Sample>, u32)>,
+}
+
+/// Frozen three-way train/validation/test split for tuned baseline runs.
+///
+/// Constructed from [`freeze_trials`] so `test` is bit-identical to the legacy
+/// two-way split while `train` is deterministically partitioned into
+/// `(train, val)` via ChaCha12.
+#[derive(Clone, Debug)]
+pub struct FrozenValSplit {
+    pub train: Vec<(Vec<Sample>, u32)>,
+    pub val: Vec<(Vec<Sample>, u32)>,
     pub test: Vec<(Vec<Sample>, u32)>,
 }
 
@@ -335,6 +349,7 @@ impl Runner {
         let mut positive_control_acc = Vec::new();
         let mut budget_acc: Vec<(ConditionLabel, BudgetDisclosure)> = Vec::new();
         let mut cf_totals: Option<CounterfactualDiagnostics> = None;
+        let mut tuning_ledgers: Vec<crate::tuner::TuningOutcome<f32>> = Vec::new();
 
         for seed in config.seeds() {
             let split = freeze_trials(config, seed);
@@ -363,20 +378,46 @@ impl Runner {
             } else {
                 None
             };
-            let grad = run_condition_prefer_isolated(
-                config,
-                seed,
-                ConditionLabel::GradientReference,
-                &split,
-                None,
-            );
-            let eprop = run_condition_prefer_isolated(
-                config,
-                seed,
-                ConditionLabel::EligibilityReference,
-                &split,
-                None,
-            );
+            let grad = if config.is_tuned_protocol() {
+                run_labeled_condition(
+                    config,
+                    seed,
+                    ConditionLabel::GradientReference,
+                    &split,
+                    None,
+                )
+            } else {
+                run_condition_prefer_isolated(
+                    config,
+                    seed,
+                    ConditionLabel::GradientReference,
+                    &split,
+                    None,
+                )
+            };
+            let eprop = if config.is_tuned_protocol() {
+                run_labeled_condition(
+                    config,
+                    seed,
+                    ConditionLabel::EligibilityReference,
+                    &split,
+                    None,
+                )
+            } else {
+                run_condition_prefer_isolated(
+                    config,
+                    seed,
+                    ConditionLabel::EligibilityReference,
+                    &split,
+                    None,
+                )
+            };
+            if let Some(ledger) = grad.tuning_ledger.clone() {
+                tuning_ledgers.push(ledger);
+            }
+            if let Some(ledger) = eprop.tuning_ledger.clone() {
+                tuning_ledgers.push(ledger);
+            }
             positive_control_acc.push(run_positive_control(config, seed));
 
             let mut cond_outcomes: Vec<(ConditionLabel, &CondOutcome)> = vec![
@@ -485,6 +526,7 @@ impl Runner {
             budgets: budget_acc,
             emitted,
             plot_notes,
+            tuning_ledgers,
         }
     }
 
@@ -821,6 +863,11 @@ impl Runner {
             config.activity_sparsity_max,
             config.nominal_activity_fraction()
         ));
+        if !report.tuning_ledgers.is_empty() {
+            md.push_str(&crate::tuner::render_tuning_ledgers_markdown(
+                &report.tuning_ledgers,
+            ));
+        }
         md.push_str("## Parameter / compute budgets\n\n");
         md.push_str("| condition | n_cells | n_params | wall_secs | peak_rss_bytes | work_per_accuracy | spikes | deliveries | cell_updates | plasticity | event_work | naive_activity_work | work_vs_activity |\n");
         md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
@@ -928,6 +975,7 @@ struct CondOutcome {
     weight_trace: Vec<f64>,
     mac_probe: Option<MacProbeDiagnostics>,
     counterfactual: Option<CounterfactualDiagnostics>,
+    tuning_ledger: Option<crate::tuner::TuningOutcome<f32>>,
 }
 
 pub fn freeze_trials(config: &Config, seed: u64) -> FrozenSplit {
@@ -936,6 +984,23 @@ pub fn freeze_trials(config: &Config, seed: u64) -> FrozenSplit {
     let mut task_te = CoincidenceTask::new(seed ^ 0x7E57_0001, config.sequence_len, config.max_lag);
     let test = (0..config.n_test).map(|_| task_te.next_trial()).collect();
     FrozenSplit { train, test }
+}
+
+/// Deterministically construct a three-way `(inner_train, val, test)` split
+/// without modifying [`freeze_trials`].
+pub fn freeze_trials_with_val(config: &Config, seed: u64, val_fraction: f32) -> FrozenValSplit {
+    let base = freeze_trials(config, seed);
+    let (train, val) = crate::tuner::partition_stratified_train_val(
+        &base.train,
+        val_fraction,
+        seed ^ 0xC15A_1D00_0001,
+        |(_, label)| *label,
+    );
+    FrozenValSplit {
+        train,
+        val,
+        test: base.test,
+    }
 }
 
 #[cfg(test)]
@@ -1092,6 +1157,7 @@ fn parse_condition_json(line: &str) -> Option<CondOutcome> {
         weight_steps: Vec::new(),
         weight_trace: Vec::new(),
         mac_probe: None,
+        tuning_ledger: None,
     })
 }
 
@@ -1196,22 +1262,6 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
     );
     let train = samples_to_gradient_examples(&split.train);
     let test = samples_to_gradient_examples(&split.test);
-    let wall = Instant::now();
-    let rss0 = peak_rss_bytes();
-    let report = if config.use_surrogate_lif_reference {
-        let mut r = SurrogateLifReference::new(
-            config.n_hidden,
-            config.bptt_lr,
-            config.surrogate_beta,
-            seed,
-        );
-        r.train_and_evaluate(config.bptt_epochs, &train, &test)
-    } else {
-        let mut r = BpttBaseline::new(config.bptt_lr, seed);
-        r.train_and_evaluate(config.bptt_epochs, &train, &test)
-    };
-    let wall_secs = wall.elapsed().as_secs_f64();
-    let peak_rss = peak_rss_bytes().max(rss0);
     let n_params = if config.use_surrogate_lif_reference {
         // win + wrec + wout + bias
         config.n_hidden * 2 + config.n_hidden * config.n_hidden + config.n_hidden + 1
@@ -1219,6 +1269,59 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
         // tanh RNN: hard-coded H=4 in BpttBaseline
         4 * 2 + 4 * 4 + 4 + 1
     };
+
+    let (chosen_lr, selection) = if config.is_tuned_protocol() {
+        let val_split = freeze_trials_with_val(config, seed, crate::tuner::DEFAULT_VAL_FRACTION);
+        let inner_train = samples_to_gradient_examples(&val_split.train);
+        let val = samples_to_gradient_examples(&val_split.val);
+        let grid = crate::tuner::default_lr_grid(config.quick);
+        let tuner = crate::tuner::ValidationTuner::from_lrs(
+            format!("gradient-reference(seed={seed:#x})"),
+            &grid,
+            seed ^ 0x6AAD_70AE,
+        );
+        let sel = tuner.select(|&lr, cand_seed| {
+            let rep = if config.use_surrogate_lif_reference {
+                let mut r = SurrogateLifReference::new(
+                    config.n_hidden,
+                    lr,
+                    config.surrogate_beta,
+                    cand_seed,
+                );
+                r.train_and_evaluate(config.bptt_epochs, &inner_train, &val)
+            } else {
+                let mut r = BpttBaseline::new(lr, cand_seed);
+                r.train_and_evaluate(config.bptt_epochs, &inner_train, &val)
+            };
+            let work = WorkCounters {
+                source_spikes: 0,
+                synaptic_deliveries: (config.bptt_epochs * inner_train.len() * config.sequence_len)
+                    as u64,
+                cell_updates: (config.bptt_epochs
+                    * inner_train.len()
+                    * config.n_hidden
+                    * config.sequence_len) as u64,
+                plasticity_updates: (config.bptt_epochs * inner_train.len() * n_params) as u64,
+            };
+            (rep.accuracy, work)
+        });
+        (sel.selected, Some(sel))
+    } else {
+        (config.bptt_lr, None)
+    };
+
+    let wall = Instant::now();
+    let rss0 = peak_rss_bytes();
+    let report = if config.use_surrogate_lif_reference {
+        let mut r =
+            SurrogateLifReference::new(config.n_hidden, chosen_lr, config.surrogate_beta, seed);
+        r.train_and_evaluate(config.bptt_epochs, &train, &test)
+    } else {
+        let mut r = BpttBaseline::new(chosen_lr, seed);
+        r.train_and_evaluate(config.bptt_epochs, &train, &test)
+    };
+    let wall_secs = wall.elapsed().as_secs_f64();
+    let peak_rss = peak_rss_bytes().max(rss0);
     let work = WorkCounters {
         source_spikes: 0,
         synaptic_deliveries: (config.bptt_epochs * train.len() * config.sequence_len) as u64,
@@ -1227,25 +1330,32 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
         plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
     };
     let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy.max(1e-6) as f64);
+    let mut budget = BudgetDisclosure {
+        n_cells: config.n_hidden + 2,
+        n_params,
+        work,
+        wall_secs,
+        peak_rss_bytes: peak_rss,
+        work_per_accuracy: wpa,
+    };
+    let tuning_ledger = selection.map(|sel| {
+        let outcome = sel.finish_with_test(report.accuracy);
+        outcome.add_tuning_work_to_budget(&mut budget);
+        outcome
+    });
     CondOutcome {
         // Eligibility reference: same — no competition to be near-missed.
         counterfactual: None,
         accuracy: report.accuracy,
         activity_sparsity: 1.0,
         n_params,
-        budget: BudgetDisclosure {
-            n_cells: config.n_hidden + 2,
-            n_params,
-            work,
-            wall_secs,
-            peak_rss_bytes: peak_rss,
-            work_per_accuracy: wpa,
-        },
+        budget,
         raster_t: Vec::new(),
         raster_cell: Vec::new(),
         weight_steps: Vec::new(),
         weight_trace: Vec::new(),
         mac_probe: None,
+        tuning_ledger,
     }
 }
 
@@ -1256,18 +1366,54 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
     );
     let train = samples_to_gradient_examples(&split.train);
     let test = samples_to_gradient_examples(&split.test);
+    let n_params = config.n_hidden * 2 + config.n_hidden + 1;
+
+    let (chosen_lr, selection) = if config.is_tuned_protocol() {
+        let val_split = freeze_trials_with_val(config, seed, crate::tuner::DEFAULT_VAL_FRACTION);
+        let inner_train = samples_to_gradient_examples(&val_split.train);
+        let val = samples_to_gradient_examples(&val_split.val);
+        let grid = crate::tuner::default_lr_grid(config.quick);
+        let tuner = crate::tuner::ValidationTuner::from_lrs(
+            format!("eligibility-reference(seed={seed:#x})"),
+            &grid,
+            seed ^ 0xE700_70AE,
+        );
+        let sel = tuner.select(|&lr, cand_seed| {
+            let mut r = EpropReference::new(
+                config.n_hidden,
+                lr,
+                config.surrogate_beta,
+                cand_seed ^ 0xE700_4EF1,
+            );
+            let rep = r.train_and_evaluate(config.bptt_epochs, &inner_train, &val);
+            let work = WorkCounters {
+                source_spikes: 0,
+                synaptic_deliveries: (config.bptt_epochs * inner_train.len() * config.sequence_len)
+                    as u64,
+                cell_updates: (config.bptt_epochs
+                    * inner_train.len()
+                    * config.n_hidden
+                    * config.sequence_len) as u64,
+                plasticity_updates: (config.bptt_epochs * inner_train.len() * n_params) as u64,
+            };
+            (rep.accuracy, work)
+        });
+        (sel.selected, Some(sel))
+    } else {
+        (config.bptt_lr, None)
+    };
+
     let wall = Instant::now();
     let rss0 = peak_rss_bytes();
     let mut r = EpropReference::new(
         config.n_hidden,
-        config.bptt_lr,
+        chosen_lr,
         config.surrogate_beta,
         seed ^ 0xE700_4EF1,
     );
     let report = r.train_and_evaluate(config.bptt_epochs, &train, &test);
     let wall_secs = wall.elapsed().as_secs_f64();
     let peak_rss = peak_rss_bytes().max(rss0);
-    let n_params = config.n_hidden * 2 + config.n_hidden + 1;
     let work = WorkCounters {
         source_spikes: 0,
         synaptic_deliveries: (config.bptt_epochs * train.len() * config.sequence_len) as u64,
@@ -1276,6 +1422,19 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
         plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
     };
     let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy.max(1e-6) as f64);
+    let mut budget = BudgetDisclosure {
+        n_cells: config.n_hidden + 2,
+        n_params,
+        work,
+        wall_secs,
+        peak_rss_bytes: peak_rss,
+        work_per_accuracy: wpa,
+    };
+    let tuning_ledger = selection.map(|sel| {
+        let outcome = sel.finish_with_test(report.accuracy);
+        outcome.add_tuning_work_to_budget(&mut budget);
+        outcome
+    });
     CondOutcome {
         // Gradient reference: dense BPTT, no k-WTA competition, so there is
         // no boundary and no near-miss. Not recorded rather than recorded zero.
@@ -1283,19 +1442,13 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
         accuracy: report.accuracy,
         activity_sparsity: 1.0,
         n_params,
-        budget: BudgetDisclosure {
-            n_cells: config.n_hidden + 2,
-            n_params,
-            work,
-            wall_secs,
-            peak_rss_bytes: peak_rss,
-            work_per_accuracy: wpa,
-        },
+        budget,
         raster_t: Vec::new(),
         raster_cell: Vec::new(),
         weight_steps: Vec::new(),
         weight_trace: Vec::new(),
         mac_probe: None,
+        tuning_ledger,
     }
 }
 
@@ -1939,6 +2092,7 @@ fn run_spiking_condition(
                 empty_winner_trials as f32 / sparsity_trials as f32
             },
         }),
+        tuning_ledger: None,
     }
 }
 
@@ -4209,6 +4363,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            tuning_ledgers: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &cfg);
         assert!(md.contains("INVALID_HARNESS"));
@@ -4304,6 +4459,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            tuning_ledgers: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &iso);
         assert!(md.contains("Trial-isolation protocol"));
@@ -4403,6 +4559,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            tuning_ledgers: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &spike);
         assert!(md.contains("Natural-hidden-spiking protocol"));
@@ -4445,6 +4602,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            tuning_ledgers: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &spike_s);
         assert!(md.contains("Calibrated natural-spiking protocol"));
@@ -4496,6 +4654,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            tuning_ledgers: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &cfg);
         assert!(md.contains("Assembly-Calculus `project` protocol") || md.contains("project"));
@@ -4537,6 +4696,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            tuning_ledgers: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &rfb);
         assert!(md.contains("Live `ReinforceFeedback` protocol"));
@@ -4627,6 +4787,7 @@ mod tests {
                 budgets: Vec::new(),
                 emitted: Vec::new(),
                 plot_notes: Vec::new(),
+                tuning_ledgers: Vec::new(),
             };
             let md = Runner::render_results_markdown(&report, &cfg);
             assert!(
@@ -4712,5 +4873,28 @@ mod tests {
         assert!((soft_readout_policy(0.0, 0.0) - 0.5).abs() < 1e-6);
         assert!(soft_readout_policy(0.0, 5.0) > 0.9);
         assert!(soft_readout_policy(5.0, 0.0) < 0.1);
+    }
+
+    #[test]
+    fn c1_tuned_quick_is_deterministic_and_emits_tuning_ledger() {
+        let cfg = Config::c1_tuned_quick();
+        assert!(cfg.is_tuned_protocol());
+        assert_ne!(cfg.hash_string(), Config::c1_quick().hash_string());
+        let mut r1 = Runner::new();
+        let mut r2 = Runner::new();
+        let rep1 = r1.run_c1(&cfg);
+        let rep2 = r2.run_c1(&cfg);
+        assert_eq!(rep1.seeds, rep2.seeds);
+        assert_eq!(rep1.tuning_ledgers.len(), cfg.n_seeds * 2);
+        for (a, b) in rep1.tuning_ledgers.iter().zip(&rep2.tuning_ledgers) {
+            assert_eq!(a.selected_index, b.selected_index);
+            assert_eq!(a.selected.to_bits(), b.selected.to_bits());
+            assert_eq!(a.best_val_accuracy.to_bits(), b.best_val_accuracy.to_bits());
+            assert_eq!(a.test_accuracy.to_bits(), b.test_accuracy.to_bits());
+            assert!(a.tuning_work.plasticity_updates > 0);
+        }
+        let md = Runner::render_results_markdown(&rep1, &cfg);
+        assert!(md.contains("Validation-Split Tuning Ledger"));
+        assert!(md.contains("Single-shot test accuracy"));
     }
 }

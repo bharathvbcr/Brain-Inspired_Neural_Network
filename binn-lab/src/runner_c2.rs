@@ -12,13 +12,17 @@ use std::collections::BTreeSet;
 use binn_areas::{k_wta, wire, Area, AreaRole, Pos, WiringPrior};
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
-    ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample,
+    ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample, WorkCounters,
 };
 use binn_engine::{CellId, Engine};
 use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL};
 
 use crate::c2_config::C2Config;
-use crate::runner::clear_eligibility;
+use crate::runner::{clear_eligibility, BudgetDisclosure};
+use crate::tuner::{
+    add_work_counters, default_lr_grid, partition_train_val, render_tuning_ledgers_markdown,
+    TuningOutcome, ValidationTuner, DEFAULT_VAL_FRACTION,
+};
 
 /// Preregistered overlap interventions (U14): mechanistic, not correlation alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +112,10 @@ pub struct C2Report {
     pub intervention_direction_ok: bool,
     pub below_baseline: bool,
     pub verdict: GateG3Verdict,
+    /// Tuning ledgers for baseline arms when running a tuned preset.
+    pub tuning_ledgers: Vec<TuningOutcome<f32>>,
+    /// Aggregated tuning compute disclosure (present when `tuning_ledgers` is non-empty).
+    pub tuning_budget: Option<BudgetDisclosure>,
 }
 
 /// C2 experiment runner.
@@ -130,9 +138,39 @@ impl C2Runner {
         );
 
         let mut seeds = Vec::with_capacity(config.n_seeds);
+        let mut tuning_ledgers = Vec::new();
         for seed in config.seeds() {
-            seeds.push(run_c2_seed(config, seed));
+            let (seed_res, ledger) = run_c2_seed(config, seed);
+            seeds.push(seed_res);
+            if let Some(l) = ledger {
+                tuning_ledgers.push(l);
+            }
         }
+        let tuning_budget = if tuning_ledgers.is_empty() {
+            None
+        } else {
+            let mut total_work = WorkCounters::default();
+            let mut total_wall = 0.0f64;
+            for l in &tuning_ledgers {
+                total_work = add_work_counters(total_work, l.tuning_work);
+                total_wall += l.tuning_wall_secs;
+            }
+            let n_params = seeds.first().map(|s| s.n_params_baseline).unwrap_or(0);
+            let mean_acc = mean_f32(seeds.iter().map(|s| s.final_accuracy_baseline));
+            let wpa = Metrics::work_per_accuracy(
+                total_work,
+                binn_data::WorkCosts::unit(),
+                mean_acc.max(1e-6) as f64,
+            );
+            Some(BudgetDisclosure {
+                n_cells: config.stream.n_features + config.stream.n_classes,
+                n_params,
+                work: total_work,
+                wall_secs: total_wall,
+                peak_rss_bytes: 0,
+                work_per_accuracy: wpa,
+            })
+        };
 
         let mean_forgetting_local = mean_f32(seeds.iter().map(|s| s.mean_forgetting_local));
         let mean_forgetting_baseline = mean_f32(seeds.iter().map(|s| s.mean_forgetting_baseline));
@@ -166,6 +204,8 @@ impl C2Runner {
             intervention_direction_ok,
             below_baseline,
             verdict,
+            tuning_ledgers,
+            tuning_budget,
         }
     }
 
@@ -237,6 +277,7 @@ impl C2Runner {
             ));
         }
         md.push('\n');
+        md.push_str(&render_tuning_ledgers_markdown(&report.tuning_ledgers));
         md.push_str(
             "## Preregistered interventions\n\n\
              - `force-high` / `force-low`: bias k-WTA toward / away from earlier class assemblies \
@@ -264,26 +305,29 @@ fn mean_f32(iter: impl Iterator<Item = f32>) -> f32 {
     }
 }
 
-fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
+fn run_c2_seed(config: &C2Config, seed: u64) -> (C2SeedResult, Option<TuningOutcome<f32>>) {
     let natural = run_local_continual(config, seed, OverlapIntervention::None);
     let high = run_local_continual(config, seed, OverlapIntervention::ForceHigh);
     let low = run_local_continual(config, seed, OverlapIntervention::ForceLow);
     let shuffle = run_local_continual(config, seed, OverlapIntervention::ShuffleOverlap);
-    let baseline = run_baseline_continual(config, seed);
+    let (baseline, ledger) = run_baseline_continual(config, seed);
 
-    C2SeedResult {
-        seed,
-        mean_forgetting_local: natural.mean_forgetting,
-        mean_forgetting_baseline: baseline.mean_forgetting,
-        forgetting_force_high: high.mean_forgetting,
-        forgetting_force_low: low.mean_forgetting,
-        forgetting_shuffle: shuffle.mean_forgetting,
-        mean_assembly_overlap: natural.mean_overlap,
-        n_params_local: natural.n_params,
-        n_params_baseline: baseline.n_params,
-        final_accuracy_local: natural.final_accuracy,
-        final_accuracy_baseline: baseline.final_accuracy,
-    }
+    (
+        C2SeedResult {
+            seed,
+            mean_forgetting_local: natural.mean_forgetting,
+            mean_forgetting_baseline: baseline.mean_forgetting,
+            forgetting_force_high: high.mean_forgetting,
+            forgetting_force_low: low.mean_forgetting,
+            forgetting_shuffle: shuffle.mean_forgetting,
+            mean_assembly_overlap: natural.mean_overlap,
+            n_params_local: natural.n_params,
+            n_params_baseline: baseline.n_params,
+            final_accuracy_local: natural.final_accuracy,
+            final_accuracy_baseline: baseline.final_accuracy,
+        },
+        ledger,
+    )
 }
 
 struct ContinualOutcome {
@@ -293,19 +337,14 @@ struct ContinualOutcome {
     n_params: usize,
 }
 
-fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
+fn run_baseline_continual_with_lr(config: &C2Config, seed: u64, lr: f32) -> ContinualOutcome {
     let mut stream_cfg = config.stream.clone();
     stream_cfg.seed ^= seed;
     let mut stream = ClassIncrementalStream::new(stream_cfg);
     let n_in = config.stream.n_features;
     let n_classes = config.stream.n_classes;
-    let mut baseline = C2ReplayBaseline::new(
-        n_in,
-        n_classes,
-        config.baseline_lr,
-        config.baseline_replay_capacity,
-        seed,
-    );
+    let mut baseline =
+        C2ReplayBaseline::new(n_in, n_classes, lr, config.baseline_replay_capacity, seed);
 
     let mut acc_after_learn = vec![0.0f32; n_classes];
     let mut forgettings = Vec::new();
@@ -348,6 +387,84 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
         final_accuracy: final_acc,
         n_params: baseline.n_params(),
     }
+}
+
+fn run_baseline_continual(
+    config: &C2Config,
+    seed: u64,
+) -> (ContinualOutcome, Option<TuningOutcome<f32>>) {
+    if !config.is_tuned() {
+        return (
+            run_baseline_continual_with_lr(config, seed, config.baseline_lr),
+            None,
+        );
+    }
+
+    // Build per-phase inner_train / phase_val splits strictly from training batches
+    // (never touching probe_class test data during hyperparameter selection).
+    let mut stream_cfg = config.stream.clone();
+    stream_cfg.seed ^= seed;
+    let mut stream = ClassIncrementalStream::new(stream_cfg);
+    let n_in = config.stream.n_features;
+    let n_classes = config.stream.n_classes;
+    type PhaseSplit = (Vec<ClassIncExample>, Vec<(Vec<f32>, u32)>);
+    let mut phase_splits: Vec<PhaseSplit> = Vec::new();
+    while !stream.exhausted() {
+        let class = stream.phase();
+        let batch = stream.drain_phase_train();
+        let (inner_train, val_ex) = partition_train_val(
+            &batch,
+            DEFAULT_VAL_FRACTION,
+            seed ^ 0xC270_AE01 ^ (class as u64),
+        );
+        let val_pairs: Vec<(Vec<f32>, u32)> = val_ex
+            .iter()
+            .map(|e| (e.flat_features(), e.label))
+            .collect();
+        phase_splits.push((inner_train, val_pairs));
+        if !stream.advance_phase() {
+            break;
+        }
+    }
+
+    let grid = default_lr_grid(config.quick);
+    let tuner = ValidationTuner::from_lrs(
+        format!("c2_replay_baseline_seed_{seed}"),
+        &grid,
+        seed ^ 0xC270_AE02,
+    );
+    let selection = tuner.select(|&lr, cand_seed| {
+        let mut model = C2ReplayBaseline::new(
+            n_in,
+            n_classes,
+            lr,
+            config.baseline_replay_capacity,
+            cand_seed,
+        );
+        let mut updates = 0u64;
+        for (inner_train, _) in &phase_splits {
+            for ex in inner_train {
+                model.observe(&ex.flat_features(), ex.label);
+                updates += 1;
+            }
+        }
+        let mut val_acc = 0.0f32;
+        for (_, val_pairs) in &phase_splits {
+            val_acc += model.accuracy(val_pairs);
+        }
+        val_acc /= phase_splits.len().max(1) as f32;
+        (
+            val_acc,
+            WorkCounters {
+                plasticity_updates: updates,
+                ..WorkCounters::default()
+            },
+        )
+    });
+
+    let outcome = run_baseline_continual_with_lr(config, seed, selection.selected);
+    let ledger = selection.finish_with_test(outcome.final_accuracy);
+    (outcome, Some(ledger))
 }
 
 fn run_local_continual(
@@ -922,5 +1039,36 @@ mod tests {
             OverlapIntervention::ShuffleOverlap.as_str(),
             "shuffle-overlap"
         );
+    }
+
+    #[test]
+    fn c2_tuned_quick_is_deterministic_and_emits_tuning_ledger() {
+        let mut cfg = C2Config::c2_tuned_quick();
+        cfg.kill_gate_override = true;
+        cfg.stream = ClassIncConfig {
+            seed: 3,
+            n_classes: 3,
+            n_features: 3,
+            train_per_class: 8,
+            test_per_class: 4,
+            sequence_len: 2,
+            difficulty: 0.02,
+        };
+        cfg.n_seeds = 1;
+        cfg.n_hidden = 16;
+        cfg.k_wta = 1;
+        cfg.baseline_replay_capacity = 8;
+        let mut runner = C2Runner::new();
+        let a = runner.run_c2(&cfg);
+        let b = runner.run_c2(&cfg);
+        assert_eq!(a.tuning_ledgers.len(), 1);
+        assert_eq!(a.tuning_ledgers[0].selected, b.tuning_ledgers[0].selected);
+        assert_eq!(
+            a.tuning_ledgers[0].best_val_accuracy,
+            b.tuning_ledgers[0].best_val_accuracy
+        );
+        assert!(a.tuning_budget.is_some());
+        let md = C2Runner::render_results_markdown(&a, &cfg);
+        assert!(md.contains("## Validation-Split Tuning Ledger"));
     }
 }

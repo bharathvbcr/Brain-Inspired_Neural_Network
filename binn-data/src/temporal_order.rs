@@ -149,6 +149,88 @@ impl TemporalOrderSplit {
     }
 }
 
+/// Deterministic train / validation / test split with disjoint ChaCha12 seed streams.
+///
+/// Legacy [`TemporalOrderSplit::generate`] is untouched; `train` and `test` here
+/// use the exact same domain seeds as [`TemporalOrderSplit::generate`] while
+/// `validation` draws from an independent third seed stream so tuning never
+/// reads test data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TemporalOrderThreeWaySplit {
+    pub train: Vec<TemporalOrderExample>,
+    pub validation: Vec<TemporalOrderExample>,
+    pub test: Vec<TemporalOrderExample>,
+    pub difficulty: TemporalDifficulty,
+    pub seed: u64,
+}
+
+impl TemporalOrderThreeWaySplit {
+    /// Generate balanced train/validation/test splits. All sizes must be
+    /// non-zero multiples of four.
+    pub fn generate(
+        n_train: usize,
+        n_val: usize,
+        n_test: usize,
+        difficulty: TemporalDifficulty,
+        seed: u64,
+    ) -> Result<Self, String> {
+        validate_size(n_train)?;
+        validate_size(n_val)?;
+        validate_size(n_test)?;
+        if difficulty.jitter_radius > 3 {
+            return Err("temporal-order jitter radius must be <= 3".into());
+        }
+        if difficulty.distractor_events > 16 {
+            return Err("temporal-order distractors must be <= 16".into());
+        }
+        Ok(Self {
+            train: generate_examples(n_train, difficulty, seed ^ 0x7A11_0000_0000_0001),
+            validation: generate_examples(n_val, difficulty, seed ^ 0x5A1D_0000_0000_0001),
+            test: generate_examples(n_test, difficulty, seed ^ 0x7E57_0000_0000_0001),
+            difficulty,
+            seed,
+        })
+    }
+
+    /// Generate a three-way split with optional rate-accessibility markers.
+    pub fn generate_with_rate_accessibility(
+        n_train: usize,
+        n_val: usize,
+        n_test: usize,
+        difficulty: TemporalDifficulty,
+        seed: u64,
+        accessibility: RateAccessibility,
+    ) -> Result<Self, String> {
+        let mut split = Self::generate(n_train, n_val, n_test, difficulty, seed)?;
+        if accessibility == RateAccessibility::Accessible {
+            for example in split
+                .train
+                .iter_mut()
+                .chain(&mut split.validation)
+                .chain(&mut split.test)
+            {
+                add_rate_marker(example);
+            }
+        }
+        Ok(split)
+    }
+
+    /// Stable FNV-1a fingerprint covering train, validation, and test splits.
+    pub fn fingerprint(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        mix(&mut hash, self.seed);
+        mix(&mut hash, self.difficulty.jitter_radius as u64);
+        mix(&mut hash, self.difficulty.distractor_events as u64);
+        for ex in self.train.iter().chain(&self.validation).chain(&self.test) {
+            mix(&mut hash, ex.label as u64);
+            for &value in &ex.frames {
+                mix(&mut hash, value.to_bits() as u64);
+            }
+        }
+        hash
+    }
+}
+
 /// Return a deterministic time-shuffled copy. The same permutation is applied
 /// to every quartet member, preserving paired nuisance structure while
 /// destroying absolute motif order.
@@ -500,5 +582,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn three_way_split_preserves_legacy_train_and_test_and_is_deterministic() {
+        let difficulty = TEMPORAL_DIFFICULTIES[1];
+        let legacy = TemporalOrderSplit::generate(40, 20, difficulty, 42).unwrap();
+        let three_a = TemporalOrderThreeWaySplit::generate(40, 16, 20, difficulty, 42).unwrap();
+        let three_b = TemporalOrderThreeWaySplit::generate(40, 16, 20, difficulty, 42).unwrap();
+        assert_eq!(three_a, three_b);
+        assert_eq!(three_a.fingerprint(), three_b.fingerprint());
+        assert_eq!(three_a.train, legacy.train);
+        assert_eq!(three_a.test, legacy.test);
+        assert_eq!(three_a.validation.len(), 16);
+        assert_ne!(three_a.validation, three_a.test[..16]);
     }
 }

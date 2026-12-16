@@ -9,14 +9,20 @@ use std::collections::BTreeMap;
 
 use binn_areas::k_wta;
 use binn_core::{Csr, Rng, Tick};
-use binn_data::{draw_example, true_transition, CreditDepthExample};
+use binn_data::{
+    draw_example, true_transition, CreditDepthExample, Metrics, WorkCosts, WorkCounters,
+};
 use binn_engine::{Cell, CellId, Engine, K};
 use binn_learn::{
     FixedRandomFeedback, Modulators, PostSynapticCredit, RunningMeanBaseline, ThreeFactor,
 };
 
 use crate::c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_PROTOCOL_VERSION};
-use crate::runner::{clear_eligibility, mean_var};
+use crate::runner::{clear_eligibility, mean_var, BudgetDisclosure};
+use crate::tuner::{
+    add_work_counters, default_lr_grid, partition_train_val, render_tuning_ledgers_markdown,
+    TuningOutcome, ValidationTuner, DEFAULT_VAL_FRACTION,
+};
 
 pub const C3_V2_MATCHED_GRADIENT_REFERENCE: &str =
     "C3_V2_MATCHED_FORWARD_ORACLE_SURROGATE_GRADIENT_REFERENCE";
@@ -84,6 +90,10 @@ pub struct C3V2Report {
     pub depth_results: Vec<C3V2DepthResult>,
     pub arm_results: Vec<C3V2ArmResult>,
     pub parity: C3V2ParityEvidence,
+    /// Tuning ledgers for matched-gradient arms when running a tuned preset.
+    pub tuning_ledgers: Vec<TuningOutcome<f32>>,
+    /// Aggregated tuning compute disclosure (present when `tuning_ledgers` is non-empty).
+    pub tuning_budget: Option<BudgetDisclosure>,
 }
 
 impl C3V2Report {
@@ -116,6 +126,7 @@ impl C3V2Runner {
         );
 
         let mut depth_results = Vec::new();
+        let mut tuning_ledgers = Vec::new();
         let mut parity = C3V2ParityEvidence {
             topology_equal: true,
             initialization_equal: true,
@@ -137,7 +148,15 @@ impl C3V2Runner {
                 let probe = parity_probe(config, seed, depth, &frozen);
                 parity = and_parity(parity, probe);
                 for arm in C3V2Arm::ALL {
-                    let outcome = run_arm(config, seed, depth, &frozen, arm);
+                    let (outcome, ledger) = if config.is_tuned() && arm == C3V2Arm::MatchedGradient
+                    {
+                        run_matched_gradient_tuned(config, seed, depth, &frozen)
+                    } else {
+                        (run_arm(config, seed, depth, &frozen, arm), None)
+                    };
+                    if let Some(l) = ledger {
+                        tuning_ledgers.push(l);
+                    }
                     parity.test_updates_absent &= outcome.test_weights_unchanged;
                     per_arm
                         .get_mut(arm.as_str())
@@ -184,12 +203,45 @@ impl C3V2Runner {
         } else {
             C3V2Verdict::Measured
         };
+        let tuning_budget = if tuning_ledgers.is_empty() {
+            None
+        } else {
+            let mut total_work = WorkCounters::default();
+            let mut total_wall = 0.0f64;
+            for l in &tuning_ledgers {
+                total_work = add_work_counters(total_work, l.tuning_work);
+                total_wall += l.tuning_wall_secs;
+            }
+            let mean_acc = depth_results
+                .iter()
+                .filter(|r| r.arm == C3V2Arm::MatchedGradient)
+                .map(|r| r.mean_accuracy)
+                .sum::<f32>()
+                / (config.max_depth - config.min_depth + 1).max(1) as f32;
+            let n_sources = config.n_states * config.n_operations;
+            let n_cells = config.max_depth * (n_sources + config.n_states);
+            let n_params = config.max_depth * n_sources * config.n_states;
+            Some(BudgetDisclosure {
+                n_cells,
+                n_params,
+                work: total_work,
+                wall_secs: total_wall,
+                peak_rss_bytes: 0,
+                work_per_accuracy: Metrics::work_per_accuracy(
+                    total_work,
+                    WorkCosts::unit(),
+                    mean_acc.max(1e-6) as f64,
+                ),
+            })
+        };
         C3V2Report {
             protocol_version: C3_V2_PROTOCOL_VERSION,
             verdict,
             depth_results,
             arm_results,
             parity,
+            tuning_ledgers,
+            tuning_budget,
         }
     }
 
@@ -273,6 +325,7 @@ impl C3V2Runner {
             md.push_str(&format!("| {label} | {passed} |\n"));
         }
 
+        md.push_str(&render_tuning_ledgers_markdown(&report.tuning_ledgers));
         md.push_str(
             "\n## Protocol\n\n\
              Each layer is a real event-engine transition area. A forced \
@@ -637,6 +690,56 @@ fn run_arm(
     }
 }
 
+fn run_matched_gradient_tuned(
+    config: &C3V2Config,
+    seed: u64,
+    depth: usize,
+    split: &FrozenDepthSplit,
+) -> (ArmOutcome, Option<TuningOutcome<f32>>) {
+    let (inner_train, val) = partition_train_val(
+        &split.train,
+        DEFAULT_VAL_FRACTION,
+        seed ^ 0xC3F2_70AE ^ (depth as u64),
+    );
+    let grid = default_lr_grid(config.quick);
+    let tuner = ValidationTuner::from_lrs(
+        format!("c3_v2_matched_gradient_d{depth}_seed_{seed}"),
+        &grid,
+        seed ^ 0xC3F2_70AF ^ (depth as u64),
+    );
+    let selection = tuner.select(|&eta, cand_seed| {
+        let mut cand_cfg = config.clone();
+        cand_cfg.eta = eta;
+        let mut graph = C3ProductionGraph::new(&cand_cfg, cand_seed, depth);
+        let mut apps = 0u64;
+        for example in &inner_train {
+            let trace = graph.forward(example);
+            apps =
+                apps.saturating_add(graph.learn_and_finish(trace, C3V2Arm::MatchedGradient, true));
+        }
+        let mut correct = 0usize;
+        for example in &val {
+            let trace = graph.forward(example);
+            correct += usize::from(trace.prediction == example.target);
+            let _ = graph.learn_and_finish(trace, C3V2Arm::MatchedGradient, false);
+        }
+        let val_acc = correct as f32 / val.len().max(1) as f32;
+        (
+            val_acc,
+            WorkCounters {
+                plasticity_updates: apps,
+                ..WorkCounters::default()
+            },
+        )
+    });
+
+    let mut tuned_cfg = config.clone();
+    tuned_cfg.eta = selection.selected;
+    let outcome = run_arm(&tuned_cfg, seed, depth, split, C3V2Arm::MatchedGradient);
+    let ledger = selection.finish_with_test(outcome.accuracy);
+    (outcome, Some(ledger))
+}
+
 fn parity_probe(
     config: &C3V2Config,
     seed: u64,
@@ -814,5 +917,28 @@ mod tests {
         let seed = config.seeds()[0];
         let split = FrozenDepthSplit::new(&config, seed, 2);
         assert!(parity_probe(&config, seed, 2, &split).target_independent_forward);
+    }
+
+    #[test]
+    fn c3_v2_tuned_quick_is_deterministic_and_emits_tuning_ledger() {
+        let mut config = C3V2Config::tuned_quick();
+        config.kill_gate_override = true;
+        config.n_seeds = 1;
+        config.max_depth = 2;
+        config.n_train = 16;
+        config.n_test = 8;
+        let mut runner = C3V2Runner::new();
+        let a = runner.run(&config);
+        let b = runner.run(&config);
+        assert!(a.parity.all_pass());
+        assert_eq!(a.tuning_ledgers.len(), 2);
+        assert_eq!(a.tuning_ledgers[0].selected, b.tuning_ledgers[0].selected);
+        assert_eq!(
+            a.tuning_ledgers[0].best_val_accuracy,
+            b.tuning_ledgers[0].best_val_accuracy
+        );
+        assert!(a.tuning_budget.is_some());
+        let md = C3V2Runner::render_markdown(&a, &config);
+        assert!(md.contains("## Validation-Split Tuning Ledger"));
     }
 }

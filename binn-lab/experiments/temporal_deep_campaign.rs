@@ -6,16 +6,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use binn_data::{
-    time_shuffle, TemporalDifficulty, TemporalOrderSplit, TEMPORAL_DIFFICULTIES,
-    TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
+    time_shuffle, TemporalDifficulty, TemporalOrderSplit, TemporalOrderThreeWaySplit, WorkCounters,
+    TEMPORAL_DIFFICULTIES, TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
 use binn_lab::guards::CeilingHealth;
+use binn_lab::tuner::{default_adam_lr_grid, render_tuning_ledgers_markdown, ValidationTuner};
 use binn_lab::{
     mean_or_nan, temporal_order_to_dense_examples, temporal_order_to_shd_examples, write_report,
 };
 use binn_learn::{
-    random_feedback, train_bptt, train_feedback, train_learned_feedback, InputRateClassifier,
-    InputRateConfig, SharedTemporalNet,
+    random_feedback, train_bptt, train_bptt_with_lr, train_feedback, train_learned_feedback,
+    InputRateClassifier, InputRateConfig, SharedTemporalNet,
 };
 
 const CALIBRATION_PROTOCOL: u64 = 144;
@@ -54,12 +55,14 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut quick = false;
     let mut depth_run = false;
+    let mut tune = false;
     let mut out: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--quick" => quick = true,
             "--depth-run" => depth_run = true,
+            "--tune" => tune = true,
             "--out" => {
                 index += 1;
                 out = Some(PathBuf::from(
@@ -68,7 +71,9 @@ fn run() -> Result<(), String> {
                 ));
             }
             "-h" | "--help" => {
-                println!("Usage: temporal-deep-campaign [--quick] [--depth-run] [--out PATH]");
+                println!(
+                    "Usage: temporal-deep-campaign [--quick] [--depth-run] [--tune] [--out PATH]"
+                );
                 return Ok(());
             }
             other => return Err(format!("unknown argument {other}")),
@@ -78,6 +83,7 @@ fn run() -> Result<(), String> {
     if depth_run {
         run_depth(
             quick,
+            tune,
             out.unwrap_or_else(|| PathBuf::from("results/temporal_depth_v145.md")),
         )
     } else {
@@ -236,23 +242,22 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
+fn run_depth(quick: bool, tune: bool, out: PathBuf) -> Result<(), String> {
     let difficulty = read_freeze(Path::new(FREEZE_PATH))?;
     let n_seeds = if quick { 1 } else { 10 };
     let n_train = if quick { 40 } else { 1_000 };
+    let n_val = (n_train / 4).max(8);
     let n_test = if quick { 20 } else { 500 };
     let epochs = if quick { 3 } else { 40 };
     let width = if quick { 16 } else { 128 };
     let mut rows = String::new();
     let mut any_inversion = false;
+    let mut tuning_ledgers = Vec::new();
     for depth in 1..=4 {
         let mut treatment_acc = Vec::new();
         let mut ceiling_acc = Vec::new();
         for seed_index in 0..n_seeds {
             let seed = SCIENTIFIC_MASTER_SEED ^ (seed_index as u64).wrapping_mul(0x1000_00D5);
-            let split = TemporalOrderSplit::generate(n_train, n_test, difficulty, seed)?;
-            let train = temporal_order_to_dense_examples(&split.train);
-            let test = temporal_order_to_dense_examples(&split.test);
             let widths = vec![width; depth];
             let initial = SharedTemporalNet::new(
                 TEMPORAL_ORDER_N_IN,
@@ -264,13 +269,52 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
                 5.0,
                 seed,
             );
-            let mut treatment = initial.clone();
-            let mut ceiling = initial.clone();
-            let mut feedback = random_feedback(&initial, seed);
-            train_learned_feedback(&mut treatment, &mut feedback, &train, epochs, 0.005, 0.01);
-            train_bptt(&mut ceiling, &train, epochs);
-            treatment_acc.push(treatment.accuracy(&test));
-            ceiling_acc.push(ceiling.accuracy(&test));
+            if tune {
+                let split =
+                    TemporalOrderThreeWaySplit::generate(n_train, n_val, n_test, difficulty, seed)?;
+                let train = temporal_order_to_dense_examples(&split.train);
+                let val = temporal_order_to_dense_examples(&split.validation);
+                let test = temporal_order_to_dense_examples(&split.test);
+                let mut treatment = initial.clone();
+                let mut feedback = random_feedback(&initial, seed);
+                train_learned_feedback(&mut treatment, &mut feedback, &train, epochs, 0.005, 0.01);
+                treatment_acc.push(treatment.accuracy(&test));
+
+                let grid = default_adam_lr_grid(quick);
+                let tuner = ValidationTuner::from_lrs(
+                    format!("temporal_bptt_d{depth}_seed_{seed_index}"),
+                    &grid,
+                    seed ^ 0x7E4A_70AE ^ (depth as u64),
+                );
+                let selection = tuner.select(|&lr, _| {
+                    let mut cand = initial.clone();
+                    train_bptt_with_lr(&mut cand, &train, epochs, lr);
+                    let val_acc = cand.accuracy(&val);
+                    (
+                        val_acc,
+                        WorkCounters {
+                            plasticity_updates: (train.len() * epochs) as u64,
+                            ..WorkCounters::default()
+                        },
+                    )
+                });
+                let mut ceiling = initial.clone();
+                train_bptt_with_lr(&mut ceiling, &train, epochs, selection.selected);
+                let test_acc = ceiling.accuracy(&test);
+                tuning_ledgers.push(selection.finish_with_test(test_acc));
+                ceiling_acc.push(test_acc);
+            } else {
+                let split = TemporalOrderSplit::generate(n_train, n_test, difficulty, seed)?;
+                let train = temporal_order_to_dense_examples(&split.train);
+                let test = temporal_order_to_dense_examples(&split.test);
+                let mut treatment = initial.clone();
+                let mut ceiling = initial.clone();
+                let mut feedback = random_feedback(&initial, seed);
+                train_learned_feedback(&mut treatment, &mut feedback, &train, epochs, 0.005, 0.01);
+                train_bptt(&mut ceiling, &train, epochs);
+                treatment_acc.push(treatment.accuracy(&test));
+                ceiling_acc.push(ceiling.accuracy(&test));
+            }
         }
         let treatment = mean_or_nan(&treatment_acc);
         let ceiling = mean_or_nan(&ceiling_acc);
@@ -291,6 +335,7 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
     } else {
         "PASS (mechanical schedule complete; scientific interpretation remains exploratory)"
     };
+    let tuning_md = render_tuning_ledgers_markdown(&tuning_ledgers);
     let report = format!(
         "# Shared-forward temporal depth experiment\n\n\
          **Protocol:** v{DEPTH_PROTOCOL}  \n\
@@ -298,7 +343,7 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
          **Verdict:** **{verdict}**\n\n\
          | Depth | Widths | Learned feedback | True BPTT | Ceiling health |\n\
          |---:|---|---:|---:|---|\n\
-         {rows}",
+         {rows}{tuning_md}",
         if quick {
             "QUICK / non-citable"
         } else {

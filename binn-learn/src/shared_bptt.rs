@@ -664,15 +664,30 @@ pub struct Adam {
     moment1: Vec<f32>,
     moment2: Vec<f32>,
     step: u64,
+    lr: f32,
 }
 
 impl Adam {
     pub fn new(model: &SharedTemporalNet) -> Self {
+        Self::with_lr(model, ADAM_LR)
+    }
+
+    pub fn with_lr(model: &SharedTemporalNet, lr: f32) -> Self {
+        assert!(
+            lr.is_finite() && lr > 0.0,
+            "Adam learning rate must be finite and positive, got {lr}"
+        );
         Self {
             moment1: vec![0.0; model.parameter_count()],
             moment2: vec![0.0; model.parameter_count()],
             step: 0,
+            lr,
         }
+    }
+
+    #[inline]
+    pub fn lr(&self) -> f32 {
+        self.lr
     }
 
     pub fn update(
@@ -707,7 +722,7 @@ impl Adam {
                 self.moment2[index] = ADAM_BETA2 * self.moment2[index] + (1.0 - ADAM_BETA2) * g * g;
                 let m_hat = self.moment1[index] / bias1;
                 let v_hat = self.moment2[index] / bias2;
-                let applied = -ADAM_LR * m_hat / (v_hat.sqrt() + ADAM_EPS);
+                let applied = -self.lr * m_hat / (v_hat.sqrt() + ADAM_EPS);
                 grad_sq += g * g;
                 step_sq += applied * applied;
                 *param += applied;
@@ -730,7 +745,7 @@ impl Adam {
             self.moment2[index] = ADAM_BETA2 * self.moment2[index] + (1.0 - ADAM_BETA2) * g * g;
             let m_hat = self.moment1[index] / bias1;
             let v_hat = self.moment2[index] / bias2;
-            let applied = -ADAM_LR * m_hat / (v_hat.sqrt() + ADAM_EPS);
+            let applied = -self.lr * m_hat / (v_hat.sqrt() + ADAM_EPS);
             grad_sq += g * g;
             step_sq += applied * applied;
             *param += applied;
@@ -837,14 +852,24 @@ fn apply_sgd_step(
     })
 }
 
-/// Train a BPTT ceiling for a fixed number of epochs.
+/// Train a BPTT ceiling for a fixed number of epochs using default [`ADAM_LR`].
 pub fn train_bptt(
     model: &mut SharedTemporalNet,
     train: &[DenseTemporalExample],
     epochs: usize,
 ) -> Vec<StepDiagnostics> {
+    train_bptt_with_lr(model, train, epochs, ADAM_LR)
+}
+
+/// Train a BPTT ceiling for a fixed number of epochs with an explicit Adam learning rate.
+pub fn train_bptt_with_lr(
+    model: &mut SharedTemporalNet,
+    train: &[DenseTemporalExample],
+    epochs: usize,
+    lr: f32,
+) -> Vec<StepDiagnostics> {
     assert!(!train.is_empty());
-    let mut optimizer = Adam::new(model);
+    let mut optimizer = Adam::with_lr(model, lr);
     let mut diagnostics = Vec::new();
     for _ in 0..epochs {
         for example in train {
@@ -1626,6 +1651,65 @@ mod tests {
         assert_eq!(
             sgd_opt.parameter_fingerprint(),
             sgd_ref.parameter_fingerprint()
+        );
+    }
+
+    #[test]
+    fn train_bptt_with_lr_matches_train_bptt_at_adam_lr_bit_for_bit() {
+        let train = vec![
+            DenseTemporalExample {
+                frames: vec![0.2, 0.5, 0.1, 0.4, 0.3, 0.2, 0.6, 0.1, 0.0, 0.2, 0.3, 0.4],
+                timesteps: 4,
+                n_in: 3,
+                label: 0,
+            },
+            DenseTemporalExample {
+                frames: vec![0.6, 0.1, 0.3, 0.0, 0.2, 0.5, 0.1, 0.4, 0.2, 0.3, 0.1, 0.2],
+                timesteps: 4,
+                n_in: 3,
+                label: 1,
+            },
+        ];
+        let base = SharedTemporalNet::new(3, 4, 2, &[6, 4], 0.85, 0.6, 2.5, 1337);
+        let mut m_default = base.clone();
+        let mut m_explicit = base.clone();
+        let mut m_higher = base;
+
+        let d_default = train_bptt(&mut m_default, &train, 3);
+        let d_explicit = train_bptt_with_lr(&mut m_explicit, &train, 3, ADAM_LR);
+        let _d_higher = train_bptt_with_lr(&mut m_higher, &train, 3, ADAM_LR * 5.0);
+
+        assert_eq!(
+            m_default.parameter_fingerprint(),
+            m_explicit.parameter_fingerprint()
+        );
+        assert_eq!(
+            m_default
+                .parameter_values()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            m_explicit
+                .parameter_values()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(d_default.len(), d_explicit.len());
+        for (a, b) in d_default.iter().zip(&d_explicit) {
+            assert_eq!(
+                a.unclipped_global_norm.to_bits(),
+                b.unclipped_global_norm.to_bits()
+            );
+            assert_eq!(
+                a.clipped_global_norm.to_bits(),
+                b.clipped_global_norm.to_bits()
+            );
+            assert_eq!(a.readout_step_rms.to_bits(), b.readout_step_rms.to_bits());
+        }
+        assert_ne!(
+            m_default.parameter_fingerprint(),
+            m_higher.parameter_fingerprint()
         );
     }
 }

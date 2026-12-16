@@ -6,14 +6,22 @@
 //!
 //! Does not reopen protocol-v2 or mutate `c1-match-*` / `c1-dfa-*` / `c1-rl-*`.
 
+use binn_data::{Metrics, WorkCosts, WorkCounters};
 use binn_learn::{
     MatchedEventProp, MatchedGradient, DEFAULT_MATCHED_BETA, MATCHED_EVENTPROP_LABEL,
     MATCHED_GRADIENT_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
 use crate::eventprop_match_config::{EventPropMatchConfig, C1_EVENTPROP_CHANCE_BASELINE};
-use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
+use crate::runner::{
+    freeze_trials, freeze_trials_with_val, mean_var, samples_to_gradient_examples,
+    BudgetDisclosure, GateG2Verdict,
+};
 use crate::runner_match::gap_closed_matched;
+use crate::tuner::{
+    add_work_counters, default_lr_grid, render_tuning_ledgers_markdown, TuningOutcome,
+    ValidationTuner, DEFAULT_VAL_FRACTION,
+};
 
 /// Per-seed accuracies and gap_closed_eventprop.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +47,8 @@ pub struct EventPropMatchReport {
     pub gap_closed_eventprop_lower_95: f32,
     pub verdict: GateG2Verdict,
     pub pilot: bool,
+    pub tuning_ledgers: Vec<TuningOutcome<f32>>,
+    pub tuning_budget: Option<BudgetDisclosure>,
 }
 
 #[derive(Default)]
@@ -63,12 +73,40 @@ impl EventPropMatchRunner {
         );
 
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
+        let mut tuning_ledgers = Vec::new();
+        let mut tuning_work = WorkCounters::default();
+        let mut tuning_wall = 0.0f64;
         for seed in config.seeds() {
-            seeds.push(run_seed(config, seed));
+            let (res, ledgers) = run_seed_with_tuning(config, seed);
+            for l in ledgers {
+                tuning_work = add_work_counters(tuning_work, l.tuning_work);
+                tuning_wall += l.tuning_wall_secs;
+                tuning_ledgers.push(l);
+            }
+            seeds.push(res);
         }
 
         let summary = summarize(config, &seeds);
         let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
+        let tuning_budget = if tuning_ledgers.is_empty() {
+            None
+        } else {
+            let n_hidden = config.base.n_hidden;
+            let n_params = n_hidden * 2 + n_hidden * n_hidden + n_hidden + 1;
+            let wpa = Metrics::work_per_accuracy(
+                tuning_work,
+                WorkCosts::unit(),
+                summary.mean_gradient.max(1e-6) as f64,
+            );
+            Some(BudgetDisclosure {
+                n_cells: n_hidden + 2,
+                n_params,
+                work: tuning_work,
+                wall_secs: tuning_wall,
+                peak_rss_bytes: 0,
+                work_per_accuracy: wpa,
+            })
+        };
         EventPropMatchReport {
             config_hash: config.hash_string(),
             protocol_version: config.protocol_version,
@@ -82,6 +120,8 @@ impl EventPropMatchRunner {
             gap_closed_eventprop_lower_95: summary.gap_lcb,
             verdict: summary.verdict,
             pilot,
+            tuning_ledgers,
+            tuning_budget,
         }
     }
 
@@ -216,6 +256,9 @@ impl EventPropMatchRunner {
              cargo run --locked --release -p binn-lab --bin c1 -- --eventprop --out results/c1_eventprop.md\n\
              ```\n",
         );
+        if !report.tuning_ledgers.is_empty() {
+            md.push_str(&render_tuning_ledgers_markdown(&report.tuning_ledgers));
+        }
         md
     }
 }
@@ -231,7 +274,10 @@ struct SummaryParts {
     verdict: GateG2Verdict,
 }
 
-fn run_seed(config: &EventPropMatchConfig, seed: u64) -> EventPropMatchSeedResult {
+fn run_seed_with_tuning(
+    config: &EventPropMatchConfig,
+    seed: u64,
+) -> (EventPropMatchSeedResult, Vec<TuningOutcome<f32>>) {
     let split = freeze_trials(&config.base, seed);
     let train = samples_to_gradient_examples(&split.train);
     let test = samples_to_gradient_examples(&split.test);
@@ -241,24 +287,86 @@ fn run_seed(config: &EventPropMatchConfig, seed: u64) -> EventPropMatchSeedResul
         DEFAULT_MATCHED_BETA
     };
     let epochs = config.base.bptt_epochs;
+    let n_params = config.base.n_hidden * 2
+        + config.base.n_hidden * config.base.n_hidden
+        + config.base.n_hidden
+        + 1;
 
-    let mut gradient = MatchedGradient::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.bptt_lr,
-        beta,
-        seed,
-    );
+    // Requirement 4: tune MatchedGradient and MatchedEventProp independently
+    // on the held-out validation split instead of forcing one shared bptt_lr.
+    let (grad_lr, grad_selection, ep_lr, ep_selection) = if config.is_tuned() {
+        let val_split = freeze_trials_with_val(&config.base, seed, DEFAULT_VAL_FRACTION);
+        let inner_train = samples_to_gradient_examples(&val_split.train);
+        let val = samples_to_gradient_examples(&val_split.val);
+        let grid = default_lr_grid(config.quick);
+
+        let grad_tuner = ValidationTuner::from_lrs(
+            format!("eventprop-matched-gradient(seed={seed:#x})"),
+            &grid,
+            seed ^ 0xE76A_70AE,
+        );
+        let grad_sel = grad_tuner.select(|&lr, cand_seed| {
+            let mut g =
+                MatchedGradient::on(config.forward, config.base.n_hidden, lr, beta, cand_seed);
+            let rep = g.train_and_evaluate(epochs, &inner_train, &val);
+            let work = WorkCounters {
+                source_spikes: 0,
+                synaptic_deliveries: (epochs * inner_train.len() * config.base.sequence_len) as u64,
+                cell_updates: (epochs
+                    * inner_train.len()
+                    * config.base.n_hidden
+                    * config.base.sequence_len) as u64,
+                plasticity_updates: (epochs * inner_train.len() * n_params) as u64,
+            };
+            (rep.accuracy, work)
+        });
+
+        let ep_tuner = ValidationTuner::from_lrs(
+            format!("eventprop-matched-eventprop(seed={seed:#x})"),
+            &grid,
+            seed ^ 0xE7E9_70AE,
+        );
+        let ep_sel = ep_tuner.select(|&lr, cand_seed| {
+            let mut ep =
+                MatchedEventProp::on(config.forward, config.base.n_hidden, lr, beta, cand_seed);
+            let rep = ep.train_and_evaluate(epochs, &inner_train, &val);
+            let work = WorkCounters {
+                source_spikes: 0,
+                synaptic_deliveries: (epochs * inner_train.len() * config.base.sequence_len) as u64,
+                cell_updates: (epochs
+                    * inner_train.len()
+                    * config.base.n_hidden
+                    * config.base.sequence_len) as u64,
+                plasticity_updates: (epochs * inner_train.len() * n_params) as u64,
+            };
+            (rep.accuracy, work)
+        });
+
+        (
+            grad_sel.selected,
+            Some(grad_sel),
+            ep_sel.selected,
+            Some(ep_sel),
+        )
+    } else {
+        (config.base.bptt_lr, None, config.base.bptt_lr, None)
+    };
+
+    let mut gradient =
+        MatchedGradient::on(config.forward, config.base.n_hidden, grad_lr, beta, seed);
     let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
 
-    let mut eventprop = MatchedEventProp::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.bptt_lr,
-        beta,
-        seed,
-    );
+    let mut eventprop =
+        MatchedEventProp::on(config.forward, config.base.n_hidden, ep_lr, beta, seed);
     let ep_report = eventprop.train_and_evaluate(epochs, &train, &test);
+
+    let mut ledgers = Vec::new();
+    if let Some(sel) = grad_selection {
+        ledgers.push(sel.finish_with_test(grad_report.accuracy));
+    }
+    if let Some(sel) = ep_selection {
+        ledgers.push(sel.finish_with_test(ep_report.accuracy));
+    }
 
     let gap = gap_closed_matched(
         ep_report.accuracy,
@@ -266,12 +374,15 @@ fn run_seed(config: &EventPropMatchConfig, seed: u64) -> EventPropMatchSeedResul
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
-    EventPropMatchSeedResult {
-        seed,
-        matched_eventprop: ep_report.accuracy,
-        matched_gradient: grad_report.accuracy,
-        gap_closed_eventprop: gap,
-    }
+    (
+        EventPropMatchSeedResult {
+            seed,
+            matched_eventprop: ep_report.accuracy,
+            matched_gradient: grad_report.accuracy,
+            gap_closed_eventprop: gap,
+        },
+        ledgers,
+    )
 }
 
 fn summarize(config: &EventPropMatchConfig, seeds: &[EventPropMatchSeedResult]) -> SummaryParts {
@@ -344,5 +455,29 @@ mod tests {
         assert!(report.mean_matched_eventprop.is_finite());
         assert!(report.mean_matched_gradient.is_finite());
         assert_eq!(report.seeds.len(), config.base.n_seeds);
+    }
+
+    #[test]
+    fn eventprop_match_tuned_quick_tunes_arms_independently_and_deterministically() {
+        let mut config = EventPropMatchConfig::tuned_quick();
+        config.base.n_seeds = 2;
+        let mut r1 = EventPropMatchRunner::new();
+        let mut r2 = EventPropMatchRunner::new();
+        let rep1 = r1.run(&config);
+        let rep2 = r2.run(&config);
+        assert_eq!(rep1.seeds, rep2.seeds);
+        // Two independent ledgers per seed (MatchedGradient + MatchedEventProp).
+        assert_eq!(rep1.tuning_ledgers.len(), 4);
+        assert!(rep1
+            .tuning_ledgers
+            .iter()
+            .any(|l| l.arm_name.starts_with("eventprop-matched-gradient")));
+        assert!(rep1
+            .tuning_ledgers
+            .iter()
+            .any(|l| l.arm_name.starts_with("eventprop-matched-eventprop")));
+        assert!(rep1.tuning_budget.is_some());
+        let md = EventPropMatchRunner::render_markdown(&rep1, &config);
+        assert!(md.contains("Validation-Split Tuning Ledger"));
     }
 }

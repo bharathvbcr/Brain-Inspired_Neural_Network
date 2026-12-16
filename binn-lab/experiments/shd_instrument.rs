@@ -8,8 +8,9 @@ use std::time::Instant;
 
 use binn_data::{
     frame_events, read_event_cache, read_event_cache_count, read_speaker_sidecar, FramedShdSample,
-    FrequencyGeometry, ShdEventContract,
+    FrequencyGeometry, ShdEventContract, WorkCounters,
 };
+use binn_lab::tuner::{TuningSelection, ValidationTuner};
 use binn_lab::{authorize_campaign, CampaignKind};
 use rayon::prelude::*;
 
@@ -128,7 +129,10 @@ fn print_help() {
            --val-speakers a,b     hold every trial from these speakers out of\n\
                                training and report val_accuracy on them. SHD's\n\
                                test split is 81.3% speakers unseen in training,\n\
-                               so a random hold-out is not a proxy for it."
+                               so a random hold-out is not a proxy for it.\n\
+           --tune-lrs a,b,c       opt-in validation-split peak-LR sweep using\n\
+                               ValidationTuner (requires --train-speakers and\n\
+                               --val-speakers; never selects on test)."
     );
 }
 
@@ -628,6 +632,7 @@ const TRAIN_CELL_FLAGS: &[&str] = &[
     "--probe-max-samples",
     "--train-speakers",
     "--val-speakers",
+    "--tune-lrs",
     "--tau-m",
     "--numerics",
 ];
@@ -805,6 +810,7 @@ fn train_cell(args: &[String]) -> Result<(), String> {
     let probe_out = optional_path(args, "--probe-out")?;
     let probe_max_samples =
         optional_usize(args, "--probe-max-samples")?.unwrap_or(DEFAULT_PROBE_SAMPLES);
+    let tune_lrs = optional_lr_list(args, "--tune-lrs")?;
     match (probe_epochs.is_empty(), &probe_out) {
         (true, None) => {}
         (false, Some(_)) => {}
@@ -837,6 +843,13 @@ fn train_cell(args: &[String]) -> Result<(), String> {
     // sets structurally the same object right up to the point they are used
     // differently.
     let (train, validation) = partition_by_speaker(args, &train_events, train)?;
+    if !tune_lrs.is_empty() && validation.is_empty() {
+        return Err(
+            "--tune-lrs requires --train-speakers and --val-speakers so peak LR selection \
+             runs strictly on a speaker-held-out validation split and never on test"
+                .into(),
+        );
+    }
     let test: Vec<MatchedShdSample> = test_raw
         .iter()
         .map(|sample| to_matched(&frame_events(sample, contract, geometry)))
@@ -904,17 +917,18 @@ fn train_cell(args: &[String]) -> Result<(), String> {
     let test = test;
     let validation = validation;
 
-    let mut weights = ShdArmWeights::load(&weights_path)?;
+    let initial_weights = ShdArmWeights::load(&weights_path)?;
+    let mut initial_weights = initial_weights;
     // A base arm has no attention block and so nothing for `blas` to change:
     // its cell is byte-identical in both modes, and the record says which mode
     // was asked for either way.
-    weights.set_numerics(numerics)?;
+    initial_weights.set_numerics(numerics)?;
     if let Some(arm) = optional_arm(args)? {
-        if arm != weights.arm {
+        if arm != initial_weights.arm {
             return Err(format!(
                 "--arm {} disagrees with the weight file, which carries {}",
                 arm.label(),
-                weights.arm.label()
+                initial_weights.arm.label()
             ));
         }
     }
@@ -933,190 +947,76 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         return Err("order file n_train does not match loaded training set".into());
     }
 
-    if !probe_epochs.is_empty() && !weights.arm.attention {
+    if !probe_epochs.is_empty() && !initial_weights.arm.attention {
         return Err(format!(
             "--probe-epochs asked for read-out diagnostics on {}, which has no \
              attention block to diagnose",
-            weights.arm.label()
+            initial_weights.arm.label()
         ));
     }
-    let mut probe_lines: Vec<String> = Vec::with_capacity(probe_epochs.len());
 
-    let batch_size = 256usize;
-    let total_steps = epochs * train.len().div_ceil(batch_size);
-    let mut optimizer = ArmAdam::new(&weights);
-    let mut diagnostics = TrainDiagnostics::default();
-    let mut global_step = 0usize;
-    // Convergence telemetry. The completed matrix shows accuracy still rising
-    // with width at h512, which leaves open whether 100 epochs is enough or the
-    // 0.7151 ceiling is partly an undertraining artefact. Per-epoch traces make
-    // that answerable from the cell record instead of by re-running.
-    let mut epoch_loss: Vec<f64> = Vec::with_capacity(epochs);
-    let mut epoch_gradient_norm: Vec<f64> = Vec::with_capacity(epochs);
-    // Max alongside the mean, because the mean alone cannot distinguish the two
-    // situations that call for opposite fixes: a gradient that is large on every
-    // optimizer step (clip it) versus one that is fine on 31 steps out of 32 and
-    // enormous on one (find out what is in that batch). Both produce the same
-    // `epoch_mean_gradient_norm`, and `rec+fixed` produces values around 1e12
-    // that no other field distinguishes from ordinary poor learning. See
-    // MEASUREMENT_2026-08-03_RECURRENT_ARM_STABILITY.md §3.3.
-    //
-    // Additive: Gate F compares an explicit field list, so recorded cells are
-    // unaffected, and the training loop is untouched — this reads a value it
-    // was already computing.
-    let mut epoch_max_gradient_norm: Vec<f64> = Vec::with_capacity(epochs);
-    let mut epoch_max_gradient_step: Vec<f64> = Vec::with_capacity(epochs);
-    for (epoch_index, order) in orders.iter().take(epochs).enumerate() {
-        let epoch_loss_start = diagnostics.loss_sum;
-        let epoch_samples_start = diagnostics.samples;
-        let epoch_norm_start = diagnostics.gradient_norm_sum;
-        let epoch_steps_start = diagnostics.optimizer_steps;
-        let mut epoch_peak_norm = 0.0_f64;
-        // Which step held the peak, so the two remaining explanations can be
-        // told apart. `order` is reshuffled every epoch, so if the peak is a
-        // property of particular *samples* its step index should wander; if it
-        // is a warmup transient it should pin to step 0 every epoch.
-        let mut epoch_peak_step = 0_usize;
-        let mut step_in_epoch = 0_usize;
-        // Counter kept explicit rather than via `enumerate`: it is read and
-        // reported alongside `global_step`, and this loop is a scientific
-        // instrument where an off-by-one would be silent.
-        #[allow(clippy::explicit_counter_loop)]
-        for batch in order.chunks(batch_size) {
-            let mut gradient = ShdArmGradient::zeros_like(&weights);
-            // The optimiser mutates weights once per batch, so this layout is
-            // valid for every sample gradient below and is rebuilt before the
-            // next batch. Previously each sample recopied/transposed the same
-            // input matrix (and recurrent matrix when present).
-            let weight_layout = ShdArmWeightLayout::prepare(&weights);
-            let chunk_len = training_chunk_len(&gradient, batch_size);
-            // Per-sample forward/backward runs in parallel; the *accumulation*
-            // stays strictly in batch order.
-            //
-            // This is what lets a cell use more than one core. It is
-            // bit-identical to the serial loop it replaces, and that is a
-            // property of the reduction, not a hope: `par_iter().collect()` on
-            // an indexed parallel iterator preserves order, so `add_assign` sees
-            // exactly the addends it saw before, in exactly the same sequence.
-            // Float addition is not associative, so anything less than that
-            // ordering guarantee would silently change every recorded cell.
-            // Gate F over the recorded cells is the binding check, and
-            // `parallelism_is_bit_identical_to_serial` pins thread-count
-            // independence directly.
-            //
-            // Chunked rather than one `par_iter` over the whole batch so peak
-            // memory is bounded by `GRADIENT_BUDGET_BYTES` rather than by
-            // `batch_size` gradients — at h1024 with a recurrent block a single
-            // sample gradient is ~4 MB, and 256 of them live at once would be
-            // 1 GB per cell with several cells sharing a host. The chunk is
-            // adaptive (`training_chunk_len`): a small gradient gets the whole
-            // batch so no wave runs part-empty, a large one stays at 64.
-            // Chunking cannot perturb the result: sub-chunks are consumed in
-            // order too.
-            //
-            // Only `loss` is carried out of the forward. Keeping the whole
-            // `MatchedForward` would hold `membrane` and `spikes`
-            // (`t_steps * hidden` each) alive for every in-flight sample.
-            accumulate_batch_gradient(
-                &weights,
-                &weight_layout,
-                &train,
-                batch,
-                chunk_len,
-                surrogate_scale,
-                tau_m,
-                clip_sample_grad_norm,
-                global_step,
-                &mut diagnostics,
-                &mut gradient,
-            )?;
-            gradient.scale(1.0 / batch.len() as f32);
-            let gradient_norm = gradient.l2_norm();
-            // Global-norm gradient clipping. **Off unless `--clip-grad-norm` is
-            // passed**, and off is bit-identical to before this existed: with no
-            // flag, `clip_grad_norm` is `None` and neither the branch below nor
-            // `gradient` is touched. That is what keeps Gate F green over the
-            // 216 recorded cells, none of which were trained with clipping.
-            //
-            // Why it exists: `rec+alif` at h512 — the width
-            // PREREG_2026-08-02_SHD_BPTT_CEILING_RECALIF registers — produces
-            // zero usable cells across three seeds, two aborting on non-finite
-            // gradient *entries*. Every other lever was tried and failed:
-            // rescaling the recurrent initialisation does not help
-            // (non-monotonic across three orders of magnitude, and the scale
-            // ranking does not survive reseeding), and the f64 norm fix
-            // corrected the *record* without touching the dynamics. Clipping is
-            // what remains.
-            //
-            // `clipped_steps` is counted and reported so a clipped run can
-            // never be mistaken for an unclipped one, and so "how often did it
-            // bind" is answerable from the cell rather than by re-running.
-            // The scale is computed in f64: at h512 the norms reaching this
-            // point are ~1e29, and `threshold / norm` in f32 would flush to
-            // zero for norms above ~1e38.
-            //
-            // The rule itself lives in `binn_lab::gradient_clip`, shared with
-            // the per-sample site below so the two cannot drift. Behaviour here
-            // is unchanged: bind above the threshold, count an unrepresentable
-            // norm, touch nothing otherwise. `gradient_norm` above is the
-            // **pre-clip** value and stays the one reported.
-            if let Some(threshold) = clip_grad_norm {
-                match clip_by_global_norm(&mut gradient, threshold) {
-                    ClipOutcome::Bound => diagnostics.clipped_steps += 1,
-                    // An unrepresentable norm cannot be scaled into range by a
-                    // ratio, so clipping cannot rescue this step. Count it and
-                    // let the existing non-finite accounting report it.
-                    ClipOutcome::NormOverflowed => diagnostics.unclippable_steps += 1,
-                    ClipOutcome::Untouched => {}
-                }
-            }
-            let lr = one_cycle_lr(global_step, total_steps, 1e-3, 5e-3);
-            let update_rms = optimizer.update(&mut weights, &gradient, lr, 1e-5);
-            // `non_finite_events` was declared, read by the pass predicate at
-            // the bottom of this function, emitted into every cell — and never
-            // incremented anywhere. The predicate's `non_finite_events == 0`
-            // clause was therefore vacuous, and cells were written reporting
-            // `"mean_gradient_norm":inf` beside `"non_finite_events":0`.
-            //
-            // The per-sample guard below already hard-errors on a non-finite
-            // loss or gradient *entry*. What escaped it is the derived norm:
-            // `l2_norm` squares in f32, so entries near 1e19 overflow to
-            // infinity while every entry is individually finite. Seed 5170002,
-            // `rec+fixed`, scale 1.0 does exactly this. See
-            // MEASUREMENT_2026-08-03_RECURRENT_ARM_STABILITY.md.
-            if !gradient_norm.is_finite() || !update_rms.is_finite() {
-                diagnostics.non_finite_events += 1;
-            }
-            diagnostics.gradient_norm_sum += f64::from(gradient_norm);
-            if f64::from(gradient_norm) > epoch_peak_norm {
-                epoch_peak_norm = f64::from(gradient_norm);
-                epoch_peak_step = step_in_epoch;
-            }
-            step_in_epoch += 1;
-            diagnostics.update_rms_sum += f64::from(update_rms);
-            diagnostics.optimizer_steps += 1;
-            global_step += 1;
-        }
-        epoch_loss.push(
-            (diagnostics.loss_sum - epoch_loss_start)
-                / (diagnostics.samples - epoch_samples_start).max(1) as f64,
-        );
-        epoch_gradient_norm.push(
-            (diagnostics.gradient_norm_sum - epoch_norm_start)
-                / (diagnostics.optimizer_steps - epoch_steps_start).max(1) as f64,
-        );
-        epoch_max_gradient_norm.push(epoch_peak_norm);
-        epoch_max_gradient_step.push(epoch_peak_step as f64);
-        // Read-out diagnostics, after the epoch's last optimiser step and
-        // before the next epoch's first. `weights` is borrowed immutably here
-        // and the probe holds no state, draws no randomness and returns a
-        // value, so it cannot perturb the run it observes -- which
-        // `probing_does_not_change_the_cell` asserts rather than assumes.
-        if probe_epochs.contains(&(epoch_index + 1)) {
-            let probe = probe_readout(&weights, &test, probe_max_samples, tau_m)?;
-            probe_lines.push(probe_line(epoch_index + 1, &probe));
-        }
-    }
+    // Opt-in validation-split peak-LR selection via ValidationTuner.
+    // When `--tune-lrs` is omitted, `peak_lr` is the registered 5e-3 and no
+    // extra training or output fields are added (bit-identical to recorded cells).
+    let (selected_peak_lr, tuning_selection): (f32, Option<TuningSelection<f32>>) =
+        if tune_lrs.is_empty() {
+            (5e-3_f32, None)
+        } else {
+            let tuner_seed = provenance_seed.unwrap_or(0) as u64 ^ 0x5AD7_0AE1;
+            let tuner = ValidationTuner::from_lrs(
+                format!("shd_{}", initial_weights.arm.label()),
+                &tune_lrs,
+                tuner_seed,
+            );
+            let selection = tuner.select_result(|&cand_peak_lr, _| {
+                let mut cand_weights = initial_weights.clone();
+                let cand_run = run_shd_training_loop(
+                    &mut cand_weights,
+                    &train,
+                    &test,
+                    &orders,
+                    epochs,
+                    cand_peak_lr,
+                    surrogate_scale,
+                    tau_m,
+                    clip_grad_norm,
+                    clip_sample_grad_norm,
+                    &[],
+                    probe_max_samples,
+                )?;
+                let val_eval = evaluate(&cand_weights, &validation, tau_m)?;
+                Ok::<_, String>((
+                    val_eval.accuracy as f32,
+                    WorkCounters {
+                        plasticity_updates: cand_run.diagnostics.optimizer_steps as u64,
+                        ..WorkCounters::default()
+                    },
+                ))
+            })?;
+            (selection.selected, Some(selection))
+        };
+
+    let mut weights = initial_weights;
+    let run_out = run_shd_training_loop(
+        &mut weights,
+        &train,
+        &test,
+        &orders,
+        epochs,
+        selected_peak_lr,
+        surrogate_scale,
+        tau_m,
+        clip_grad_norm,
+        clip_sample_grad_norm,
+        &probe_epochs,
+        probe_max_samples,
+    )?;
+    let diagnostics = run_out.diagnostics;
+    let epoch_loss = run_out.epoch_loss;
+    let epoch_gradient_norm = run_out.epoch_gradient_norm;
+    let epoch_max_gradient_norm = run_out.epoch_max_gradient_norm;
+    let epoch_max_gradient_step = run_out.epoch_max_gradient_step;
+    let probe_lines = run_out.probe_lines;
     // Convergence summary: fractional loss improvement over the final tenth of
     // training. Near zero means converged; materially negative means the cell
     // was still learning when the budget ran out, and the accuracy it reports
@@ -1212,6 +1112,13 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         }
         None => String::new(),
     };
+    let tuning_fields = match tuning_selection {
+        Some(selection) => {
+            let ledger = selection.finish_with_test(evaluation.accuracy as f32);
+            format!(",\"tuning_ledger\":{}", ledger.render_json_fragment())
+        }
+        None => String::new(),
+    };
     let emitted = unix_seconds();
     let result = format!(
         "{{\"schema\":\"shd-cal-cell-v1\",\"backend\":\"rust\",\"arm\":\"{}\",\"contract\":\"{}\",\
@@ -1220,7 +1127,7 @@ fn train_cell(args: &[String]) -> Result<(), String> {
          \"mean_firing_rate\":{:.9},\"silent_fraction\":{:.9},\"saturated_fraction\":{:.9},\
          \"mean_loss\":{},\"mean_gradient_norm\":{},\"mean_update_rms\":{},\
          \"non_finite_events\":{},\"non_finite_forward\":{},\"surrogate_scale\":{:.9},\"clip_grad_norm\":{},\"clipped_steps\":{},\"unclippable_steps\":{},\"clip_sample_grad_norm\":{},\"clipped_samples\":{},\"temporal_condition\":\"{}\",\"temporal_audit\":{{\"samples\":{},\"counts_preserved\":{},\"relocated_fraction\":{:.9},\"mean_bin_displacement\":{:.9},\"occupied_bins_before\":{:.9},\"occupied_bins_after\":{:.9},\"max_bin_displacement\":{:.9},\"mean_steps\":{:.9},\"count_before\":{:.1},\"count_after\":{:.1},\"hidden_permutation_relocated\":{:.9}}},\"epoch_mean_loss\":{},\"epoch_mean_gradient_norm\":{},\"epoch_max_gradient_norm\":{},\"epoch_max_gradient_step\":{},\"tail_loss_improvement\":{},\"mechanical_status\":\"COMPLETE\",\
-         \"scientific_status\":\"{}\",\"wall_secs\":{:.6},\"emitted_unix_s\":{},\"emitted_utc\":\"{}\",\"tau_m\":{:.9}{}{}{}{}}}\n",
+         \"scientific_status\":\"{}\",\"wall_secs\":{:.6},\"emitted_unix_s\":{},\"emitted_utc\":\"{}\",\"tau_m\":{:.9}{}{}{}{}{}}}\n",
         weights.arm.label(),
         contract.id(),
         geometry.id(),
@@ -1289,8 +1196,151 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         // reader can tell an exact cell from one that predates the flag only by
         // the field being absent, and absent means exact.
         numerics_fields,
+        tuning_fields,
     );
     atomic_write(&out, result.as_bytes())
+}
+
+struct ShdTrainingRunOutput {
+    diagnostics: TrainDiagnostics,
+    epoch_loss: Vec<f64>,
+    epoch_gradient_norm: Vec<f64>,
+    epoch_max_gradient_norm: Vec<f64>,
+    epoch_max_gradient_step: Vec<f64>,
+    probe_lines: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_shd_training_loop(
+    weights: &mut ShdArmWeights,
+    train: &[MatchedShdSample],
+    test: &[MatchedShdSample],
+    orders: &[Vec<usize>],
+    epochs: usize,
+    peak_lr: f32,
+    surrogate_scale: f32,
+    tau_m: f32,
+    clip_grad_norm: Option<f64>,
+    clip_sample_grad_norm: Option<f64>,
+    probe_epochs: &[usize],
+    probe_max_samples: usize,
+) -> Result<ShdTrainingRunOutput, String> {
+    let mut probe_lines: Vec<String> = Vec::with_capacity(probe_epochs.len());
+    let batch_size = 256usize;
+    let total_steps = epochs * train.len().div_ceil(batch_size);
+    let min_lr = if (peak_lr - 5e-3_f32).abs() == 0.0 {
+        1e-3_f32
+    } else {
+        peak_lr * 0.2
+    };
+    let mut optimizer = ArmAdam::new(weights);
+    let mut diagnostics = TrainDiagnostics::default();
+    let mut global_step = 0usize;
+    let mut epoch_loss: Vec<f64> = Vec::with_capacity(epochs);
+    let mut epoch_gradient_norm: Vec<f64> = Vec::with_capacity(epochs);
+    let mut epoch_max_gradient_norm: Vec<f64> = Vec::with_capacity(epochs);
+    let mut epoch_max_gradient_step: Vec<f64> = Vec::with_capacity(epochs);
+
+    for (epoch_index, order) in orders.iter().take(epochs).enumerate() {
+        let epoch_loss_start = diagnostics.loss_sum;
+        let epoch_samples_start = diagnostics.samples;
+        let epoch_norm_start = diagnostics.gradient_norm_sum;
+        let epoch_steps_start = diagnostics.optimizer_steps;
+        let mut epoch_peak_norm = 0.0_f64;
+        let mut epoch_peak_step = 0_usize;
+        let mut step_in_epoch = 0_usize;
+        #[allow(clippy::explicit_counter_loop)]
+        for batch in order.chunks(batch_size) {
+            let mut gradient = ShdArmGradient::zeros_like(weights);
+            let weight_layout = ShdArmWeightLayout::prepare(weights);
+            let chunk_len = training_chunk_len(&gradient, batch_size);
+            accumulate_batch_gradient(
+                weights,
+                &weight_layout,
+                train,
+                batch,
+                chunk_len,
+                surrogate_scale,
+                tau_m,
+                clip_sample_grad_norm,
+                global_step,
+                &mut diagnostics,
+                &mut gradient,
+            )?;
+            gradient.scale(1.0 / batch.len() as f32);
+            let gradient_norm = gradient.l2_norm();
+            if let Some(threshold) = clip_grad_norm {
+                match clip_by_global_norm(&mut gradient, threshold) {
+                    ClipOutcome::Bound => diagnostics.clipped_steps += 1,
+                    ClipOutcome::NormOverflowed => diagnostics.unclippable_steps += 1,
+                    ClipOutcome::Untouched => {}
+                }
+            }
+            let lr = one_cycle_lr(global_step, total_steps, min_lr, peak_lr);
+            let update_rms = optimizer.update(weights, &gradient, lr, 1e-5);
+            if !gradient_norm.is_finite() || !update_rms.is_finite() {
+                diagnostics.non_finite_events += 1;
+            }
+            diagnostics.gradient_norm_sum += f64::from(gradient_norm);
+            if f64::from(gradient_norm) > epoch_peak_norm {
+                epoch_peak_norm = f64::from(gradient_norm);
+                epoch_peak_step = step_in_epoch;
+            }
+            step_in_epoch += 1;
+            diagnostics.update_rms_sum += f64::from(update_rms);
+            diagnostics.optimizer_steps += 1;
+            global_step += 1;
+        }
+        epoch_loss.push(
+            (diagnostics.loss_sum - epoch_loss_start)
+                / (diagnostics.samples - epoch_samples_start).max(1) as f64,
+        );
+        epoch_gradient_norm.push(
+            (diagnostics.gradient_norm_sum - epoch_norm_start)
+                / (diagnostics.optimizer_steps - epoch_steps_start).max(1) as f64,
+        );
+        epoch_max_gradient_norm.push(epoch_peak_norm);
+        epoch_max_gradient_step.push(epoch_peak_step as f64);
+        if probe_epochs.contains(&(epoch_index + 1)) {
+            let probe = probe_readout(weights, test, probe_max_samples, tau_m)?;
+            probe_lines.push(probe_line(epoch_index + 1, &probe));
+        }
+    }
+
+    Ok(ShdTrainingRunOutput {
+        diagnostics,
+        epoch_loss,
+        epoch_gradient_norm,
+        epoch_max_gradient_norm,
+        epoch_max_gradient_step,
+        probe_lines,
+    })
+}
+
+fn optional_lr_list(args: &[String], flag: &str) -> Result<Vec<f32>, String> {
+    let Some(raw) = optional_flag_value(args, flag) else {
+        return Ok(Vec::new());
+    };
+    let mut lrs = Vec::new();
+    for piece in raw.split(',') {
+        let piece = piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let lr: f32 = piece
+            .parse()
+            .map_err(|_| format!("{flag} takes finite positive f32 values, got {piece:?}"))?;
+        if !(lr.is_finite() && lr > 0.0) {
+            return Err(format!(
+                "{flag} values must be finite and positive, got {lr}"
+            ));
+        }
+        lrs.push(lr);
+    }
+    if lrs.is_empty() {
+        return Err(format!("{flag} requires at least one learning rate"));
+    }
+    Ok(lrs)
 }
 
 /// Split the framed training set into train and validation **by speaker**.
@@ -3740,5 +3790,18 @@ mod tests {
                 arm.label()
             );
         }
+    }
+
+    #[test]
+    fn tune_lrs_flag_parses_and_rejects_invalid_values() {
+        let ok = optional_lr_list(
+            &["--tune-lrs".into(), "1e-3,2e-3,5e-3".into()],
+            "--tune-lrs",
+        )
+        .unwrap();
+        assert_eq!(ok, vec![1e-3, 2e-3, 5e-3]);
+        assert!(optional_lr_list(&["--tune-lrs".into(), "0.0".into()], "--tune-lrs").is_err());
+        assert!(optional_lr_list(&["--tune-lrs".into(), "-1e-3".into()], "--tune-lrs").is_err());
+        assert!(TRAIN_CELL_FLAGS.contains(&"--tune-lrs"));
     }
 }

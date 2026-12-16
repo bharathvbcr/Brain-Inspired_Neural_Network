@@ -88,9 +88,36 @@ impl C3Config {
         c
     }
 
+    /// Opt-in tuned scientific C3 preset (validation-split oracle baseline LR selection).
+    pub fn c3_tuned() -> Self {
+        let mut c = Self::c3_default();
+        c.experiment = format!("{C3_EXPERIMENT}-tuned");
+        c.master_seed = 0xC300_70AE_0001;
+        c
+    }
+
+    /// Opt-in tuned quick/PILOT C3 preset (compact 3-point validation grid).
+    pub fn c3_tuned_quick() -> Self {
+        let mut c = Self::c3_quick();
+        c.experiment = format!("{C3_EXPERIMENT}-tuned-quick");
+        c.master_seed = 0xC300_70AE_D3ED;
+        c
+    }
+
+    /// True when this config selects baseline hyperparameters via `ValidationTuner`.
+    #[inline]
+    pub fn is_tuned(&self) -> bool {
+        self.experiment.contains("-tuned")
+    }
+
     /// Known presets for hash round-trips.
     pub fn known_presets() -> Vec<Self> {
-        vec![Self::c3_default(), Self::c3_quick()]
+        vec![
+            Self::c3_default(),
+            Self::c3_quick(),
+            Self::c3_tuned(),
+            Self::c3_tuned_quick(),
+        ]
     }
 
     /// Reproduce a run from a previously printed hex hash of a known preset.

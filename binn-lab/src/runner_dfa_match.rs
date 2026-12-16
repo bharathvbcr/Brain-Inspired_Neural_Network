@@ -7,14 +7,22 @@
 //!
 //! Does not reopen protocol-v2 or mutate protocol-v4 `c1-match-*`.
 
+use binn_data::{Metrics, WorkCosts, WorkCounters};
 use binn_learn::{
     MatchedBroadcastErr, MatchedDfa, MatchedGradient, DEFAULT_MATCHED_BETA,
     MATCHED_BROADCAST_ERR_LABEL, MATCHED_DFA_LABEL, MATCHED_GRADIENT_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
 use crate::dfa_match_config::{DfaMatchConfig, C1_DFA_CHANCE_BASELINE};
-use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
+use crate::runner::{
+    freeze_trials, freeze_trials_with_val, mean_var, samples_to_gradient_examples,
+    BudgetDisclosure, GateG2Verdict,
+};
 use crate::runner_match::gap_closed_matched;
+use crate::tuner::{
+    add_work_counters, default_lr_grid, render_tuning_ledgers_markdown, TuningOutcome,
+    ValidationTuner, DEFAULT_VAL_FRACTION,
+};
 
 /// Per-seed accuracies and gap_closed_dfa (DFA vs gradient).
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +51,8 @@ pub struct DfaMatchReport {
     pub gap_closed_dfa_lower_95: f32,
     pub verdict: GateG2Verdict,
     pub pilot: bool,
+    pub tuning_ledgers: Vec<TuningOutcome<f32>>,
+    pub tuning_budget: Option<BudgetDisclosure>,
 }
 
 #[derive(Default)]
@@ -67,12 +77,40 @@ impl DfaMatchRunner {
         );
 
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
+        let mut tuning_ledgers = Vec::new();
+        let mut tuning_work = WorkCounters::default();
+        let mut tuning_wall = 0.0f64;
         for seed in config.seeds() {
-            seeds.push(run_seed(config, seed));
+            let (res, ledger) = run_seed_with_tuning(config, seed);
+            if let Some(l) = ledger {
+                tuning_work = add_work_counters(tuning_work, l.tuning_work);
+                tuning_wall += l.tuning_wall_secs;
+                tuning_ledgers.push(l);
+            }
+            seeds.push(res);
         }
 
         let summary = summarize(config, &seeds);
         let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
+        let tuning_budget = if tuning_ledgers.is_empty() {
+            None
+        } else {
+            let n_hidden = config.base.n_hidden;
+            let n_params = n_hidden * 2 + n_hidden + 1;
+            let wpa = Metrics::work_per_accuracy(
+                tuning_work,
+                WorkCosts::unit(),
+                summary.mean_gradient.max(1e-6) as f64,
+            );
+            Some(BudgetDisclosure {
+                n_cells: n_hidden + 2,
+                n_params,
+                work: tuning_work,
+                wall_secs: tuning_wall,
+                peak_rss_bytes: 0,
+                work_per_accuracy: wpa,
+            })
+        };
         DfaMatchReport {
             config_hash: config.hash_string(),
             protocol_version: config.protocol_version,
@@ -88,6 +126,8 @@ impl DfaMatchRunner {
             gap_closed_dfa_lower_95: summary.gap_lcb,
             verdict: summary.verdict,
             pilot,
+            tuning_ledgers,
+            tuning_budget,
         }
     }
 
@@ -219,6 +259,9 @@ impl DfaMatchRunner {
              cargo run --locked --release -p binn-lab --bin c1 -- --matched-dfa --out results/c1_dfa.md\n\
              ```\n",
         );
+        if !report.tuning_ledgers.is_empty() {
+            md.push_str(&render_tuning_ledgers_markdown(&report.tuning_ledgers));
+        }
         md
     }
 }
@@ -236,7 +279,10 @@ struct SummaryParts {
     verdict: GateG2Verdict,
 }
 
-fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
+fn run_seed_with_tuning(
+    config: &DfaMatchConfig,
+    seed: u64,
+) -> (DfaMatchSeedResult, Option<TuningOutcome<f32>>) {
     let split = freeze_trials(&config.base, seed);
     let train = samples_to_gradient_examples(&split.train);
     let test = samples_to_gradient_examples(&split.test);
@@ -246,15 +292,42 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
         DEFAULT_MATCHED_BETA
     };
     let epochs = config.base.bptt_epochs;
+    let n_params = config.base.n_hidden * 2 + config.base.n_hidden + 1;
 
-    let mut gradient = MatchedGradient::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.bptt_lr,
-        beta,
-        seed,
-    );
+    let (grad_lr, grad_selection) = if config.is_tuned() {
+        let val_split = freeze_trials_with_val(&config.base, seed, DEFAULT_VAL_FRACTION);
+        let inner_train = samples_to_gradient_examples(&val_split.train);
+        let val = samples_to_gradient_examples(&val_split.val);
+        let grid = default_lr_grid(config.quick);
+        let tuner = ValidationTuner::from_lrs(
+            format!("dfa-matched-gradient(seed={seed:#x})"),
+            &grid,
+            seed ^ 0xD5A0_70AE,
+        );
+        let sel = tuner.select(|&lr, cand_seed| {
+            let mut g =
+                MatchedGradient::on(config.forward, config.base.n_hidden, lr, beta, cand_seed);
+            let rep = g.train_and_evaluate(epochs, &inner_train, &val);
+            let work = WorkCounters {
+                source_spikes: 0,
+                synaptic_deliveries: (epochs * inner_train.len() * config.base.sequence_len) as u64,
+                cell_updates: (epochs
+                    * inner_train.len()
+                    * config.base.n_hidden
+                    * config.base.sequence_len) as u64,
+                plasticity_updates: (epochs * inner_train.len() * n_params) as u64,
+            };
+            (rep.accuracy, work)
+        });
+        (sel.selected, Some(sel))
+    } else {
+        (config.base.bptt_lr, None)
+    };
+
+    let mut gradient =
+        MatchedGradient::on(config.forward, config.base.n_hidden, grad_lr, beta, seed);
     let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
+    let ledger = grad_selection.map(|sel| sel.finish_with_test(grad_report.accuracy));
 
     let mut dfa = MatchedDfa::on(
         config.forward,
@@ -281,13 +354,16 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
-    DfaMatchSeedResult {
-        seed,
-        matched_dfa: dfa_report.accuracy,
-        matched_broadcast_err: broadcast_report.accuracy,
-        matched_gradient: grad_report.accuracy,
-        gap_closed_dfa: gap,
-    }
+    (
+        DfaMatchSeedResult {
+            seed,
+            matched_dfa: dfa_report.accuracy,
+            matched_broadcast_err: broadcast_report.accuracy,
+            matched_gradient: grad_report.accuracy,
+            gap_closed_dfa: gap,
+        },
+        ledger,
+    )
 }
 
 fn summarize(config: &DfaMatchConfig, seeds: &[DfaMatchSeedResult]) -> SummaryParts {
@@ -371,5 +447,20 @@ mod tests {
         assert!(report.mean_matched_broadcast_err.is_finite());
         assert!(report.mean_matched_gradient.is_finite());
         assert_eq!(report.seeds.len(), config.base.n_seeds);
+    }
+
+    #[test]
+    fn dfa_match_tuned_quick_is_deterministic_and_emits_ledger() {
+        let mut config = DfaMatchConfig::tuned_quick();
+        config.base.n_seeds = 2;
+        let mut r1 = DfaMatchRunner::new();
+        let mut r2 = DfaMatchRunner::new();
+        let rep1 = r1.run(&config);
+        let rep2 = r2.run(&config);
+        assert_eq!(rep1.seeds, rep2.seeds);
+        assert_eq!(rep1.tuning_ledgers.len(), 2);
+        assert!(rep1.tuning_budget.is_some());
+        let md = DfaMatchRunner::render_markdown(&rep1, &config);
+        assert!(md.contains("Validation-Split Tuning Ledger"));
     }
 }

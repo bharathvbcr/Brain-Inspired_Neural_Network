@@ -81,8 +81,38 @@ impl EventPropMatchConfig {
         c
     }
 
+    /// Opt-in tuned scientific preset (independent validation-split LR selection
+    /// for `MatchedGradient` and `MatchedEventProp`).
+    pub fn tuned() -> Self {
+        let mut c = Self::scientific();
+        c.base.experiment = format!("{C1_EVENTPROP_EXPERIMENT}-tuned");
+        c.base.master_seed = 0xC1E7_70AE_0001;
+        c
+    }
+
+    /// Opt-in tuned quick/PILOT preset (compact 3-point validation grid).
+    pub fn tuned_quick() -> Self {
+        let mut c = Self::quick();
+        c.base.experiment = format!("{C1_EVENTPROP_EXPERIMENT}-tuned-quick");
+        c.base.master_seed = 0xC1E7_70AE_D3ED;
+        c.base.n_seeds = 3;
+        c.base.bptt_epochs = 12;
+        c
+    }
+
+    /// True when this config selects baseline hyperparameters via `ValidationTuner`.
+    #[inline]
+    pub fn is_tuned(&self) -> bool {
+        self.base.experiment.contains("-tuned")
+    }
+
     pub fn known_presets() -> Vec<Self> {
-        vec![Self::scientific(), Self::quick()]
+        vec![
+            Self::scientific(),
+            Self::quick(),
+            Self::tuned(),
+            Self::tuned_quick(),
+        ]
     }
 
     /// Stable hash over protocol 28 + all public scientific fields.
