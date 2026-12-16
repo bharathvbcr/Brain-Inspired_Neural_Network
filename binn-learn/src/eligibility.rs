@@ -11,7 +11,103 @@
 //! (Δt = t_post − t_pre > 0) raises the trace; post-before-pre lowers it.
 
 use binn_core::Tick;
-use binn_engine::Synapse;
+use binn_engine::{Cell, Synapse, K, THETA_REST};
+
+/// Postsynaptic dendritic and somatic context supplied to an [`EligibilityRule`]
+/// at the moment of an STDP event.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EligibilityContext {
+    /// Postsynaptic somatic membrane potential (pre-reset when the cell fired).
+    pub v_post: f32,
+    /// Postsynaptic adaptive threshold (pre-reset when the cell fired).
+    pub theta_post: f32,
+    /// Whether the synapse's target dendritic branch crossed its plateau threshold
+    /// (`Cell::branch_plateau((edge % K) as u8)`).
+    pub branch_plateau: bool,
+}
+
+impl EligibilityContext {
+    /// Construct an explicit eligibility context.
+    #[inline]
+    pub const fn new(v_post: f32, theta_post: f32, branch_plateau: bool) -> Self {
+        Self {
+            v_post,
+            theta_post,
+            branch_plateau,
+        }
+    }
+
+    /// Build context from a postsynaptic [`Cell`] and CSR `edge` index.
+    ///
+    /// When `use_pre_reset` is `true`, somatic `(v_post, theta_post)` are read
+    /// from the cell's pre-reset spike snapshot (`pre_reset_v`, `pre_reset_theta`);
+    /// otherwise they are read from the cell's current `(v, theta)` (e.g. for
+    /// non-firing [`crate::CandidateSpike`] losers).
+    #[inline]
+    pub fn from_cell_edge(cell: &Cell, edge: usize, use_pre_reset: bool) -> Self {
+        let branch = (edge % K) as u8;
+        let (v_post, theta_post) = if use_pre_reset {
+            (cell.pre_reset_v, cell.pre_reset_theta)
+        } else {
+            (cell.v, cell.theta)
+        };
+        Self {
+            v_post,
+            theta_post,
+            branch_plateau: cell.branch_plateau(branch),
+        }
+    }
+}
+
+impl Default for EligibilityContext {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            v_post: 0.0,
+            theta_post: THETA_REST,
+            branch_plateau: false,
+        }
+    }
+}
+
+/// Zero-cost, statically dispatched synaptic eligibility trace rule.
+///
+/// Implemented by standalone traces ([`Eligibility`], [`DualEligibility`],
+/// [`SurrogateEligibility`], [`PlateauGatedEligibility`]) and composable
+/// combinators such as [`PlateauGated`].
+pub trait EligibilityRule {
+    /// Lazy-decay `syn` from `syn.last_elig_update` to `t`, updating
+    /// `syn.last_elig_update = t`.
+    fn decay_to(&self, syn: &mut Synapse, t: Tick);
+
+    /// Deposit an STDP contribution for a `(t_pre, t_post)` pair onto `syn`
+    /// without decaying first.
+    fn add_stdp(&self, syn: &mut Synapse, t_pre: Tick, t_post: Tick, ctx: EligibilityContext);
+
+    /// Deposit a `scale`-weighted STDP contribution (used by counterfactual
+    /// [`crate::CandidateSpike`] updates).
+    #[inline]
+    fn add_stdp_scaled(
+        &self,
+        syn: &mut Synapse,
+        t_pre: Tick,
+        t_post: Tick,
+        scale: f32,
+        ctx: EligibilityContext,
+    ) {
+        let e0 = syn.eligibility;
+        let s0 = syn.elig_slow;
+        self.add_stdp(syn, t_pre, t_post, ctx);
+        let de = syn.eligibility - e0;
+        let ds = syn.elig_slow - s0;
+        syn.eligibility = e0 + scale * de;
+        syn.elig_slow = s0 + scale * ds;
+    }
+
+    /// True iff every trace component managed by this rule is exact `+0.0`
+    /// (IEEE-754 zero bits), allowing the weight-apply fast path to skip decay.
+    fn is_zero_trace(&self, syn: &Synapse) -> bool;
+}
 
 /// LTP amplitude (pre-before-post).
 pub const A_PLUS: f32 = 1.0;
@@ -124,7 +220,13 @@ pub fn stdp_surrogate(dt: f32, v_post: f32, theta_post: f32, beta: f32) -> f32 {
     if base == 0.0 {
         return 0.0;
     }
-    let dist = (v_post - theta_post).abs();
+    let dist = if v_post == theta_post {
+        0.0
+    } else if !v_post.is_finite() || !theta_post.is_finite() {
+        return 0.0;
+    } else {
+        (v_post - theta_post).abs()
+    };
     let prox = 1.0 / (1.0 + beta * dist).powi(2);
     base * prox
 }
@@ -241,6 +343,193 @@ impl PlateauGatedEligibility {
     }
 }
 
+/// Generic combinator that gates any inner [`EligibilityRule`] on dendritic
+/// branch plateau state (`EligibilityContext::branch_plateau`).
+#[derive(Clone, Debug)]
+pub struct PlateauGated<R> {
+    pub inner: R,
+}
+
+impl<R> PlateauGated<R> {
+    /// Wrap an inner [`EligibilityRule`] with dendritic plateau gating.
+    #[inline]
+    pub fn new(inner: R) -> Self {
+        Self { inner }
+    }
+}
+
+impl EligibilityRule for Eligibility {
+    #[inline]
+    fn decay_to(&self, syn: &mut Synapse, t: Tick) {
+        Eligibility::decay_to(self, syn, t);
+    }
+
+    #[inline]
+    fn add_stdp(&self, syn: &mut Synapse, t_pre: Tick, t_post: Tick, _ctx: EligibilityContext) {
+        Eligibility::add_stdp(self, syn, t_pre, t_post);
+    }
+
+    #[inline]
+    fn add_stdp_scaled(
+        &self,
+        syn: &mut Synapse,
+        t_pre: Tick,
+        t_post: Tick,
+        scale: f32,
+        _ctx: EligibilityContext,
+    ) {
+        let dt = t_post as f32 - t_pre as f32;
+        syn.eligibility += scale * stdp(dt);
+    }
+
+    #[inline]
+    fn is_zero_trace(&self, syn: &Synapse) -> bool {
+        syn.eligibility.to_bits() == 0
+    }
+}
+
+impl EligibilityRule for DualEligibility {
+    #[inline]
+    fn decay_to(&self, syn: &mut Synapse, t: Tick) {
+        DualEligibility::decay_to(self, syn, t);
+    }
+
+    #[inline]
+    fn add_stdp(&self, syn: &mut Synapse, t_pre: Tick, t_post: Tick, _ctx: EligibilityContext) {
+        DualEligibility::add_stdp(self, syn, t_pre, t_post);
+    }
+
+    #[inline]
+    fn add_stdp_scaled(
+        &self,
+        syn: &mut Synapse,
+        t_pre: Tick,
+        t_post: Tick,
+        scale: f32,
+        _ctx: EligibilityContext,
+    ) {
+        let dt = t_post as f32 - t_pre as f32;
+        let stdp_val = scale * stdp(dt);
+        syn.eligibility += stdp_val;
+        syn.elig_slow += stdp_val;
+    }
+
+    #[inline]
+    fn is_zero_trace(&self, syn: &Synapse) -> bool {
+        syn.eligibility.to_bits() == 0 && syn.elig_slow.to_bits() == 0
+    }
+}
+
+impl EligibilityRule for SurrogateEligibility {
+    #[inline]
+    fn decay_to(&self, syn: &mut Synapse, t: Tick) {
+        let dt = if t >= syn.last_elig_update {
+            (t - syn.last_elig_update) as f32
+        } else {
+            0.0
+        };
+        syn.eligibility = decay(syn.eligibility, dt, self.tau_e);
+        syn.last_elig_update = t;
+    }
+
+    #[inline]
+    fn add_stdp(&self, syn: &mut Synapse, t_pre: Tick, t_post: Tick, ctx: EligibilityContext) {
+        SurrogateEligibility::add_stdp(self, syn, t_pre, t_post, ctx.v_post, ctx.theta_post);
+    }
+
+    #[inline]
+    fn add_stdp_scaled(
+        &self,
+        syn: &mut Synapse,
+        t_pre: Tick,
+        t_post: Tick,
+        scale: f32,
+        ctx: EligibilityContext,
+    ) {
+        let dt = t_post as f32 - t_pre as f32;
+        syn.eligibility += scale * stdp_surrogate(dt, ctx.v_post, ctx.theta_post, self.beta);
+    }
+
+    #[inline]
+    fn is_zero_trace(&self, syn: &Synapse) -> bool {
+        syn.eligibility.to_bits() == 0
+    }
+}
+
+impl EligibilityRule for PlateauGatedEligibility {
+    #[inline]
+    fn decay_to(&self, syn: &mut Synapse, t: Tick) {
+        let dt = if t >= syn.last_elig_update {
+            (t - syn.last_elig_update) as f32
+        } else {
+            0.0
+        };
+        syn.eligibility = decay(syn.eligibility, dt, self.tau_e);
+        syn.last_elig_update = t;
+    }
+
+    #[inline]
+    fn add_stdp(&self, syn: &mut Synapse, t_pre: Tick, t_post: Tick, ctx: EligibilityContext) {
+        if ctx.branch_plateau {
+            let dt = t_post as f32 - t_pre as f32;
+            syn.eligibility += stdp(dt);
+        }
+    }
+
+    #[inline]
+    fn add_stdp_scaled(
+        &self,
+        syn: &mut Synapse,
+        t_pre: Tick,
+        t_post: Tick,
+        scale: f32,
+        ctx: EligibilityContext,
+    ) {
+        if ctx.branch_plateau {
+            let dt = t_post as f32 - t_pre as f32;
+            syn.eligibility += scale * stdp(dt);
+        }
+    }
+
+    #[inline]
+    fn is_zero_trace(&self, syn: &Synapse) -> bool {
+        syn.eligibility.to_bits() == 0
+    }
+}
+
+impl<R: EligibilityRule> EligibilityRule for PlateauGated<R> {
+    #[inline]
+    fn decay_to(&self, syn: &mut Synapse, t: Tick) {
+        self.inner.decay_to(syn, t);
+    }
+
+    #[inline]
+    fn add_stdp(&self, syn: &mut Synapse, t_pre: Tick, t_post: Tick, ctx: EligibilityContext) {
+        if ctx.branch_plateau {
+            self.inner.add_stdp(syn, t_pre, t_post, ctx);
+        }
+    }
+
+    #[inline]
+    fn add_stdp_scaled(
+        &self,
+        syn: &mut Synapse,
+        t_pre: Tick,
+        t_post: Tick,
+        scale: f32,
+        ctx: EligibilityContext,
+    ) {
+        if ctx.branch_plateau {
+            self.inner.add_stdp_scaled(syn, t_pre, t_post, scale, ctx);
+        }
+    }
+
+    #[inline]
+    fn is_zero_trace(&self, syn: &Synapse) -> bool {
+        self.inner.is_zero_trace(syn)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +618,13 @@ mod tests {
             near < base_stdp,
             "surrogate proximity should attenuate STDP when dist > 0"
         );
+        // Forced spike on a k-WTA muted cell sets v_post == theta_post == +inf:
+        // distance is 0 so proximity is 1.0 (never NaN).
+        let forced_muted = stdp_surrogate(5.0, f32::INFINITY, f32::INFINITY, 2.0);
+        assert_eq!(forced_muted.to_bits(), base_stdp.to_bits());
+        // Subthreshold muted cell (finite v, +inf theta): zero surrogate weight, never NaN.
+        let sub_muted = stdp_surrogate(5.0, 0.5, f32::INFINITY, 0.0);
+        assert_eq!(sub_muted.to_bits(), 0.0f32.to_bits());
     }
 
     #[test]
@@ -447,5 +743,71 @@ mod tests {
         assert_eq!(dsyn.eligibility.to_bits(), 0.0f32.to_bits());
         assert_eq!(dsyn.elig_slow.to_bits(), 0.0f32.to_bits());
         assert_eq!(dsyn.last_elig_update, 99);
+    }
+
+    #[test]
+    fn eligibility_rule_trait_covers_all_implementations_and_composition() {
+        let ctx_plateau = EligibilityContext::new(0.95, 1.0, true);
+        let ctx_no_plateau = EligibilityContext::new(0.1, 1.0, false);
+
+        // 1. Eligibility
+        let base = Eligibility::new(20.0);
+        let mut s_base = Synapse::new(0.5, 1);
+        assert!(base.is_zero_trace(&s_base));
+        EligibilityRule::add_stdp(&base, &mut s_base, 10, 15, ctx_no_plateau);
+        assert!(!base.is_zero_trace(&s_base));
+        assert!((s_base.eligibility - stdp(5.0)).abs() < 1e-6);
+        EligibilityRule::decay_to(&base, &mut s_base, 25);
+        assert!((s_base.eligibility - decay(stdp(5.0), 25.0, 20.0)).abs() < 1e-6);
+
+        // 2. DualEligibility
+        let dual = DualEligibility::new(10.0, 100.0, 0.5);
+        let mut s_dual = Synapse::new(0.5, 1);
+        assert!(dual.is_zero_trace(&s_dual));
+        EligibilityRule::add_stdp(&dual, &mut s_dual, 10, 15, ctx_no_plateau);
+        assert!(!dual.is_zero_trace(&s_dual));
+        assert!((s_dual.eligibility - stdp(5.0)).abs() < 1e-6);
+        assert!((s_dual.elig_slow - stdp(5.0)).abs() < 1e-6);
+        // Even if fast trace is zeroed, non-zero slow trace means not zero trace.
+        s_dual.eligibility = 0.0;
+        assert!(!dual.is_zero_trace(&s_dual));
+        EligibilityRule::decay_to(&dual, &mut s_dual, 20);
+        assert!(s_dual.eligibility > 0.0);
+
+        // 3. SurrogateEligibility
+        let surr = SurrogateEligibility::new(20.0, 2.0);
+        let mut s_near = Synapse::new(0.5, 1);
+        let mut s_far = Synapse::new(0.5, 1);
+        EligibilityRule::add_stdp(&surr, &mut s_near, 10, 15, ctx_plateau);
+        EligibilityRule::add_stdp(&surr, &mut s_far, 10, 15, ctx_no_plateau);
+        assert!(s_near.eligibility > s_far.eligibility);
+        assert!(!surr.is_zero_trace(&s_near));
+        EligibilityRule::decay_to(&surr, &mut s_near, 10);
+        assert_eq!(s_near.last_elig_update, 10);
+
+        // 4. PlateauGatedEligibility
+        let pge = PlateauGatedEligibility::new(20.0, 0.8);
+        let mut s_pge = Synapse::new(0.5, 1);
+        EligibilityRule::add_stdp(&pge, &mut s_pge, 10, 15, ctx_no_plateau);
+        assert!(pge.is_zero_trace(&s_pge));
+        EligibilityRule::add_stdp(&pge, &mut s_pge, 10, 15, ctx_plateau);
+        assert!(!pge.is_zero_trace(&s_pge));
+        assert!((s_pge.eligibility - stdp(5.0)).abs() < 1e-6);
+
+        // 5. PlateauGated<DualEligibility>
+        let pg_dual = PlateauGated::new(DualEligibility::new(10.0, 100.0, 0.4));
+        let mut s_pgd = Synapse::new(0.5, 1);
+        EligibilityRule::add_stdp(&pg_dual, &mut s_pgd, 10, 15, ctx_no_plateau);
+        assert!(pg_dual.is_zero_trace(&s_pgd));
+        assert_eq!(s_pgd.elig_slow, 0.0);
+        EligibilityRule::add_stdp(&pg_dual, &mut s_pgd, 10, 15, ctx_plateau);
+        assert!(!pg_dual.is_zero_trace(&s_pgd));
+        assert!((s_pgd.eligibility - stdp(5.0)).abs() < 1e-6);
+        assert!((s_pgd.elig_slow - stdp(5.0)).abs() < 1e-6);
+        EligibilityRule::decay_to(&pg_dual, &mut s_pgd, 20);
+        let exp_fast = decay(stdp(5.0), 20.0, 10.0);
+        let exp_slow = decay(stdp(5.0), 20.0, 100.0);
+        assert!((s_pgd.elig_slow - exp_slow).abs() < 1e-6);
+        assert!((s_pgd.eligibility - (0.4 * exp_fast + 0.6 * exp_slow)).abs() < 1e-6);
     }
 }

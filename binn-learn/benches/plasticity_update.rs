@@ -5,9 +5,10 @@ use binn_engine::Engine;
 use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
     shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
-    ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    AttentionConfig, AttentionParams, DualEligibility, Learner, MatchedArm, MatchedShdSample,
+    Modulators, PlateauGated, PlateauGatedEligibility, ShdAlifArm, ShdAlifConfig, ShdAlifRule,
+    ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace, ShdDfa, ShdExample, ShdMatchedWeights,
+    ShdTrainConfig, SurrogateEligibility, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -59,6 +60,76 @@ fn plasticity_update(c: &mut Criterion) {
             sparse_learner.update(&mut sparse_engine, Modulators::reward(1.0));
             tick += 5;
             black_box(sparse_engine.edge_w[0]);
+        });
+    });
+
+    let mut dual_engine = build_sparse_engine(1024, 64);
+    let mut dual_learner =
+        ThreeFactor::with_rule(0.05, 1e-4, DualEligibility::new(15.0, 120.0, 0.5));
+    let mut dual_tick = 10u64;
+    group.bench_function("n1024_nnz64k_dual_eligibility", |b| {
+        b.iter(|| {
+            for k in 0..10u32 {
+                let cell = ((dual_tick as u32).wrapping_mul(37).wrapping_add(k * 97)) & 1023;
+                dual_engine.inject_weighted(cell, 0, dual_tick, 2.0);
+            }
+            dual_engine.step_until(dual_tick + 2);
+            dual_learner.update(&mut dual_engine, Modulators::reward(1.0));
+            dual_tick += 5;
+            black_box(dual_engine.edge_w[0]);
+        });
+    });
+
+    let mut surr_engine = build_sparse_engine(1024, 64);
+    let mut surr_learner = ThreeFactor::with_rule(0.05, 1e-4, SurrogateEligibility::new(30.0, 2.0));
+    let mut surr_tick = 10u64;
+    group.bench_function("n1024_nnz64k_surrogate_eligibility", |b| {
+        b.iter(|| {
+            for k in 0..10u32 {
+                let cell = ((surr_tick as u32).wrapping_mul(37).wrapping_add(k * 97)) & 1023;
+                surr_engine.inject_weighted(cell, 0, surr_tick, 2.0);
+            }
+            surr_engine.step_until(surr_tick + 2);
+            surr_learner.update(&mut surr_engine, Modulators::reward(1.0));
+            surr_tick += 5;
+            black_box(surr_engine.edge_w[0]);
+        });
+    });
+
+    let mut pg_engine = build_sparse_engine(1024, 64);
+    let mut pg_learner =
+        ThreeFactor::with_rule(0.05, 1e-4, PlateauGatedEligibility::new(30.0, 0.8));
+    let mut pg_tick = 10u64;
+    group.bench_function("n1024_nnz64k_plateau_gated_eligibility", |b| {
+        b.iter(|| {
+            for k in 0..10u32 {
+                let cell = ((pg_tick as u32).wrapping_mul(37).wrapping_add(k * 97)) & 1023;
+                pg_engine.inject_weighted(cell, 0, pg_tick, 2.0);
+            }
+            pg_engine.step_until(pg_tick + 2);
+            pg_learner.update(&mut pg_engine, Modulators::reward(1.0));
+            pg_tick += 5;
+            black_box(pg_engine.edge_w[0]);
+        });
+    });
+
+    let mut pgd_engine = build_sparse_engine(1024, 64);
+    let mut pgd_learner = ThreeFactor::with_rule(
+        0.05,
+        1e-4,
+        PlateauGated::new(DualEligibility::new(15.0, 120.0, 0.5)),
+    );
+    let mut pgd_tick = 10u64;
+    group.bench_function("n1024_nnz64k_plateau_gated_dual", |b| {
+        b.iter(|| {
+            for k in 0..10u32 {
+                let cell = ((pgd_tick as u32).wrapping_mul(37).wrapping_add(k * 97)) & 1023;
+                pgd_engine.inject_weighted(cell, 0, pgd_tick, 2.0);
+            }
+            pgd_engine.step_until(pgd_tick + 2);
+            pgd_learner.update(&mut pgd_engine, Modulators::reward(1.0));
+            pgd_tick += 5;
+            black_box(pgd_engine.edge_w[0]);
         });
     });
     group.finish();

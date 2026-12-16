@@ -68,6 +68,10 @@ pub struct Cell {
     pub branches: [f32; K],
     /// Tick of the last state update.
     pub last: Tick,
+    /// Somatic membrane potential immediately prior to the most recent spike reset.
+    pub pre_reset_v: f32,
+    /// Adaptive threshold immediately prior to the most recent spike reset.
+    pub pre_reset_theta: f32,
 }
 
 impl Cell {
@@ -85,6 +89,8 @@ impl Cell {
             g_c: DEFAULT_G_C,
             branches: [0.0; K],
             last: 0,
+            pre_reset_v: V_RESET,
+            pre_reset_theta: THETA_REST,
         }
     }
 
@@ -261,6 +267,8 @@ impl Cell {
         if self.v < self.theta {
             return false;
         }
+        self.pre_reset_v = self.v;
+        self.pre_reset_theta = self.theta;
         self.v = V_RESET;
         self.theta += DELTA_THETA;
         true
@@ -273,6 +281,8 @@ impl Cell {
         self.theta = THETA_REST;
         self.branches = [0.0; K];
         self.last = 0;
+        self.pre_reset_v = V_RESET;
+        self.pre_reset_theta = THETA_REST;
     }
 
     /// True iff every dynamic state field already holds the exact IEEE-754 bit
@@ -291,6 +301,8 @@ impl Cell {
                 == 0
             && self.theta.to_bits() == THETA_REST.to_bits()
             && self.last == 0
+            && self.pre_reset_v.to_bits() == V_RESET.to_bits()
+            && self.pre_reset_theta.to_bits() == THETA_REST.to_bits()
     }
 
     /// Nonlinear sub-compartment dendritic coincidence score.

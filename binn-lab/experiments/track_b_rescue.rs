@@ -1,9 +1,12 @@
 //! Track B — Low-Cost Rescue Experiments binary.
 //!
-//! Preregistered evaluation of Track B low-cost rescue arms:
+//! Preregistered evaluation of Track B dense-matrix low-cost rescue arms:
 //! - E1.1: Continuous RPE Critic broadcast (`MatchedRlRpe`)
 //! - E1.3: Online Learned Feedback alignment matrix (`MatchedRlLearnedFb`)
-//! - E4.2: Surrogate-weighted eligibility trace evaluation (`SurrogateEligibility`)
+//!
+//! For the live event-driven spiking E4.2 (`SurrogateEligibility`) evaluation
+//! alongside dendritic plateau gating and dual-timescale eligibility, see
+//! `binn-lab/experiments/dendritic_credit_matrix.rs` (`dendritic-credit-matrix`).
 //!
 //! Contrasts: Matched RL-Flat (baseline ±1 broadcast), Matched REINFORCE×B_i, Matched Gradient ceiling.
 //! Isolated from canonical kill-gates.

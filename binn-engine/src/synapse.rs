@@ -160,12 +160,15 @@ impl Synapses {
         if !is_clean_finite_weight(syn.weight) {
             self.weights_clean_finite = false;
         }
-        if syn.last_elig_update < self.elig_floor_tick && syn.eligibility.to_bits() == 0 {
+        if syn.last_elig_update < self.elig_floor_tick
+            && syn.eligibility.to_bits() == 0
+            && syn.elig_slow.to_bits() == 0
+        {
             syn.last_elig_update = self.elig_floor_tick;
         } else if syn.last_elig_update < self.elig_floor_tick {
             self.flush_elig_floor_tick();
         }
-        let elig_dirty = syn.eligibility.to_bits() != 0;
+        let elig_dirty = syn.eligibility.to_bits() != 0 || syn.elig_slow.to_bits() != 0;
         self.elig_dirty_flag.push(u8::from(elig_dirty));
         if elig_dirty && !self.elig_all_dirty {
             self.dirty_elig_edges.push(id as u32);
@@ -305,7 +308,7 @@ impl Synapses {
             if !is_clean_finite_weight(syn.weight) {
                 clean = false;
             }
-            if syn.eligibility.to_bits() == 0 {
+            if syn.eligibility.to_bits() == 0 && syn.elig_slow.to_bits() == 0 {
                 flags[idx] = 0;
             } else {
                 self.dirty_elig_edges[write_pos] = edge;
@@ -366,6 +369,9 @@ impl Synapses {
                 if syn.eligibility.to_bits() != 0 {
                     syn.eligibility = 0.0;
                 }
+                if syn.elig_slow.to_bits() != 0 {
+                    syn.elig_slow = 0.0;
+                }
                 if !is_clean_finite_weight(syn.weight) {
                     clean = false;
                 }
@@ -385,6 +391,9 @@ impl Synapses {
                 self.elig_dirty_flag[idx] = 0;
                 if self.items[idx].eligibility.to_bits() != 0 {
                     self.items[idx].eligibility = 0.0;
+                }
+                if self.items[idx].elig_slow.to_bits() != 0 {
+                    self.items[idx].elig_slow = 0.0;
                 }
             }
         }
