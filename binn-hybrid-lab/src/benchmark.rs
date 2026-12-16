@@ -9,7 +9,7 @@ use binn_hybrid_learn::{
 
 use crate::distill::{distill_linear_head, DistillationConfig, DistillationExample};
 use crate::factorization::{factorization_audit, FactorizationAudit};
-use crate::protocol::HybridProtocol;
+use crate::protocol::{HybridProtocol, SteForwardMode, TemperatureSchedule};
 use crate::teacher::{
     edge_range, LocalRng, SparseTerminalModel, TerminalTeacher, TerminalTraceTeacher,
 };
@@ -342,6 +342,137 @@ impl C3CompositionModel {
         }
     }
 
+    pub(crate) fn forward_annealed(
+        &self,
+        example: &C3Example,
+        temperature: f32,
+        mode: SteForwardMode,
+    ) -> C3CompositionTrace {
+        assert!(temperature > 0.0 && temperature.is_finite());
+        let mut state = [0.0f32; C3_STATES];
+        state[example.initial_state] = 1.0;
+        let mut states = vec![state];
+        let depth = example.operations.len();
+        for (step, &operation) in example.operations.iter().enumerate() {
+            let mut scores = state;
+            for (post, score) in scores.iter_mut().enumerate() {
+                for (pre, &pre_value) in state.iter().enumerate() {
+                    *score += self.engine.edge_w[self.edge(operation, pre, post)] * pre_value;
+                }
+            }
+            if step + 1 < depth {
+                state = match mode {
+                    SteForwardMode::SoftSoftmax => softmax_tempered(&scores, temperature),
+                    SteForwardMode::HardArgmax => one_hot_argmax(&scores),
+                };
+            } else {
+                state = scores;
+            }
+            states.push(state);
+        }
+        let prediction = argmax_fixed(&state);
+        C3CompositionTrace {
+            states,
+            operations: example.operations.clone(),
+            prediction,
+        }
+    }
+
+    pub(crate) fn teacher_targets_annealed(
+        &self,
+        example: &C3Example,
+        terminal_label: usize,
+        learning_rate: f32,
+        temperature: f32,
+        mode: SteForwardMode,
+        reward: Option<f32>,
+    ) -> crate::teacher::TeacherTargets {
+        assert!(temperature > 0.0 && temperature.is_finite());
+        let depth = example.operations.len();
+        let mut state = [0.0f32; C3_STATES];
+        state[example.initial_state] = 1.0;
+        let mut states = Vec::with_capacity(depth + 1);
+        let mut step_probs = Vec::with_capacity(depth);
+        states.push(state);
+        for (step, &operation) in example.operations.iter().enumerate() {
+            let mut scores = state;
+            for (post, score) in scores.iter_mut().enumerate() {
+                for (pre, &pre_value) in state.iter().enumerate() {
+                    *score += self.engine.edge_w[self.edge(operation, pre, post)] * pre_value;
+                }
+            }
+            let probs = softmax_tempered(&scores, temperature);
+            step_probs.push(probs);
+            if step + 1 < depth {
+                state = match mode {
+                    SteForwardMode::SoftSoftmax => probs,
+                    SteForwardMode::HardArgmax => one_hot_argmax(&scores),
+                };
+            } else {
+                state = scores;
+            }
+            states.push(state);
+        }
+        let final_scores = states.last().expect("terminal scores");
+        let terminal_probs = softmax_fixed(final_scores);
+        let loss = -terminal_probs[terminal_label].max(1e-12).ln();
+        let mut downstream = [0.0f32; C3_STATES];
+        for (idx, prob) in terminal_probs.iter().copied().enumerate() {
+            downstream[idx] = f32::from(idx == terminal_label) - prob;
+        }
+        let mut edge_deltas = vec![0.0f32; self.engine.edge_w.len()];
+        let mut post_credit = [0.0f32; C3_STATES];
+        for step in (0..depth).rev() {
+            let operation = example.operations[step];
+            let previous = states[step];
+            for pre in 0..C3_STATES {
+                for post in 0..C3_STATES {
+                    edge_deltas[self.edge(operation, pre, post)] +=
+                        learning_rate * previous[pre] * downstream[post];
+                }
+            }
+            for post in 0..C3_STATES {
+                post_credit[post] += learning_rate * downstream[post];
+            }
+            if step > 0 {
+                let mut state_credit = downstream;
+                for (pre, credit) in state_credit.iter_mut().enumerate() {
+                    for (post, &downstream_value) in downstream.iter().enumerate() {
+                        *credit +=
+                            self.engine.edge_w[self.edge(operation, pre, post)] * downstream_value;
+                    }
+                }
+                let prev_probs = step_probs[step - 1];
+                let dot = prev_probs
+                    .iter()
+                    .zip(&state_credit)
+                    .map(|(p, g)| p * g)
+                    .sum::<f32>();
+                let inv_t = 1.0 / temperature;
+                let mut prev_score_credit = [0.0f32; C3_STATES];
+                for idx in 0..C3_STATES {
+                    prev_score_credit[idx] = prev_probs[idx] * (state_credit[idx] - dot) * inv_t;
+                }
+                downstream = prev_score_credit;
+            }
+        }
+        let prediction = argmax_fixed(final_scores);
+        let trace = C3CompositionTrace {
+            states,
+            operations: example.operations.clone(),
+            prediction,
+        };
+        let mut credits = vec![0.0f32; self.engine.num_cells()];
+        let output_start = C3_OPERATIONS * C3_STATES;
+        credits[output_start..output_start + C3_STATES].copy_from_slice(&post_credit);
+        crate::teacher::TeacherTargets {
+            loss,
+            edge_deltas,
+            post_credits: credits,
+            features: self.credit_features(&trace, reward),
+        }
+    }
+
     pub(crate) fn credit_features(
         &self,
         trace: &C3CompositionTrace,
@@ -388,6 +519,7 @@ impl C3CompositionModel {
                             ^ ((pre as u32) << 8)
                             ^ post as u32,
                         broadcast_reward: reward,
+                        candidate_margin: 0.0,
                     });
                 }
             }
@@ -416,17 +548,40 @@ impl C3CompositionModel {
 }
 
 pub(crate) fn softmax_fixed(logits: &[f32; C3_STATES]) -> [f32; C3_STATES] {
+    softmax_tempered(logits, 1.0)
+}
+
+pub(crate) fn softmax_tempered(logits: &[f32; C3_STATES], temperature: f32) -> [f32; C3_STATES] {
+    let inv_t = 1.0 / temperature;
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut values = [0.0f32; C3_STATES];
     let mut sum = 0.0f32;
     for (slot, &logit) in values.iter_mut().zip(logits) {
-        *slot = (logit - max).exp();
+        *slot = ((logit - max) * inv_t).exp();
         sum += *slot;
     }
     for value in &mut values {
         *value /= sum.max(1e-12);
     }
     values
+}
+
+fn argmax_fixed(scores: &[f32; C3_STATES]) -> usize {
+    let mut best_idx = 0usize;
+    let mut best_val = scores[0];
+    for (idx, &val) in scores.iter().enumerate().skip(1) {
+        if val > best_val {
+            best_val = val;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
+fn one_hot_argmax(scores: &[f32; C3_STATES]) -> [f32; C3_STATES] {
+    let mut out = [0.0f32; C3_STATES];
+    out[argmax_fixed(scores)] = 1.0;
+    out
 }
 
 pub fn run_feasibility(protocol: &HybridProtocol) -> FeasibilityReport {
@@ -684,13 +839,27 @@ fn audit_c3(development_seeds: &[u64], protocol: &HybridProtocol) -> Vec<AuditAc
     let mut audits = (0..8)
         .map(|_| AuditAccumulator::default())
         .collect::<Vec<_>>();
+    let ste = protocol.ste_forward.zip(protocol.temperature_schedule);
     for depth in 1..=8 {
         for &seed in development_seeds {
             let mut model = C3CompositionModel::new(seed);
-            for example in c3_examples(seed, depth, protocol.train_examples) {
-                let trace = model.forward(&example);
-                let targets =
-                    model.teacher_targets(&trace, example.label, protocol.learning_rate, None);
+            let examples = c3_examples(seed, depth, protocol.train_examples);
+            let total = examples.len();
+            for (step, example) in examples.iter().enumerate() {
+                let targets = if let Some((mode, schedule)) = ste {
+                    let temp = schedule.temperature_at(step, total);
+                    model.teacher_targets_annealed(
+                        example,
+                        example.label,
+                        protocol.learning_rate,
+                        temp,
+                        mode,
+                        None,
+                    )
+                } else {
+                    let trace = model.forward(example);
+                    model.teacher_targets(&trace, example.label, protocol.learning_rate, None)
+                };
                 audits[depth - 1].observe(&factorization_audit(&targets, &model.edge_posts()));
                 model.apply_deltas(&targets.edge_deltas);
             }
@@ -711,22 +880,44 @@ fn prepare_c3_artifact(
         .collect::<Vec<_>>();
     let mut post_votes = 0usize;
     let mut total_votes = 0usize;
+    let ste = protocol.ste_forward.zip(protocol.temperature_schedule);
     for depth in 1..=8 {
         for &seed in development_seeds {
             let mut model = C3CompositionModel::new(seed);
-            for example in c3_examples(seed, depth, protocol.train_examples) {
-                let trace = model.forward(&example);
+            let train = c3_examples(seed, depth, protocol.train_examples);
+            let total = train.len();
+            for (step, example) in train.iter().enumerate() {
+                let (trace, temp_opt) = if let Some((mode, schedule)) = ste {
+                    let temp = schedule.temperature_at(step, total);
+                    (
+                        model.forward_annealed(example, temp, mode),
+                        Some((temp, mode)),
+                    )
+                } else {
+                    (model.forward(example), None)
+                };
                 let reward = if trace.prediction == example.label {
                     1.0
                 } else {
                     -1.0
                 };
-                let mut targets = model.teacher_targets(
-                    &trace,
-                    example.label,
-                    protocol.learning_rate,
-                    Some(reward),
-                );
+                let mut targets = if let Some((temp, mode)) = temp_opt {
+                    model.teacher_targets_annealed(
+                        example,
+                        example.label,
+                        protocol.learning_rate,
+                        temp,
+                        mode,
+                        Some(reward),
+                    )
+                } else {
+                    model.teacher_targets(
+                        &trace,
+                        example.label,
+                        protocol.learning_rate,
+                        Some(reward),
+                    )
+                };
                 let audit = factorization_audit(&targets, &model.edge_posts());
                 audits[depth - 1].observe(&audit);
                 total_votes += 1;
@@ -805,6 +996,7 @@ fn evaluate_c3(
                 &test,
                 arm,
                 protocol.learning_rate,
+                protocol.ste_forward.zip(protocol.temperature_schedule),
             );
             accuracies.get_mut(&arm).expect("arm").push(accuracy);
         }
@@ -935,10 +1127,17 @@ fn train_c3_upper_bound(
     test: &[C3Example],
     arm: UpperBoundArm,
     learning_rate: f32,
+    ste: Option<(SteForwardMode, TemperatureSchedule)>,
 ) -> f32 {
-    for example in train {
-        let trace = model.forward(example);
-        let targets = model.teacher_targets(&trace, example.label, learning_rate, None);
+    let total = train.len();
+    for (step, example) in train.iter().enumerate() {
+        let targets = if let Some((mode, schedule)) = ste {
+            let temp = schedule.temperature_at(step, total);
+            model.teacher_targets_annealed(example, example.label, learning_rate, temp, mode, None)
+        } else {
+            let trace = model.forward(example);
+            model.teacher_targets(&trace, example.label, learning_rate, None)
+        };
         let audit = factorization_audit(&targets, &model.edge_posts());
         let deltas = match arm {
             UpperBoundArm::ExistingPostSynaptic => audit.existing_post_deltas,
@@ -948,7 +1147,19 @@ fn train_c3_upper_bound(
         };
         model.apply_deltas(&deltas);
     }
-    c3_accuracy(&model, test)
+    if ste.is_some() {
+        test.iter()
+            .filter(|example| {
+                model
+                    .forward_annealed(example, 0.25, SteForwardMode::HardArgmax)
+                    .prediction
+                    == example.label
+            })
+            .count() as f32
+            / test.len().max(1) as f32
+    } else {
+        c3_accuracy(&model, test)
+    }
 }
 
 fn train_c3_student(
@@ -1260,6 +1471,73 @@ mod tests {
         assert_eq!(first.benchmarks, second.benchmarks);
         assert_eq!(first.teacher_d_star, second.teacher_d_star);
         assert!(!first.scientific_claim_allowed);
+    }
+
+    #[test]
+    fn annealed_softmax_jacobian_matches_central_finite_difference_across_depths_1_to_8() {
+        let schedule = TemperatureSchedule::preregistered_v4();
+        let temperatures = [schedule.t_start, 0.75, schedule.t_end];
+        let epsilon = 5e-4f32;
+        for depth in 1..=8 {
+            let model = C3CompositionModel::new(17 + depth as u64);
+            let example = c3_examples(23 + depth as u64, depth, 1).remove(0);
+            for &temperature in &temperatures {
+                let analytic = model.teacher_targets_annealed(
+                    &example,
+                    example.label,
+                    1.0,
+                    temperature,
+                    SteForwardMode::SoftSoftmax,
+                    None,
+                );
+                for edge in 0..model.engine.edge_w.len() {
+                    let mut plus = C3CompositionModel::new(17 + depth as u64);
+                    plus.engine.edge_w = model.engine.edge_w.clone();
+                    plus.engine.edge_w[edge] += epsilon;
+                    plus.engine.syn.rebuild_from_weights(&plus.engine.edge_w, 1);
+                    let plus_loss = plus
+                        .teacher_targets_annealed(
+                            &example,
+                            example.label,
+                            1.0,
+                            temperature,
+                            SteForwardMode::SoftSoftmax,
+                            None,
+                        )
+                        .loss;
+
+                    let mut minus = C3CompositionModel::new(17 + depth as u64);
+                    minus.engine.edge_w = model.engine.edge_w.clone();
+                    minus.engine.edge_w[edge] -= epsilon;
+                    minus
+                        .engine
+                        .syn
+                        .rebuild_from_weights(&minus.engine.edge_w, 1);
+                    let minus_loss = minus
+                        .teacher_targets_annealed(
+                            &example,
+                            example.label,
+                            1.0,
+                            temperature,
+                            SteForwardMode::SoftSoftmax,
+                            None,
+                        )
+                        .loss;
+                    let numeric = (minus_loss - plus_loss) / (2.0 * epsilon);
+                    let err = (analytic.edge_deltas[edge] - numeric).abs();
+                    let denom = analytic.edge_deltas[edge]
+                        .abs()
+                        .max(numeric.abs())
+                        .max(1e-3);
+                    assert!(
+                        err / denom < 1e-4 || err < 5e-4,
+                        "depth={depth} T={temperature} edge={edge}: analytic={} numeric={numeric} rel={}",
+                        analytic.edge_deltas[edge],
+                        err / denom
+                    );
+                }
+            }
+        }
     }
 
     #[test]

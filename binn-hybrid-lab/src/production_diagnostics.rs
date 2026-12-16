@@ -16,13 +16,19 @@ use binn_areas::k_wta;
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{draw_example, true_transition, CreditDepthExample};
 use binn_engine::{Cell, CellId, Engine, K};
-use binn_hybrid_learn::fnv1a64;
-use binn_learn::{Eligibility, PostSynapticCredit, ThreeFactor};
+use binn_hybrid_learn::{
+    fnv1a64, topology_signature, CreditFeatures, CreditGranularity, HybridLearner,
+};
+use binn_learn::{CandidateSpike, Eligibility, PostSynapticCredit, ThreeFactor};
 
 use crate::benchmark::seeds;
+use crate::distill::{distill_linear_head, DistillationConfig, DistillationExample};
+use crate::protocol::{CounterfactualConfig, SteForwardMode, TemperatureSchedule};
 
 pub const PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION: u32 = 3;
+pub const PRODUCTION_DIAGNOSTIC_PROTOCOL_V4_VERSION: u32 = 4;
 const PRODUCTION_DIAGNOSTIC_SEED_MASTER: u64 = 0x4842_5052_4f44_0001;
+const PRODUCTION_DIAGNOSTIC_V4_SEED_MASTER: u64 = 0x4842_5052_4f44_0004;
 const TEST_SEED_XOR: u64 = 0x5052_4f44_5445_5354;
 const MECHANISM_SEED_XOR: u64 = 0x5052_4f44_4d45_4348;
 const GRAPH_SEED_XOR: u64 = 0x5052_4f44_4752_4150;
@@ -36,6 +42,7 @@ const WEIGHT_LIMIT: f32 = 2.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProductionDiagnosticConfig {
+    pub protocol_version: u32,
     pub quick: bool,
     pub n_seeds: usize,
     pub budgets: Vec<usize>,
@@ -44,11 +51,15 @@ pub struct ProductionDiagnosticConfig {
     pub mechanism_examples: usize,
     pub init_weight: f32,
     pub eligibility_tau: f32,
+    pub ste_forward: Option<SteForwardMode>,
+    pub temperature_schedule: Option<TemperatureSchedule>,
+    pub counterfactual: CounterfactualConfig,
 }
 
 impl ProductionDiagnosticConfig {
     pub fn quick() -> Self {
         Self {
+            protocol_version: PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION,
             quick: true,
             n_seeds: 3,
             budgets: vec![60, 240],
@@ -57,11 +68,15 @@ impl ProductionDiagnosticConfig {
             mechanism_examples: 16,
             init_weight: 0.0,
             eligibility_tau: 40.0,
+            ste_forward: None,
+            temperature_schedule: None,
+            counterfactual: CounterfactualConfig::disabled(),
         }
     }
 
     pub fn full() -> Self {
         Self {
+            protocol_version: PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION,
             quick: false,
             n_seeds: 20,
             budgets: vec![120, 480, 1_920, 7_680],
@@ -70,12 +85,49 @@ impl ProductionDiagnosticConfig {
             mechanism_examples: 128,
             init_weight: 0.0,
             eligibility_tau: 40.0,
+            ste_forward: None,
+            temperature_schedule: None,
+            counterfactual: CounterfactualConfig::disabled(),
+        }
+    }
+
+    pub fn v4_quick() -> Self {
+        Self {
+            protocol_version: PRODUCTION_DIAGNOSTIC_PROTOCOL_V4_VERSION,
+            quick: true,
+            n_seeds: 3,
+            budgets: vec![480, 1_920],
+            learning_rates: vec![0.070, 0.140],
+            test_examples: 160,
+            mechanism_examples: 16,
+            init_weight: 0.0,
+            eligibility_tau: 40.0,
+            ste_forward: Some(SteForwardMode::HardArgmax),
+            temperature_schedule: Some(TemperatureSchedule::preregistered_v4()),
+            counterfactual: CounterfactualConfig::preregistered_v4(),
+        }
+    }
+
+    pub fn v4_full() -> Self {
+        Self {
+            protocol_version: PRODUCTION_DIAGNOSTIC_PROTOCOL_V4_VERSION,
+            quick: false,
+            n_seeds: 20,
+            budgets: vec![480, 1_920],
+            learning_rates: vec![0.070, 0.140],
+            test_examples: 500,
+            mechanism_examples: 32,
+            init_weight: 0.0,
+            eligibility_tau: 40.0,
+            ste_forward: Some(SteForwardMode::HardArgmax),
+            temperature_schedule: Some(TemperatureSchedule::preregistered_v4()),
+            counterfactual: CounterfactualConfig::preregistered_v4(),
         }
     }
 
     pub fn hash(&self) -> u64 {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(&PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&self.protocol_version.to_le_bytes());
         bytes.push(u8::from(self.quick));
         for value in [
             self.n_seeds,
@@ -97,18 +149,33 @@ impl ProductionDiagnosticConfig {
         for &rate in &self.learning_rates {
             bytes.extend_from_slice(&rate.to_bits().to_le_bytes());
         }
+        if self.protocol_version >= PRODUCTION_DIAGNOSTIC_PROTOCOL_V4_VERSION {
+            bytes.push(self.ste_forward.map(SteForwardMode::tag).unwrap_or(0));
+            if let Some(schedule) = self.temperature_schedule {
+                bytes.extend_from_slice(&schedule.t_start.to_bits().to_le_bytes());
+                bytes.extend_from_slice(&schedule.t_end.to_bits().to_le_bytes());
+            }
+            bytes.extend_from_slice(&self.counterfactual.max_scale.to_bits().to_le_bytes());
+            bytes.extend_from_slice(&self.counterfactual.margin_tau.to_bits().to_le_bytes());
+        }
         fnv1a64(&bytes)
     }
 
     pub fn hash_string(&self) -> String {
         format!(
-            "binn-hybrid-production-diagnostic-v{PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION}-{:016x}",
+            "binn-hybrid-production-diagnostic-v{}-{:016x}",
+            self.protocol_version,
             self.hash()
         )
     }
 
     pub fn diagnostic_seeds(&self) -> Vec<u64> {
-        seeds(PRODUCTION_DIAGNOSTIC_SEED_MASTER, self.n_seeds)
+        let master = if self.protocol_version >= PRODUCTION_DIAGNOSTIC_PROTOCOL_V4_VERSION {
+            PRODUCTION_DIAGNOSTIC_V4_SEED_MASTER
+        } else {
+            PRODUCTION_DIAGNOSTIC_SEED_MASTER
+        };
+        seeds(master, self.n_seeds)
     }
 }
 
@@ -117,6 +184,7 @@ pub enum ProductionDiagnosticArm {
     ExistingPostSynaptic,
     OraclePostSynaptic,
     DirectTerminal,
+    DistilledStudent,
     PrivilegedIntermediate,
     ShuffledLabel,
 }
@@ -127,11 +195,25 @@ impl ProductionDiagnosticArm {
         Self::OraclePostSynaptic,
         Self::DirectTerminal,
     ];
+    pub const MAIN_V4: [Self; 4] = [
+        Self::ExistingPostSynaptic,
+        Self::OraclePostSynaptic,
+        Self::DirectTerminal,
+        Self::DistilledStudent,
+    ];
     pub const CONTROLS: [Self; 2] = [Self::PrivilegedIntermediate, Self::ShuffledLabel];
     pub const ALL: [Self; 5] = [
         Self::ExistingPostSynaptic,
         Self::OraclePostSynaptic,
         Self::DirectTerminal,
+        Self::PrivilegedIntermediate,
+        Self::ShuffledLabel,
+    ];
+    pub const ALL_V4: [Self; 6] = [
+        Self::ExistingPostSynaptic,
+        Self::OraclePostSynaptic,
+        Self::DirectTerminal,
+        Self::DistilledStudent,
         Self::PrivilegedIntermediate,
         Self::ShuffledLabel,
     ];
@@ -141,6 +223,7 @@ impl ProductionDiagnosticArm {
             Self::ExistingPostSynaptic => "production-existing-post-synaptic",
             Self::OraclePostSynaptic => "production-least-squares-post-synaptic",
             Self::DirectTerminal => "production-direct-terminal",
+            Self::DistilledStudent => "production-distilled-student",
             Self::PrivilegedIntermediate => "production-privileged-intermediate-target",
             Self::ShuffledLabel => "production-shuffled-label",
         }
@@ -155,6 +238,7 @@ pub struct ProductionSweepRow {
     pub learning_rate: f32,
     pub arm: ProductionDiagnosticArm,
     pub accuracy: f32,
+    pub activity_sparsity: f32,
     pub test_weights_unchanged: bool,
 }
 
@@ -167,6 +251,7 @@ pub struct ProductionSweepSummary {
     pub mean_accuracy: f32,
     pub variance: f32,
     pub lower_95: f32,
+    pub mean_activity_sparsity: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -186,6 +271,7 @@ pub struct ProductionMechanismRow {
     pub oracle_sign_agreement: f32,
     pub eligibility_nonzero_fraction: f32,
     pub target_energy_on_eligible_edges: f32,
+    pub activity_sparsity: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -202,7 +288,46 @@ pub struct ProductionDiagnosticReport {
 }
 
 impl ProductionDiagnosticReport {
+    pub fn mean_activity_sparsity(&self) -> f32 {
+        let values = self
+            .rows
+            .iter()
+            .map(|row| row.activity_sparsity)
+            .collect::<Vec<_>>();
+        mean(&values)
+    }
+
+    pub fn kill_gate_status(&self) -> &'static str {
+        let direct_d = self
+            .best_d_star
+            .iter()
+            .find(|(arm, _)| *arm == ProductionDiagnosticArm::DirectTerminal)
+            .and_then(|(_, d)| *d)
+            .unwrap_or(0);
+        if self.config.protocol_version >= PRODUCTION_DIAGNOSTIC_PROTOCOL_V4_VERSION {
+            let student_d = self
+                .best_d_star
+                .iter()
+                .find(|(arm, _)| *arm == ProductionDiagnosticArm::DistilledStudent)
+                .and_then(|(_, d)| *d)
+                .unwrap_or(0);
+            if direct_d > 1 && student_d > 1 {
+                "PASS_DEV_PILOT_D_GT_1"
+            } else if direct_d > 1 {
+                "PARTIAL_DIRECT_ONLY_D_GT_1"
+            } else {
+                "KILL_GATE_FAIL_D_LE_1"
+            }
+        } else if direct_d > 1 {
+            "PASS_DEV_D_GT_1"
+        } else {
+            "KILL_GATE_FAIL_D_LE_1"
+        }
+    }
+
     pub fn render_markdown(&self) -> String {
+        let mean_sparsity = self.mean_activity_sparsity();
+        let kill_gate = self.kill_gate_status();
         let mut output = format!(
             "# BINN-Hybrid terminal-credit hierarchy on the production event engine\n\n\
              - protocol: `{}`\n\
@@ -212,6 +337,8 @@ impl ProductionDiagnosticReport {
              - budgets: {:?}\n\
              - learning rates: {:?}\n\
              - frozen test examples per cell: {}\n\
+             - mean activity sparsity (spikes/cell/step): {:.4}\n\
+             - kill-gate status: **{}**\n\
              - event-forward contract: **{}**\n\
              - all test weights unchanged: **{}**\n\
              - scientific gate effect: **none**\n\n\
@@ -231,6 +358,8 @@ impl ProductionDiagnosticReport {
             self.config.budgets,
             self.config.learning_rates,
             self.config.test_examples,
+            mean_sparsity,
+            kill_gate,
             if self.production_forward_contract_passed {
                 "PASS"
             } else {
@@ -238,23 +367,56 @@ impl ProductionDiagnosticReport {
             },
             self.all_test_weights_unchanged,
         );
-        output.push_str(
-            "## Mechanism contract\n\n\
-             The evaluated forward path is the production event engine: forced \
-             source spikes, delayed CSR synaptic delivery, membrane charge, and \
-             hard k-WTA winners. One recurrent transition graph is reused at \
-             every composition step, matching the shared transition parameters \
-             of the smooth diagnostic. Its identity residual is delivered as a \
-             real weighted external event. The terminal teacher is the exact \
-             gradient of the original residual relaxation over that same topology \
-             and the live production weights. It sees only the final label and \
-             its gradient is checked by \
-             central finite differences. The two postsynaptic arms use actual \
-             production STDP eligibility captured from that hard event trace.\n\n\
-             The privileged control receives true per-layer states and therefore \
-             has up to `depth` supervised corrections. It is an inadmissible \
-             solvability ceiling, not a matched learner.\n\n",
-        );
+        if self.config.protocol_version >= PRODUCTION_DIAGNOSTIC_PROTOCOL_V4_VERSION {
+            let mode = self
+                .config
+                .ste_forward
+                .map(SteForwardMode::as_str)
+                .unwrap_or("none");
+            let (t_start, t_end) = self
+                .config
+                .temperature_schedule
+                .map(|s| (s.t_start, s.t_end))
+                .unwrap_or((1.0, 1.0));
+            output.push_str(&format!(
+                "## Mechanism contract (protocol v4)\n\n\
+                 The evaluated forward path is the production event engine: forced \
+                 source spikes, delayed CSR synaptic delivery, membrane charge, and \
+                 hard k-WTA winners (bit-identical spike dynamics to v3). Non-winning \
+                 output cells queue counterfactual `CandidateSpike` traces via \
+                 `ThreeFactor::queue_candidate_spikes` scaled by membrane margin \
+                 (`max_scale={:.3}`, `margin_tau={:.3}`). The terminal teacher uses an \
+                 annealed straight-through estimator (`mode={mode}`, temperature \
+                 annealed from `{t_start:.2}` down to `{t_end:.2}`) with the matched \
+                 softmax Jacobian verified by central finite differences across depths \
+                 1 through 8. It receives only the terminal label. The distilled \
+                 student arm loads a checksummed `CreditHeadArtifact` via \
+                 `HybridLearner` with zero teacher dependencies and updates only \
+                 eligible synapses from causal local features and broadcast reward.\n\n\
+                 The privileged control receives true per-layer states and therefore \
+                 has up to `depth` supervised corrections. It is an inadmissible \
+                 solvability ceiling, not a matched learner.\n\n",
+                self.config.counterfactual.max_scale, self.config.counterfactual.margin_tau,
+            ));
+        } else {
+            output.push_str(
+                "## Mechanism contract\n\n\
+                 The evaluated forward path is the production event engine: forced \
+                 source spikes, delayed CSR synaptic delivery, membrane charge, and \
+                 hard k-WTA winners. One recurrent transition graph is reused at \
+                 every composition step, matching the shared transition parameters \
+                 of the smooth diagnostic. Its identity residual is delivered as a \
+                 real weighted external event. The terminal teacher is the exact \
+                 gradient of the original residual relaxation over that same topology \
+                 and the live production weights. It sees only the final label and \
+                 its gradient is checked by \
+                 central finite differences. The two postsynaptic arms use actual \
+                 production STDP eligibility captured from that hard event trace.\n\n\
+                 The privileged control receives true per-layer states and therefore \
+                 has up to `depth` supervised corrections. It is an inadmissible \
+                 solvability ceiling, not a matched learner.\n\n",
+            );
+        }
         output.push_str(
             "## Best observed development D*\n\n\
              | arm | D* at lower-95 accuracy ≥ 0.65 |\n\
@@ -271,20 +433,27 @@ impl ProductionDiagnosticReport {
         }
         output.push_str(
             "\n## Best configuration by depth\n\n\
-             | depth | arm | budget | learning rate | mean | lower 95% |\n\
-             |---:|---|---:|---:|---:|---:|\n",
+             | depth | arm | budget | learning rate | mean | lower 95% | activity sparsity |\n\
+             |---:|---|---:|---:|---:|---:|---:|\n",
         );
+        let main_arms: &[ProductionDiagnosticArm] =
+            if self.config.protocol_version >= PRODUCTION_DIAGNOSTIC_PROTOCOL_V4_VERSION {
+                &ProductionDiagnosticArm::MAIN_V4
+            } else {
+                &ProductionDiagnosticArm::MAIN
+            };
         for depth in MIN_DEPTH..=MAX_DEPTH {
-            for arm in ProductionDiagnosticArm::MAIN {
+            for &arm in main_arms {
                 if let Some(summary) = self.best_summary(depth, arm) {
                     output.push_str(&format!(
-                        "| {} | {} | {} | {:.4} | {:.4} | {:.4} |\n",
+                        "| {} | {} | {} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
                         depth,
                         arm.as_str(),
                         summary.budget,
                         summary.learning_rate,
                         summary.mean_accuracy,
                         summary.lower_95,
+                        summary.mean_activity_sparsity,
                     ));
                 }
             }
@@ -339,8 +508,8 @@ impl ProductionDiagnosticReport {
         }
         output.push_str(
             "\n## Mechanistic diagnostics at initialization\n\n\
-             | depth | gradient norm | surrogate direct drop | surrogate rotated drop | event direct drop | event rotated drop | existing cosine | oracle cosine | existing MSE | oracle MSE | existing sign | oracle sign | eligibility support | target energy eligible |\n\
-             |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+             | depth | gradient norm | surrogate direct drop | surrogate rotated drop | event direct drop | event rotated drop | existing cosine | oracle cosine | existing MSE | oracle MSE | existing sign | oracle sign | eligibility support | target energy eligible | activity sparsity |\n\
+             |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
         );
         for depth in MIN_DEPTH..=MAX_DEPTH {
             let rows = self
@@ -349,7 +518,7 @@ impl ProductionDiagnosticReport {
                 .filter(|row| row.depth == depth)
                 .collect::<Vec<_>>();
             output.push_str(&format!(
-                "| {} | {:.6} | {:.6} | {:.6} | {:.6} | {:.6} | {:.4} | {:.4} | {:.8} | {:.8} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
+                "| {} | {:.6} | {:.6} | {:.6} | {:.6} | {:.6} | {:.4} | {:.4} | {:.8} | {:.8} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
                 depth,
                 mean_refs(&rows, |row| row.gradient_norm),
                 mean_refs(&rows, |row| row.surrogate_direct_loss_drop),
@@ -364,6 +533,7 @@ impl ProductionDiagnosticReport {
                 mean_refs(&rows, |row| row.oracle_sign_agreement),
                 mean_refs(&rows, |row| row.eligibility_nonzero_fraction),
                 mean_refs(&rows, |row| row.target_energy_on_eligible_edges),
+                mean_refs(&rows, |row| row.activity_sparsity),
             ));
         }
         output.push_str(
@@ -382,11 +552,11 @@ impl ProductionDiagnosticReport {
 
     pub fn render_sweep_csv(&self) -> String {
         let mut output =
-            "protocol,seed,depth,budget,learning_rate,arm,accuracy,test_weights_unchanged\n"
+            "protocol,seed,depth,budget,learning_rate,arm,accuracy,activity_sparsity,test_weights_unchanged\n"
                 .to_string();
         for row in &self.rows {
             output.push_str(&format!(
-                "{},{:016x},{},{},{:.8},{},{:.8},{}\n",
+                "{},{:016x},{},{},{:.8},{},{:.8},{:.8},{}\n",
                 self.protocol_hash,
                 row.seed,
                 row.depth,
@@ -394,6 +564,7 @@ impl ProductionDiagnosticReport {
                 row.learning_rate,
                 row.arm.as_str(),
                 row.accuracy,
+                row.activity_sparsity,
                 row.test_weights_unchanged,
             ));
         }
@@ -401,10 +572,10 @@ impl ProductionDiagnosticReport {
     }
 
     pub fn render_mechanism_csv(&self) -> String {
-        let mut output = "protocol,seed,depth,gradient_norm,surrogate_direct_loss_drop,surrogate_rotated_loss_drop,event_direct_loss_drop,event_rotated_loss_drop,existing_cosine,oracle_cosine,existing_mse,oracle_mse,existing_sign_agreement,oracle_sign_agreement,eligibility_nonzero_fraction,target_energy_on_eligible_edges\n".to_string();
+        let mut output = "protocol,seed,depth,gradient_norm,surrogate_direct_loss_drop,surrogate_rotated_loss_drop,event_direct_loss_drop,event_rotated_loss_drop,existing_cosine,oracle_cosine,existing_mse,oracle_mse,existing_sign_agreement,oracle_sign_agreement,eligibility_nonzero_fraction,target_energy_on_eligible_edges,activity_sparsity\n".to_string();
         for row in &self.mechanisms {
             output.push_str(&format!(
-                "{},{:016x},{},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9}\n",
+                "{},{:016x},{},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9}\n",
                 self.protocol_hash,
                 row.seed,
                 row.depth,
@@ -421,6 +592,7 @@ impl ProductionDiagnosticReport {
                 row.oracle_sign_agreement,
                 row.eligibility_nonzero_fraction,
                 row.target_energy_on_eligible_edges,
+                row.activity_sparsity,
             ));
         }
         output
@@ -482,13 +654,19 @@ pub fn run_production_diagnostics(
         "production forward contract failed"
     );
 
+    let main_arms: &[ProductionDiagnosticArm] =
+        if config.protocol_version >= PRODUCTION_DIAGNOSTIC_PROTOCOL_V4_VERSION {
+            &ProductionDiagnosticArm::MAIN_V4
+        } else {
+            &ProductionDiagnosticArm::MAIN
+        };
     let mut rows = Vec::new();
     for depth in MIN_DEPTH..=MAX_DEPTH {
         for &budget in &config.budgets {
             for &learning_rate in &config.learning_rates {
                 for &seed in &diagnostic_seeds {
                     let split = FrozenSplit::new(seed, depth, budget, config.test_examples);
-                    for arm in ProductionDiagnosticArm::MAIN {
+                    for &arm in main_arms {
                         rows.push(run_cell(
                             config,
                             seed,
@@ -525,8 +703,15 @@ pub fn run_production_diagnostics(
 
     let summaries = summarize_rows(&rows);
     let mechanisms = run_mechanisms(config, &diagnostic_seeds);
-    let best_d_star = ProductionDiagnosticArm::ALL
-        .into_iter()
+    let all_arms: &[ProductionDiagnosticArm] =
+        if config.protocol_version >= PRODUCTION_DIAGNOSTIC_PROTOCOL_V4_VERSION {
+            &ProductionDiagnosticArm::ALL_V4
+        } else {
+            &ProductionDiagnosticArm::ALL
+        };
+    let best_d_star = all_arms
+        .iter()
+        .copied()
         .map(|arm| {
             let depth = (MIN_DEPTH..=MAX_DEPTH)
                 .filter(|&depth| {
@@ -584,15 +769,117 @@ fn run_cell(
     arm: ProductionDiagnosticArm,
 ) -> ProductionSweepRow {
     let mut graph = ProductionGraph::new(config, seed, depth);
-    for example in &split.train {
-        graph.train(example, arm, learning_rate);
+    if arm == ProductionDiagnosticArm::DistilledStudent {
+        let mut teacher_graph = ProductionGraph::new(config, seed, depth);
+        let mut pos_examples = Vec::new();
+        let mut neg_examples = Vec::new();
+        let total = split.train.len();
+        let per_sign_cap = 1_000usize;
+        for (step, example) in split.train.iter().enumerate() {
+            let trace = teacher_graph.forward(example);
+            let eligibility = teacher_graph.capture_production_eligibility();
+            let reward = if trace.prediction == example.target {
+                1.0
+            } else {
+                -1.0
+            };
+            let targets = teacher_graph.teacher_for_config(
+                config,
+                example,
+                example.target,
+                learning_rate,
+                step,
+                total,
+            );
+            let bucket = if reward > 0.0 {
+                &mut pos_examples
+            } else {
+                &mut neg_examples
+            };
+            if bucket.len() < per_sign_cap {
+                let features =
+                    teacher_graph.production_credit_features(&trace, &eligibility, Some(reward));
+                for (edge, (feat, &delta)) in
+                    features.into_iter().zip(&targets.edge_deltas).enumerate()
+                {
+                    if eligibility[edge].abs() <= 1e-8 || delta.abs() <= 1e-4 {
+                        continue;
+                    }
+                    if bucket.len() >= per_sign_cap {
+                        break;
+                    }
+                    bucket.push(DistillationExample {
+                        features: feat,
+                        target_delta: delta,
+                    });
+                }
+            }
+            teacher_graph.apply_deltas(&targets.edge_deltas);
+            teacher_graph.finish_trial(&trace);
+        }
+        let balanced_len = pos_examples.len().min(neg_examples.len());
+        let mut distill_examples = Vec::with_capacity(balanced_len * 2);
+        if balanced_len > 0 {
+            for i in 0..balanced_len {
+                distill_examples.push(pos_examples[i]);
+                distill_examples.push(neg_examples[i]);
+            }
+        } else {
+            distill_examples.extend(pos_examples);
+            distill_examples.extend(neg_examples);
+        }
+        let signature = topology_signature(&graph.engine);
+        let artifact = distill_linear_head(
+            &distill_examples,
+            DistillationConfig {
+                epochs: if config.quick { 8 } else { 16 },
+                learning_rate: 0.02,
+                l2: 1e-5,
+                output_scale: learning_rate.max(0.05),
+            },
+            signature,
+            CreditGranularity::PerSynapse,
+            config.hash(),
+            seed,
+        )
+        .expect("distill production student");
+        let learner = HybridLearner::load(artifact, signature).expect("load student");
+        for example in &split.train {
+            let trace = graph.forward(example);
+            let eligibility = graph.capture_production_eligibility();
+            let reward = if trace.prediction == example.target {
+                1.0
+            } else {
+                -1.0
+            };
+            let features = graph.production_credit_features(&trace, &eligibility, Some(reward));
+            for (edge, feat) in features.into_iter().enumerate() {
+                if eligibility[edge].abs() <= 1e-8 {
+                    continue;
+                }
+                learner
+                    .apply_edge(&mut graph.engine, edge, feat)
+                    .expect("apply student edge");
+            }
+            graph.clamp_weights();
+            graph.finish_trial(&trace);
+        }
+    } else {
+        let total = split.train.len();
+        for (step, example) in split.train.iter().enumerate() {
+            graph.train_step(config, example, arm, learning_rate, step, total);
+        }
     }
     let before_test = fingerprint_weights(&graph.engine.edge_w);
-    let correct = split
-        .test
-        .iter()
-        .filter(|example| graph.predict(example) == example.target)
-        .count();
+    let mut correct = 0usize;
+    let mut sparsity_sum = 0.0f32;
+    for example in &split.test {
+        let (pred, sparsity) = graph.predict_with_sparsity(example);
+        if pred == example.target {
+            correct += 1;
+        }
+        sparsity_sum += sparsity;
+    }
     let after_test = fingerprint_weights(&graph.engine.edge_w);
     ProductionSweepRow {
         seed,
@@ -601,6 +888,7 @@ fn run_cell(
         learning_rate,
         arm,
         accuracy: correct as f32 / split.test.len().max(1) as f32,
+        activity_sparsity: sparsity_sum / split.test.len().max(1) as f32,
         test_weights_unchanged: before_test == after_test,
     }
 }
@@ -611,6 +899,7 @@ struct ProductionGraph {
     depth: usize,
     t_cursor: Tick,
     eligibility_tau: f32,
+    counterfactual: CounterfactualConfig,
 }
 
 impl ProductionGraph {
@@ -637,6 +926,7 @@ impl ProductionGraph {
             depth,
             t_cursor: 1,
             eligibility_tau: config.eligibility_tau,
+            counterfactual: config.counterfactual,
         }
     }
 
@@ -662,6 +952,7 @@ impl ProductionGraph {
         clear_eligibility(&mut self.engine);
         self.learner.reset_pairing_state();
         let saved_cells = self.engine.cells().to_vec();
+        let spikes_before = self.engine.spikes().as_slice().len();
         let mut state = example.start;
         let mut layers = Vec::with_capacity(self.depth);
         let mut at = self.t_cursor;
@@ -692,12 +983,28 @@ impl ProductionGraph {
                 .collect::<Vec<_>>();
             let winner = k_wta(&scored, 1)[0];
             let predicted_next = winner as usize - N_STATES * N_OPERATIONS;
+            let winner_score = scores[predicted_next];
             let true_next = true_transition(state, operation, N_STATES);
             for &output in &outputs {
                 self.engine.cell_mut(output).v = 0.0;
             }
             let winner_at = score_at + 1;
             self.engine.force_spike(winner, winner_at);
+            if self.counterfactual.max_scale > 0.0 {
+                let candidates = outputs
+                    .iter()
+                    .copied()
+                    .zip(scores.iter().copied())
+                    .filter(|&(output, _)| output != winner)
+                    .map(|(output, loser_score)| CandidateSpike {
+                        cell: output,
+                        t: winner_at,
+                        scale: self
+                            .counterfactual
+                            .scale_for_margin(winner_score, loser_score),
+                    });
+                let _ = self.learner.queue_candidate_spikes(candidates);
+            }
             let _ = self.engine.step_until(winner_at + 1);
             layers.push(EventLayerTrace {
                 source,
@@ -709,10 +1016,15 @@ impl ProductionGraph {
             self.restore_cells(&saved_cells);
             at = winner_at + 3;
         }
+        let spikes_emitted = self.engine.spikes().as_slice().len() - spikes_before;
+        let activity_sparsity =
+            spikes_emitted as f32 / (self.depth.max(1) * self.engine.num_cells()) as f32;
         EventTrace {
             prediction: state,
             layers,
             saved_cells,
+            spikes_emitted,
+            activity_sparsity,
         }
     }
 
@@ -789,6 +1101,164 @@ impl ProductionGraph {
         }
     }
 
+    fn terminal_teacher_annealed(
+        &self,
+        example: &CreditDepthExample,
+        terminal_label: usize,
+        learning_rate: f32,
+        temperature: f32,
+        mode: SteForwardMode,
+    ) -> SoftTeacherTargets {
+        assert!(terminal_label < N_STATES);
+        assert!(temperature > 0.0 && temperature.is_finite());
+        let mut states = Vec::with_capacity(self.depth + 1);
+        let mut step_probs = Vec::with_capacity(self.depth);
+        let mut state = vec![0.0f32; N_STATES];
+        state[example.start] = 1.0;
+        states.push(state.clone());
+        for (layer, &operation) in example.operations.iter().enumerate() {
+            let mut scores = state.clone();
+            for (pre, &pre_val) in state.iter().enumerate() {
+                for (post, score) in scores.iter_mut().enumerate() {
+                    *score += self.engine.edge_w[self.edge(pre, operation, post)] * pre_val;
+                }
+            }
+            let probs = softmax_temp(&scores, temperature);
+            step_probs.push(probs.clone());
+            if layer + 1 < self.depth {
+                state = match mode {
+                    SteForwardMode::SoftSoftmax => probs,
+                    SteForwardMode::HardArgmax => hard_one_hot(&scores),
+                };
+            } else {
+                state = scores;
+            }
+            states.push(state.clone());
+        }
+        let terminal_probabilities = softmax(&state);
+        let loss = -terminal_probabilities[terminal_label].max(1e-12).ln();
+        let mut edge_deltas = vec![0.0f32; self.engine.edge_w.len()];
+        let mut post_credits = vec![0.0f32; self.engine.num_cells()];
+        let mut delta = terminal_probabilities
+            .iter()
+            .enumerate()
+            .map(|(index, probability)| f32::from(index == terminal_label) - probability)
+            .collect::<Vec<_>>();
+        let inv_t = 1.0 / temperature;
+        for layer in (0..self.depth).rev() {
+            let operation = example.operations[layer];
+            let previous = &states[layer];
+            for (post, &value) in delta.iter().enumerate() {
+                post_credits[self.output(post) as usize] += learning_rate * value;
+            }
+            for (pre, &pre_val) in previous.iter().enumerate() {
+                for (post, &post_delta) in delta.iter().enumerate() {
+                    let edge = self.edge(pre, operation, post);
+                    edge_deltas[edge] += learning_rate * pre_val * post_delta;
+                }
+            }
+            if layer > 0 {
+                let mut state_credit = delta.clone();
+                for (pre, credit) in state_credit.iter_mut().enumerate() {
+                    for (post, &post_delta) in delta.iter().enumerate() {
+                        *credit += self.engine.edge_w[self.edge(pre, operation, post)] * post_delta;
+                    }
+                }
+                let prev_probs = &step_probs[layer - 1];
+                let dot = prev_probs
+                    .iter()
+                    .zip(&state_credit)
+                    .map(|(p, g)| p * g)
+                    .sum::<f32>();
+                delta = prev_probs
+                    .iter()
+                    .zip(&state_credit)
+                    .map(|(&p, &g)| p * (g - dot) * inv_t)
+                    .collect();
+            }
+        }
+        SoftTeacherTargets {
+            loss,
+            edge_deltas,
+            post_credits,
+        }
+    }
+
+    fn teacher_for_config(
+        &self,
+        config: &ProductionDiagnosticConfig,
+        example: &CreditDepthExample,
+        terminal_label: usize,
+        learning_rate: f32,
+        step: usize,
+        total_steps: usize,
+    ) -> SoftTeacherTargets {
+        if let Some((mode, schedule)) = config.ste_forward.zip(config.temperature_schedule) {
+            let temperature = schedule.temperature_at(step, total_steps);
+            self.terminal_teacher_annealed(
+                example,
+                terminal_label,
+                learning_rate,
+                temperature,
+                mode,
+            )
+        } else {
+            self.terminal_teacher(example, terminal_label, learning_rate)
+        }
+    }
+
+    fn production_credit_features(
+        &self,
+        trace: &EventTrace,
+        eligibility: &[f32],
+        broadcast_reward: Option<f32>,
+    ) -> Vec<CreditFeatures> {
+        let n_sources = N_STATES * N_OPERATIONS;
+        let mut pre_counts = vec![0.0f32; n_sources];
+        let mut post_counts = [0.0f32; N_STATES];
+        let mut post_mem_sum = [0.0f32; N_STATES];
+        let mut margin_sum = [0.0f32; N_STATES];
+        for layer in &trace.layers {
+            pre_counts[layer.source as usize] += 1.0;
+            post_counts[layer.predicted_next] += 1.0;
+            let winner_score = layer.scores[layer.predicted_next];
+            for (post, &score) in layer.scores.iter().enumerate() {
+                post_mem_sum[post] += score;
+                margin_sum[post] += (winner_score - score).max(0.0);
+            }
+        }
+        let inv_depth = 1.0 / trace.layers.len().max(1) as f32;
+        let mut features = Vec::with_capacity(self.engine.edge_w.len());
+        for state in 0..N_STATES {
+            for operation in 0..N_OPERATIONS {
+                let source = self.source(state, operation) as usize;
+                let pre_act = pre_counts[source] * inv_depth;
+                for post in 0..N_STATES {
+                    let edge = self.edge(state, operation, post);
+                    let post_act = post_counts[post] * inv_depth;
+                    features.push(CreditFeatures {
+                        pre_trace: pre_act,
+                        post_trace: post_act,
+                        eligibility: eligibility[edge],
+                        weight: self.engine.edge_w[edge],
+                        pre_membrane: pre_act,
+                        post_membrane: post_mem_sum[post] * inv_depth,
+                        pre_threshold: 0.0,
+                        post_threshold: 0.0,
+                        pre_activity: pre_act,
+                        post_activity: post_act,
+                        structural_id: ((state as u32) << 16)
+                            ^ ((operation as u32) << 8)
+                            ^ post as u32,
+                        broadcast_reward,
+                        candidate_margin: margin_sum[post] * inv_depth,
+                    });
+                }
+            }
+        }
+        features
+    }
+
     fn privileged_deltas(&self, trace: &EventTrace, learning_rate: f32) -> Vec<f32> {
         let mut deltas = vec![0.0f32; self.engine.edge_w.len()];
         for layer in &trace.layers {
@@ -852,11 +1322,14 @@ impl ProductionGraph {
         }
     }
 
-    fn train(
+    fn train_step(
         &mut self,
+        config: &ProductionDiagnosticConfig,
         example: &CreditDepthExample,
         arm: ProductionDiagnosticArm,
         learning_rate: f32,
+        step: usize,
+        total_steps: usize,
     ) {
         let trace = self.forward(example);
         let eligibility = self.capture_production_eligibility();
@@ -870,7 +1343,14 @@ impl ProductionGraph {
                 } else {
                     example.target
                 };
-                let targets = self.terminal_teacher(example, label, learning_rate);
+                let targets = self.teacher_for_config(
+                    config,
+                    example,
+                    label,
+                    learning_rate,
+                    step,
+                    total_steps,
+                );
                 let factorization =
                     production_factorization(&targets, &eligibility, &self.engine.conn.col);
                 match arm {
@@ -884,23 +1364,28 @@ impl ProductionGraph {
                     | ProductionDiagnosticArm::ShuffledLabel => {
                         self.apply_deltas(&targets.edge_deltas);
                     }
-                    ProductionDiagnosticArm::PrivilegedIntermediate => unreachable!(),
+                    ProductionDiagnosticArm::DistilledStudent
+                    | ProductionDiagnosticArm::PrivilegedIntermediate => unreachable!(),
                 }
             }
             ProductionDiagnosticArm::PrivilegedIntermediate => {
                 let deltas = self.privileged_deltas(&trace, learning_rate);
                 self.apply_deltas(&deltas);
             }
+            ProductionDiagnosticArm::DistilledStudent => {
+                unreachable!("distilled student uses teacher-free runtime path");
+            }
         }
         self.finish_trial(&trace);
     }
 
-    fn predict(&mut self, example: &CreditDepthExample) -> usize {
+    fn predict_with_sparsity(&mut self, example: &CreditDepthExample) -> (usize, f32) {
         let trace = self.forward(example);
         let prediction = trace.prediction;
+        let sparsity = trace.activity_sparsity;
         let _ = self.capture_production_eligibility();
         self.finish_trial(&trace);
-        prediction
+        (prediction, sparsity)
     }
 
     fn event_loss(trace: &EventTrace, label: usize) -> f32 {
@@ -922,6 +1407,9 @@ struct EventTrace {
     prediction: usize,
     layers: Vec<EventLayerTrace>,
     saved_cells: Vec<Cell>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    spikes_emitted: usize,
+    activity_sparsity: f32,
 }
 
 #[derive(Clone)]
@@ -1031,9 +1519,11 @@ fn run_mechanisms(
                 let trace = direct.forward(&example);
                 let event_loss_before = ProductionGraph::event_loss(&trace, example.target);
                 let eligibility = direct.capture_production_eligibility();
-                let targets = direct.terminal_teacher(&example, example.target, 0.001);
+                let targets =
+                    direct.teacher_for_config(config, &example, example.target, 0.001, 0, 2);
                 let factorization =
                     production_factorization(&targets, &eligibility, &direct.engine.conn.col);
+                values.activity_sparsity.push(trace.activity_sparsity);
                 values.gradient_norm.push(
                     targets
                         .edge_deltas
@@ -1059,7 +1549,9 @@ fn run_mechanisms(
                     .push(factorization.target_energy_on_eligible_edges);
                 direct.apply_deltas(&targets.edge_deltas);
                 direct.finish_trial(&trace);
-                let surrogate_after = direct.terminal_teacher(&example, example.target, 1.0).loss;
+                let surrogate_after = direct
+                    .teacher_for_config(config, &example, example.target, 1.0, 0, 2)
+                    .loss;
                 let after_trace = direct.forward(&example);
                 let event_after = ProductionGraph::event_loss(&after_trace, example.target);
                 let _ = direct.capture_production_eligibility();
@@ -1076,13 +1568,15 @@ fn run_mechanisms(
                 let rotated_event_before =
                     ProductionGraph::event_loss(&rotated_trace, example.target);
                 let _ = rotated.capture_production_eligibility();
-                let rotated_targets = rotated.terminal_teacher(&example, example.target, 0.001);
+                let rotated_targets =
+                    rotated.teacher_for_config(config, &example, example.target, 0.001, 0, 2);
                 let mut rotated_deltas = rotated_targets.edge_deltas.clone();
                 rotate_nonzero_blocks(&mut rotated_deltas);
                 rotated.apply_deltas(&rotated_deltas);
                 rotated.finish_trial(&rotated_trace);
-                let rotated_surrogate_after =
-                    rotated.terminal_teacher(&example, example.target, 1.0).loss;
+                let rotated_surrogate_after = rotated
+                    .teacher_for_config(config, &example, example.target, 1.0, 0, 2)
+                    .loss;
                 let rotated_after_trace = rotated.forward(&example);
                 let rotated_event_after =
                     ProductionGraph::event_loss(&rotated_after_trace, example.target);
@@ -1116,6 +1610,7 @@ struct MechanismAccumulator {
     oracle_sign: Vec<f32>,
     eligibility_support: Vec<f32>,
     target_energy_eligible: Vec<f32>,
+    activity_sparsity: Vec<f32>,
 }
 
 impl MechanismAccumulator {
@@ -1136,6 +1631,7 @@ impl MechanismAccumulator {
             oracle_sign_agreement: mean(&self.oracle_sign),
             eligibility_nonzero_fraction: mean(&self.eligibility_support),
             target_energy_on_eligible_edges: mean(&self.target_energy_eligible),
+            activity_sparsity: mean(&self.activity_sparsity),
         }
     }
 }
@@ -1199,18 +1695,21 @@ fn event_signature(trace: &EventTrace) -> (usize, Vec<usize>, Vec<Vec<u32>>) {
     )
 }
 
+type SweepGroupKey = (usize, usize, u32, ProductionDiagnosticArm);
+type SweepGroupSamples = (Vec<f32>, Vec<f32>);
+
 fn summarize_rows(rows: &[ProductionSweepRow]) -> Vec<ProductionSweepSummary> {
-    let mut groups: BTreeMap<(usize, usize, u32, ProductionDiagnosticArm), Vec<f32>> =
-        BTreeMap::new();
+    let mut groups: BTreeMap<SweepGroupKey, SweepGroupSamples> = BTreeMap::new();
     for row in rows {
-        groups
+        let entry = groups
             .entry((row.depth, row.budget, row.learning_rate.to_bits(), row.arm))
-            .or_default()
-            .push(row.accuracy);
+            .or_default();
+        entry.0.push(row.accuracy);
+        entry.1.push(row.activity_sparsity);
     }
     groups
         .into_iter()
-        .map(|((depth, budget, rate_bits, arm), values)| {
+        .map(|((depth, budget, rate_bits, arm), (values, sparsities))| {
             let mean_accuracy = mean(&values);
             let variance = variance(&values, mean_accuracy);
             let lower_95 = mean_accuracy - CONFIDENCE_Z * (variance / values.len() as f32).sqrt();
@@ -1222,6 +1721,7 @@ fn summarize_rows(rows: &[ProductionSweepRow]) -> Vec<ProductionSweepSummary> {
                 mean_accuracy,
                 variance,
                 lower_95,
+                mean_activity_sparsity: mean(&sparsities),
             }
         })
         .collect()
@@ -1265,16 +1765,35 @@ fn clear_eligibility(engine: &mut Engine) {
 }
 
 fn softmax(values: &[f32]) -> Vec<f32> {
+    softmax_temp(values, 1.0)
+}
+
+fn softmax_temp(values: &[f32], temperature: f32) -> Vec<f32> {
+    let inv_t = 1.0 / temperature;
     let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut probabilities = values
         .iter()
-        .map(|value| (*value - max).exp())
+        .map(|value| ((*value - max) * inv_t).exp())
         .collect::<Vec<_>>();
     let sum = probabilities.iter().sum::<f32>().max(f32::MIN_POSITIVE);
     for probability in &mut probabilities {
         *probability /= sum;
     }
     probabilities
+}
+
+fn hard_one_hot(scores: &[f32]) -> Vec<f32> {
+    let mut best_idx = 0usize;
+    let mut best_val = scores[0];
+    for (idx, &val) in scores.iter().enumerate().skip(1) {
+        if val > best_val {
+            best_val = val;
+            best_idx = idx;
+        }
+    }
+    let mut out = vec![0.0f32; scores.len()];
+    out[best_idx] = 1.0;
+    out
 }
 
 fn cosine(left: &[f32], right: &[f32]) -> f32 {
@@ -1527,6 +2046,186 @@ mod tests {
             .sum::<f32>();
         assert!(direct > 0.0);
         assert!(direct > rotated);
+    }
+
+    #[test]
+    fn annealed_softmax_jacobian_matches_central_finite_difference_across_depths_1_to_8() {
+        let config = ProductionDiagnosticConfig::v4_quick();
+        let schedule = config.temperature_schedule.expect("v4 schedule");
+        let temperatures = [schedule.t_start, 0.75, schedule.t_end];
+        let epsilon = 5e-4f32;
+        for depth in MIN_DEPTH..=MAX_DEPTH {
+            let seed = config.diagnostic_seeds()[0] ^ depth as u64;
+            let example = FrozenSplit::new(seed, depth, 1, 1).train.remove(0);
+            let graph = ProductionGraph::new(&config, seed, depth);
+            for &temperature in &temperatures {
+                let analytic = graph.terminal_teacher_annealed(
+                    &example,
+                    example.target,
+                    1.0,
+                    temperature,
+                    SteForwardMode::SoftSoftmax,
+                );
+                for edge in 0..graph.engine.edge_w.len() {
+                    let mut plus = ProductionGraph::new(&config, seed, depth);
+                    plus.engine.edge_w.clone_from(&graph.engine.edge_w);
+                    plus.engine.syn.as_mut_slice()[edge].weight += epsilon;
+                    plus.engine.edge_w[edge] += epsilon;
+                    let plus_loss = plus
+                        .terminal_teacher_annealed(
+                            &example,
+                            example.target,
+                            1.0,
+                            temperature,
+                            SteForwardMode::SoftSoftmax,
+                        )
+                        .loss;
+
+                    let mut minus = ProductionGraph::new(&config, seed, depth);
+                    minus.engine.edge_w.clone_from(&graph.engine.edge_w);
+                    minus.engine.syn.as_mut_slice()[edge].weight -= epsilon;
+                    minus.engine.edge_w[edge] -= epsilon;
+                    let minus_loss = minus
+                        .terminal_teacher_annealed(
+                            &example,
+                            example.target,
+                            1.0,
+                            temperature,
+                            SteForwardMode::SoftSoftmax,
+                        )
+                        .loss;
+
+                    let numeric = (minus_loss - plus_loss) / (2.0 * epsilon);
+                    let err = (analytic.edge_deltas[edge] - numeric).abs();
+                    let denom = analytic.edge_deltas[edge]
+                        .abs()
+                        .max(numeric.abs())
+                        .max(1e-3);
+                    assert!(
+                        err / denom < 1e-4 || err < 5e-4,
+                        "depth={depth} T={temperature} edge={edge}: analytic={} numeric={numeric} rel={}",
+                        analytic.edge_deltas[edge],
+                        err / denom
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_candidate_scale_is_bit_identical_to_v3_baseline() {
+        let base_config = tiny_config();
+        let mut zero_cf_config = base_config.clone();
+        zero_cf_config.counterfactual = CounterfactualConfig {
+            max_scale: 0.0,
+            margin_tau: 0.5,
+        };
+        let seed = base_config.diagnostic_seeds()[0];
+        let split = FrozenSplit::new(seed, 4, 8, 4);
+        let mut base = ProductionGraph::new(&base_config, seed, 4);
+        let mut zero_cf = ProductionGraph::new(&zero_cf_config, seed, 4);
+        for (step, example) in split.train.iter().enumerate() {
+            let t_base = base.forward(example);
+            let t_zero = zero_cf.forward(example);
+            assert_eq!(event_signature(&t_base), event_signature(&t_zero));
+            assert_eq!(t_base.spikes_emitted, t_zero.spikes_emitted);
+            assert_eq!(
+                base.engine.spikes().as_slice(),
+                zero_cf.engine.spikes().as_slice()
+            );
+            let e_base = base.capture_production_eligibility();
+            let e_zero = zero_cf.capture_production_eligibility();
+            for (a, b) in e_base.iter().zip(&e_zero) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            let targets = base.terminal_teacher(example, example.target, 0.035);
+            base.apply_post_credit(&targets.post_credits);
+            zero_cf.apply_post_credit(&targets.post_credits);
+            assert_eq!(
+                fingerprint_weights(&base.engine.edge_w),
+                fingerprint_weights(&zero_cf.engine.edge_w),
+                "step={step} weights diverged"
+            );
+            base.finish_trial(&t_base);
+            zero_cf.finish_trial(&t_zero);
+        }
+    }
+
+    #[test]
+    fn counterfactual_candidates_raise_eligibility_support_and_preserve_kwta_spikes() {
+        let base_config = tiny_config();
+        let mut cf_config = base_config.clone();
+        cf_config.counterfactual = CounterfactualConfig::preregistered_v4();
+        let seed = base_config.diagnostic_seeds()[0];
+        let mut cf_support_sum = 0.0f32;
+        let mut cf_energy_sum = 0.0f32;
+        let mut base_support_sum = 0.0f32;
+        let mut count = 0usize;
+        for depth in MIN_DEPTH..=MAX_DEPTH {
+            let split = FrozenSplit::new(seed, depth, 8, 1);
+            for example in &split.train {
+                let mut base = ProductionGraph::new(&base_config, seed, depth);
+                let mut cf = ProductionGraph::new(&cf_config, seed, depth);
+                let t_base = base.forward(example);
+                let t_cf = cf.forward(example);
+                // Hard k-WTA spike logs and counts must stay bit-identical.
+                assert_eq!(t_base.spikes_emitted, t_cf.spikes_emitted);
+                assert_eq!(event_signature(&t_base), event_signature(&t_cf));
+                assert_eq!(
+                    base.engine.spikes().as_slice(),
+                    cf.engine.spikes().as_slice()
+                );
+                let e_base = base.capture_production_eligibility();
+                let e_cf = cf.capture_production_eligibility();
+                let targets = cf.terminal_teacher_annealed(
+                    example,
+                    example.target,
+                    0.01,
+                    1.0,
+                    SteForwardMode::HardArgmax,
+                );
+                let f_base = production_factorization(&targets, &e_base, &base.engine.conn.col);
+                let f_cf = production_factorization(&targets, &e_cf, &cf.engine.conn.col);
+                base_support_sum += f_base.eligibility_nonzero_fraction;
+                cf_support_sum += f_cf.eligibility_nonzero_fraction;
+                cf_energy_sum += f_cf.target_energy_on_eligible_edges;
+                count += 1;
+            }
+        }
+        let base_support = base_support_sum / count as f32;
+        let cf_support = cf_support_sum / count as f32;
+        let cf_energy = cf_energy_sum / count as f32;
+        assert!(
+            cf_support > 0.0623 && cf_support > base_support * 2.0,
+            "expected counterfactual eligibility support > 0.0623 and >2x baseline, got cf={cf_support} base={base_support}"
+        );
+        assert!(
+            cf_energy > 0.50,
+            "expected counterfactual eligible gradient energy > 0.50, got {cf_energy}"
+        );
+    }
+
+    #[test]
+    fn v4_production_diagnostic_is_deterministic_and_disjoint() {
+        let mut config = ProductionDiagnosticConfig::v4_quick();
+        config.n_seeds = 2;
+        config.budgets = vec![16];
+        config.learning_rates = vec![0.035];
+        config.test_examples = 16;
+        config.mechanism_examples = 2;
+        assert!(config
+            .hash_string()
+            .starts_with("binn-hybrid-production-diagnostic-v4-"));
+        let v3_seeds = ProductionDiagnosticConfig::full().diagnostic_seeds();
+        let v4_seeds = config.diagnostic_seeds();
+        assert!(v4_seeds.iter().all(|s| !v3_seeds.contains(s)));
+        let first = run_production_diagnostics(&config);
+        let second = run_production_diagnostics(&config);
+        assert_eq!(first.protocol_hash, second.protocol_hash);
+        assert_eq!(first.rows, second.rows);
+        assert_eq!(first.mechanisms, second.mechanisms);
+        assert!(first.all_test_weights_unchanged);
+        assert!(first.mean_activity_sparsity() > 0.0);
     }
 
     #[test]
