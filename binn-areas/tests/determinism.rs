@@ -2,8 +2,8 @@
 
 use binn_areas::wiring::{intra_area_edge_fraction, intra_area_event_fraction};
 use binn_areas::{
-    associate, overlap, overlap_count, project, wire, ActivityLog, Area, AreaRole, Assembly, Pos,
-    WiringPrior,
+    associate, overlap, overlap_count, project, wire, wire_with_sampler, ActivityLog, Area,
+    AreaRole, Assembly, Hub, Pos, WiringPrior, WiringSampler,
 };
 use binn_core::Rng;
 use binn_engine::{CellId, Engine};
@@ -381,4 +381,48 @@ fn gc3_same_seed_identical_wiring_assembly_hash() {
 
     let h_other = fingerprint(seed ^ 0x9E37_79B9_7F4A_7C15);
     assert_ne!(h1, h_other, "different seeds must not collide");
+}
+
+#[test]
+fn gc3_direct_complement_and_legacy_rejection_determinism_and_parity() {
+    let areas = vec![0..32u32, 32..352u32, 352..360u32];
+    let prior = WiringPrior::new(0xB177_D1EC, areas, 0.08, 0.25).with_max_fan_out(64);
+
+    for (idx, role) in [AreaRole::Sensory, AreaRole::Association, AreaRole::Hub]
+        .into_iter()
+        .enumerate()
+    {
+        let direct_a = wire(role, Pos::new(idx), &prior);
+        let direct_b =
+            wire_with_sampler(role, Pos::new(idx), &prior, WiringSampler::DirectComplement);
+        let legacy_a =
+            wire_with_sampler(role, Pos::new(idx), &prior, WiringSampler::LegacyRejection);
+        let legacy_b =
+            wire_with_sampler(role, Pos::new(idx), &prior, WiringSampler::LegacyRejection);
+
+        assert_eq!(direct_a, direct_b, "DirectComplement must be deterministic");
+        assert_eq!(legacy_a, legacy_b, "LegacyRejection must be deterministic");
+        assert_eq!(
+            direct_a.row_ptr, legacy_a.row_ptr,
+            "per-row degrees must match across samplers"
+        );
+        assert_eq!(direct_a.col.capacity(), direct_a.nnz());
+        assert_eq!(legacy_a.col.capacity(), legacy_a.nnz());
+        assert_eq!(
+            intra_area_edge_fraction(&direct_a, &prior).to_bits(),
+            intra_area_edge_fraction(&legacy_a, &prior).to_bits()
+        );
+    }
+}
+
+#[test]
+fn sparse_hub_compose_csr_has_exact_col_capacity() {
+    let hub = Hub::with_central_hub(4, 2_500, 32);
+    let csr = hub.compose_csr(0xA55E_2028, 0.02, 0.002);
+    assert!(csr.nnz() > 0);
+    assert_eq!(
+        csr.col.capacity(),
+        csr.nnz(),
+        "sparse Hub::compose_csr must allocate exact nnz column capacity"
+    );
 }

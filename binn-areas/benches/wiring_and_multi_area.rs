@@ -2,7 +2,8 @@ use std::hint::black_box;
 
 use binn_areas::wiring::intra_area_edge_fraction;
 use binn_areas::{
-    overlap_count, wire, AreaRole, Assembly, InterAreaStepOpts, MultiAreaNetwork, Pos, WiringPrior,
+    overlap_count, wire, AreaRole, Assembly, Hub, InterAreaStepOpts, MultiAreaNetwork, Pos,
+    WiringPrior,
 };
 use binn_core::{Csr, Rng};
 use binn_engine::Engine;
@@ -11,7 +12,7 @@ use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 fn bench_wiring(c: &mut Criterion) {
     let mut group = c.benchmark_group("wiring");
     let areas = vec![0..32u32, 32..10_032u32, 10_032..10_034u32];
-    let prior = WiringPrior::new(0xA55E_2026, areas, 0.08, 0.012).with_max_fan_out(256);
+    let prior = WiringPrior::new(0xA55E_2026, areas.clone(), 0.08, 0.012).with_max_fan_out(256);
 
     group.throughput(Throughput::Elements(10_034));
     group.bench_function("wire_10k_fan256", |b| {
@@ -21,6 +22,29 @@ fn bench_wiring(c: &mut Criterion) {
                 black_box(Pos::new(1)),
                 black_box(&prior),
             );
+            black_box(csr.nnz());
+        });
+    });
+
+    let skewed_prior = WiringPrior::new(0xA55E_2027, areas, 0.02, 0.50).with_max_fan_out(256);
+    group.throughput(Throughput::Elements(10_034));
+    group.bench_function("wire_10k_skewed_high_p_inter", |b| {
+        b.iter(|| {
+            let csr = wire(
+                black_box(AreaRole::Association),
+                black_box(Pos::new(1)),
+                black_box(&skewed_prior),
+            );
+            black_box(csr.nnz());
+        });
+    });
+
+    let sparse_hub = Hub::with_central_hub(4, 2_500, 32);
+    group.throughput(Throughput::Elements(sparse_hub.num_cells() as u64));
+    group.bench_function("hub_compose_csr_4x2500_sparse", |b| {
+        b.iter(|| {
+            let csr =
+                sparse_hub.compose_csr(black_box(0xA55E_2028), black_box(0.02), black_box(0.002));
             black_box(csr.nnz());
         });
     });
