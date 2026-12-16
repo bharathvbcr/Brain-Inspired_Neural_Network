@@ -1,13 +1,14 @@
 use std::hint::black_box;
 
-use binn_core::Csr;
+use binn_core::{Csr, Tick};
 use binn_engine::Engine;
 use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
-    shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
-    ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    active_tap_utilization, shd_matched_forward_arm_tau,
+    shd_matched_loss_only_and_gradient_arm_tau_with_workspace, AttentionConfig, AttentionParams,
+    DelayDriftConfig, Learner, MatchedArm, MatchedShdSample, Modulators, ShdAlifArm, ShdAlifConfig,
+    ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace, ShdDfa, ShdExample,
+    ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -62,6 +63,61 @@ fn plasticity_update(c: &mut Criterion) {
         });
     });
     group.finish();
+
+    // Hybrid 4-tap delay bank + delay-aware STDP + bounded local delay drift.
+    let n_hybrid = 512usize;
+    let pairs_per_cell = 16usize;
+    let taps = 4usize;
+    let max_delay: Tick = 20;
+    let band_tpl: [(Tick, Tick, Tick); 4] = [(3, 1, 5), (8, 6, 10), (13, 11, 15), (18, 16, 20)];
+    let mut row_ptr = Vec::with_capacity(n_hybrid + 1);
+    let mut col = Vec::with_capacity(n_hybrid * pairs_per_cell * taps);
+    let mut h_weights = Vec::with_capacity(n_hybrid * pairs_per_cell * taps);
+    let mut h_delays = Vec::with_capacity(n_hybrid * pairs_per_cell * taps);
+    let mut h_windows = Vec::with_capacity(n_hybrid * pairs_per_cell * taps);
+    row_ptr.push(0u32);
+    for pre in 0..n_hybrid {
+        let base = pre.wrapping_mul(131);
+        let mut targets: Vec<u32> = (0..pairs_per_cell)
+            .map(|k| ((base + k * 17 + 1) % n_hybrid) as u32)
+            .collect();
+        targets.sort_unstable();
+        targets.dedup();
+        for &post in &targets {
+            for &(anchor, lo, hi) in &band_tpl {
+                col.push(post);
+                h_weights.push(0.05f32);
+                h_delays.push(anchor);
+                h_windows.push((lo, hi));
+            }
+        }
+        row_ptr.push(col.len() as u32);
+    }
+    let h_conn = Csr::from_parts(row_ptr, col).expect("hybrid bank CSR");
+    let h_nnz = h_conn.nnz() as u64;
+    let mut hybrid_engine = Engine::with_cells(n_hybrid);
+    hybrid_engine.set_connectivity_with_delays(h_conn, h_weights, h_delays.clone());
+    let mut hybrid_learner = ThreeFactor::new(0.05, 1e-4, 30.0).with_delay_drift(
+        DelayDriftConfig::new(0.2, 12.0, max_delay),
+        &h_delays,
+        h_windows,
+    );
+    let mut h_tick = 10u64;
+    let mut hybrid_group = c.benchmark_group("hybrid_delay_bank_plasticity");
+    hybrid_group.throughput(Throughput::Elements(h_nnz));
+    hybrid_group.bench_function("n512_4tap_drift_update", |b| {
+        b.iter(|| {
+            for k in 0..8u32 {
+                let cell = ((h_tick as u32).wrapping_mul(29).wrapping_add(k * 61)) & 511;
+                hybrid_engine.inject_weighted(cell, 0, h_tick, 2.0);
+            }
+            hybrid_engine.step_until(h_tick + 6);
+            hybrid_learner.update(&mut hybrid_engine, Modulators::reward(1.0));
+            h_tick += 24;
+            black_box(active_tap_utilization(&hybrid_engine));
+        });
+    });
+    hybrid_group.finish();
 
     // Wave 4 SHD training & eval mega-kernels (sparse 700-channel & 140-channel rasters).
     let (t_steps, n_in_700, hidden, n_classes) = (100usize, 700usize, 128usize, 20usize);

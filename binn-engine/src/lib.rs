@@ -1,4 +1,5 @@
 //! BINN L3 event-driven substrate.
+#![cfg_attr(not(test), deny(unsafe_code))]
 
 pub mod cell;
 pub mod engine;

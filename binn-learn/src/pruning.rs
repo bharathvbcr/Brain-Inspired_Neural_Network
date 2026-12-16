@@ -128,6 +128,99 @@ pub fn prune(
     }
 }
 
+/// Active tap utilization summary for GC7 logging on multi-tap delay graphs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TapUtilization {
+    /// Total CSR edges (including pruned `weight == 0.0` taps).
+    pub total_edges: usize,
+    /// Number of edges with `weight != 0.0`.
+    pub active_edges: usize,
+    /// Fraction of edges currently active (`active_edges / total_edges`).
+    pub utilization_ratio: f32,
+    /// Number of distinct logical `(pre, post)` pairs in `engine.conn`.
+    pub unique_pairs: usize,
+    /// Mean active taps per logical `(pre, post)` pair.
+    pub mean_active_taps_per_pair: f32,
+}
+
+/// Compute active tap utilization across `engine.conn` and `engine.edge_w`.
+pub fn active_tap_utilization(engine: &Engine) -> TapUtilization {
+    let total_edges = engine.edge_w.len();
+    assert_eq!(total_edges, engine.conn.nnz());
+    let mut active_edges = 0usize;
+    let mut unique_pairs = 0usize;
+    for pre in 0..engine.conn.nrows() {
+        let start = engine.conn.row_ptr[pre] as usize;
+        let end = engine.conn.row_ptr[pre + 1] as usize;
+        let mut prev_post: Option<u32> = None;
+        for edge in start..end {
+            let post = engine.conn.col[edge];
+            if prev_post != Some(post) {
+                unique_pairs += 1;
+                prev_post = Some(post);
+            }
+            if engine.edge_w[edge] != 0.0 {
+                active_edges += 1;
+            }
+        }
+    }
+    let utilization_ratio = if total_edges == 0 {
+        0.0
+    } else {
+        active_edges as f32 / total_edges as f32
+    };
+    let mean_active_taps_per_pair = if unique_pairs == 0 {
+        0.0
+    } else {
+        active_edges as f32 / unique_pairs as f32
+    };
+    TapUtilization {
+        total_edges,
+        active_edges,
+        utilization_ratio,
+        unique_pairs,
+        mean_active_taps_per_pair,
+    }
+}
+
+/// Prune weak delay taps whose `|weight| < min_weight_abs` to exact `0.0` in
+/// both `engine.edge_w` and `engine.syn` while preserving SoA delays.
+pub fn prune_weak_taps(engine: &mut Engine, min_weight_abs: f32) -> PruneReport {
+    assert!(
+        min_weight_abs.is_finite() && min_weight_abs >= 0.0,
+        "min_weight_abs must be finite and non-negative"
+    );
+    assert_eq!(engine.edge_w.len(), engine.syn.len());
+    let mut active_before = 0usize;
+    let mut pruned = 0usize;
+    for index in 0..engine.edge_w.len() {
+        let w = engine.edge_w[index];
+        if w != 0.0 {
+            active_before += 1;
+            if w.abs() < min_weight_abs {
+                engine.edge_w[index] = 0.0;
+                engine.syn.set_weight_keeping_delay(index, 0.0);
+                engine.syn.touch_elig(index).eligibility = 0.0;
+                pruned += 1;
+            }
+        }
+    }
+    let active_after = active_before - pruned;
+    let realized_sparsity = if active_before == 0 {
+        0.0
+    } else {
+        pruned as f32 / active_before as f32
+    };
+    PruneReport {
+        strategy: PruningStrategy::Magnitude,
+        requested_sparsity: realized_sparsity,
+        active_before,
+        pruned,
+        active_after,
+        realized_sparsity,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,10 +231,16 @@ mod tests {
         let weights = vec![0.8, 0.1, 0.4, 0.7, 0.2, 0.6, 0.3, 0.9];
         let mut engine = Engine::with_cells(4);
         engine.set_connectivity(conn, weights);
-        for (i, synapse) in engine.syn.as_mut_slice().iter_mut().enumerate() {
+        for (i, synapse) in engine
+            .syn
+            .as_mut_slice_keeping_delays()
+            .iter_mut()
+            .enumerate()
+        {
             synapse.eligibility = i as f32 / 10.0;
             synapse.last_elig_update = i as u64;
         }
+        engine.syn.mark_edge_w_synced();
         engine
     }
 

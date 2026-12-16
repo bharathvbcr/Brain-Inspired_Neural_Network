@@ -19,7 +19,10 @@ pub use inhibitory::InhibitoryInterneuronArea;
 pub use multi_area::{InterAreaProjection, InterAreaStepOpts, MultiAreaNetwork};
 pub use predictive::PredictiveAreaProjection;
 pub use project::{associate, project, project_reference};
-pub use wiring::{intra_area_event_fraction, wire, AreaRole, Pos, WiringPrior};
+pub use wiring::{
+    expand_csr_with_delay_banks, intra_area_event_fraction, wire, wire_delay_banks, AreaRole,
+    DelayBankConfig, DelayBankWiring, Pos, WiringPrior,
+};
 pub use wta::{
     boundary_below, k_wta, k_wta_in_place, k_wta_straight_through, k_wta_with_margin, soft_k_wta,
     WtaAnnealer,
