@@ -283,6 +283,23 @@ impl MatchedArch {
             loss_sum / test.len().max(1) as f32,
         )
     }
+
+    /// Evaluate `test` and return `(predictions, truths, rate_vectors)` for readout auditing.
+    pub fn evaluate_predictions(
+        &self,
+        test: &[GradientExample],
+    ) -> (Vec<bool>, Vec<bool>, Vec<Vec<f32>>) {
+        let mut preds = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut rates = Vec::with_capacity(test.len());
+        for (x1, x2, y) in test {
+            let cache = self.forward(x1, x2);
+            preds.push(sigmoid(cache.logit) >= 0.5);
+            truths.push(*y >= 0.5);
+            rates.push(cache.rates);
+        }
+        (preds, truths, rates)
+    }
 }
 
 /// Matched-gradient ceiling arm: SuperSpike BPTT on the shared forward.
@@ -340,6 +357,14 @@ impl MatchedGradient {
 
     pub fn evaluate(&self, test: &[GradientExample]) -> f32 {
         self.arch.evaluate(test).0
+    }
+
+    /// Evaluate `test` and return `(predictions, truths, rate_vectors)` for readout auditing.
+    pub fn evaluate_predictions(
+        &self,
+        test: &[GradientExample],
+    ) -> (Vec<bool>, Vec<bool>, Vec<Vec<f32>>) {
+        self.arch.evaluate_predictions(test)
     }
 
     fn backward_step(&mut self, cache: &ForwardCache, dlogit: f32) {

@@ -386,6 +386,14 @@ impl MatchedRlLearnedFb {
         self.arch.evaluate(test).0
     }
 
+    /// Evaluate `test` and return `(predictions, truths, rate_vectors)` for readout auditing.
+    pub fn evaluate_predictions(
+        &self,
+        test: &[GradientExample],
+    ) -> (Vec<bool>, Vec<bool>, Vec<Vec<f32>>) {
+        self.arch.evaluate_predictions(test)
+    }
+
     pub fn feedback_weights(&self) -> &[f32] {
         self.feedback.weights()
     }
