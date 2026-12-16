@@ -261,8 +261,9 @@ impl Csc {
             let end = csr.row_ptr[r + 1] as usize;
             let row_u32 =
                 u32::try_from(r).map_err(|_| CsrError::OffsetOverflow { what: "row index" })?;
-            for e in start..end {
-                let c = csr.col[e] as usize;
+            for (offset, &col_u32) in csr.col[start..end].iter().enumerate() {
+                let e = start + offset;
+                let c = col_u32 as usize;
                 let slot = next[c] as usize;
                 row[slot] = row_u32;
                 edge_idx[slot] = u32::try_from(e)

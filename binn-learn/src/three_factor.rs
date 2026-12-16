@@ -1664,10 +1664,10 @@ mod tests {
             let mut weights = Vec::new();
             let mut delays = Vec::new();
             let mut windows = Vec::new();
-            for pre in 0..4usize {
+            for row in rows.iter_mut().take(4) {
                 for post in 4..8usize {
                     for &(lo, hi) in &windows_tpl {
-                        rows[pre].push(post as u32);
+                        row.push(post as u32);
                         weights.push(0.15 + 0.05 * rng.next_f32());
                         let d = lo + (rng.gen_index((hi - lo + 1) as usize) as Tick);
                         delays.push(d);
