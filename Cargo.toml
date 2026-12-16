@@ -9,6 +9,7 @@ members = [
     "binn-lab",
     "binn-hybrid-learn",
     "binn-hybrid-lab",
+    "binn-suite",
 ]
 
 [workspace.package]

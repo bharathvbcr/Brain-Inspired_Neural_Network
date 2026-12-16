@@ -18,6 +18,7 @@ checks=(
   # binn-hybrid-lab carries four determinism tests that GC3 never confirmed had
   # run, while the message below claimed "all stateful crates".
   "binn-hybrid-lab benchmark::tests::feasibility_replay_is_deterministic"
+  "binn-suite gc3_binn_suite_same_seed_identical_scorecard_fingerprint"
 )
 
 #: Crates with no determinism fingerprint, and why. Named rather than omitted:
