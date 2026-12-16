@@ -1,107 +1,31 @@
-//! Every module that reports an accuracy must audit that accuracy for degeneracy.
+//! Every module that reports an accuracy must audit that accuracy for degeneracy
+//! through the sealed [`AuditedAccuracy`] / [`AuditedSummary`] types.
 //!
-//! `binn-lab/src/guards.rs` states in its header that building a [`ReadoutAudit`]
-//! is **mandatory** for any experiment reporting an accuracy. Until 2026-08-22
-//! nothing enforced that, and the cost was concrete: `runner_match.rs` and
+//! `binn-lab/src/guards.rs` makes building a [`ReadoutAudit`] + [`StimulusProbe`]
+//! **mandatory** via the sealed [`AuditedAccuracy`] type for any experiment or
+//! runner reporting an accuracy. Previously `runner_match.rs` and
 //! `runner_eventprop_match.rs` published `0.5000` with variance `0.000000` across
 //! twenty seeds — the exact majority-class rate of a hidden layer that cannot
 //! spike — and no check anywhere looked at it.
 //! See `results/FINDING_2026-08-22_THE_MATCHED_ARCHITECTURE_CANNOT_SPIKE.md`.
 //!
-//! `report_verdict_guard.rs` enforces a different rule (no hardcoded verdict
-//! literals) and resolves its root as `CARGO_MANIFEST_DIR/experiments`, so
-//! `src/runner_*.rs` — where most published numbers are actually assembled — was
-//! outside anything it could see.
+//! # Zero exemptions and string-literal stripping
 //!
-//! # This is a ratchet, not a clean bill of health
-//!
-//! 24 modules currently report an accuracy without an audit. Failing the
-//! build on all of them would mean either reverting this test or twenty-four
-//! unreviewed edits, so they are listed explicitly in [`KNOWN_UNAUDITED`] with
-//! the debt visible. The list can only shrink:
-//!
-//! * a **new** module reporting an accuracy without an audit fails immediately;
-//! * a listed module that gains an audit **also** fails, until it is removed from
-//!   the list — so the list cannot rot into a permanent exemption.
-//!
-//! That second half is the important one. An allow-list nobody prunes is how a
-//! temporary exception becomes the rule.
+//! * There is **no** allow-list (`KNOWN_UNAUDITED` has been removed completely).
+//!   Every accuracy-reporting module in `experiments/*.rs` and `src/runner*.rs`
+//!   must construct or consume the sealed [`AuditedAccuracy`] / [`AuditedSummary`]
+//!   types in real Rust code.
+//! * Audit marker detection strips both **comments** and **string literals**
+//!   (normal, raw, byte, and raw-byte strings) before matching, so printing a
+//!   markdown header like `"### Degeneracy"` or naming `AuditedAccuracy` in a
+//!   doc comment or string literal cannot satisfy this guard.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Any of these means the module looked at its own readout.
-// What counts as auditing a READOUT. `guards::` and `CeilingHealth` used to be
-// on this list and are not readout audits: they answer "can this reference bound
-// anything?", which is a different question from "is this accuracy a constant
-// predictor?". A file can have a perfect ceiling check and still be reporting
-// the majority-class rate as though it were learning.
-//
-// The conflation was latent until seven runners gained
-// `guards::decide_matched_verdict` on 2026-08-25, at which point all seven
-// looked "audited" without one of them having grown a ReadoutAudit. Keeping the
-// markers apart is what stops a fix to one guard from silently discharging debt
-// against the other.
-const AUDIT_MARKERS: &[&str] = &["ReadoutAudit", "Degeneracy"];
-
-/// Modules reporting an accuracy with no degeneracy audit, as of 2026-08-22.
-///
-/// Remove an entry when it gains an audit. Do not add one without saying why in
-/// the commit that adds it.
-const KNOWN_UNAUDITED: &[&str] = &[
-    // Deliberate, and argued in the module's own header: it reports the raw
-    // reference-vs-arm ordering at each budget, and collapsing that column into
-    // `CeilingHealth::label()` would destroy the sensitivity curve the binary
-    // exists to produce. The swept references run 0.9013..1.0000 against a
-    // chance of 0.5, so no budget point approaches a dead reference. The header
-    // says the exemption expires if a future sweep lowers the budget toward
-    // chance. It appears here rather than being honoured from that comment,
-    // because a module that can exempt itself by writing prose is the same hole
-    // this test exists to close — it was in fact counted as *audited* until now,
-    // for naming `guards::CeilingHealth` while explaining that it does not use it.
-    "experiments/a6_ceiling_health.rs",
-    // Nine files added 2026-08-25, and none of them is a new defect: each was
-    // being counted as audited because it mentions `guards::` or
-    // `CeilingHealth`, which the marker list used to accept as a readout audit.
-    // They all have ceiling checks and none has a `ReadoutAudit`. Separating
-    // the markers moved them from silently exempt to visibly owed, which is the
-    // only honest place for them until they gain one. `deep_snn_scaling.rs` is
-    // the reason this matters: its depth-4 row printed `ok` for a constant
-    // predictor, and a readout audit is what would have said so first.
-    "experiments/credit_depth_scaling.rs",
-    "experiments/deep_snn_scaling.rs",
-    "experiments/live_transfer_rescue.rs",
-    "experiments/multi_channel_neuromod.rs",
-    "experiments/shd_depth_scaling.rs",
-    "experiments/temporal_deep_campaign.rs",
-    "experiments/temporal_optimizer_control.rs",
-    "experiments/track_b_rescue.rs",
-    "experiments/transfer_falsifier.rs",
-    "experiments/c3.rs",
-    "experiments/continual_learning.rs",
-    "experiments/credit_assignment.rs",
-    "experiments/efficiency.rs",
-    "experiments/extensions.rs",
-    "experiments/shd_frozen_attention.rs",
-    "experiments/shd_input_control.rs",
-    "experiments/shd_instrument.rs",
-    "experiments/synthetic_arm_smoke.rs",
-    "experiments/shortcut_accessibility_contrast.rs",
-    "experiments/temporal_eligibility_diagnostic.rs",
-    "src/runner.rs",
-    "src/runner_c2.rs",
-    "src/runner_c3.rs",
-    "src/runner_c3_bptt.rs",
-    "src/runner_c3_v2.rs",
-    "src/runner_credit.rs",
-    "src/runner_dfa_match.rs",
-    "src/runner_dfa_spike.rs",
-    "src/runner_eprop_true.rs",
-    "src/runner_eventprop_match.rs",
-    "src/runner_match.rs",
-    "src/runner_rl_match.rs",
-    "src/runner_shd_cal.rs",
-];
+/// Sealed audit types whose only constructors require a `ReadoutAudit` and
+/// `StimulusProbe` (or aggregate validated `AuditedAccuracy` values).
+const AUDIT_MARKERS: &[&str] = &["AuditedAccuracy", "AuditedSummary"];
 
 fn manifest_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -147,14 +71,8 @@ fn scanned_sources() -> Vec<(String, String)> {
     out
 }
 
-/// Source with comments removed.
-///
-/// Both scans below were raw substring searches over the whole file, so a
-/// module counted as audited because its *doc comment* named an audit type —
-/// including one whose comment named `guards::CeilingHealth` while explaining
-/// that it deliberately does not use it. A comment saying "we do not audit
-/// here" was read as "the audit is done". `gc1_scan.py` already strips comments
-/// before matching for exactly this reason.
+/// Source with comments removed (preserving string literals so `reports_accuracy`
+/// still sees markdown report headers like `"| Arm | Accuracy |"`).
 fn strip_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -205,61 +123,267 @@ fn strip_comments(text: &str) -> String {
     out
 }
 
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Source with all comments AND string literals removed.
+///
+/// Handles:
+/// - `// ...` line comments
+/// - nested `/* ... */` block comments
+/// - normal strings `"..."`, byte strings `b"..."`, C-strings `c"..."` (with `\` escapes)
+/// - raw strings `r"..."` / `r#"..."#`, raw byte strings `br#"..."#`, raw C-strings `cr#"..."#`
+/// - char literals `'"'`, `'\''`, `b'"'`, etc. without confusing Rust lifetimes (`'a`)
+fn strip_comments_and_strings(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    let mut prev_ident = false;
+
+    while i < len {
+        let c = chars[i];
+
+        if block_depth > 0 {
+            if c == '*' && i + 1 < len && chars[i + 1] == '/' {
+                block_depth -= 1;
+                i += 2;
+            } else if c == '/' && i + 1 < len && chars[i + 1] == '*' {
+                block_depth += 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Line comment
+        if c == '/' && i + 1 < len && chars[i + 1] == '/' {
+            i += 2;
+            while i < len && chars[i] != '\n' {
+                i += 1;
+            }
+            if i < len {
+                out.push('\n');
+                i += 1;
+            }
+            prev_ident = false;
+            continue;
+        }
+
+        // Block comment
+        if c == '/' && i + 1 < len && chars[i + 1] == '*' {
+            block_depth += 1;
+            i += 2;
+            prev_ident = false;
+            continue;
+        }
+
+        // Raw string: r"...", r#"..."#, br#"..."#, cr#"..."#
+        if !prev_ident {
+            let raw_r_pos = if c == 'r' {
+                Some(i)
+            } else if (c == 'b' || c == 'c') && i + 1 < len && chars[i + 1] == 'r' {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(r_pos) = raw_r_pos {
+                let mut j = r_pos + 1;
+                while j < len && chars[j] == '#' {
+                    j += 1;
+                }
+                if j < len && chars[j] == '"' {
+                    let hashes = j - (r_pos + 1);
+                    j += 1; // skip opening '"'
+                    while j < len {
+                        if chars[j] == '"' {
+                            let mut k = 0usize;
+                            while k < hashes && j + 1 + k < len && chars[j + 1 + k] == '#' {
+                                k += 1;
+                            }
+                            if k == hashes {
+                                j = j + 1 + hashes;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    out.push(' ');
+                    i = j;
+                    prev_ident = false;
+                    continue;
+                }
+            }
+
+            // Byte / C string: b"..." or c"..."
+            if (c == 'b' || c == 'c') && i + 1 < len && chars[i + 1] == '"' {
+                i += 2; // skip b" or c"
+                while i < len {
+                    if chars[i] == '\\' {
+                        i += 2;
+                    } else if chars[i] == '"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push(' ');
+                prev_ident = false;
+                continue;
+            }
+
+            // Byte char literal: b'...'
+            if c == 'b' && i + 1 < len && chars[i + 1] == '\'' {
+                let mut j = i + 2;
+                if j < len && chars[j] == '\\' {
+                    j += 2;
+                    while j < len && chars[j] != '\'' {
+                        j += 1;
+                    }
+                    if j < len {
+                        j += 1;
+                    }
+                    out.push(' ');
+                    i = j;
+                    prev_ident = false;
+                    continue;
+                } else if j + 1 < len && chars[j + 1] == '\'' {
+                    out.push(' ');
+                    i = j + 2;
+                    prev_ident = false;
+                    continue;
+                }
+            }
+        }
+
+        // Normal string literal: "..."
+        if c == '"' {
+            i += 1;
+            while i < len {
+                if chars[i] == '\\' {
+                    i += 2;
+                } else if chars[i] == '"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            prev_ident = false;
+            continue;
+        }
+
+        // Char literal: 'x', '\'', '\"', '\u{...}' (without eating lifetimes like 'a)
+        if c == '\'' && i + 1 < len {
+            if chars[i + 1] == '\\' {
+                let mut j = i + 2;
+                if j < len {
+                    j += 1;
+                }
+                while j < len && chars[j] != '\'' {
+                    j += 1;
+                }
+                if j < len {
+                    j += 1;
+                }
+                out.push(' ');
+                i = j;
+                prev_ident = false;
+                continue;
+            } else if i + 2 < len && chars[i + 2] == '\'' {
+                out.push(' ');
+                i += 3;
+                prev_ident = false;
+                continue;
+            }
+        }
+
+        out.push(c);
+        prev_ident = is_ident_char(c);
+        i += 1;
+    }
+
+    out
+}
+
 fn reports_accuracy(text: &str) -> bool {
     strip_comments(text).contains("accuracy")
 }
 
 fn has_audit(text: &str) -> bool {
-    let code = strip_comments(text);
+    let code = strip_comments_and_strings(text);
     AUDIT_MARKERS.iter().any(|marker| code.contains(marker))
 }
 
 #[test]
-fn every_module_reporting_an_accuracy_audits_it_or_is_listed() {
-    let mut unlisted: Vec<String> = Vec::new();
+fn every_module_reporting_an_accuracy_uses_audited_accuracy() {
+    let mut unaudited: Vec<String> = Vec::new();
+    let mut checked = 0usize;
     for (name, text) in scanned_sources() {
-        if !reports_accuracy(&text) || has_audit(&text) {
+        if !reports_accuracy(&text) {
             continue;
         }
-        if !KNOWN_UNAUDITED.contains(&name.as_str()) {
-            unlisted.push(name);
+        checked += 1;
+        if !has_audit(&text) {
+            unaudited.push(name);
         }
     }
     assert!(
-        unlisted.is_empty(),
-        "these report an accuracy with no degeneracy audit, and are not on the \
-         known-unaudited list: {unlisted:#?}\n\n\
-         `guards.rs` requires a ReadoutAudit for any reported accuracy. Build one, \
-         or add the file to KNOWN_UNAUDITED and say why in the commit message. \
-         A constant predictor and a working learner produce the same-shaped \
-         number; the audit is what tells them apart."
+        checked >= 30,
+        "expected at least 30 accuracy-reporting modules, found {checked} — \
+         the scan root or marker has drifted"
+    );
+    assert!(
+        unaudited.is_empty(),
+        "these modules report an accuracy without using sealed `AuditedAccuracy` / \
+         `AuditedSummary`: {unaudited:#?}\n\n\
+         Every accuracy-reporting module in `experiments/*.rs` and `src/runner*.rs` \
+         must construct or consume `binn_lab::guards::AuditedAccuracy` (or \
+         `AuditedSummary`) in real code — comments and string literals do not count."
     );
 }
 
 #[test]
-fn the_known_unaudited_list_only_shrinks() {
-    let sources = scanned_sources();
-    let mut fixed: Vec<&str> = Vec::new();
-    let mut missing: Vec<&str> = Vec::new();
-    for name in KNOWN_UNAUDITED {
-        match sources.iter().find(|(file, _)| file == name) {
-            None => missing.push(name),
-            Some((_, text)) => {
-                if has_audit(text) || !reports_accuracy(text) {
-                    fixed.push(name);
-                }
-            }
+fn strip_comments_and_strings_rejects_string_literal_bypass() {
+    let fake_header = r####"
+        fn main() {
+            println!("### Degeneracy");
+            println!("AuditedAccuracy");
+            let s = r#"AuditedSummary"#;
+            let b = b"AuditedAccuracy";
+            let br = br##"AuditedSummary"##;
+            /// AuditedAccuracy in a doc comment
+            /* AuditedSummary in a block comment */
+            let accuracy = 0.5000_f32;
+            println!("accuracy = {accuracy}");
         }
-    }
+    "####;
+    assert!(reports_accuracy(fake_header));
     assert!(
-        missing.is_empty(),
-        "KNOWN_UNAUDITED names files that no longer exist: {missing:#?}. \
-         Remove them; a list of ghosts hides how much debt is real."
+        !has_audit(fake_header),
+        "string literals and comments must never satisfy the readout audit guard"
     );
+}
+
+#[test]
+fn strip_comments_and_strings_preserves_real_code_and_char_literals() {
+    let real_code = r#"
+        fn summarize<'a>(quote: char, a: &'a AuditedAccuracy) -> f32 {
+            let _q = '"';
+            let _e = '\'';
+            let _bq = b'"';
+            let _s = "string with \"escaped\" quotes";
+            a.accuracy()
+        }
+    "#;
+    assert!(reports_accuracy(real_code));
     assert!(
-        fixed.is_empty(),
-        "these now audit their readout and must be removed from KNOWN_UNAUDITED: \
-         {fixed:#?}\n\n\
-         Leaving a fixed file on the list is how an exemption outlives its reason."
+        has_audit(real_code),
+        "real code referencing AuditedAccuracy after char/string literals and lifetimes must pass"
     );
 }

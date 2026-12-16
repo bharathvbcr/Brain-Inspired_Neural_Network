@@ -34,7 +34,7 @@ use binn_core::sparse::Csr;
 use binn_core::Rng;
 use binn_data::{Sample, SynthConfig, SyntheticStream};
 use binn_engine::{CellId, Engine};
-use binn_lab::guards::{ReadoutAudit, StimulusProbe, Verdict};
+use binn_lab::guards::{AuditedAccuracy, ReadoutAudit, StimulusProbe, Verdict};
 
 /// Preregistered accuracy floor for the live readout arm.
 const ACCURACY_FLOOR: f32 = 0.65;
@@ -206,14 +206,15 @@ fn main() {
             truths.push(sample.label != Some(0));
         }
 
-        let audit = ReadoutAudit::new(&predictions, &truths, Some(&probe));
+        let audited = AuditedAccuracy::new_binary(&predictions, &truths, &probe);
+        let audit = audited.audit();
         let elapsed = start_time.elapsed().as_secs_f32();
 
         println!("\nLive readout audit: {audit}");
         // Hard stop: a degenerate readout must never reach a report.
-        audit.assert_non_degenerate("live-engine-readout");
+        audited.assert_non_degenerate("live-engine-readout");
 
-        let verdict = Verdict::evaluate(&audit, ACCURACY_FLOOR, true);
+        let verdict = Verdict::evaluate(&audited, ACCURACY_FLOOR, true);
 
         report_lines.push(format!(
             "## Live readout (stimulus-driven)\n\n\

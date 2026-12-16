@@ -10,7 +10,7 @@ use binn_data::{
     time_shuffle, TransferBundle, TEMPORAL_DIFFICULTIES, TEMPORAL_ORDER_CHANCE,
     TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
-use binn_lab::guards::Z_95;
+use binn_lab::guards::{AuditedAccuracy, AuditedSummary, Z_95};
 use binn_lab::{
     mean_or_nan, std_error, temporal_order_to_dense_examples, temporal_order_to_shd_examples,
     MicroTrace, TransferModel, TransferPole, TRANSFER_PROTOCOL_VERSION,
@@ -28,14 +28,14 @@ const FREEZE_PATH: &str = "results/temporal_task_calibration_v144.txt";
 
 #[derive(Clone, Debug)]
 struct SeedOutcome {
-    rust_matched: f32,
-    rust_live: f32,
+    rust_matched: AuditedAccuracy,
+    rust_live: AuditedAccuracy,
     numpy_matched: f32,
     numpy_live: f32,
-    raw_rate: f32,
-    time_shuffle: f32,
-    shuffled_label: f32,
-    bptt: f32,
+    raw_rate: AuditedAccuracy,
+    time_shuffle: AuditedAccuracy,
+    shuffled_label: AuditedAccuracy,
+    bptt: AuditedAccuracy,
 }
 
 fn main() -> ExitCode {
@@ -163,13 +163,14 @@ fn run() -> Result<(), String> {
             },
             seed,
         );
-        let raw_rate = raw.train_and_evaluate(&raw_train, &raw_test).accuracy;
+        let raw_rate =
+            AuditedAccuracy::from_eval(&raw.train_and_evaluate(&raw_train, &raw_test).eval);
 
         let shuffled_train = time_shuffle(&bundle.train, seed ^ 0x715A);
         let shuffled_test = time_shuffle(&bundle.test, seed ^ 0x7E57);
         let mut time_model = TransferModel::from_bundle(&bundle);
         time_model.train(&shuffled_train, matched_pole, epochs, LOCAL_LR);
-        let time_shuffle_accuracy = time_model.evaluate(&shuffled_test, matched_pole).accuracy;
+        let time_shuffle_accuracy = time_model.evaluate(&shuffled_test, matched_pole).audited;
 
         let mut labels = bundle
             .train
@@ -187,7 +188,7 @@ fn run() -> Result<(), String> {
         }
         let mut label_model = TransferModel::from_bundle(&bundle);
         label_model.train(&label_train, matched_pole, epochs, LOCAL_LR);
-        let shuffled_label = label_model.evaluate(&bundle.test, matched_pole).accuracy;
+        let shuffled_label = label_model.evaluate(&bundle.test, matched_pole).audited;
 
         let deep_train = temporal_order_to_dense_examples(&bundle.train);
         let deep_test = temporal_order_to_dense_examples(&bundle.test);
@@ -202,11 +203,11 @@ fn run() -> Result<(), String> {
             seed,
         );
         train_bptt(&mut bptt, &deep_train, bptt_epochs);
-        let bptt_accuracy = bptt.accuracy(&deep_test);
+        let bptt_accuracy = AuditedAccuracy::from_eval(&bptt.evaluate_predictions(&deep_test));
 
         outcomes.push(SeedOutcome {
-            rust_matched: matched_eval.accuracy,
-            rust_live: live_eval.accuracy,
+            rust_matched: matched_eval.audited,
+            rust_live: live_eval.audited,
             numpy_matched,
             numpy_live,
             raw_rate,
@@ -216,8 +217,40 @@ fn run() -> Result<(), String> {
         });
     }
 
-    let rust_matched = values(&outcomes, |outcome| outcome.rust_matched);
-    let rust_live = values(&outcomes, |outcome| outcome.rust_live);
+    let rust_matched_audited: Vec<AuditedAccuracy> = outcomes
+        .iter()
+        .map(|outcome| outcome.rust_matched.clone())
+        .collect();
+    let rust_live_audited: Vec<AuditedAccuracy> = outcomes
+        .iter()
+        .map(|outcome| outcome.rust_live.clone())
+        .collect();
+    let raw_audited: Vec<AuditedAccuracy> = outcomes
+        .iter()
+        .map(|outcome| outcome.raw_rate.clone())
+        .collect();
+    let time_audited: Vec<AuditedAccuracy> = outcomes
+        .iter()
+        .map(|outcome| outcome.time_shuffle.clone())
+        .collect();
+    let label_audited: Vec<AuditedAccuracy> = outcomes
+        .iter()
+        .map(|outcome| outcome.shuffled_label.clone())
+        .collect();
+    let bptt_audited: Vec<AuditedAccuracy> = outcomes
+        .iter()
+        .map(|outcome| outcome.bptt.clone())
+        .collect();
+
+    let rust_matched_summary = AuditedSummary::from_seeds(&rust_matched_audited);
+    let rust_live_summary = AuditedSummary::from_seeds(&rust_live_audited);
+    let raw_summary = AuditedSummary::from_seeds(&raw_audited);
+    let time_summary = AuditedSummary::from_seeds(&time_audited);
+    let label_summary = AuditedSummary::from_seeds(&label_audited);
+    let bptt_summary = AuditedSummary::from_seeds(&bptt_audited);
+
+    let rust_matched = values(&outcomes, |outcome| outcome.rust_matched.accuracy());
+    let rust_live = values(&outcomes, |outcome| outcome.rust_live.accuracy());
     let rust_gap: Vec<f32> = rust_matched
         .iter()
         .zip(&rust_live)
@@ -230,21 +263,33 @@ fn run() -> Result<(), String> {
         .zip(&numpy_live)
         .map(|(matched, live)| matched - live)
         .collect();
-    let raw = values(&outcomes, |outcome| outcome.raw_rate);
-    let time = values(&outcomes, |outcome| outcome.time_shuffle);
-    let labels = values(&outcomes, |outcome| outcome.shuffled_label);
-    let bptt = values(&outcomes, |outcome| outcome.bptt);
+    let raw = values(&outcomes, |outcome| outcome.raw_rate.accuracy());
+    let time = values(&outcomes, |outcome| outcome.time_shuffle.accuracy());
+    let labels = values(&outcomes, |outcome| outcome.shuffled_label.accuracy());
+    let bptt = values(&outcomes, |outcome| outcome.bptt.accuracy());
 
-    let matched_mean = mean_or_nan(&rust_matched);
+    let matched_mean = rust_matched_summary.mean();
     let matched_lcb = lower_95(&rust_matched);
     let rust_gap_mean = mean_or_nan(&rust_gap);
     let rust_gap_lcb = lower_95(&rust_gap);
-    let matched_valid = (0.40..=0.85).contains(&matched_mean)
+    let matched_valid = !rust_matched_summary.is_degenerate()
+        && !bptt_summary.is_degenerate()
+        && (0.40..=0.85).contains(&matched_mean)
         && matched_lcb > TEMPORAL_ORDER_CHANCE + 0.10
         && mean_or_nan(&raw) <= 0.28
         && mean_or_nan(&time) <= 0.28
         && mean_or_nan(&labels) <= 0.28
         && mean_or_nan(&bptt) + 0.05 >= matched_mean;
+    let audit_table = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        AuditedSummary::markdown_header(),
+        rust_matched_summary.markdown_row("Rust matched"),
+        rust_live_summary.markdown_row("Rust live"),
+        raw_summary.markdown_row("Raw rate"),
+        time_summary.markdown_row("Time shuffled"),
+        label_summary.markdown_row("Shuffled label"),
+        bptt_summary.markdown_row("BPTT"),
+    );
     let phenomenon = rust_gap_mean >= 0.10 && rust_gap_lcb > 0.05;
     let reproduction = (mean_or_nan(&numpy_matched) - matched_mean).abs() <= 0.05
         && (mean_or_nan(&numpy_live) - mean_or_nan(&rust_live)).abs() <= 0.05
@@ -274,7 +319,9 @@ fn run() -> Result<(), String> {
          | Matched − live | {:.4} (LCB {:.4}) | {:.4} |\n\n\
          Controls: raw-rate {:.4}; time-shuffled {:.4}; shuffled-label {:.4}; BPTT {:.4}.  \n\
          Matched validity: **{}**. Transfer phenomenon: **{}**. Independent reproduction: **{}**.\n\n\
-         Historical `0.51` is intentionally not used; it combined incompatible harnesses.\n",
+         Historical `0.51` is intentionally not used; it combined incompatible harnesses.\n\n\
+         ### Readout degeneracy audit\n\n\
+         {audit_table}\n",
         if quick {
             "QUICK / non-citable"
         } else {

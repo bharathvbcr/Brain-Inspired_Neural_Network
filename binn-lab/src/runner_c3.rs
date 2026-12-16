@@ -11,7 +11,7 @@ use binn_core::Rng;
 use binn_data::{draw_example, true_transition, CreditDepthExample};
 
 use crate::c3_config::C3Config;
-use crate::runner::mean;
+use crate::guards::{AuditedAccuracy, AuditedSummary, StimulusProbe};
 
 /// Honest label for the disclosed teacher-forced oracle reference.
 pub const C3_ORACLE_TEACHER_FORCED_REFERENCE: &str = "C3_V1_ORACLE_TEACHER_FORCED_REFERENCE";
@@ -28,6 +28,8 @@ pub struct DepthResult {
     pub variance_local: f32,
     pub seed_accuracies_local: Vec<f32>,
     pub seed_accuracies_gradient: Vec<f32>,
+    pub audit_local: AuditedSummary,
+    pub audit_gradient: AuditedSummary,
 }
 
 /// Aggregated C3 report.
@@ -86,21 +88,25 @@ impl C3Runner {
 
         let mut depth_results = Vec::new();
         for depth in config.min_depth..=config.max_depth {
-            let mut seed_local = Vec::with_capacity(config.n_seeds);
-            let mut seed_grad = Vec::with_capacity(config.n_seeds);
+            let mut seed_local_audited = Vec::with_capacity(config.n_seeds);
+            let mut seed_grad_audited = Vec::with_capacity(config.n_seeds);
             for seed in config.seeds() {
-                seed_local.push(run_local_at_depth(config, seed, depth));
-                seed_grad.push(run_gradient_at_depth(config, seed, depth));
+                seed_local_audited.push(run_local_at_depth(config, seed, depth));
+                seed_grad_audited.push(run_gradient_at_depth(config, seed, depth));
             }
-            let mean_local = mean(&seed_local);
-            let mean_grad = mean(&seed_grad);
+            let audit_local = AuditedSummary::from_seeds(&seed_local_audited);
+            let audit_gradient = AuditedSummary::from_seeds(&seed_grad_audited);
+            let seed_local: Vec<f32> = seed_local_audited.iter().map(|a| a.accuracy()).collect();
+            let seed_grad: Vec<f32> = seed_grad_audited.iter().map(|a| a.accuracy()).collect();
             depth_results.push(DepthResult {
                 depth,
-                mean_accuracy_local: mean_local,
-                mean_accuracy_gradient: mean_grad,
-                variance_local: sample_variance(&seed_local, mean_local),
+                mean_accuracy_local: audit_local.mean(),
+                mean_accuracy_gradient: audit_gradient.mean(),
+                variance_local: audit_local.variance(),
                 seed_accuracies_local: seed_local,
                 seed_accuracies_gradient: seed_grad,
+                audit_local,
+                audit_gradient,
             });
         }
 
@@ -196,6 +202,15 @@ impl C3Runner {
                 r.depth, r.mean_accuracy_local, r.variance_local, r.mean_accuracy_gradient, chance
             ));
         }
+        md.push_str("\n## Readout degeneracy audit\n\n");
+        md.push_str(AuditedSummary::markdown_header());
+        for r in &report.depth_results {
+            md.push_str(&r.audit_local.markdown_row(&format!("d={} local", r.depth)));
+            md.push_str(
+                &r.audit_gradient
+                    .markdown_row(&format!("d={} oracle", r.depth)),
+            );
+        }
         md.push_str(
             "\n## Protocol\n\n\
              Local path: each layer chooses a next state from locally stored \
@@ -222,21 +237,7 @@ fn opt_depth(d: Option<usize>) -> String {
     d.map(|x| x.to_string()).unwrap_or_else(|| "none".into())
 }
 
-fn sample_variance(values: &[f32], mean_value: f32) -> f32 {
-    if values.len() < 2 {
-        return 0.0;
-    }
-    values
-        .iter()
-        .map(|x| {
-            let d = *x - mean_value;
-            d * d
-        })
-        .sum::<f32>()
-        / (values.len() - 1) as f32
-}
-
-fn run_local_at_depth(config: &C3Config, seed: u64, depth: usize) -> f32 {
+fn run_local_at_depth(config: &C3Config, seed: u64, depth: usize) -> AuditedAccuracy {
     let mut train_rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
     let mut learner = LocalCreditLearner::new(config, depth, seed ^ 0x51A7_EC3D_0000_0001);
     for _ in 0..config.n_train {
@@ -244,16 +245,25 @@ fn run_local_at_depth(config: &C3Config, seed: u64, depth: usize) -> f32 {
         learner.observe(&ex, &mut train_rng);
     }
     let mut test_rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    let correct = (0..config.n_test)
-        .filter(|_| {
-            let ex = draw_example(&mut test_rng, depth, config.n_states);
-            learner.predict(&ex) == ex.target
-        })
-        .count();
-    correct as f32 / config.n_test.max(1) as f32
+    let mut preds = Vec::with_capacity(config.n_test);
+    let mut truths = Vec::with_capacity(config.n_test);
+    let mut probe = StimulusProbe::new();
+    let mut deterministic_rng = Rng::new(0);
+    for _ in 0..config.n_test {
+        let ex = draw_example(&mut test_rng, depth, config.n_states);
+        let (pred, visited) = learner.act(&ex, &mut deterministic_rng, false);
+        let trace_ids: Vec<u32> = visited
+            .iter()
+            .map(|&(_, s, o, n)| ((s << 8) | (o << 4) | n) as u32)
+            .collect();
+        probe.observe_indices(&trace_ids);
+        preds.push(pred as u32);
+        truths.push(ex.target as u32);
+    }
+    AuditedAccuracy::new_multiclass(&preds, &truths, &probe)
 }
 
-fn run_gradient_at_depth(config: &C3Config, seed: u64, depth: usize) -> f32 {
+fn run_gradient_at_depth(config: &C3Config, seed: u64, depth: usize) -> AuditedAccuracy {
     let mut train_rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
     let mut learner = GradientCreditReference::new(config, depth, seed ^ 0xC3A0_D1E7_0000_0001);
     for _ in 0..config.n_train {
@@ -261,13 +271,21 @@ fn run_gradient_at_depth(config: &C3Config, seed: u64, depth: usize) -> f32 {
         learner.observe_supervised(&ex);
     }
     let mut test_rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    let correct = (0..config.n_test)
-        .filter(|_| {
-            let ex = draw_example(&mut test_rng, depth, config.n_states);
-            learner.predict(&ex) == ex.target
-        })
-        .count();
-    correct as f32 / config.n_test.max(1) as f32
+    let mut preds = Vec::with_capacity(config.n_test);
+    let mut truths = Vec::with_capacity(config.n_test);
+    let mut probe = StimulusProbe::new();
+    for _ in 0..config.n_test {
+        let ex = draw_example(&mut test_rng, depth, config.n_states);
+        let pred = learner.predict(&ex);
+        let mut state_sig = Vec::with_capacity(ex.operations.len() + 2);
+        state_sig.push(ex.start as u32);
+        state_sig.extend(ex.operations.iter().map(|&op| op as u32));
+        state_sig.push(pred as u32);
+        probe.observe_indices(&state_sig);
+        preds.push(pred as u32);
+        truths.push(ex.target as u32);
+    }
+    AuditedAccuracy::new_multiclass(&preds, &truths, &probe)
 }
 
 /// Reward-modulated local transition learner (terminal reward only).
@@ -359,11 +377,6 @@ impl LocalCreditLearner {
             }
         }
         correct
-    }
-
-    fn predict(&self, example: &CreditDepthExample) -> usize {
-        let mut deterministic_rng = Rng::new(0);
-        self.act(example, &mut deterministic_rng, false).0
     }
 }
 

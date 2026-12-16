@@ -19,11 +19,14 @@ use binn_data::{
     WorkCounters, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
 use binn_engine::{CellId, Engine, K};
+use binn_learn::EvalPredictions;
 use binn_learn::{
     margin_weight, reinforce_term, BpttBaseline, CandidateSpike, DenseTemporalExample,
     EpropReference, FixedRandomFeedback, GradientExample, LearnedReinforceFeedback, Modulators,
     ReinforceFeedback, ShdExample, SurrogateLifReference, ThreeFactor, REFERENCE_SEQUENCE_LEN,
 };
+
+use crate::guards::{AuditedAccuracy, AuditedSummary};
 
 use crate::config::{
     Config, CounterfactualCredit, C1_COUNTERFACTUAL_PROTOCOL_VERSION, C1_DFA_LIVE_PROTOCOL_VERSION,
@@ -221,6 +224,7 @@ pub struct C1Report {
     pub budgets: Vec<(ConditionLabel, BudgetDisclosure)>,
     pub emitted: Vec<RunRecord>,
     pub plot_notes: Vec<String>,
+    pub local_audited: AuditedSummary,
 }
 
 /// Frozen train/test identities shared by every condition for one seed.
@@ -316,6 +320,28 @@ impl Runner {
                 d.considered, d.deposited, d.trials
             ));
         }
+        let preds_str: String = o
+            .eval
+            .predictions
+            .iter()
+            .map(|p| if *p == 0 { '0' } else { '1' })
+            .collect();
+        let truths_str: String = o
+            .eval
+            .truths
+            .iter()
+            .map(|t| if *t == 0 { '0' } else { '1' })
+            .collect();
+        let digests_str: String = o
+            .eval
+            .state_digests
+            .iter()
+            .map(|d| format!("{d:x}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        json.push_str(&format!(
+            ",\"eval_preds\":\"{preds_str}\",\"eval_truths\":\"{truths_str}\",\"eval_digests\":\"{digests_str}\""
+        ));
         json.push('}');
         json
     }
@@ -330,6 +356,8 @@ impl Runner {
         let config_hash = config.hash_string();
         let required_n = config.required_scientific_n_seeds();
         let mut seeds_out = Vec::with_capacity(config.n_seeds);
+        let mut local_audited = Vec::with_capacity(config.n_seeds);
+        let mut grad_audited = Vec::with_capacity(config.n_seeds);
         let mut emitted = Vec::new();
         let mut plot_notes = Vec::new();
         let mut positive_control_acc = Vec::new();
@@ -430,6 +458,8 @@ impl Runner {
                 acc.trials = acc.trials.saturating_add(d.trials);
             }
 
+            local_audited.push(local.audited.clone());
+            grad_audited.push(grad.audited.clone());
             seeds_out.push(SeedResult {
                 seed,
                 local_assembly: local.accuracy,
@@ -462,12 +492,16 @@ impl Runner {
             config.g2_confidence_z,
             config.g2_min_reference_gap,
         );
+        let local_audit_summary = AuditedSummary::from_seeds(&local_audited);
+        let grad_audit_summary = AuditedSummary::from_seeds(&grad_audited);
         let (positive_control_mean, _) = mean_var(&positive_control_acc);
         let sparsities: Vec<f32> = seeds_out.iter().map(|s| s.activity_sparsity).collect();
         let (mean_activity_sparsity, _) = mean_var(&sparsities);
         let verdict = decide_g2_verdict(
             config,
             &summary,
+            &grad_audit_summary,
+            &local_audit_summary,
             positive_control_mean,
             mean_activity_sparsity,
             required_n,
@@ -485,6 +519,7 @@ impl Runner {
             budgets: budget_acc,
             emitted,
             plot_notes,
+            local_audited: local_audit_summary,
         }
     }
 
@@ -919,6 +954,8 @@ pub struct MacProbeDiagnostics {
 #[derive(Clone, Debug)]
 struct CondOutcome {
     accuracy: f32,
+    audited: AuditedAccuracy,
+    eval: EvalPredictions,
     activity_sparsity: f32,
     n_params: usize,
     budget: BudgetDisclosure,
@@ -1069,9 +1106,30 @@ fn parse_condition_json(line: &str) -> Option<CondOutcome> {
         }),
         _ => None,
     };
+    let eval_preds: Vec<u32> = field(line, "eval_preds")?
+        .bytes()
+        .map(|b| u32::from(b != b'0'))
+        .collect();
+    let eval_truths: Vec<u32> = field(line, "eval_truths")?
+        .bytes()
+        .map(|b| u32::from(b != b'0'))
+        .collect();
+    let digests_raw = field(line, "eval_digests")?;
+    let eval_digests: Vec<u64> = if digests_raw.is_empty() {
+        Vec::new()
+    } else {
+        digests_raw
+            .split(';')
+            .map(|h| u64::from_str_radix(h, 16).ok())
+            .collect::<Option<Vec<_>>>()?
+    };
+    let eval = EvalPredictions::new(eval_preds, eval_truths, eval_digests);
+    let audited = AuditedAccuracy::from_eval(&eval);
     Some(CondOutcome {
         counterfactual,
         accuracy,
+        audited,
+        eval,
         activity_sparsity,
         n_params,
         budget: BudgetDisclosure {
@@ -1226,11 +1284,15 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
             as u64,
         plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
     };
-    let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy.max(1e-6) as f64);
+    let audited = AuditedAccuracy::from_eval(&report.eval);
+    let wpa =
+        Metrics::work_per_accuracy(work, WorkCosts::unit(), audited.accuracy().max(1e-6) as f64);
     CondOutcome {
         // Eligibility reference: same — no competition to be near-missed.
         counterfactual: None,
-        accuracy: report.accuracy,
+        accuracy: audited.accuracy(),
+        audited,
+        eval: report.eval,
         activity_sparsity: 1.0,
         n_params,
         budget: BudgetDisclosure {
@@ -1275,12 +1337,16 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
             as u64,
         plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
     };
-    let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy.max(1e-6) as f64);
+    let audited = AuditedAccuracy::from_eval(&report.eval);
+    let wpa =
+        Metrics::work_per_accuracy(work, WorkCosts::unit(), audited.accuracy().max(1e-6) as f64);
     CondOutcome {
         // Gradient reference: dense BPTT, no k-WTA competition, so there is
         // no boundary and no near-miss. Not recorded rather than recorded zero.
         counterfactual: None,
-        accuracy: report.accuracy,
+        accuracy: audited.accuracy(),
+        audited,
+        eval: report.eval,
         activity_sparsity: 1.0,
         n_params,
         budget: BudgetDisclosure {
@@ -1737,7 +1803,9 @@ fn run_spiking_condition(
         area.k = if config.quick { 1 } else { 2 };
     }
 
-    let mut correct = 0usize;
+    let mut eval_preds = Vec::with_capacity(split.test.len());
+    let mut eval_truths = Vec::with_capacity(split.test.len());
+    let mut eval_digests = Vec::with_capacity(split.test.len());
     let mut active_total = 0usize;
     let mut pop_total = 0usize;
     let mut empty_winner_trials = 0usize;
@@ -1758,7 +1826,7 @@ fn run_spiking_condition(
             assembly_hits: Some(&mut tr.assembly_hits),
             n_in,
         });
-        let (pred_ok, sample, _) = run_trial(
+        let (pred_ok, sample, trial_work) = run_trial(
             &mut eng,
             &mut learner,
             &mut area,
@@ -1784,9 +1852,9 @@ fn run_spiking_condition(
             counterfactual,
             trial_trace.as_mut(),
         );
-        if pred_ok {
-            correct += 1;
-        }
+        eval_preds.push(trial_work.pred);
+        eval_truths.push(*label);
+        eval_digests.push(trial_work.state_digest);
         active_total += sample.active;
         pop_total += sample.population;
         sparsity_trials += 1;
@@ -1832,7 +1900,9 @@ fn run_spiking_condition(
         }
     }
 
-    let accuracy = correct as f32 / config.n_test.max(1) as f32;
+    let eval = EvalPredictions::new(eval_preds, eval_truths, eval_digests);
+    let audited = AuditedAccuracy::from_eval(&eval);
+    let accuracy = audited.accuracy();
     let activity_sparsity = if pop_total == 0 {
         0.0
     } else {
@@ -1890,6 +1960,8 @@ fn run_spiking_condition(
 
     CondOutcome {
         accuracy,
+        audited,
+        eval,
         activity_sparsity,
         n_params: nnz,
         budget: BudgetDisclosure {
@@ -1983,6 +2055,8 @@ struct TrialWork {
     plasticity_apps: u64,
     cf_considered: u64,
     cf_deposited: u64,
+    pred: u32,
+    state_digest: u64,
 }
 
 /// Near-miss candidates for one k-WTA selection, and how many cells lost.
@@ -2473,6 +2547,9 @@ fn run_trial(
 
     let correct = pred == label;
     work.plasticity_apps = plasticity_apps;
+    work.pred = pred;
+    work.state_digest = EvalPredictions::digest_f32(&[charge_0, charge_1])
+        ^ EvalPredictions::digest_indices(&active_cells);
     (
         correct,
         SparsitySample {
@@ -3134,10 +3211,16 @@ fn chance_normalized_gap_stats(seeds: &[SeedResult], confidence_z: f32) -> (f32,
 /// `mean_dense` is this suite's floor and plays the role chance plays
 /// elsewhere: it is what "the reference did not learn" means here, and it is
 /// already the denominator's origin.
-fn gate_g2(summary: &PairedSummary, min_gap_closed: f32, min_accuracy: f32) -> GateG2Verdict {
+fn gate_g2(
+    summary: &PairedSummary,
+    reference: &AuditedSummary,
+    treatment: &AuditedSummary,
+    min_gap_closed: f32,
+    min_accuracy: f32,
+) -> GateG2Verdict {
     crate::guards::decide_matched_verdict(
-        summary.mean_gradient_reference,
-        summary.mean_local,
+        reference,
+        treatment,
         summary.gap_closed_lower_95,
         summary.mean_dense,
         min_accuracy,
@@ -3149,6 +3232,8 @@ fn gate_g2(summary: &PairedSummary, min_gap_closed: f32, min_accuracy: f32) -> G
 fn decide_g2_verdict(
     config: &Config,
     summary: &PairedSummary,
+    reference: &AuditedSummary,
+    treatment: &AuditedSummary,
     positive_control_mean: f32,
     mean_activity_sparsity: f32,
     required_n: usize,
@@ -3162,7 +3247,13 @@ fn decide_g2_verdict(
     if config.quick || config.n_seeds < required_n {
         return GateG2Verdict::Pilot;
     }
-    gate_g2(summary, config.g2_min_gap_closed, config.g2_min_accuracy)
+    gate_g2(
+        summary,
+        reference,
+        treatment,
+        config.g2_min_gap_closed,
+        config.g2_min_accuracy,
+    )
 }
 
 /// Best-effort peak resident set size in bytes (0 if unavailable).
@@ -3451,6 +3542,23 @@ mod tests {
         }
     }
 
+    fn non_degenerate_summary_for(acc: f32, n_seeds: usize) -> AuditedSummary {
+        let n_samples = 100usize;
+        let k_correct = (acc.clamp(0.0, 1.0) * n_samples as f32).round() as usize;
+        let truths: Vec<bool> = (0..n_samples).map(|i| i % 2 == 0).collect();
+        let preds: Vec<bool> = truths
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| if i < k_correct { t } else { !t })
+            .collect();
+        let mut probe = crate::guards::StimulusProbe::new();
+        for i in 0..n_samples {
+            probe.observe_f32(&[i as f32]);
+        }
+        let seed = AuditedAccuracy::new_binary(&preds, &truths, &probe);
+        AuditedSummary::from_seeds(&vec![seed; n_seeds.max(1)])
+    }
+
     #[test]
     fn gate_g2_normalized_gap_and_accuracy_pass() {
         let summary = PairedSummary {
@@ -3468,7 +3576,12 @@ mod tests {
             mean_dist_to_dense: 0.3,
             n: 20,
         };
-        assert_eq!(gate_g2(&summary, 0.5, 0.65), GateG2Verdict::Pass);
+        let ref_s = non_degenerate_summary_for(summary.mean_gradient_reference, summary.n);
+        let trt_s = non_degenerate_summary_for(summary.mean_local, summary.n);
+        assert_eq!(
+            gate_g2(&summary, &ref_s, &trt_s, 0.5, 0.65),
+            GateG2Verdict::Pass
+        );
     }
 
     #[test]
@@ -3488,7 +3601,12 @@ mod tests {
             mean_dist_to_dense: 0.02,
             n: 20,
         };
-        assert_eq!(gate_g2(&summary, 0.5, 0.65), GateG2Verdict::Fail);
+        let ref_s = non_degenerate_summary_for(summary.mean_gradient_reference, summary.n);
+        let trt_s = non_degenerate_summary_for(summary.mean_local, summary.n);
+        assert_eq!(
+            gate_g2(&summary, &ref_s, &trt_s, 0.5, 0.65),
+            GateG2Verdict::Fail
+        );
     }
 
     #[test]
@@ -3508,7 +3626,12 @@ mod tests {
             mean_dist_to_dense: 0.40,
             n: 20,
         };
-        assert_eq!(gate_g2(&summary, 0.5, 0.65), GateG2Verdict::Fail);
+        let ref_s = non_degenerate_summary_for(summary.mean_gradient_reference, summary.n);
+        let trt_s = non_degenerate_summary_for(summary.mean_local, summary.n);
+        assert_eq!(
+            gate_g2(&summary, &ref_s, &trt_s, 0.5, 0.65),
+            GateG2Verdict::Fail
+        );
     }
 
     #[test]
@@ -3529,7 +3652,9 @@ mod tests {
             mean_dist_to_dense: 0.3,
             n: 20,
         };
-        let v = decide_g2_verdict(&cfg, &summary, 0.5, 0.015, 20);
+        let ref_s = non_degenerate_summary_for(summary.mean_gradient_reference, summary.n);
+        let trt_s = non_degenerate_summary_for(summary.mean_local, summary.n);
+        let v = decide_g2_verdict(&cfg, &summary, &ref_s, &trt_s, 0.5, 0.015, 20);
         assert_eq!(v, GateG2Verdict::InvalidHarness);
     }
 
@@ -3551,7 +3676,9 @@ mod tests {
             mean_dist_to_dense: 0.3,
             n: 20,
         };
-        let v = decide_g2_verdict(&cfg, &summary, 0.95, 0.20, 20);
+        let ref_s = non_degenerate_summary_for(summary.mean_gradient_reference, summary.n);
+        let trt_s = non_degenerate_summary_for(summary.mean_local, summary.n);
+        let v = decide_g2_verdict(&cfg, &summary, &ref_s, &trt_s, 0.95, 0.20, 20);
         assert_eq!(v, GateG2Verdict::InvalidHarness);
     }
 
@@ -3573,9 +3700,13 @@ mod tests {
             mean_dist_to_dense: 0.3,
             n: 5,
         };
+        let ref_s = non_degenerate_summary_for(summary.mean_gradient_reference, summary.n);
+        let trt_s = non_degenerate_summary_for(summary.mean_local, summary.n);
         let v = decide_g2_verdict(
             &cfg,
             &summary,
+            &ref_s,
+            &trt_s,
             0.95,
             0.015,
             cfg.required_scientific_n_seeds(),
@@ -3642,8 +3773,10 @@ mod tests {
         // now says so. The `closed = 0` mechanism above is unchanged and still
         // asserted; what moved is only what a run on such a reference is
         // allowed to conclude.
+        let ref_s = non_degenerate_summary_for(summary.mean_gradient_reference, summary.n);
+        let trt_s = non_degenerate_summary_for(summary.mean_local, summary.n);
         assert_eq!(
-            gate_g2(&summary, 0.5, 0.65),
+            gate_g2(&summary, &ref_s, &trt_s, 0.5, 0.65),
             GateG2Verdict::InvalidHarness,
             "a reference that cannot bound its treatment must not yield a FAIL"
         );
@@ -3666,7 +3799,12 @@ mod tests {
         };
         let seeds = vec![seed; 20];
         let summary = summarize_paired(&seeds, 1.96, 0.15);
-        assert_eq!(gate_g2(&summary, 0.5, 0.65), GateG2Verdict::Fail);
+        let ref_s = non_degenerate_summary_for(summary.mean_gradient_reference, summary.n);
+        let trt_s = non_degenerate_summary_for(summary.mean_local, summary.n);
+        assert_eq!(
+            gate_g2(&summary, &ref_s, &trt_s, 0.5, 0.65),
+            GateG2Verdict::Fail
+        );
     }
 
     #[test]
@@ -4209,6 +4347,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            local_audited: AuditedSummary::from_seeds(&[]),
         };
         let md = Runner::render_results_markdown(&report, &cfg);
         assert!(md.contains("INVALID_HARNESS"));
@@ -4304,6 +4443,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            local_audited: AuditedSummary::from_seeds(&[]),
         };
         let md = Runner::render_results_markdown(&report, &iso);
         assert!(md.contains("Trial-isolation protocol"));
@@ -4403,6 +4543,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            local_audited: AuditedSummary::from_seeds(&[]),
         };
         let md = Runner::render_results_markdown(&report, &spike);
         assert!(md.contains("Natural-hidden-spiking protocol"));
@@ -4445,6 +4586,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            local_audited: AuditedSummary::from_seeds(&[]),
         };
         let md = Runner::render_results_markdown(&report, &spike_s);
         assert!(md.contains("Calibrated natural-spiking protocol"));
@@ -4496,6 +4638,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            local_audited: AuditedSummary::from_seeds(&[]),
         };
         let md = Runner::render_results_markdown(&report, &cfg);
         assert!(md.contains("Assembly-Calculus `project` protocol") || md.contains("project"));
@@ -4537,6 +4680,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            local_audited: AuditedSummary::from_seeds(&[]),
         };
         let md = Runner::render_results_markdown(&report, &rfb);
         assert!(md.contains("Live `ReinforceFeedback` protocol"));
@@ -4627,6 +4771,7 @@ mod tests {
                 budgets: Vec::new(),
                 emitted: Vec::new(),
                 plot_notes: Vec::new(),
+                local_audited: AuditedSummary::from_seeds(&[]),
             };
             let md = Runner::render_results_markdown(&report, &cfg);
             assert!(

@@ -13,7 +13,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use binn_lab::guards::{gap_closed_clamped, gap_closed_exceeds_ceiling, CeilingHealth, Verdict};
+use binn_lab::guards::{
+    gap_closed_clamped, gap_closed_exceeds_ceiling, AuditedAccuracy, AuditedSummary, CeilingHealth,
+    Verdict,
+};
 use binn_lab::{freeze_trials, mean, samples_to_gradient_examples, std_error, Config};
 use binn_learn::{
     MatchedGradient, MatchedRlFlat, MatchedRlGraded, MatchedRlLearnedFb, MatchedRlReinforceFb,
@@ -79,12 +82,12 @@ fn gap_series(pairs: &[(f32, f32)]) -> GapSeries {
 struct TrackBResult {
     #[allow(dead_code)]
     seed: u64,
-    flat_acc: f32,
-    graded_acc: f32,
-    reinforce_fb_acc: f32,
-    rpe_acc: f32,
-    learned_fb_acc: f32,
-    gradient_acc: f32,
+    flat: AuditedAccuracy,
+    graded: AuditedAccuracy,
+    reinforce_fb: AuditedAccuracy,
+    rpe: AuditedAccuracy,
+    learned_fb: AuditedAccuracy,
+    gradient: AuditedAccuracy,
 }
 
 fn main() -> ExitCode {
@@ -193,12 +196,12 @@ fn main() -> ExitCode {
 
         results.push(TrackBResult {
             seed,
-            flat_acc: r_flat.accuracy,
-            graded_acc: r_graded.accuracy,
-            reinforce_fb_acc: r_fb.accuracy,
-            rpe_acc: r_rpe.accuracy,
-            learned_fb_acc: r_lfb.accuracy,
-            gradient_acc: r_grad.accuracy,
+            flat: AuditedAccuracy::from_eval(&r_flat.eval),
+            graded: AuditedAccuracy::from_eval(&r_graded.eval),
+            reinforce_fb: AuditedAccuracy::from_eval(&r_fb.eval),
+            rpe: AuditedAccuracy::from_eval(&r_rpe.eval),
+            learned_fb: AuditedAccuracy::from_eval(&r_lfb.eval),
+            gradient: AuditedAccuracy::from_eval(&r_grad.eval),
         });
 
         println!("Seed {:2}/{}: Flat={:.4} | Graded={:.4} | RFB={:.4} | RPE={:.4} | LearnedFB={:.4} | Grad={:.4}",
@@ -207,34 +210,41 @@ fn main() -> ExitCode {
             r_rpe.accuracy, r_lfb.accuracy, r_grad.accuracy);
     }
 
-    let flat_accs: Vec<f32> = results.iter().map(|r| r.flat_acc).collect();
-    let graded_accs: Vec<f32> = results.iter().map(|r| r.graded_acc).collect();
-    let fb_accs: Vec<f32> = results.iter().map(|r| r.reinforce_fb_acc).collect();
-    let rpe_accs: Vec<f32> = results.iter().map(|r| r.rpe_acc).collect();
-    let lfb_accs: Vec<f32> = results.iter().map(|r| r.learned_fb_acc).collect();
-    let grad_accs: Vec<f32> = results.iter().map(|r| r.gradient_acc).collect();
+    let flat_v: Vec<AuditedAccuracy> = results.iter().map(|r| r.flat.clone()).collect();
+    let graded_v: Vec<AuditedAccuracy> = results.iter().map(|r| r.graded.clone()).collect();
+    let fb_v: Vec<AuditedAccuracy> = results.iter().map(|r| r.reinforce_fb.clone()).collect();
+    let rpe_v: Vec<AuditedAccuracy> = results.iter().map(|r| r.rpe.clone()).collect();
+    let lfb_v: Vec<AuditedAccuracy> = results.iter().map(|r| r.learned_fb.clone()).collect();
+    let grad_v: Vec<AuditedAccuracy> = results.iter().map(|r| r.gradient.clone()).collect();
 
-    let m_flat = mean(&flat_accs);
-    let m_graded = mean(&graded_accs);
-    let m_fb = mean(&fb_accs);
-    let m_rpe = mean(&rpe_accs);
-    let m_lfb = mean(&lfb_accs);
-    let m_grad = mean(&grad_accs);
+    let s_flat = AuditedSummary::from_seeds(&flat_v);
+    let s_graded = AuditedSummary::from_seeds(&graded_v);
+    let s_fb = AuditedSummary::from_seeds(&fb_v);
+    let s_rpe = AuditedSummary::from_seeds(&rpe_v);
+    let s_lfb = AuditedSummary::from_seeds(&lfb_v);
+    let s_grad = AuditedSummary::from_seeds(&grad_v);
 
-    let se_flat = std_error(&flat_accs);
-    let se_graded = std_error(&graded_accs);
-    let se_fb = std_error(&fb_accs);
-    let se_rpe = std_error(&rpe_accs);
-    let se_lfb = std_error(&lfb_accs);
-    let se_grad = std_error(&grad_accs);
+    let m_flat = s_flat.mean();
+    let m_graded = s_graded.mean();
+    let m_fb = s_fb.mean();
+    let m_rpe = s_rpe.mean();
+    let m_lfb = s_lfb.mean();
+    let m_grad = s_grad.mean();
+
+    let se_flat = s_flat.std_err();
+    let se_graded = s_graded.std_err();
+    let se_fb = s_fb.std_err();
+    let se_rpe = s_rpe.std_err();
+    let se_lfb = s_lfb.std_err();
+    let se_grad = s_grad.std_err();
 
     let rpe_pairs: Vec<(f32, f32)> = results
         .iter()
-        .map(|r| (r.rpe_acc, r.gradient_acc))
+        .map(|r| (r.rpe.accuracy(), r.gradient.accuracy()))
         .collect();
     let lfb_pairs: Vec<(f32, f32)> = results
         .iter()
-        .map(|r| (r.learned_fb_acc, r.gradient_acc))
+        .map(|r| (r.learned_fb.accuracy(), r.gradient.accuracy()))
         .collect();
     let gap_rpe = gap_series(&rpe_pairs);
     let gap_lfb = gap_series(&lfb_pairs);
@@ -254,68 +264,66 @@ fn main() -> ExitCode {
     let health_rpe = CeilingHealth::evaluate(m_grad, m_rpe, DENSE_CHANCE);
     let health_lfb = CeilingHealth::evaluate(m_grad, m_lfb, DENSE_CHANCE);
     let ceiling_inverted = gap_rpe.exceeded_ceiling > 0 || gap_lfb.exceeded_ceiling > 0;
-    let harness_valid = !ceiling_inverted && health_rpe.is_usable() && health_lfb.is_usable();
+    let harness_valid = !ceiling_inverted
+        && health_rpe.is_usable()
+        && health_lfb.is_usable()
+        && !s_grad.is_degenerate();
 
-    let v_flat = Verdict::evaluate_mean(
-        m_flat,
-        ACCURACY_FLOOR,
-        n_seeds,
-        REQUIRED_SEEDS,
-        harness_valid,
-    );
-    let v_graded = Verdict::evaluate_mean(
-        m_graded,
-        ACCURACY_FLOOR,
-        n_seeds,
-        REQUIRED_SEEDS,
-        harness_valid,
-    );
-    let v_fb = Verdict::evaluate_mean(m_fb, ACCURACY_FLOOR, n_seeds, REQUIRED_SEEDS, harness_valid);
-    let v_rpe_floor = Verdict::evaluate_mean(
-        m_rpe,
-        ACCURACY_FLOOR,
-        n_seeds,
-        REQUIRED_SEEDS,
-        harness_valid,
-    );
-    let v_rpe_gap = Verdict::evaluate_mean(
-        gap_rpe_lcb,
-        GAP_LCB_THRESHOLD + f32::EPSILON,
-        n_seeds,
-        REQUIRED_SEEDS,
-        harness_valid,
-    );
-    let v_lfb_floor = Verdict::evaluate_mean(
-        m_lfb,
-        ACCURACY_FLOOR,
-        n_seeds,
-        REQUIRED_SEEDS,
-        harness_valid,
-    );
-    let v_lfb_gap = Verdict::evaluate_mean(
-        gap_lfb_lcb,
-        GAP_LCB_THRESHOLD + f32::EPSILON,
-        n_seeds,
-        REQUIRED_SEEDS,
-        harness_valid,
-    );
+    let v_flat = Verdict::evaluate_summary(&s_flat, ACCURACY_FLOOR, REQUIRED_SEEDS, harness_valid);
+    let v_graded =
+        Verdict::evaluate_summary(&s_graded, ACCURACY_FLOOR, REQUIRED_SEEDS, harness_valid);
+    let v_fb = Verdict::evaluate_summary(&s_fb, ACCURACY_FLOOR, REQUIRED_SEEDS, harness_valid);
+    let v_rpe_floor =
+        Verdict::evaluate_summary(&s_rpe, ACCURACY_FLOOR, REQUIRED_SEEDS, harness_valid);
+    let eval_gap = |summary: &AuditedSummary, lcb: f32| {
+        if !harness_valid {
+            Verdict::InvalidHarness
+        } else if n_seeds < REQUIRED_SEEDS {
+            Verdict::Underpowered
+        } else if summary.is_degenerate() {
+            Verdict::Degenerate
+        } else if lcb > GAP_LCB_THRESHOLD {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        }
+    };
+    let v_rpe_gap = eval_gap(&s_rpe, gap_rpe_lcb);
+    let v_lfb_floor =
+        Verdict::evaluate_summary(&s_lfb, ACCURACY_FLOOR, REQUIRED_SEEDS, harness_valid);
+    let v_lfb_gap = eval_gap(&s_lfb, gap_lfb_lcb);
 
     let rpe_overall = if v_rpe_floor.is_citable_as_positive() && v_rpe_gap.is_citable_as_positive()
     {
         Verdict::Pass
-    } else if harness_valid {
-        Verdict::Fail
-    } else {
+    } else if !harness_valid {
         Verdict::InvalidHarness
+    } else if s_rpe.is_degenerate() {
+        Verdict::Degenerate
+    } else {
+        Verdict::Fail
     };
     let lfb_overall = if v_lfb_floor.is_citable_as_positive() && v_lfb_gap.is_citable_as_positive()
     {
         Verdict::Pass
-    } else if harness_valid {
-        Verdict::Fail
-    } else {
+    } else if !harness_valid {
         Verdict::InvalidHarness
+    } else if s_lfb.is_degenerate() {
+        Verdict::Degenerate
+    } else {
+        Verdict::Fail
     };
+
+    let audit_table = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        AuditedSummary::markdown_header(),
+        s_flat.markdown_row("Baseline Flat (±1)"),
+        s_graded.markdown_row("Graded Broadcast"),
+        s_fb.markdown_row("Frozen REINFORCE×B_i"),
+        s_rpe.markdown_row("E1.1 Graded RPE Critic"),
+        s_lfb.markdown_row("E1.3 Online Learned FB"),
+        s_grad.markdown_row("Gradient Ceiling"),
+    );
 
     let harness_note = if ceiling_inverted {
         format!(
@@ -358,6 +366,8 @@ fn main() -> ExitCode {
         ## Harness health\n\n\
         {harness_note}\n\n\
         {unidentifiable_note}\n\n\
+        ### Readout degeneracy audit\n\n\
+        {audit_table}\n\n\
         ## Scientific Verdict\n\n\
         - E1.1 RPE Critic: **{}**\n\
         - E1.3 Online Learned FB: **{}**\n\

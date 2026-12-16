@@ -96,11 +96,12 @@ impl MatchedEventProp {
                 self.eventprop_backward_step(&cache, dlogit);
             }
         }
-        let (accuracy, loss) = self.arch.evaluate(test);
+        let (accuracy, loss, eval) = self.arch.evaluate_with_eval(test);
         GradientReferenceReport {
             label: MATCHED_EVENTPROP_LABEL,
             accuracy,
             loss,
+            eval,
         }
     }
 

@@ -17,6 +17,7 @@ use binn_learn::{
 };
 
 use crate::credit_config::{CreditArm, CreditConfig};
+use crate::guards::{AuditedAccuracy, AuditedSummary, StimulusProbe};
 use crate::runner::{
     boost_readout_incoming, build_dense_local, build_sparse_assembly, clear_eligibility,
     edge_index, freeze_trials, mean, mean_var, reset_c1_dynamic_state, run_positive_control,
@@ -32,6 +33,7 @@ pub const EXACT_FORWARD_SURROGATE_GRADIENT_REFERENCE: &str =
 pub struct CreditConditionOutcome {
     pub arm: CreditArm,
     pub accuracy: f32,
+    pub audited: AuditedAccuracy,
     pub activity_sparsity: f32,
     pub n_params: usize,
     pub training_exposures: usize,
@@ -717,20 +719,26 @@ fn run_condition(
     }
 
     let weights_before_test = fingerprint_weights(&graph.engine.edge_w);
-    let mut correct = 0usize;
+    let mut predictions = Vec::with_capacity(split.test.len());
+    let mut truths = Vec::with_capacity(split.test.len());
+    let mut probe = StimulusProbe::new();
     let mut active = 0usize;
     let mut population = 0usize;
     for (sequence, label) in &split.test {
         let trace = graph.forward(sequence, *label);
-        correct += usize::from(trace.prediction == *label);
+        probe.observe_f32(&[trace.charge_0, trace.charge_1]);
+        predictions.push(trace.prediction);
+        truths.push(*label);
         active += trace.winners.len();
         population += graph.n_hidden;
         let _ = graph.finish_trial(trace, arm, false, config.surrogate_beta);
     }
     let weights_after_test = fingerprint_weights(&graph.engine.edge_w);
+    let audited = AuditedAccuracy::new_multiclass(&predictions, &truths, &probe);
     CreditConditionOutcome {
         arm,
-        accuracy: correct as f32 / split.test.len().max(1) as f32,
+        accuracy: audited.accuracy(),
+        audited,
         activity_sparsity: Metrics::sparsity(active.min(population), population.max(1)),
         n_params: graph.engine.edge_w.len(),
         training_exposures,
@@ -815,11 +823,13 @@ fn summarize_arm(
     mean_activity_sparsity: f32,
     parity: &ForwardParityEvidence,
 ) -> CreditArmSummary {
-    let values: Vec<f32> = seeds
+    let arm_audits: Vec<AuditedAccuracy> = seeds
         .iter()
-        .map(|seed| seed.outcome(arm).accuracy)
+        .map(|seed| seed.outcome(arm).audited.clone())
         .collect();
-    let (mean_accuracy, variance_accuracy) = mean_var(&values);
+    let arm_summary = AuditedSummary::from_seeds(&arm_audits);
+    let mean_accuracy = arm_summary.mean();
+    let variance_accuracy = arm_summary.variance();
     let mut gap_closed = Vec::with_capacity(seeds.len());
     for seed in seeds {
         let dense = seed.outcome(CreditArm::DenseEpochMatched).accuracy;
@@ -854,23 +864,19 @@ fn summarize_arm(
         // treatment exceeding the gradient reference that bounds it. `closed`
         // is clamped to [0,1] above, so an inverted comparison reaches the
         // confidence bound already flattened to 1.0 and reads as a clean PASS.
-        let gradient_mean = mean_var(
-            &seeds
-                .iter()
-                .map(|seed| seed.outcome(CreditArm::SurrogateGradient).accuracy)
-                .collect::<Vec<_>>(),
-        )
-        .0;
-        let dense_mean = mean_var(
-            &seeds
-                .iter()
-                .map(|seed| seed.outcome(CreditArm::DenseEpochMatched).accuracy)
-                .collect::<Vec<_>>(),
-        )
-        .0;
+        let gradient_audits: Vec<AuditedAccuracy> = seeds
+            .iter()
+            .map(|seed| seed.outcome(CreditArm::SurrogateGradient).audited.clone())
+            .collect();
+        let gradient_summary = AuditedSummary::from_seeds(&gradient_audits);
+        let dense_audits: Vec<AuditedAccuracy> = seeds
+            .iter()
+            .map(|seed| seed.outcome(CreditArm::DenseEpochMatched).audited.clone())
+            .collect();
+        let dense_mean = AuditedSummary::from_seeds(&dense_audits).mean();
         crate::guards::decide_matched_verdict(
-            gradient_mean,
-            mean_accuracy,
+            &gradient_summary,
+            &arm_summary,
             gap_closed_lower_95,
             // The dense epoch-matched arm is this suite's floor, playing the
             // role chance plays elsewhere: it is what "did not learn" means

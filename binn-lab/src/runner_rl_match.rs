@@ -15,6 +15,7 @@ use binn_learn::{
     MATCHED_RL_REINFORCE_FB_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
+use crate::guards::{AuditedAccuracy, AuditedSummary};
 use crate::rl_match_config::{RlMatchConfig, C1_RL_CHANCE_BASELINE, C1_RL_PRIMARY_ARM};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
@@ -28,6 +29,10 @@ pub struct RlMatchSeedResult {
     pub matched_rl_flat: f32,
     pub matched_gradient: f32,
     pub gap_closed_rl: f32,
+    pub audited_rl_graded: AuditedAccuracy,
+    pub audited_rl_reinforce_fb: AuditedAccuracy,
+    pub audited_rl_flat: AuditedAccuracy,
+    pub audited_gradient: AuditedAccuracy,
 }
 
 /// Aggregated matched-RL report.
@@ -310,33 +315,55 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
     );
     let flat_report = flat.train_and_evaluate(epochs, &train, &test);
 
+    let audited_gradient = AuditedAccuracy::from_eval(&grad_report.eval);
+    let audited_rl_graded = AuditedAccuracy::from_eval(&graded_report.eval);
+    let audited_rl_reinforce_fb = AuditedAccuracy::from_eval(&fb_report.eval);
+    let audited_rl_flat = AuditedAccuracy::from_eval(&flat_report.eval);
     // Primary gap uses reinforce_fb (v12), not graded (v11).
     let gap = gap_closed_matched(
-        fb_report.accuracy,
-        grad_report.accuracy,
+        audited_rl_reinforce_fb.accuracy(),
+        audited_gradient.accuracy(),
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
     RlMatchSeedResult {
         seed,
-        matched_rl_graded: graded_report.accuracy,
-        matched_rl_reinforce_fb: fb_report.accuracy,
-        matched_rl_flat: flat_report.accuracy,
-        matched_gradient: grad_report.accuracy,
+        matched_rl_graded: audited_rl_graded.accuracy(),
+        matched_rl_reinforce_fb: audited_rl_reinforce_fb.accuracy(),
+        matched_rl_flat: audited_rl_flat.accuracy(),
+        matched_gradient: audited_gradient.accuracy(),
         gap_closed_rl: gap,
+        audited_rl_graded,
+        audited_rl_reinforce_fb,
+        audited_rl_flat,
+        audited_gradient,
     }
 }
 
 fn summarize(config: &RlMatchConfig, seeds: &[RlMatchSeedResult]) -> SummaryParts {
-    let graded: Vec<f32> = seeds.iter().map(|s| s.matched_rl_graded).collect();
-    let fb: Vec<f32> = seeds.iter().map(|s| s.matched_rl_reinforce_fb).collect();
-    let flat: Vec<f32> = seeds.iter().map(|s| s.matched_rl_flat).collect();
-    let gradient: Vec<f32> = seeds.iter().map(|s| s.matched_gradient).collect();
+    let graded_audits: Vec<AuditedAccuracy> =
+        seeds.iter().map(|s| s.audited_rl_graded.clone()).collect();
+    let fb_audits: Vec<AuditedAccuracy> = seeds
+        .iter()
+        .map(|s| s.audited_rl_reinforce_fb.clone())
+        .collect();
+    let flat_audits: Vec<AuditedAccuracy> =
+        seeds.iter().map(|s| s.audited_rl_flat.clone()).collect();
+    let gradient_audits: Vec<AuditedAccuracy> =
+        seeds.iter().map(|s| s.audited_gradient.clone()).collect();
+    let graded_summary = AuditedSummary::from_seeds(&graded_audits);
+    let fb_summary = AuditedSummary::from_seeds(&fb_audits);
+    let flat_summary = AuditedSummary::from_seeds(&flat_audits);
+    let gradient_summary = AuditedSummary::from_seeds(&gradient_audits);
     let gaps: Vec<f32> = seeds.iter().map(|s| s.gap_closed_rl).collect();
-    let (mean_graded, var_graded) = mean_var(&graded);
-    let (mean_fb, var_fb) = mean_var(&fb);
-    let (mean_flat, var_flat) = mean_var(&flat);
-    let (mean_gradient, var_gradient) = mean_var(&gradient);
+    let mean_graded = graded_summary.mean();
+    let var_graded = graded_summary.variance();
+    let mean_fb = fb_summary.mean();
+    let var_fb = fb_summary.variance();
+    let mean_flat = flat_summary.mean();
+    let var_flat = flat_summary.variance();
+    let mean_gradient = gradient_summary.mean();
+    let var_gradient = gradient_summary.variance();
     let (mean_gap, var_gap) = mean_var(&gaps);
     let n = gaps.len();
     let gap_lcb = if n > 1 {
@@ -345,7 +372,7 @@ fn summarize(config: &RlMatchConfig, seeds: &[RlMatchSeedResult]) -> SummaryPart
         mean_gap
     };
 
-    let verdict = decide_verdict(config, mean_fb, mean_gradient, gap_lcb);
+    let verdict = decide_verdict(config, &fb_summary, &gradient_summary, gap_lcb);
     SummaryParts {
         mean_graded,
         var_graded,
@@ -369,13 +396,13 @@ fn summarize(config: &RlMatchConfig, seeds: &[RlMatchSeedResult]) -> SummaryPart
 /// treatment had exceeded it. See that function for what the hole let through.
 fn decide_verdict(
     config: &RlMatchConfig,
-    mean_primary: f32,
-    mean_gradient: f32,
+    primary: &AuditedSummary,
+    gradient: &AuditedSummary,
     gap_lcb: f32,
 ) -> GateG2Verdict {
     crate::guards::decide_matched_verdict(
-        mean_gradient,
-        mean_primary,
+        gradient,
+        primary,
         gap_lcb,
         config.chance_baseline,
         config.base.g2_min_accuracy,

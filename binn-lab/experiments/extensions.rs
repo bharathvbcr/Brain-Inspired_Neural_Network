@@ -13,10 +13,12 @@ use binn_data::{ClassIncConfig, ClassIncrementalStream, Metrics};
 use binn_engine::{
     characterize, matched_null, simulate_resting, Engine, RestingConfig, RestingNull, RestingRaster,
 };
+use binn_lab::guards::{AuditedAccuracy, AuditedSummary, StimulusProbe};
 use binn_lab::mean;
 use binn_learn::{
-    prune, replay_schedule, ConsolidationBudget, ConsolidationMode, ExactReplayBuffer,
-    GenerativeReplay, PruningStrategy, ReplayItem, ReplaySource, SleepConsolidationLearner,
+    prune, replay_schedule, ConsolidationBudget, ConsolidationMode, EvalPredictions,
+    ExactReplayBuffer, GenerativeReplay, PruningStrategy, ReplayItem, ReplaySource,
+    SleepConsolidationLearner,
 };
 
 const G2_HASH: &str = "c1-118207fbc3eaba53";
@@ -141,16 +143,42 @@ impl LocalLearner {
         }
     }
 
-    fn accuracy(&self, items: &[ReplayItem]) -> f32 {
-        if items.is_empty() {
-            return 0.0;
+    fn evaluate(&self, items: &[ReplayItem]) -> AuditedAccuracy {
+        let mut preds = Vec::with_capacity(items.len());
+        let mut truths = Vec::with_capacity(items.len());
+        let mut probe = StimulusProbe::new();
+        for item in items {
+            let scores: Vec<f32> = (0..self.n_classes)
+                .map(|c| self.score(c, &item.features))
+                .collect();
+            probe.observe_digest(EvalPredictions::digest_f32(&scores));
+            preds.push(self.predict(&item.features));
+            truths.push(item.label);
         }
-        items
-            .iter()
-            .filter(|item| self.predict(&item.features) == item.label)
-            .count() as f32
-            / items.len() as f32
+        AuditedAccuracy::new_multiclass(&preds, &truths, &probe)
     }
+
+    fn accuracy(&self, items: &[ReplayItem]) -> f32 {
+        self.evaluate(items).accuracy()
+    }
+}
+
+fn evaluate_sleep_learner(
+    learner: &SleepConsolidationLearner,
+    items: &[ReplayItem],
+) -> AuditedAccuracy {
+    let mut preds = Vec::with_capacity(items.len());
+    let mut truths = Vec::with_capacity(items.len());
+    let mut probe = StimulusProbe::new();
+    for item in items {
+        let scores: Vec<f32> = (0..learner.n_classes)
+            .map(|c| learner.score(c, &item.features))
+            .collect();
+        probe.observe_digest(EvalPredictions::digest_f32(&scores));
+        preds.push(learner.predict(&item.features));
+        truths.push(item.label);
+    }
+    AuditedAccuracy::new_multiclass(&preds, &truths, &probe)
 }
 
 fn consolidation_note(quick: bool) -> String {
@@ -222,36 +250,49 @@ fn consolidation_note(quick: bool) -> String {
             }
             let mut final_acc = Vec::new();
             let mut forgetting = Vec::new();
+            let mut all_probes = Vec::new();
             for (class, &initial_accuracy) in learned_accuracy.iter().enumerate() {
                 let probes = probe_items(&stream, class as u32);
                 let accuracy = if mode == ConsolidationMode::SleepProvenance {
-                    sleep_learner.accuracy(&probes)
+                    evaluate_sleep_learner(&sleep_learner, &probes).accuracy()
                 } else {
-                    learner.accuracy(&probes)
+                    learner.evaluate(&probes).accuracy()
                 };
+                all_probes.extend(probes);
                 final_acc.push(accuracy);
                 forgetting
                     .push(Metrics::forgetting(initial_accuracy as f64, accuracy as f64) as f32);
             }
-            accuracies.push(mean(&final_acc));
+            let overall = if mode == ConsolidationMode::SleepProvenance {
+                evaluate_sleep_learner(&sleep_learner, &all_probes)
+            } else {
+                learner.evaluate(&all_probes)
+            };
+            accuracies.push(overall);
             forgettings.push(mean(&forgetting));
         }
-        mode_accuracy.push((mode, mean(&accuracies)));
+        let acc_summary = AuditedSummary::from_seeds(&accuracies);
+        mode_accuracy.push((mode, acc_summary));
         mode_forgetting.push((mode, mean(&forgettings)));
     }
     let mut table = String::new();
+    let mut audit_rows = String::new();
     for (mode, forgetting) in &mode_forgetting {
-        let accuracy = mode_accuracy
+        let summary = mode_accuracy
             .iter()
             .find(|(candidate, _)| candidate == mode)
-            .map(|(_, value)| *value)
-            .unwrap_or(0.0);
+            .map(|(_, value)| value);
+        let accuracy = summary.map(AuditedSummary::mean).unwrap_or(0.0);
         table.push_str(&format!(
             "| {} | {:.4} | {:.4} |\n",
             mode.as_str(),
             forgetting,
             accuracy
         ));
+        if let Some(s) = summary {
+            audit_rows.push_str(&s.markdown_row(mode.as_str()));
+            audit_rows.push('\n');
+        }
     }
     format!(
         "# U21 — offline consolidation / replay\n\n\
@@ -260,13 +301,17 @@ fn consolidation_note(quick: bool) -> String {
          - exact and generated arms use the same replay/update budget\n\
          - test examples are rejected by replay storage and generation\n\n\
          | arm | mean forgetting | final mean accuracy |\n|---|---:|---:|\n{table}\n\
+         ### Readout degeneracy audit\n\n\
+         {}\n\
+         {audit_rows}\n\
          `offline-local-consolidation` and `sleep-provenance-consolidation` drop replay \
          labels and reinforce the locally predicted assembly (`sleep-provenance-consolidation` \
          adds decoupled coordinate-wise erase/write gating, homeostatic dormancy renewal, \
          and bipartite episodic provenance); the other replay arms disclose supervised \
          labels. The comparison identifies whether offline local consolidation \
          adds value beyond matched replay without changing the C1 decision.\n",
-        if quick { "PILOT" } else { "scientific" }
+        if quick { "PILOT" } else { "scientific" },
+        AuditedSummary::markdown_header(),
     )
 }
 
@@ -383,13 +428,22 @@ fn classifier_accuracy(engine: &Engine, n: usize, seed: u64) -> f32 {
 
 fn classifier_accuracy_classes(engine: &Engine, n: usize, seed: u64, classes: &[usize]) -> f32 {
     let mut rng = Rng::new(seed);
-    let correct = (0..n)
-        .filter(|i| {
-            let label = classes[*i % classes.len()];
-            predict_engine(engine, &draw_classification(&mut rng, label)) == label
-        })
-        .count();
-    correct as f32 / n as f32
+    let mut preds = Vec::with_capacity(n);
+    let mut truths = Vec::with_capacity(n);
+    let mut probe = StimulusProbe::new();
+    for i in 0..n {
+        let label = classes[i % classes.len()];
+        let features = draw_classification(&mut rng, label);
+        let scores: [f32; 4] = std::array::from_fn(|class| {
+            (0..16)
+                .map(|feature| engine.edge_w[feature * 4 + class] * features[feature])
+                .sum::<f32>()
+        });
+        probe.observe_digest(EvalPredictions::digest_f32(&scores));
+        preds.push(predict_engine(engine, &features) as u32);
+        truths.push(label as u32);
+    }
+    AuditedAccuracy::new_multiclass(&preds, &truths, &probe).accuracy()
 }
 
 fn recover_classifier(engine: &mut Engine, n: usize, seed: u64) {

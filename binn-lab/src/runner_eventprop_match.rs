@@ -12,6 +12,7 @@ use binn_learn::{
 };
 
 use crate::eventprop_match_config::{EventPropMatchConfig, C1_EVENTPROP_CHANCE_BASELINE};
+use crate::guards::{AuditedAccuracy, AuditedSummary};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
 
@@ -22,6 +23,8 @@ pub struct EventPropMatchSeedResult {
     pub matched_eventprop: f32,
     pub matched_gradient: f32,
     pub gap_closed_eventprop: f32,
+    pub audited_eventprop: AuditedAccuracy,
+    pub audited_gradient: AuditedAccuracy,
 }
 
 /// Aggregated matched-EventProp report.
@@ -260,26 +263,36 @@ fn run_seed(config: &EventPropMatchConfig, seed: u64) -> EventPropMatchSeedResul
     );
     let ep_report = eventprop.train_and_evaluate(epochs, &train, &test);
 
+    let audited_gradient = AuditedAccuracy::from_eval(&grad_report.eval);
+    let audited_eventprop = AuditedAccuracy::from_eval(&ep_report.eval);
     let gap = gap_closed_matched(
-        ep_report.accuracy,
-        grad_report.accuracy,
+        audited_eventprop.accuracy(),
+        audited_gradient.accuracy(),
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
     EventPropMatchSeedResult {
         seed,
-        matched_eventprop: ep_report.accuracy,
-        matched_gradient: grad_report.accuracy,
+        matched_eventprop: audited_eventprop.accuracy(),
+        matched_gradient: audited_gradient.accuracy(),
         gap_closed_eventprop: gap,
+        audited_eventprop,
+        audited_gradient,
     }
 }
 
 fn summarize(config: &EventPropMatchConfig, seeds: &[EventPropMatchSeedResult]) -> SummaryParts {
-    let eventprop: Vec<f32> = seeds.iter().map(|s| s.matched_eventprop).collect();
-    let gradient: Vec<f32> = seeds.iter().map(|s| s.matched_gradient).collect();
+    let eventprop_audits: Vec<AuditedAccuracy> =
+        seeds.iter().map(|s| s.audited_eventprop.clone()).collect();
+    let gradient_audits: Vec<AuditedAccuracy> =
+        seeds.iter().map(|s| s.audited_gradient.clone()).collect();
+    let eventprop_summary = AuditedSummary::from_seeds(&eventprop_audits);
+    let gradient_summary = AuditedSummary::from_seeds(&gradient_audits);
     let gaps: Vec<f32> = seeds.iter().map(|s| s.gap_closed_eventprop).collect();
-    let (mean_eventprop, var_eventprop) = mean_var(&eventprop);
-    let (mean_gradient, var_gradient) = mean_var(&gradient);
+    let mean_eventprop = eventprop_summary.mean();
+    let var_eventprop = eventprop_summary.variance();
+    let mean_gradient = gradient_summary.mean();
+    let var_gradient = gradient_summary.variance();
     let (mean_gap, var_gap) = mean_var(&gaps);
     let n = gaps.len();
     let gap_lcb = if n > 1 {
@@ -288,7 +301,7 @@ fn summarize(config: &EventPropMatchConfig, seeds: &[EventPropMatchSeedResult]) 
         mean_gap
     };
 
-    let verdict = decide_verdict(config, mean_eventprop, mean_gradient, gap_lcb);
+    let verdict = decide_verdict(config, &eventprop_summary, &gradient_summary, gap_lcb);
     SummaryParts {
         mean_eventprop,
         var_eventprop,
@@ -308,13 +321,13 @@ fn summarize(config: &EventPropMatchConfig, seeds: &[EventPropMatchSeedResult]) 
 /// treatment had exceeded it. See that function for what the hole let through.
 fn decide_verdict(
     config: &EventPropMatchConfig,
-    mean_eventprop: f32,
-    mean_gradient: f32,
+    eventprop: &AuditedSummary,
+    gradient: &AuditedSummary,
     gap_lcb: f32,
 ) -> GateG2Verdict {
     crate::guards::decide_matched_verdict(
-        mean_gradient,
-        mean_eventprop,
+        gradient,
+        eventprop,
         gap_lcb,
         config.chance_baseline,
         config.base.g2_min_accuracy,

@@ -16,9 +16,10 @@ use binn_engine::{CellId, Engine};
 use binn_learn::{PostSynapticCredit, ThreeFactor};
 
 use crate::eprop_true_config::{EpropTrueArm, EpropTrueConfig, EPROP_TRUE_PROTOCOL_VERSION};
+use crate::guards::{AuditedAccuracy, AuditedSummary, StimulusProbe};
 use crate::runner::{
     boost_readout_incoming, build_sparse_assembly, clear_eligibility, edge_index, freeze_trials,
-    mean, mean_var, run_positive_control, FrozenSplit,
+    mean, run_positive_control, FrozenSplit,
 };
 
 pub const TRUE_SURROGATE_EPROP_REFERENCE: &str = "TRUE_SURROGATE_DERIVATIVE_EPROP_REFERENCE";
@@ -40,6 +41,8 @@ pub struct EpropTrueSeedResult {
     pub hybrid_stdp_accuracy: f32,
     pub true_surrogate_updates: u64,
     pub hybrid_stdp_updates: u64,
+    pub audited_true_surrogate: AuditedAccuracy,
+    pub audited_hybrid_stdp: AuditedAccuracy,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,6 +81,8 @@ impl EpropTrueRunner {
                 hybrid_stdp_accuracy: hybrid_out.accuracy,
                 true_surrogate_updates: true_out.training_updates,
                 hybrid_stdp_updates: hybrid_out.training_updates,
+                audited_true_surrogate: true_out.audited,
+                audited_hybrid_stdp: hybrid_out.audited,
             });
             positive_controls.push(run_positive_control(&config.base, seed));
         }
@@ -177,6 +182,7 @@ impl EpropTrueRunner {
 
 struct ArmOutcome {
     accuracy: f32,
+    audited: AuditedAccuracy,
     activity_sparsity: f32,
     training_updates: u64,
 }
@@ -483,17 +489,23 @@ fn run_arm(
             ));
         }
     }
-    let mut correct = 0usize;
+    let mut predictions = Vec::with_capacity(split.test.len());
+    let mut truths = Vec::with_capacity(split.test.len());
+    let mut probe = StimulusProbe::new();
     let mut active = 0usize;
     let population = graph.n_hidden;
     for (sequence, label) in &split.test {
         let trace = graph.forward(sequence, *label);
-        correct += usize::from(trace.prediction == *label);
+        probe.observe_f32(&[trace.charge_0, trace.charge_1]);
+        predictions.push(trace.prediction);
+        truths.push(*label);
         active += trace.winners.len();
         let _ = graph.finish_trial(trace, arm, false, config.surrogate_beta);
     }
+    let audited = AuditedAccuracy::new_multiclass(&predictions, &truths, &probe);
     ArmOutcome {
-        accuracy: correct as f32 / split.test.len().max(1) as f32,
+        accuracy: audited.accuracy(),
+        audited,
         activity_sparsity: Metrics::sparsity(active.min(population), population.max(1)),
         training_updates,
     }
@@ -504,20 +516,20 @@ fn summarize_arm(
     seeds: &[EpropTrueSeedResult],
     arm: EpropTrueArm,
 ) -> EpropTrueArmSummary {
-    let values: Vec<f32> = seeds
+    let audits: Vec<AuditedAccuracy> = seeds
         .iter()
         .map(|seed| match arm {
-            EpropTrueArm::TrueSurrogate => seed.true_surrogate_accuracy,
-            EpropTrueArm::HybridStdp => seed.hybrid_stdp_accuracy,
+            EpropTrueArm::TrueSurrogate => seed.audited_true_surrogate.clone(),
+            EpropTrueArm::HybridStdp => seed.audited_hybrid_stdp.clone(),
         })
         .collect();
-    let (mean_accuracy, variance_accuracy) = mean_var(&values);
+    let summary = AuditedSummary::from_seeds(&audits);
     EpropTrueArmSummary {
         arm,
         config_hash: config.hash_string_for_arm(arm),
         protocol_version: EPROP_TRUE_PROTOCOL_VERSION,
-        mean_accuracy,
-        variance_accuracy,
+        mean_accuracy: summary.mean(),
+        variance_accuracy: summary.variance(),
     }
 }
 

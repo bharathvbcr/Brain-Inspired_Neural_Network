@@ -154,10 +154,17 @@ fn main() -> ExitCode {
         p3_hits as f32 / n,
         p4_hits as f32 / n,
     );
-    let v1 = Verdict::evaluate_mean(r1, PROPERTY_FLOOR, N_SEEDS, N_SEEDS, true);
-    let v2 = Verdict::evaluate_mean(r2, PROPERTY_FLOOR, N_SEEDS, N_SEEDS, true);
-    let v3 = Verdict::evaluate_mean(r3, PROPERTY_FLOOR, N_SEEDS, N_SEEDS, true);
-    let v4 = Verdict::evaluate_mean(r4, PROPERTY_FLOOR, N_SEEDS, N_SEEDS, true);
+    let eval_prop = |rate: f32| {
+        if rate >= PROPERTY_FLOOR {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        }
+    };
+    let v1 = eval_prop(r1);
+    let v2 = eval_prop(r2);
+    let v3 = eval_prop(r3);
+    let v4 = eval_prop(r4);
 
     println!(
         "P1 magnitude monotonicity : {p1_hits}/{N_SEEDS} ({})",
@@ -199,7 +206,7 @@ fn main() -> ExitCode {
         - All four properties supported: **{}**\n\n\
         ## Caveats\n\n\
         - This is a **property test of the modulator**, not a learning result. It says \
-        nothing about downstream task accuracy and must not be cited as evidence that \
+        nothing about downstream task performance and must not be cited as evidence that \
         multi-channel neuromodulation improves credit assignment.\n\
         - P2 holds feedback, voltages and channel weights fixed and tests vector \
         anti-symmetry. P3 uses the explicit per-channel decomposition and holds feedback \

@@ -86,10 +86,10 @@ use rayon::prelude::*;
 
 use binn_data::{FrequencyGeometry, ShdEventContract, SHD_CHANCE, SHD_N_CLASSES};
 use binn_engine::THETA_REST;
-use binn_lab::guards::{CeilingHealth, Verdict};
+use binn_lab::guards::{AuditedAccuracy, AuditedSummary, CeilingHealth, Verdict};
 use binn_lab::{
     authorize_campaign, class_histogram, contract_alpha, contract_timesteps,
-    load_shd_dense_examples, majority_class_rate, mean, std_error, CampaignKind,
+    load_shd_dense_examples, majority_class_rate, mean, CampaignKind,
 };
 use binn_learn::shd_alif::{ACTIVITY_MAX, ACTIVITY_MIN};
 use binn_learn::{
@@ -176,9 +176,9 @@ enum Job {
 }
 
 /// What one job produced.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct JobOutcome {
-    accuracy: f32,
+    audited: AuditedAccuracy,
     /// Realised RMS of the credit modulator reaching each hidden layer, index 0
     /// being the input layer. Empty for the ceiling arms, which do not project
     /// through a feedback matrix.
@@ -204,12 +204,14 @@ impl Job {
                 let mut model = build_model(DEPTHS[depth_idx], hidden, n_in, timesteps, seed);
                 let mut feedback = random_feedback(&model, seed);
                 train_learned_feedback_adam(&mut model, &mut feedback, train, epochs, FEEDBACK_LR);
+                let eval = model.evaluate_predictions(test);
+                let audited = AuditedAccuracy::from_eval(&eval);
                 // Read at the trained parameters, on the held-out split, without
                 // applying an update. Index 0 is the input layer: the deepest
                 // the credit has to travel, and the first place an attenuating
                 // transport shows up.
                 JobOutcome {
-                    accuracy: model.accuracy(test),
+                    audited,
                     modulator_rms: model.feedback_modulator_rms(test, &feedback),
                     distinct_predicted: distinct_predicted(&model, test),
                 }
@@ -217,8 +219,10 @@ impl Job {
             Job::Ceiling { depth_idx } => {
                 let mut model = build_model(DEPTHS[depth_idx], hidden, n_in, timesteps, seed);
                 train_bptt(&mut model, train, epochs);
+                let eval = model.evaluate_predictions(test);
+                let audited = AuditedAccuracy::from_eval(&eval);
                 JobOutcome {
-                    accuracy: model.accuracy(test),
+                    audited,
                     modulator_rms: Vec::new(),
                     distinct_predicted: distinct_predicted(&model, test),
                 }
@@ -281,8 +285,8 @@ fn layer_activity(model: &SharedTemporalNet, samples: &[DenseTemporalExample]) -
 /// The headline pair at one depth, across seeds.
 #[derive(Clone, Debug, Default)]
 struct DepthArm {
-    treatment: Vec<f32>,
-    ceiling: Vec<f32>,
+    treatment: Vec<AuditedAccuracy>,
+    ceiling: Vec<AuditedAccuracy>,
     /// One row per seed, one column per hidden layer.
     modulator: Vec<Vec<f32>>,
     treatment_distinct: Vec<usize>,
@@ -794,7 +798,7 @@ fn run(options: &Options) -> Result<(), String> {
         for (job, outcome) in jobs.iter().zip(outcomes) {
             match *job {
                 Job::Treatment { depth_idx } => {
-                    arms[depth_idx].treatment.push(outcome.accuracy);
+                    arms[depth_idx].treatment.push(outcome.audited.clone());
                     arms[depth_idx]
                         .modulator
                         .push(outcome.modulator_rms.clone());
@@ -803,7 +807,7 @@ fn run(options: &Options) -> Result<(), String> {
                         .push(outcome.distinct_predicted);
                 }
                 Job::Ceiling { depth_idx } => {
-                    arms[depth_idx].ceiling.push(outcome.accuracy);
+                    arms[depth_idx].ceiling.push(outcome.audited.clone());
                     arms[depth_idx]
                         .ceiling_distinct
                         .push(outcome.distinct_predicted);
@@ -814,6 +818,7 @@ fn run(options: &Options) -> Result<(), String> {
 
     let mut headline_rows = String::new();
     let mut modulator_rows = String::new();
+    let mut audit_rows = String::new();
     let mut any_ceiling_defect = false;
     let mut any_ceiling_saturated = false;
     let mut any_constant_predictor = false;
@@ -821,10 +826,14 @@ fn run(options: &Options) -> Result<(), String> {
     let mut treatment_means: Vec<f32> = Vec::new();
     let mut ceiling_means: Vec<f32> = Vec::new();
     let mut input_modulator: Vec<f32> = Vec::new();
+    let mut treatment_summaries: Vec<AuditedSummary> = Vec::with_capacity(DEPTHS.len());
+    let mut ceiling_summaries: Vec<AuditedSummary> = Vec::with_capacity(DEPTHS.len());
     for (d, &depth) in DEPTHS.iter().enumerate() {
         let arm = &arms[d];
-        let t_mean = mean(&arm.treatment);
-        let c_mean = mean(&arm.ceiling);
+        let t_summary = AuditedSummary::from_seeds(&arm.treatment);
+        let c_summary = AuditedSummary::from_seeds(&arm.ceiling);
+        let t_mean = t_summary.mean();
+        let c_mean = c_summary.mean();
         let health = CeilingHealth::evaluate(c_mean, t_mean, majority);
         if !health.is_usable() {
             any_ceiling_defect = true;
@@ -842,20 +851,21 @@ fn run(options: &Options) -> Result<(), String> {
             .iter()
             .chain(&arm.ceiling_distinct)
             .any(|&distinct| distinct <= 1)
+            || t_summary.is_degenerate()
+            || c_summary.is_degenerate()
         {
             any_constant_predictor = true;
         }
-        let verdict = Verdict::evaluate_mean(
-            t_mean,
+        let verdict = Verdict::evaluate_summary(
+            &t_summary,
             ACCURACY_FLOOR,
-            n_seeds,
             REQUIRED_SEEDS,
-            health.is_usable(),
+            health.is_usable() && !c_summary.is_degenerate(),
         );
         headline_rows.push_str(&format!(
             "| {depth} | {t_mean:.4} | {:.4} | {c_mean:.4} | {:.4} | {:+.4} | {} | {} | {} | {} |\n",
-            std_error(&arm.treatment),
-            std_error(&arm.ceiling),
+            t_summary.std_err(),
+            c_summary.std_err(),
             t_mean - c_mean,
             if ceiling_has_headroom(c_mean) {
                 "ok"
@@ -871,21 +881,23 @@ fn run(options: &Options) -> Result<(), String> {
             format_layer_values(&per_layer),
             verdict.label(),
         ));
+        audit_rows.push_str(&t_summary.markdown_row(&format!("depth {depth} treatment")));
+        audit_rows.push('\n');
+        audit_rows.push_str(&c_summary.markdown_row(&format!("depth {depth} ceiling")));
+        audit_rows.push('\n');
+        treatment_summaries.push(t_summary);
+        ceiling_summaries.push(c_summary);
     }
 
     let deepest = DEPTHS.len() - 1;
-    let deepest_arm = &arms[deepest];
-    let deepest_health = CeilingHealth::evaluate(
-        mean(&deepest_arm.ceiling),
-        mean(&deepest_arm.treatment),
-        majority,
-    );
-    let overall = Verdict::evaluate_mean(
-        mean(&deepest_arm.treatment),
+    let deepest_t = &treatment_summaries[deepest];
+    let deepest_c = &ceiling_summaries[deepest];
+    let deepest_health = CeilingHealth::evaluate(deepest_c.mean(), deepest_t.mean(), majority);
+    let overall = Verdict::evaluate_summary(
+        deepest_t,
         ACCURACY_FLOOR,
-        n_seeds,
         REQUIRED_SEEDS,
-        deepest_health.is_usable(),
+        deepest_health.is_usable() && !deepest_c.is_degenerate(),
     );
     let gap_drift = gaps[deepest] - gaps[0];
     let tracks = gaps.iter().all(|gap| gap.abs() <= GAP_TOLERANCE);
@@ -948,6 +960,9 @@ fn run(options: &Options) -> Result<(), String> {
         | Depth | Modulator RMS by layer (0 = input) | Treatment verdict |\n\
         |---:|---|---|\n\
         {modulator_rows}\n\
+        ### Readout degeneracy audit\n\n\
+        {}\n\
+        {audit_rows}\n\
         ## Verdict\n\n\
         - **Registered outcome: {}**\n\
         - Deepest ({}-layer) learned feedback alignment: **{}**\n\
@@ -977,6 +992,7 @@ fn run(options: &Options) -> Result<(), String> {
         test.len(),
         started.elapsed().as_secs_f64(),
         probe_set.len(),
+        AuditedSummary::markdown_header(),
         outcome,
         DEPTHS[deepest],
         overall.label(),
@@ -1135,7 +1151,7 @@ mod tests {
             "the treatment must report one modulator per hidden layer"
         );
         assert!(treatment.modulator_rms.iter().all(|v| v.is_finite()));
-        assert!((0.0..=1.0).contains(&treatment.accuracy));
+        assert!((0.0..=1.0).contains(&treatment.audited.accuracy()));
         assert!(treatment.distinct_predicted >= 1);
 
         let ceiling = Job::Ceiling { depth_idx: 2 }.run(4, 1, 5, &train, &test);
@@ -1143,7 +1159,7 @@ mod tests {
             ceiling.modulator_rms.is_empty(),
             "the ceiling does not project through a feedback matrix"
         );
-        assert!((0.0..=1.0).contains(&ceiling.accuracy));
+        assert!((0.0..=1.0).contains(&ceiling.audited.accuracy()));
     }
 
     #[test]

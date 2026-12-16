@@ -9,6 +9,7 @@ use binn_learn::{
     MATCHED_LOCAL_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
+use crate::guards::{AuditedAccuracy, AuditedSummary};
 use crate::match_config::{MatchConfig, C1_MATCH_CHANCE_BASELINE};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 
@@ -19,6 +20,8 @@ pub struct MatchSeedResult {
     pub matched_local: f32,
     pub matched_gradient: f32,
     pub gap_closed_matched: f32,
+    pub audited_local: AuditedAccuracy,
+    pub audited_gradient: AuditedAccuracy,
 }
 
 /// Aggregated matched-architecture report.
@@ -253,17 +256,21 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
     );
     let local_report = local.train_and_evaluate(epochs, &train, &test);
 
+    let audited_gradient = AuditedAccuracy::from_eval(&grad_report.eval);
+    let audited_local = AuditedAccuracy::from_eval(&local_report.eval);
     let gap = gap_closed_matched(
-        local_report.accuracy,
-        grad_report.accuracy,
+        audited_local.accuracy(),
+        audited_gradient.accuracy(),
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
     MatchSeedResult {
         seed,
-        matched_local: local_report.accuracy,
-        matched_gradient: grad_report.accuracy,
+        matched_local: audited_local.accuracy(),
+        matched_gradient: audited_gradient.accuracy(),
         gap_closed_matched: gap,
+        audited_local,
+        audited_gradient,
     }
 }
 
@@ -283,11 +290,17 @@ pub fn gap_closed_matched(
 }
 
 fn summarize(config: &MatchConfig, seeds: &[MatchSeedResult]) -> SummaryParts {
-    let local: Vec<f32> = seeds.iter().map(|s| s.matched_local).collect();
-    let gradient: Vec<f32> = seeds.iter().map(|s| s.matched_gradient).collect();
+    let local_audits: Vec<AuditedAccuracy> =
+        seeds.iter().map(|s| s.audited_local.clone()).collect();
+    let gradient_audits: Vec<AuditedAccuracy> =
+        seeds.iter().map(|s| s.audited_gradient.clone()).collect();
+    let local_summary = AuditedSummary::from_seeds(&local_audits);
+    let gradient_summary = AuditedSummary::from_seeds(&gradient_audits);
     let gaps: Vec<f32> = seeds.iter().map(|s| s.gap_closed_matched).collect();
-    let (mean_local, var_local) = mean_var(&local);
-    let (mean_gradient, var_gradient) = mean_var(&gradient);
+    let mean_local = local_summary.mean();
+    let var_local = local_summary.variance();
+    let mean_gradient = gradient_summary.mean();
+    let var_gradient = gradient_summary.variance();
     let (mean_gap, var_gap) = mean_var(&gaps);
     let n = gaps.len();
     let gap_lcb = if n > 1 {
@@ -296,7 +309,7 @@ fn summarize(config: &MatchConfig, seeds: &[MatchSeedResult]) -> SummaryParts {
         mean_gap
     };
 
-    let verdict = decide_verdict(config, mean_local, mean_gradient, gap_lcb);
+    let verdict = decide_verdict(config, &local_summary, &gradient_summary, gap_lcb);
     SummaryParts {
         mean_local,
         var_local,
@@ -316,13 +329,13 @@ fn summarize(config: &MatchConfig, seeds: &[MatchSeedResult]) -> SummaryParts {
 /// treatment had exceeded it. See that function for what the hole let through.
 fn decide_verdict(
     config: &MatchConfig,
-    mean_local: f32,
-    mean_gradient: f32,
+    local: &AuditedSummary,
+    gradient: &AuditedSummary,
     gap_lcb: f32,
 ) -> GateG2Verdict {
     crate::guards::decide_matched_verdict(
-        mean_gradient,
-        mean_local,
+        gradient,
+        local,
         gap_lcb,
         config.chance_baseline,
         config.base.g2_min_accuracy,
@@ -352,10 +365,26 @@ mod tests {
         assert_eq!(gap_closed_matched(0.95, 0.8, 0.5, 0.15), 1.0);
     }
 
+    fn test_summary(acc: f32) -> AuditedSummary {
+        let n = 100usize;
+        let k = (acc.clamp(0.0, 1.0) * n as f32).round() as usize;
+        let truths: Vec<bool> = (0..n).map(|i| i % 2 == 0).collect();
+        let preds: Vec<bool> = truths
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| if i < k { t } else { !t })
+            .collect();
+        let mut probe = crate::guards::StimulusProbe::new();
+        for i in 0..n {
+            probe.observe_f32(&[i as f32]);
+        }
+        AuditedSummary::from_seeds(&[AuditedAccuracy::new_binary(&preds, &truths, &probe)])
+    }
+
     #[test]
     fn invalid_harness_when_ceiling_below_floor() {
         let config = MatchConfig::scientific();
-        let verdict = decide_verdict(&config, 0.9, 0.50, 0.9);
+        let verdict = decide_verdict(&config, &test_summary(0.9), &test_summary(0.50), 0.9);
         assert_eq!(verdict, GateG2Verdict::InvalidHarness);
     }
 
@@ -363,15 +392,15 @@ mod tests {
     fn pass_requires_lcb_and_floor() {
         let config = MatchConfig::scientific();
         assert_eq!(
-            decide_verdict(&config, 0.70, 0.80, 0.55),
+            decide_verdict(&config, &test_summary(0.70), &test_summary(0.80), 0.55),
             GateG2Verdict::Pass
         );
         assert_eq!(
-            decide_verdict(&config, 0.70, 0.80, 0.40),
+            decide_verdict(&config, &test_summary(0.70), &test_summary(0.80), 0.40),
             GateG2Verdict::Fail
         );
         assert_eq!(
-            decide_verdict(&config, 0.60, 0.80, 0.70),
+            decide_verdict(&config, &test_summary(0.60), &test_summary(0.80), 0.70),
             GateG2Verdict::Fail
         );
     }
@@ -380,7 +409,7 @@ mod tests {
     fn quick_is_always_pilot() {
         let config = MatchConfig::quick();
         assert_eq!(
-            decide_verdict(&config, 0.90, 0.90, 0.90),
+            decide_verdict(&config, &test_summary(0.90), &test_summary(0.90), 0.90),
             GateG2Verdict::Pilot
         );
     }

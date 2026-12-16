@@ -14,6 +14,7 @@ use binn_learn::{
     SHD_SUPERSPIKE_CEILING_LABEL,
 };
 
+use crate::guards::{AuditedAccuracy, AuditedSummary, CeilingHealth};
 use crate::shd_cal_config::{
     ShdCalConfig, C1_SHD_FULL_PROTOCOL_VERSION, C1_SHD_FULL_SCIENTIFIC_HASH,
 };
@@ -29,6 +30,11 @@ pub struct ShdCalSeedResult {
     pub eprop_ceiling: f32,
     /// SuperSpike BPTT ceiling when `include_superspike`; else NaN.
     pub superspike_ceiling: f32,
+    pub audited_broadcast_pm1: AuditedAccuracy,
+    pub audited_dfa: AuditedAccuracy,
+    pub audited_rl_reinforce_fb: Option<AuditedAccuracy>,
+    pub audited_eprop_ceiling: Option<AuditedAccuracy>,
+    pub audited_superspike_ceiling: Option<AuditedAccuracy>,
 }
 
 /// Aggregated SHD calibration report.
@@ -63,8 +69,11 @@ pub struct ShdCalReport {
     /// ≈ 56 at `hidden = 128`, which is why the "ceiling" scored below the
     /// treatment at every width.
     pub modulator_rms_ratio: f32,
-    /// True when a ceiling arm scored below the DFA treatment it is meant to bound.
+    /// True when a ceiling arm scored below the DFA treatment it is meant to bound
+    /// or failed [`CeilingHealth::is_usable`].
     pub ceiling_inverted: bool,
+    /// Canonical ceiling health classification from [`CeilingHealth::evaluate`].
+    pub ceiling_health: CeilingHealth,
 }
 
 #[derive(Default)]
@@ -128,49 +137,82 @@ impl ShdCalRunner {
             let mut dfa = ShdDfa::new(&train[0], cfg, seed ^ 0xDFA);
             let r_pm1 = pm1.train_and_evaluate(cfg.epochs, &train, &test);
             let r_dfa = dfa.train_and_evaluate(cfg.epochs, &train, &test);
+            let audited_broadcast_pm1 = AuditedAccuracy::from_eval(&r_pm1.eval);
+            let audited_dfa = AuditedAccuracy::from_eval(&r_dfa.eval);
             dfa_modulator.merge(&dfa.modulator_scale());
-            let r_rlb = if config.include_rl_fb {
+            let audited_rl_reinforce_fb = if config.include_rl_fb {
                 let mut rlb = ShdRlReinforceFb::new(&train[0], cfg, seed ^ 0xF1B0);
-                rlb.train_and_evaluate(cfg.epochs, &train, &test).accuracy
+                let rep = rlb.train_and_evaluate(cfg.epochs, &train, &test);
+                Some(AuditedAccuracy::from_eval(&rep.eval))
             } else {
-                f32::NAN
+                None
             };
-            let (r_ep, r_ss) = if config.include_superspike {
+            let r_rlb = audited_rl_reinforce_fb
+                .as_ref()
+                .map_or(f32::NAN, AuditedAccuracy::accuracy);
+            let (audited_eprop_ceiling, audited_superspike_ceiling) = if config.include_superspike {
                 let mut ss = ShdSuperSpikeCeiling::new(&train[0], cfg, seed ^ 0x5055);
-                (
-                    f32::NAN,
-                    ss.train_and_evaluate(cfg.epochs, &train, &test).accuracy,
-                )
+                let rep = ss.train_and_evaluate(cfg.epochs, &train, &test);
+                (None, Some(AuditedAccuracy::from_eval(&rep.eval)))
             } else {
                 let mut eprop = ShdEpropCeiling::new(&train[0], cfg, seed ^ 0xE940);
-                let acc = eprop.train_and_evaluate(cfg.epochs, &train, &test).accuracy;
+                let rep = eprop.train_and_evaluate(cfg.epochs, &train, &test);
                 eprop_modulator.merge(&eprop.modulator_scale());
-                (acc, f32::NAN)
+                (Some(AuditedAccuracy::from_eval(&rep.eval)), None)
             };
+            let r_ep = audited_eprop_ceiling
+                .as_ref()
+                .map_or(f32::NAN, AuditedAccuracy::accuracy);
+            let r_ss = audited_superspike_ceiling
+                .as_ref()
+                .map_or(f32::NAN, AuditedAccuracy::accuracy);
             seeds.push(ShdCalSeedResult {
                 seed,
-                broadcast_pm1: r_pm1.accuracy,
-                dfa: r_dfa.accuracy,
+                broadcast_pm1: audited_broadcast_pm1.accuracy(),
+                dfa: audited_dfa.accuracy(),
                 rl_reinforce_fb: r_rlb,
                 eprop_ceiling: r_ep,
                 superspike_ceiling: r_ss,
+                audited_broadcast_pm1,
+                audited_dfa,
+                audited_rl_reinforce_fb,
+                audited_eprop_ceiling,
+                audited_superspike_ceiling,
             });
         }
 
-        let mean_broadcast_pm1 = mean(seeds.iter().map(|s| s.broadcast_pm1));
-        let mean_dfa = mean(seeds.iter().map(|s| s.dfa));
+        let pm1_audits: Vec<AuditedAccuracy> = seeds
+            .iter()
+            .map(|s| s.audited_broadcast_pm1.clone())
+            .collect();
+        let dfa_audits: Vec<AuditedAccuracy> =
+            seeds.iter().map(|s| s.audited_dfa.clone()).collect();
+        let mean_broadcast_pm1 = AuditedSummary::from_seeds(&pm1_audits).mean();
+        let mean_dfa = AuditedSummary::from_seeds(&dfa_audits).mean();
         let mean_rl_reinforce_fb = if config.include_rl_fb {
-            mean(seeds.iter().map(|s| s.rl_reinforce_fb))
+            let rlb_audits: Vec<AuditedAccuracy> = seeds
+                .iter()
+                .filter_map(|s| s.audited_rl_reinforce_fb.clone())
+                .collect();
+            AuditedSummary::from_seeds(&rlb_audits).mean()
         } else {
             f32::NAN
         };
         let mean_eprop_ceiling = if config.include_superspike {
             f32::NAN
         } else {
-            mean(seeds.iter().map(|s| s.eprop_ceiling))
+            let ep_audits: Vec<AuditedAccuracy> = seeds
+                .iter()
+                .filter_map(|s| s.audited_eprop_ceiling.clone())
+                .collect();
+            AuditedSummary::from_seeds(&ep_audits).mean()
         };
         let mean_superspike_ceiling = if config.include_superspike {
-            mean(seeds.iter().map(|s| s.superspike_ceiling))
+            let ss_audits: Vec<AuditedAccuracy> = seeds
+                .iter()
+                .filter_map(|s| s.audited_superspike_ceiling.clone())
+                .collect();
+            AuditedSummary::from_seeds(&ss_audits).mean()
         } else {
             f32::NAN
         };
@@ -215,14 +257,18 @@ impl ShdCalRunner {
             )
         };
 
-        // A ceiling must bound the arm it is compared against. When it does not,
-        // the usual cause is a modulator-scale mismatch, so both are reported.
+        // A ceiling must bound the arm it is compared against and clear chance.
+        // Delegate to the canonical owner `guards::CeilingHealth::evaluate`.
         let ceiling_arm = if config.include_superspike {
             mean_superspike_ceiling
         } else {
             mean_eprop_ceiling
         };
-        let ceiling_inverted = ceiling_arm.is_finite() && ceiling_arm < mean_dfa;
+        let ceiling_health = CeilingHealth::evaluate(ceiling_arm, mean_dfa, config.chance_baseline);
+        let ceiling_inverted = matches!(
+            ceiling_health,
+            CeilingHealth::Inverted | CeilingHealth::DeadAndInverted
+        );
 
         Ok(ShdCalReport {
             config_hash: config.hash_string(),
@@ -246,6 +292,7 @@ impl ShdCalRunner {
             eprop_modulator_rms: eprop_modulator.rms(),
             modulator_rms_ratio: ModulatorScale::ratio(&dfa_modulator, &eprop_modulator),
             ceiling_inverted,
+            ceiling_health,
         })
     }
 
@@ -478,8 +525,12 @@ impl ShdCalRunner {
              | DFA hidden-modulator RMS | {:.4e} |\n\
              | E-prop hidden-modulator RMS | {:.4e} |\n\
              | RMS ratio (larger / smaller) | {:.2} |\n\
-             | Parity tolerance | {MODULATOR_PARITY_TOLERANCE:.2} |\n\n",
-            report.dfa_modulator_rms, report.eprop_modulator_rms, report.modulator_rms_ratio,
+             | Parity tolerance | {MODULATOR_PARITY_TOLERANCE:.2} |\n\
+             | Ceiling health | {} |\n\n",
+            report.dfa_modulator_rms,
+            report.eprop_modulator_rms,
+            report.modulator_rms_ratio,
+            report.ceiling_health.label(),
         ));
         if report.modulator_rms_ratio > MODULATOR_PARITY_TOLERANCE {
             md.push_str(&format!(
@@ -524,14 +575,5 @@ fn to_example(s: &ShdSample) -> ShdExample {
         t: s.t,
         n_in: s.n_in,
         label: s.label,
-    }
-}
-
-fn mean(iter: impl Iterator<Item = f32>) -> f32 {
-    let v: Vec<f32> = iter.collect();
-    if v.is_empty() {
-        0.0
-    } else {
-        v.iter().sum::<f32>() / v.len() as f32
     }
 }

@@ -13,6 +13,7 @@ use binn_learn::{
 };
 
 use crate::dfa_match_config::{DfaMatchConfig, C1_DFA_CHANCE_BASELINE};
+use crate::guards::{AuditedAccuracy, AuditedSummary};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
 
@@ -24,6 +25,9 @@ pub struct DfaMatchSeedResult {
     pub matched_broadcast_err: f32,
     pub matched_gradient: f32,
     pub gap_closed_dfa: f32,
+    pub audited_dfa: AuditedAccuracy,
+    pub audited_broadcast_err: AuditedAccuracy,
+    pub audited_gradient: AuditedAccuracy,
 }
 
 /// Aggregated matched-DFA report.
@@ -275,29 +279,45 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
     );
     let broadcast_report = broadcast.train_and_evaluate(epochs, &train, &test);
 
+    let audited_gradient = AuditedAccuracy::from_eval(&grad_report.eval);
+    let audited_dfa = AuditedAccuracy::from_eval(&dfa_report.eval);
+    let audited_broadcast_err = AuditedAccuracy::from_eval(&broadcast_report.eval);
     let gap = gap_closed_matched(
-        dfa_report.accuracy,
-        grad_report.accuracy,
+        audited_dfa.accuracy(),
+        audited_gradient.accuracy(),
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
     DfaMatchSeedResult {
         seed,
-        matched_dfa: dfa_report.accuracy,
-        matched_broadcast_err: broadcast_report.accuracy,
-        matched_gradient: grad_report.accuracy,
+        matched_dfa: audited_dfa.accuracy(),
+        matched_broadcast_err: audited_broadcast_err.accuracy(),
+        matched_gradient: audited_gradient.accuracy(),
         gap_closed_dfa: gap,
+        audited_dfa,
+        audited_broadcast_err,
+        audited_gradient,
     }
 }
 
 fn summarize(config: &DfaMatchConfig, seeds: &[DfaMatchSeedResult]) -> SummaryParts {
-    let dfa: Vec<f32> = seeds.iter().map(|s| s.matched_dfa).collect();
-    let broadcast: Vec<f32> = seeds.iter().map(|s| s.matched_broadcast_err).collect();
-    let gradient: Vec<f32> = seeds.iter().map(|s| s.matched_gradient).collect();
+    let dfa_audits: Vec<AuditedAccuracy> = seeds.iter().map(|s| s.audited_dfa.clone()).collect();
+    let broadcast_audits: Vec<AuditedAccuracy> = seeds
+        .iter()
+        .map(|s| s.audited_broadcast_err.clone())
+        .collect();
+    let gradient_audits: Vec<AuditedAccuracy> =
+        seeds.iter().map(|s| s.audited_gradient.clone()).collect();
+    let dfa_summary = AuditedSummary::from_seeds(&dfa_audits);
+    let broadcast_summary = AuditedSummary::from_seeds(&broadcast_audits);
+    let gradient_summary = AuditedSummary::from_seeds(&gradient_audits);
     let gaps: Vec<f32> = seeds.iter().map(|s| s.gap_closed_dfa).collect();
-    let (mean_dfa, var_dfa) = mean_var(&dfa);
-    let (mean_broadcast, var_broadcast) = mean_var(&broadcast);
-    let (mean_gradient, var_gradient) = mean_var(&gradient);
+    let mean_dfa = dfa_summary.mean();
+    let var_dfa = dfa_summary.variance();
+    let mean_broadcast = broadcast_summary.mean();
+    let var_broadcast = broadcast_summary.variance();
+    let mean_gradient = gradient_summary.mean();
+    let var_gradient = gradient_summary.variance();
     let (mean_gap, var_gap) = mean_var(&gaps);
     let n = gaps.len();
     let gap_lcb = if n > 1 {
@@ -306,7 +326,7 @@ fn summarize(config: &DfaMatchConfig, seeds: &[DfaMatchSeedResult]) -> SummaryPa
         mean_gap
     };
 
-    let verdict = decide_verdict(config, mean_dfa, mean_gradient, gap_lcb);
+    let verdict = decide_verdict(config, &dfa_summary, &gradient_summary, gap_lcb);
     SummaryParts {
         mean_dfa,
         var_dfa,
@@ -328,13 +348,13 @@ fn summarize(config: &DfaMatchConfig, seeds: &[DfaMatchSeedResult]) -> SummaryPa
 /// treatment had exceeded it. See that function for what the hole let through.
 fn decide_verdict(
     config: &DfaMatchConfig,
-    mean_dfa: f32,
-    mean_gradient: f32,
+    dfa: &AuditedSummary,
+    gradient: &AuditedSummary,
     gap_lcb: f32,
 ) -> GateG2Verdict {
     crate::guards::decide_matched_verdict(
-        mean_gradient,
-        mean_dfa,
+        gradient,
+        dfa,
         gap_lcb,
         config.chance_baseline,
         config.base.g2_min_accuracy,

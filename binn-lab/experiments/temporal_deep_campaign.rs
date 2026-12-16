@@ -9,10 +9,8 @@ use binn_data::{
     time_shuffle, TemporalDifficulty, TemporalOrderSplit, TEMPORAL_DIFFICULTIES,
     TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
-use binn_lab::guards::CeilingHealth;
-use binn_lab::{
-    mean_or_nan, temporal_order_to_dense_examples, temporal_order_to_shd_examples, write_report,
-};
+use binn_lab::guards::{AuditedAccuracy, AuditedSummary, CeilingHealth};
+use binn_lab::{temporal_order_to_dense_examples, temporal_order_to_shd_examples, write_report};
 use binn_learn::{
     random_feedback, train_bptt, train_feedback, train_learned_feedback, InputRateClassifier,
     InputRateConfig, SharedTemporalNet,
@@ -96,10 +94,10 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
     let hidden = if quick { 16 } else { 64 };
     let mut results = Vec::new();
     for difficulty in TEMPORAL_DIFFICULTIES {
-        let mut rfb = Vec::new();
-        let mut bptt = Vec::new();
-        let mut raw = Vec::new();
-        let mut shuffled = Vec::new();
+        let mut rfb: Vec<AuditedAccuracy> = Vec::new();
+        let mut bptt: Vec<AuditedAccuracy> = Vec::new();
+        let mut raw: Vec<AuditedAccuracy> = Vec::new();
+        let mut shuffled: Vec<AuditedAccuracy> = Vec::new();
         for seed_index in 0..n_seeds {
             let seed = CALIBRATION_MASTER_SEED
                 ^ (seed_index as u64).wrapping_mul(0x1000_009D)
@@ -126,8 +124,12 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
             let feedback = random_feedback(&initial, seed);
             train_feedback(&mut treatment, &feedback, &train, epochs, 0.005);
             train_bptt(&mut ceiling, &train, epochs);
-            rfb.push(treatment.accuracy(&test));
-            bptt.push(ceiling.accuracy(&test));
+            rfb.push(AuditedAccuracy::from_eval(
+                &treatment.evaluate_predictions(&test),
+            ));
+            bptt.push(AuditedAccuracy::from_eval(
+                &ceiling.evaluate_predictions(&test),
+            ));
 
             let raw_train = temporal_order_to_shd_examples(&split.train);
             let raw_test = temporal_order_to_shd_examples(&split.test);
@@ -140,7 +142,8 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
                 },
                 seed,
             );
-            raw.push(raw_model.train_and_evaluate(&raw_train, &raw_test).accuracy);
+            let raw_report = raw_model.train_and_evaluate(&raw_train, &raw_test);
+            raw.push(AuditedAccuracy::from_eval(&raw_report.eval));
 
             let shuffled_train =
                 temporal_order_to_dense_examples(&time_shuffle(&split.train, seed ^ 0x715A));
@@ -148,14 +151,16 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
                 temporal_order_to_dense_examples(&time_shuffle(&split.test, seed ^ 0x7E57));
             let mut shuffled_model = initial.clone();
             train_bptt(&mut shuffled_model, &shuffled_train, epochs);
-            shuffled.push(shuffled_model.accuracy(&shuffled_test));
+            shuffled.push(AuditedAccuracy::from_eval(
+                &shuffled_model.evaluate_predictions(&shuffled_test),
+            ));
         }
         results.push(CalibrationResult {
             difficulty,
-            rfb: mean_or_nan(&rfb),
-            bptt: mean_or_nan(&bptt),
-            raw: mean_or_nan(&raw),
-            shuffled: mean_or_nan(&shuffled),
+            rfb: AuditedSummary::from_seeds(&rfb).mean(),
+            bptt: AuditedSummary::from_seeds(&bptt).mean(),
+            raw: AuditedSummary::from_seeds(&raw).mean(),
+            shuffled: AuditedSummary::from_seeds(&shuffled).mean(),
         });
     }
     let selected = results
@@ -244,10 +249,11 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
     let epochs = if quick { 3 } else { 40 };
     let width = if quick { 16 } else { 128 };
     let mut rows = String::new();
+    let mut audit_rows = String::new();
     let mut any_inversion = false;
     for depth in 1..=4 {
-        let mut treatment_acc = Vec::new();
-        let mut ceiling_acc = Vec::new();
+        let mut treatment_acc: Vec<AuditedAccuracy> = Vec::new();
+        let mut ceiling_acc: Vec<AuditedAccuracy> = Vec::new();
         for seed_index in 0..n_seeds {
             let seed = SCIENTIFIC_MASTER_SEED ^ (seed_index as u64).wrapping_mul(0x1000_00D5);
             let split = TemporalOrderSplit::generate(n_train, n_test, difficulty, seed)?;
@@ -269,20 +275,30 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
             let mut feedback = random_feedback(&initial, seed);
             train_learned_feedback(&mut treatment, &mut feedback, &train, epochs, 0.005, 0.01);
             train_bptt(&mut ceiling, &train, epochs);
-            treatment_acc.push(treatment.accuracy(&test));
-            ceiling_acc.push(ceiling.accuracy(&test));
+            treatment_acc.push(AuditedAccuracy::from_eval(
+                &treatment.evaluate_predictions(&test),
+            ));
+            ceiling_acc.push(AuditedAccuracy::from_eval(
+                &ceiling.evaluate_predictions(&test),
+            ));
         }
-        let treatment = mean_or_nan(&treatment_acc);
-        let ceiling = mean_or_nan(&ceiling_acc);
+        let treatment_summary = AuditedSummary::from_seeds(&treatment_acc);
+        let ceiling_summary = AuditedSummary::from_seeds(&ceiling_acc);
+        let treatment = treatment_summary.mean();
+        let ceiling = ceiling_summary.mean();
         // 2026-08-21: was a bare `ceiling + 0.01 < treatment` inversion test,
         // which is silent when the BPTT ceiling never learned and the treatment
         // is below it. `CeilingHealth` tests the reference against chance first.
         let health = CeilingHealth::evaluate(ceiling, treatment, CHANCE);
-        any_inversion |= !health.is_usable();
+        any_inversion |= !health.is_usable() || ceiling_summary.is_degenerate();
         rows.push_str(&format!(
             "| {depth} | {width} × {depth} | {treatment:.4} | {ceiling:.4} | {} |\n",
             health.label()
         ));
+        audit_rows.push_str(&treatment_summary.markdown_row(&format!("depth {depth} treatment")));
+        audit_rows.push('\n');
+        audit_rows.push_str(&ceiling_summary.markdown_row(&format!("depth {depth} ceiling")));
+        audit_rows.push('\n');
     }
     let verdict = if quick {
         "PILOT"
@@ -298,12 +314,16 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
          **Verdict:** **{verdict}**\n\n\
          | Depth | Widths | Learned feedback | True BPTT | Ceiling health |\n\
          |---:|---|---:|---:|---|\n\
-         {rows}",
+         {rows}\n\
+         ### Readout degeneracy audit\n\n\
+         {}\n\
+         {audit_rows}",
         if quick {
             "QUICK / non-citable"
         } else {
             "10 fresh seeds, 40 epochs"
-        }
+        },
+        AuditedSummary::markdown_header(),
     );
     write_report(&out, &report)?;
     println!("{report}");

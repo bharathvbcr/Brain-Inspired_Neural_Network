@@ -38,7 +38,7 @@ use binn_core::sparse::Csr;
 use binn_core::Rng;
 use binn_data::{Sample, SynthConfig, SyntheticStream};
 use binn_engine::{CellId, Engine};
-use binn_lab::guards::{ReadoutAudit, StimulusProbe, Verdict};
+use binn_lab::guards::{AuditedAccuracy, ReadoutAudit, StimulusProbe, Verdict};
 use binn_learn::multi_area_learn::{winners_to_activity, MultiAreaLearner};
 
 /// Preregistered accuracy floor.
@@ -357,10 +357,11 @@ fn main() {
                 truths.push(sample.label != Some(0));
             }
 
-            let audit = ReadoutAudit::new(&predictions, &truths, Some(&probe));
+            let audited = AuditedAccuracy::new_binary(&predictions, &truths, &probe);
+            let audit = audited.audit().clone();
             println!("Areas M={n_areas:2} | {total_cells:4} cells | train={final_train_acc:.4} | {audit}");
-            audit.assert_non_degenerate(&format!("multi-area-M{n_areas}"));
-            let verdict = Verdict::evaluate(&audit, ACCURACY_FLOOR, true);
+            audited.assert_non_degenerate(&format!("multi-area-M{n_areas}"));
+            let verdict = Verdict::evaluate(&audited, ACCURACY_FLOOR, true);
 
             report_lines.push(format!(
                 "| M = {n_areas} | {total_cells} | {final_train_acc:.4} | {:.4} | [{:.4}, {:.4}] | {:.4} | {} |\n",

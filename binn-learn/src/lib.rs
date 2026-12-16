@@ -10,6 +10,7 @@ pub mod contrastive;
 pub mod credit;
 pub mod eligibility;
 pub mod eprop_baseline;
+pub mod eval_predictions;
 pub mod input_rate_control;
 pub mod matched_deep_gradient;
 pub mod matched_dfa_baseline;
@@ -56,6 +57,7 @@ pub use eligibility::{
     SurrogateEligibility,
 };
 pub use eprop_baseline::{EpropReference, DEFAULT_EPROP_BETA, EPROP_REFERENCE_LABEL};
+pub use eval_predictions::EvalPredictions;
 pub use input_rate_control::{
     hierarchical_bootstrap, EquivalenceSummary, InputRateClassifier, InputRateConfig,
     InputRateReport, PairedPredictions, INPUT_RATE_CONTROL_LABEL,

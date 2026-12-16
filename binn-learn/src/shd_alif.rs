@@ -703,11 +703,17 @@ impl ShdAlifArch {
         let mut loss_sum = 0.0f32;
         let mut activity_sum = 0.0f32;
         let mut pred_counts = vec![0usize; self.n_classes];
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut state_digests = Vec::with_capacity(test.len());
         let mut ws = AlifWorkspace::default();
 
         for ex in test {
             let activity = self.forward_into(&ex.frames, false, &mut ws);
             activity_sum += activity;
+            state_digests.push(crate::eval_predictions::EvalPredictions::digest_f32(
+                &ws.logits,
+            ));
             softmax_into(&ws.logits, &mut ws.probs);
             let mut pred = 0usize;
             let mut best = f32::NEG_INFINITY;
@@ -717,6 +723,8 @@ impl ShdAlifArch {
                     pred = i;
                 }
             }
+            predictions.push(pred as u32);
+            truths.push(ex.label);
             pred_counts[pred] += 1;
             loss_sum += -ws.probs[ex.label as usize].max(1e-12).ln();
             if pred == ex.label as usize {
@@ -734,12 +742,13 @@ impl ShdAlifArch {
             majority_pred_frac: majority as f32 / n,
             mean_activity: activity_sum / n,
             diverged: false,
+            eval: crate::eval_predictions::EvalPredictions::new(predictions, truths, state_digests),
         }
     }
 }
 
 /// Evaluation result plus degeneracy diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AlifEval {
     pub accuracy: f32,
     pub loss: f32,
@@ -755,6 +764,8 @@ pub struct AlifEval {
     /// learning-rate sweep does not destroy the rest of the sweep. A diverged
     /// arm is always degenerate, so it can never be selected or cited.
     pub diverged: bool,
+    /// Per-sample predictions, ground-truth labels, and pre-readout state digests.
+    pub eval: crate::eval_predictions::EvalPredictions,
 }
 
 impl AlifEval {
@@ -768,6 +779,7 @@ impl AlifEval {
             majority_pred_frac: 1.0,
             mean_activity: f32::NAN,
             diverged: true,
+            eval: crate::eval_predictions::EvalPredictions::empty(),
         }
     }
 }
@@ -878,6 +890,7 @@ impl ShdAlifArm {
             label: self.rule.label(),
             accuracy: e.accuracy,
             loss: e.loss,
+            eval: e.eval,
         }
     }
 
@@ -1582,6 +1595,7 @@ mod tests {
             majority_pred_frac: 1.0,
             mean_activity: 0.05,
             diverged: false,
+            eval: crate::eval_predictions::EvalPredictions::empty(),
         };
         assert!(collapsed.is_degenerate());
         assert!(collapsed.defects().iter().any(|d| d.contains("COLLAPSED")));
@@ -1593,6 +1607,7 @@ mod tests {
             majority_pred_frac: 0.2,
             mean_activity: 0.9,
             diverged: false,
+            eval: crate::eval_predictions::EvalPredictions::empty(),
         };
         assert!(saturated.is_degenerate());
         assert!(saturated.defects().iter().any(|d| d.contains("SATURATED")));
@@ -1604,6 +1619,7 @@ mod tests {
             majority_pred_frac: 0.5,
             mean_activity: 0.0,
             diverged: false,
+            eval: crate::eval_predictions::EvalPredictions::empty(),
         };
         assert!(silent.defects().iter().any(|d| d.contains("SILENT")));
 
@@ -1614,6 +1630,7 @@ mod tests {
             majority_pred_frac: 0.3,
             mean_activity: 0.05,
             diverged: false,
+            eval: crate::eval_predictions::EvalPredictions::empty(),
         };
         assert!(!healthy.is_degenerate(), "{:?}", healthy.defects());
     }

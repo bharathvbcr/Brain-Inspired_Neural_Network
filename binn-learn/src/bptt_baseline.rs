@@ -11,6 +11,8 @@
 
 use binn_core::Rng;
 
+use crate::eval_predictions::EvalPredictions;
+
 /// Stable label for C1 / G2 reporting.
 pub const GRADIENT_REFERENCE_LABEL: &str = "BPTT_GRADIENT_REFERENCE";
 
@@ -50,6 +52,8 @@ pub struct GradientReferenceReport {
     pub accuracy: f32,
     /// Mean binary cross-entropy on the hold-out set.
     pub loss: f32,
+    /// Per-sample predictions, ground-truth labels, and pre-readout state digests.
+    pub eval: EvalPredictions,
 }
 
 /// One fixed-length temporal example accepted by the gradient reference.
@@ -115,12 +119,19 @@ impl BpttBaseline {
 
         let mut correct = 0usize;
         let mut loss_sum = 0.0f32;
+        let mut predictions = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut state_digests = Vec::with_capacity(test.len());
         for (x1, x2, y) in test {
-            let (logit, _) = self.forward(x1, x2);
+            let (logit, cache) = self.forward(x1, x2);
+            state_digests.push(EvalPredictions::digest_f32(&cache.hs[T - 1]));
             let p = sigmoid(logit);
             loss_sum += bce(p, *y);
-            let pred = if p >= 0.5 { 1.0 } else { 0.0 };
-            if (pred - y).abs() < 0.5 {
+            let pred_u32 = u32::from(p >= 0.5);
+            let truth_u32 = u32::from(*y >= 0.5);
+            predictions.push(pred_u32);
+            truths.push(truth_u32);
+            if pred_u32 == truth_u32 {
                 correct += 1;
             }
         }
@@ -128,6 +139,7 @@ impl BpttBaseline {
             label: GRADIENT_REFERENCE_LABEL,
             accuracy: correct as f32 / test.len() as f32,
             loss: loss_sum / test.len() as f32,
+            eval: EvalPredictions::new(predictions, truths, state_digests),
         }
     }
 
