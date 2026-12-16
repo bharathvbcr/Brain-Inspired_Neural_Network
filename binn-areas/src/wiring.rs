@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use binn_core::{Csr, Rng};
+use binn_core::{Csr, Rng, Tick};
 use binn_engine::CellId;
 
 /// Functional role of an area in the wiring prior.
@@ -367,6 +367,154 @@ pub fn intra_area_event_fraction(
     }
 }
 
+/// Tap delay specification for expanding each logical `(pre, post)` edge into
+/// `B` parallel CSR edges forming a multi-tap delay-line bank.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DelayTapSchedule {
+    /// Fixed explicit tap delays applied to every logical edge (non-empty, each `>= 1`).
+    Explicit(Vec<Tick>),
+    /// Deterministically spaced `taps` delays spanning `[1, max_delay]`.
+    Linear { taps: usize, max_delay: Tick },
+    /// Per-edge ChaCha12-seeded random draws in `[1, max_delay]`.
+    ///
+    /// Draws without replacement when `taps <= max_delay`, sorted ascending per
+    /// logical edge for canonical ordering.
+    RandomUniform { taps: usize, max_delay: Tick },
+}
+
+impl DelayTapSchedule {
+    /// Number of parallel delay taps `B` per logical edge.
+    pub fn num_taps(&self) -> usize {
+        match self {
+            Self::Explicit(taps) => {
+                assert!(
+                    !taps.is_empty(),
+                    "DelayTapSchedule::Explicit requires at least one tap"
+                );
+                for &d in taps {
+                    assert!(d > 0, "Synapse delay must be >= 1 (got {d})");
+                }
+                taps.len()
+            }
+            Self::Linear { taps, max_delay } | Self::RandomUniform { taps, max_delay } => {
+                assert!(*taps > 0, "DelayTapSchedule requires taps >= 1");
+                assert!(
+                    *max_delay > 0,
+                    "Synapse delay must be >= 1 (got max_delay={max_delay})"
+                );
+                *taps
+            }
+        }
+    }
+
+    /// Fill `out` with the `B` tap delays for one logical edge.
+    fn fill_edge_taps(&self, rng: &mut Rng, out: &mut Vec<Tick>) {
+        out.clear();
+        match self {
+            Self::Explicit(taps) => {
+                out.extend_from_slice(taps);
+            }
+            Self::Linear { taps, max_delay } => {
+                let b = *taps;
+                let max_d = *max_delay;
+                if b == 1 {
+                    out.push(max_d);
+                } else {
+                    let span = (max_d - 1) as u128;
+                    let denom = (b - 1) as u128;
+                    for k in 0..b {
+                        let d = 1 + ((k as u128 * span) / denom) as Tick;
+                        out.push(d);
+                    }
+                }
+            }
+            Self::RandomUniform { taps, max_delay } => {
+                let b = *taps;
+                let max_d = *max_delay;
+                if (b as u64) <= max_d {
+                    if (b as u64) == max_d {
+                        out.extend(1..=max_d);
+                    } else {
+                        // Floyd's algorithm: uniform without replacement in O(B) RNG calls.
+                        let n = max_d as usize;
+                        for i in (n - b)..n {
+                            let pick = (rng.gen_index(i + 1) + 1) as Tick;
+                            let fallback = (i + 1) as Tick;
+                            if out.contains(&pick) {
+                                out.push(fallback);
+                            } else {
+                                out.push(pick);
+                            }
+                        }
+                        out.sort_unstable();
+                    }
+                } else {
+                    for _ in 0..b {
+                        let d = (rng.gen_index(max_d as usize) + 1) as Tick;
+                        out.push(d);
+                    }
+                    out.sort_unstable();
+                }
+            }
+        }
+    }
+}
+
+/// Expand each logical `(pre, post)` edge in `base` into `B` parallel CSR edges
+/// with per-tap delays drawn from `schedule` using a deterministic ChaCha12
+/// `Rng` seeded by `seed`.
+///
+/// Leverages native duplicate-column preservation in [`Csr::from_adjacency`] so
+/// the returned `Vec<Tick>` aligns 1-to-1 with `expanded.col` (CSR nnz order).
+pub fn expand_delay_banks(base: &Csr, schedule: &DelayTapSchedule, seed: u64) -> (Csr, Vec<Tick>) {
+    let taps = schedule.num_taps();
+    let total_edges = base
+        .nnz()
+        .checked_mul(taps)
+        .expect("multi-tap edge count overflow");
+    let mut rng = Rng::new(seed);
+    let mut rows: Vec<Vec<u32>> = Vec::with_capacity(base.nrows());
+    let mut delays: Vec<Tick> = Vec::with_capacity(total_edges);
+    let mut tap_buf: Vec<Tick> = Vec::with_capacity(taps);
+
+    for pre in 0..base.nrows() {
+        let logical_cols = base.row_cols(pre);
+        let mut row = Vec::with_capacity(logical_cols.len() * taps);
+        for &post in logical_cols {
+            schedule.fill_edge_taps(&mut rng, &mut tap_buf);
+            for &d in &tap_buf {
+                row.push(post);
+                delays.push(d);
+            }
+        }
+        rows.push(row);
+    }
+
+    let expanded = Csr::from_adjacency(&rows);
+    debug_assert_eq!(expanded.nnz(), delays.len());
+    (expanded, delays)
+}
+
+/// Generate multi-tap delay-line bank connectivity from a [`WiringPrior`].
+///
+/// First builds the logical graph via [`wire`], then expands every logical
+/// `(pre, post)` edge into `B` parallel CSR edges using [`expand_delay_banks`]
+/// seeded deterministically from `(role, pos, prior.seed, prior.areas.len())`.
+pub fn wire_delay_banks(
+    role: AreaRole,
+    pos: Pos,
+    prior: &WiringPrior,
+    schedule: &DelayTapSchedule,
+) -> (Csr, Vec<Tick>) {
+    let base = wire(role, pos, prior);
+    let tap_seed = prior.seed
+        ^ 0xD31A_7BA1_0000_0001
+        ^ ((role as u64) << 48)
+        ^ ((pos.area_index as u64) << 32)
+        ^ ((prior.areas.len() as u64) << 16);
+    expand_delay_banks(&base, schedule, tap_seed)
+}
+
 #[cfg(test)]
 mod parity_tests {
     use super::*;
@@ -485,5 +633,65 @@ mod parity_tests {
             }
         }
         assert_eq!(checked, 27);
+    }
+
+    #[test]
+    fn expand_delay_banks_preserves_duplicates_in_csr_and_csc() {
+        let base = Csr::from_adjacency(&[vec![1, 2], vec![2], vec![]]);
+        let sched = DelayTapSchedule::Explicit(vec![2, 6, 10]);
+        let (csr, delays) = expand_delay_banks(&base, &sched, 42);
+
+        assert_eq!(csr.nrows(), 3);
+        assert_eq!(csr.nnz(), base.nnz() * 3);
+        assert_eq!(delays.len(), csr.nnz());
+        assert_eq!(csr.row_cols(0), &[1, 1, 1, 2, 2, 2]);
+        assert_eq!(csr.row_cols(1), &[2, 2, 2]);
+        assert_eq!(&delays[0..6], &[2, 6, 10, 2, 6, 10]);
+        assert_eq!(&delays[6..9], &[2, 6, 10]);
+
+        // CSC reverse index must preserve all parallel edges with distinct edge indices.
+        let csc = csr.to_csc();
+        let in_1: Vec<(u32, u32)> = csc.incoming(1).collect();
+        assert_eq!(in_1, vec![(0, 0), (0, 1), (0, 2)]);
+        let in_2: Vec<(u32, u32)> = csc.incoming(2).collect();
+        assert_eq!(in_2, vec![(0, 3), (0, 4), (0, 5), (1, 6), (1, 7), (1, 8)]);
+    }
+
+    #[test]
+    fn wire_delay_banks_is_deterministic_and_bounds_delays() {
+        let areas = vec![0..16u32, 16..32u32];
+        let prior = WiringPrior::new(12345, areas, 0.4, 0.15).with_max_fan_out(8);
+
+        for schedule in [
+            DelayTapSchedule::Linear {
+                taps: 5,
+                max_delay: 25,
+            },
+            DelayTapSchedule::RandomUniform {
+                taps: 5,
+                max_delay: 25,
+            },
+            DelayTapSchedule::RandomUniform {
+                taps: 25,
+                max_delay: 25,
+            },
+        ] {
+            let (csr_a, del_a) =
+                wire_delay_banks(AreaRole::Association, Pos::new(0), &prior, &schedule);
+            let (csr_b, del_b) =
+                wire_delay_banks(AreaRole::Association, Pos::new(0), &prior, &schedule);
+            assert_eq!(csr_a, csr_b);
+            assert_eq!(del_a, del_b);
+            assert_eq!(csr_a.nnz(), del_a.len());
+            assert!(del_a.iter().all(|&d| (1..=25).contains(&d)));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Synapse delay must be >= 1")]
+    fn delay_tap_schedule_refuses_zero_delay() {
+        let base = Csr::from_adjacency(&[vec![1], vec![]]);
+        let sched = DelayTapSchedule::Explicit(vec![1, 0]);
+        let _ = expand_delay_banks(&base, &sched, 7);
     }
 }

@@ -108,8 +108,8 @@ fn potentiate_existing(engine: &mut Engine, pre_set: &Assembly, post_set: &Assem
         }
         let start = engine.conn.row_ptr[row] as usize;
         let end = engine.conn.row_ptr[row + 1] as usize;
-        for edge in start..end {
-            if post_set.contains(engine.conn.col[edge]) {
+        for (edge, &col) in (start..end).zip(&engine.conn.col[start..end]) {
+            if post_set.contains(col) {
                 selected.push(edge);
             }
         }

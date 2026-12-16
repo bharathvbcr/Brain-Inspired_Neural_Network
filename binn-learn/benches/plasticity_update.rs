@@ -167,6 +167,52 @@ fn plasticity_update(c: &mut Criterion) {
         });
     });
     alif_group.finish();
+
+    // Delay-aware ThreeFactor updates on a 5-tap heterogeneous delay-line bank.
+    let n_mt = 512usize;
+    let logical_fanout = 16usize;
+    let taps = 5usize;
+    let max_delay = 25u64;
+    let mut rows = Vec::with_capacity(n_mt);
+    let mut delays = Vec::with_capacity(n_mt * logical_fanout * taps);
+    for pre in 0..n_mt {
+        let base_off = pre.wrapping_mul(131);
+        let mut base: Vec<u32> = (0..logical_fanout)
+            .map(|k| ((base_off + k * 17 + 1) % n_mt) as u32)
+            .collect();
+        base.sort_unstable();
+        base.dedup();
+        let mut row = Vec::with_capacity(base.len() * taps);
+        for post in base {
+            for k in 0..taps {
+                let d = 1 + ((k as u64 * (max_delay - 1)) / (taps as u64 - 1));
+                row.push(post);
+                delays.push(d);
+            }
+        }
+        rows.push(row);
+    }
+    let mt_csr = Csr::from_adjacency(&rows);
+    let mt_nnz = mt_csr.nnz();
+    let mut mt_engine = Engine::with_cells(n_mt);
+    mt_engine.set_connectivity_with_delays(mt_csr, vec![0.04; mt_nnz], &delays);
+    let mut mt_learner = ThreeFactor::new(0.05, 1e-4, 30.0);
+    let mut mt_tick = 10u64;
+    let mut mt_group = c.benchmark_group("delay_aware_three_factor");
+    mt_group.throughput(Throughput::Elements(mt_nnz as u64));
+    mt_group.bench_function("5_tap_n512_heterogeneous_stdp", |b| {
+        b.iter(|| {
+            for k in 0..8u32 {
+                let cell = ((mt_tick as u32).wrapping_mul(37).wrapping_add(k * 53)) & 511;
+                mt_engine.inject_weighted(cell, 0, mt_tick, 2.0);
+            }
+            mt_engine.step_until(mt_tick + max_delay + 1);
+            mt_learner.update(&mut mt_engine, Modulators::reward(1.0));
+            mt_tick += max_delay + 2;
+            black_box(mt_engine.edge_w[0]);
+        });
+    });
+    mt_group.finish();
 }
 
 criterion_group!(benches, plasticity_update);
