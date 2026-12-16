@@ -67,6 +67,8 @@ pub struct ThreeFactor {
     pub lambda: f32,
     /// Eligibility decay constant `τ_e`.
     pub tau_e: f32,
+    /// Optional synaptic weight bounds `(w_min, w_max)`. Disabled (`None`) by default.
+    pub weight_bounds: Option<(f32, f32)>,
     use_eligibility: bool,
     use_modulator: bool,
     last_update: Tick,
@@ -84,6 +86,7 @@ impl ThreeFactor {
             eta,
             lambda,
             tau_e,
+            weight_bounds: None,
             use_eligibility: true,
             use_modulator: true,
             last_update: 0,
@@ -91,6 +94,20 @@ impl ThreeFactor {
             last_spike: Vec::new(),
             pending_candidates: Vec::new(),
         }
+    }
+
+    /// Constrain updated synaptic weights to `[w_min, w_max]`.
+    ///
+    /// Bounds are applied after `syn.weight += dw` in both sparse and dense
+    /// update paths, keeping `syn.weight` and `engine.edge_w` synchronized.
+    #[inline]
+    pub fn with_weight_bounds(mut self, w_min: f32, w_max: f32) -> Self {
+        assert!(
+            w_min.is_finite() && w_max.is_finite() && w_min <= w_max,
+            "weight bounds must be finite and ordered (got ({w_min}, {w_max}))"
+        );
+        self.weight_bounds = Some((w_min, w_max));
+        self
     }
 
     /// Ablation: ignore eligibility (`e ≡ 0`).
@@ -306,6 +323,9 @@ impl ThreeFactor {
                 };
                 let dw = self.eta * e * gate - decay_term;
                 syn.weight += dw;
+                if let Some((w_min, w_max)) = self.weight_bounds {
+                    syn.weight = syn.weight.clamp(w_min, w_max);
+                }
                 if edge_w[i].to_bits() != syn.weight.to_bits() {
                     edge_w[i] = syn.weight;
                 }
@@ -358,6 +378,9 @@ impl ThreeFactor {
             };
             let dw = self.eta * e * gate - decay_term;
             syn.weight += dw;
+            if let Some((w_min, w_max)) = self.weight_bounds {
+                syn.weight = syn.weight.clamp(w_min, w_max);
+            }
             if edge_w[i].to_bits() != syn.weight.to_bits() {
                 edge_w[i] = syn.weight;
             }
@@ -1253,5 +1276,84 @@ mod tests {
         learner.apply_weights(&mut fast_nan, &nan_mod, 25);
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
+    }
+
+    #[test]
+    fn weight_bounds_none_is_bit_identical_to_default() {
+        let mut eng_a = coincidence_engine(0.15);
+        let mut eng_b = coincidence_engine(0.15);
+        let mut learner_a = ThreeFactor::new(0.2, 0.05, 30.0);
+        let mut learner_b = ThreeFactor::new(0.2, 0.05, 30.0);
+        assert_eq!(learner_a.weight_bounds, None);
+        learner_b.weight_bounds = None;
+
+        run_coincidence_trial(&mut eng_a, &mut learner_a, Modulators::reward(1.0), 10);
+        run_coincidence_trial(&mut eng_b, &mut learner_b, Modulators::reward(1.0), 10);
+
+        let bits_a: Vec<u32> = eng_a.edge_w.iter().map(|w| w.to_bits()).collect();
+        let bits_b: Vec<u32> = eng_b.edge_w.iter().map(|w| w.to_bits()).collect();
+        assert_eq!(bits_a, bits_b);
+        for (i, syn) in eng_a.syn.as_slice().iter().enumerate() {
+            assert_eq!(syn.weight.to_bits(), eng_a.edge_w[i].to_bits());
+        }
+    }
+
+    #[test]
+    fn weight_bounds_clamps_sparse_and_dense_identically() {
+        let build_engine = || {
+            let mut eng = Engine::with_cells(4);
+            let conn = Csr::from_adjacency(&[vec![2, 3], vec![2, 3], vec![], vec![]]);
+            eng.set_connectivity(conn, vec![0.45, 0.05, 0.45, 0.05]);
+            let syns = eng.syn.as_mut_slice();
+            syns[0].eligibility = 1.0;
+            syns[1].eligibility = 1.0;
+            syns[2].eligibility = 0.0;
+            syns[3].eligibility = 0.0;
+            eng
+        };
+
+        // Dense engine (all_elig_dirty = true after as_mut_slice_for_all_dirty_elig).
+        let mut dense_eng = build_engine();
+        assert!(!dense_eng.syn.can_sparse_apply_weights());
+
+        // Sparse engine: mark only the two active synapses dirty via STDP-like touch.
+        let mut sparse_eng = Engine::with_cells(4);
+        let conn = Csr::from_adjacency(&[vec![2, 3], vec![2, 3], vec![], vec![]]);
+        sparse_eng.set_connectivity(conn, vec![0.45, 0.05, 0.45, 0.05]);
+        assert!(sparse_eng.syn.can_sparse_apply_weights());
+        sparse_eng.syn.touch_elig(0).eligibility = 1.0;
+        sparse_eng.syn.touch_elig(1).eligibility = 1.0;
+        assert!(sparse_eng.syn.can_sparse_apply_weights());
+
+        let mut psc = crate::PostSynapticCredit::zeros(4);
+        psc.set(2, 2.0); // pushes syn 0 above w_max = 0.50
+        psc.set(3, -2.0); // pushes syn 1 below w_min = 0.01
+
+        let learner = ThreeFactor::new(0.25, 0.02, 40.0).with_weight_bounds(0.01, 0.50);
+        learner.apply_weights(&mut sparse_eng, &psc, 1);
+        learner.apply_weights(&mut dense_eng, &psc, 1);
+
+        // Both paths must clamp identically and keep syn.weight == engine.edge_w.
+        assert_eq!(sparse_eng.edge_w[0], 0.50);
+        assert_eq!(sparse_eng.edge_w[1], 0.01);
+        assert_eq!(sparse_eng.edge_w[2], 0.45);
+        assert_eq!(sparse_eng.edge_w[3], 0.05);
+
+        let sparse_bits: Vec<u32> = sparse_eng.edge_w.iter().map(|w| w.to_bits()).collect();
+        let dense_bits: Vec<u32> = dense_eng.edge_w.iter().map(|w| w.to_bits()).collect();
+        assert_eq!(sparse_bits, dense_bits);
+
+        for eng in [&sparse_eng, &dense_eng] {
+            for (i, syn) in eng.syn.as_slice().iter().enumerate() {
+                assert_eq!(syn.weight.to_bits(), eng.edge_w[i].to_bits());
+                assert!((0.01..=0.50).contains(&syn.weight));
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "weight bounds must be finite and ordered")]
+    fn with_weight_bounds_rejects_inverted_bounds() {
+        let _ = ThreeFactor::new(0.1, 0.01, 20.0).with_weight_bounds(0.5, 0.1);
     }
 }

@@ -3,6 +3,8 @@
 //! C3 v1 remains the tabular proxy.  This separate protocol runs actual
 //! event-engine transition areas and production `ThreeFactor` eligibility.
 
+use crate::config::CounterfactualCredit;
+
 pub const C3_V2_HASH_PREFIX: &str = "c3v2-";
 pub const C3_V2_PROTOCOL_VERSION: u64 = 2;
 
@@ -10,15 +12,17 @@ pub const C3_V2_PROTOCOL_VERSION: u64 = 2;
 pub enum C3V2Arm {
     Broadcast,
     Rpe,
+    StabilizedThreeFactor,
     Eprop,
     Dfa,
     MatchedGradient,
 }
 
 impl C3V2Arm {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Broadcast,
         Self::Rpe,
+        Self::StabilizedThreeFactor,
         Self::Eprop,
         Self::Dfa,
         Self::MatchedGradient,
@@ -28,6 +32,7 @@ impl C3V2Arm {
         match self {
             Self::Broadcast => "broadcast-three-factor",
             Self::Rpe => "rpe-three-factor",
+            Self::StabilizedThreeFactor => "stabilized-three-factor",
             Self::Eprop => "eprop-postsynaptic",
             Self::Dfa => "dfa-fixed-feedback",
             Self::MatchedGradient => "matched-forward-oracle-gradient-reference",
@@ -53,6 +58,13 @@ pub struct C3V2Config {
     pub scientific_n_seeds: usize,
     pub quick: bool,
     pub kill_gate_override: bool,
+    /// Optional synaptic weight bounds `(w_min, w_max)` applied by `ThreeFactor`.
+    pub weight_bounds: Option<(f32, f32)>,
+    /// Optional multiplier scaling `tau_e` proportionally with rollout duration
+    /// (`5 * (depth - 1) + 1` ticks).
+    pub tau_e_depth_scale: Option<f32>,
+    /// Optional counterfactual near-miss `CandidateSpike` eligibility parameters.
+    pub counterfactual: Option<CounterfactualCredit>,
 }
 
 impl C3V2Config {
@@ -74,6 +86,9 @@ impl C3V2Config {
             scientific_n_seeds: 20,
             quick: false,
             kill_gate_override: false,
+            weight_bounds: None,
+            tau_e_depth_scale: None,
+            counterfactual: None,
         }
     }
 
@@ -88,8 +103,81 @@ impl C3V2Config {
         c
     }
 
+    /// Preregistered stabilized local three-factor scientific preset (20 seeds).
+    ///
+    /// Combines causal reward centering (`RunningMeanBaseline`), bounded
+    /// homeostatic weights with positive `lambda`, depth-scaled `tau_e`, and
+    /// counterfactual near-miss `CandidateSpike` eligibility while preserving
+    /// the unshared `32 * depth` layer topology and forward parity.
+    pub fn stabilized_scientific() -> Self {
+        let mut c = Self::scientific();
+        c.master_seed = 0xC3F2_57AB_0001;
+        c.n_train = 12_000;
+        c.eta = 0.04;
+        c.lambda = 1e-4;
+        c.weight_bounds = Some((-2.0, 3.0));
+        c.tau_e_depth_scale = Some(8.0);
+        c.counterfactual = Some(CounterfactualCredit {
+            lambda: 0.06,
+            sigma_frac: 1.0,
+            max_candidates: 2,
+        });
+        c
+    }
+
+    /// Quick/PILOT schedule for the stabilized local three-factor preset.
+    pub fn stabilized_quick() -> Self {
+        let mut c = Self::stabilized_scientific();
+        c.master_seed = 0xC3D2_57AB_0001;
+        c.n_seeds = 3;
+        c.max_depth = 4;
+        c.n_train = 120;
+        c.n_test = 80;
+        c.quick = true;
+        c
+    }
+
+    /// Whether any stabilization mechanism is enabled on this preset.
+    #[inline]
+    pub fn is_stabilized(&self) -> bool {
+        self.weight_bounds.is_some()
+            || self.tau_e_depth_scale.is_some()
+            || self.counterfactual.is_some()
+    }
+
+    /// Rollout duration in ticks from layer-0 winner spike to terminal update
+    /// (`5 * (depth - 1) + 1`).
+    #[inline]
+    pub fn rollout_ticks(depth: usize) -> usize {
+        5 * depth.saturating_sub(1) + 1
+    }
+
+    /// Effective eligibility time constant `tau_e` at `depth`.
+    ///
+    /// Legacy presets (`tau_e_depth_scale == None`) return `self.tau_e`
+    /// unchanged. Stabilized presets scale `tau_e` proportionally with rollout
+    /// duration so layer-0 eligibility does not decay to `0.4066` at depth 8.
+    #[inline]
+    pub fn effective_tau_e(&self, depth: usize) -> f32 {
+        match self.tau_e_depth_scale {
+            Some(scale) => {
+                assert!(
+                    scale.is_finite() && scale > 0.0,
+                    "tau_e_depth_scale must be finite and positive"
+                );
+                self.tau_e.max(scale * Self::rollout_ticks(depth) as f32)
+            }
+            None => self.tau_e,
+        }
+    }
+
     pub fn known_presets() -> Vec<Self> {
-        vec![Self::scientific(), Self::quick()]
+        vec![
+            Self::scientific(),
+            Self::quick(),
+            Self::stabilized_scientific(),
+            Self::stabilized_quick(),
+        ]
     }
 
     pub fn seeds(&self) -> Vec<u64> {
@@ -127,6 +215,35 @@ impl C3V2Config {
             u64::from(self.quick),
         ] {
             mix(&mut h, word);
+        }
+        // Only mix stabilization knobs when enabled so legacy `scientific()` and
+        // `quick()` FNV-64 hashes stay bit-identical.
+        if self.is_stabilized() {
+            mix(&mut h, 0x57AB_1112_0001);
+            match self.weight_bounds {
+                Some((w_min, w_max)) => {
+                    mix(&mut h, 1);
+                    mix(&mut h, u64::from(w_min.to_bits()));
+                    mix(&mut h, u64::from(w_max.to_bits()));
+                }
+                None => mix(&mut h, 0),
+            }
+            match self.tau_e_depth_scale {
+                Some(scale) => {
+                    mix(&mut h, 1);
+                    mix(&mut h, u64::from(scale.to_bits()));
+                }
+                None => mix(&mut h, 0),
+            }
+            match self.counterfactual {
+                Some(cf) => {
+                    mix(&mut h, 1);
+                    mix(&mut h, u64::from(cf.lambda.to_bits()));
+                    mix(&mut h, u64::from(cf.sigma_frac.to_bits()));
+                    mix(&mut h, cf.max_candidates as u64);
+                }
+                None => mix(&mut h, 0),
+            }
         }
         h
     }
@@ -186,13 +303,76 @@ mod tests {
     }
 
     #[test]
+    fn legacy_scientific_and_quick_hashes_are_pinned_and_decodable() {
+        let legacy_scientific = [
+            (
+                C3V2Arm::Broadcast,
+                "c3v2-broadcast-three-factor-c97b35589d7791c1",
+            ),
+            (C3V2Arm::Rpe, "c3v2-rpe-three-factor-c0469d6f35801d37"),
+            (C3V2Arm::Eprop, "c3v2-eprop-postsynaptic-d2b46d8fae0b8981"),
+            (C3V2Arm::Dfa, "c3v2-dfa-fixed-feedback-9ad49817f517bead"),
+            (
+                C3V2Arm::MatchedGradient,
+                "c3v2-matched-forward-oracle-gradient-reference-5582ce8e7c3d56a9",
+            ),
+        ];
+        for (arm, expected) in legacy_scientific {
+            assert_eq!(C3V2Config::scientific().hash_string_for_arm(arm), expected);
+            let (decoded, decoded_arm) = C3V2Config::from_hash(expected).unwrap();
+            assert_eq!(decoded, C3V2Config::scientific());
+            assert_eq!(decoded_arm, arm);
+        }
+
+        let legacy_quick = [
+            (
+                C3V2Arm::Broadcast,
+                "c3v2-broadcast-three-factor-fc10827e2776e689",
+            ),
+            (C3V2Arm::Rpe, "c3v2-rpe-three-factor-8cabaab122b87343"),
+            (C3V2Arm::Eprop, "c3v2-eprop-postsynaptic-653b4bf5754d4449"),
+            (C3V2Arm::Dfa, "c3v2-dfa-fixed-feedback-839dcf673873f2fd"),
+            (
+                C3V2Arm::MatchedGradient,
+                "c3v2-matched-forward-oracle-gradient-reference-c5a089fda3ae7471",
+            ),
+        ];
+        for (arm, expected) in legacy_quick {
+            assert_eq!(C3V2Config::quick().hash_string_for_arm(arm), expected);
+            let (decoded, decoded_arm) = C3V2Config::from_hash(expected).unwrap();
+            assert_eq!(decoded, C3V2Config::quick());
+            assert_eq!(decoded_arm, arm);
+        }
+    }
+
+    #[test]
     fn full_uses_twenty_fresh_seeds() {
         let full = C3V2Config::scientific();
         let quick = C3V2Config::quick();
+        let stab = C3V2Config::stabilized_scientific();
+        let stab_quick = C3V2Config::stabilized_quick();
         assert_eq!(full.n_seeds, 20);
+        assert_eq!(stab.n_seeds, 20);
         assert!(full
             .seeds()
             .iter()
             .all(|seed| !quick.seeds().contains(seed)));
+        assert!(stab
+            .seeds()
+            .iter()
+            .all(|seed| !full.seeds().contains(seed) && !stab_quick.seeds().contains(seed)));
+    }
+
+    #[test]
+    fn effective_tau_e_scales_with_rollout_ticks_only_when_stabilized() {
+        let legacy = C3V2Config::scientific();
+        assert_eq!(legacy.effective_tau_e(1), 40.0);
+        assert_eq!(legacy.effective_tau_e(8), 40.0);
+
+        let stab = C3V2Config::stabilized_scientific();
+        assert_eq!(C3V2Config::rollout_ticks(1), 1);
+        assert_eq!(C3V2Config::rollout_ticks(8), 36);
+        assert!(stab.effective_tau_e(8) > stab.effective_tau_e(1));
+        assert!(stab.effective_tau_e(8) >= 36.0 * 8.0);
     }
 }
