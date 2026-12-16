@@ -633,6 +633,22 @@ impl Engine {
         (&self.spikes, &self.conn, &self.conn_rev, &mut self.syn)
     }
 
+    /// Split-borrow the immutable spike log, cell table, and connectivity matrices
+    /// alongside mutable synapse storage so L5 plasticity (`ThreeFactor::absorb_spikes`)
+    /// can read dendritic plateaus and pre-reset somatic `(v, theta)` with zero copies.
+    #[inline]
+    pub fn spikes_cells_and_topology_with_syn_mut(
+        &mut self,
+    ) -> (&SpikeLog, &[Cell], &Csr, &Csc, &mut Synapses) {
+        (
+            &self.spikes,
+            &self.cells,
+            &self.conn,
+            &self.conn_rev,
+            &mut self.syn,
+        )
+    }
+
     /// Cumulative work counters (source spikes, deliveries, cell updates).
     #[inline]
     pub fn work(&self) -> EngineWorkCounters {

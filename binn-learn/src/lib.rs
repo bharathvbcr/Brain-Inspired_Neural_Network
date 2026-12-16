@@ -52,8 +52,8 @@ pub use credit::{
     PostSynapticCredit, ReinforceFeedback, RunningMeanBaseline,
 };
 pub use eligibility::{
-    decay, stdp, stdp_surrogate, DualEligibility, Eligibility, PlateauGatedEligibility,
-    SurrogateEligibility,
+    decay, stdp, stdp_surrogate, DualEligibility, Eligibility, EligibilityContext, EligibilityRule,
+    PlateauGated, PlateauGatedEligibility, SurrogateEligibility,
 };
 pub use eprop_baseline::{EpropReference, DEFAULT_EPROP_BETA, EPROP_REFERENCE_LABEL};
 pub use input_rate_control::{

@@ -25,9 +25,9 @@
 //! the trace the credit signal multiplies gets richer.
 
 use binn_core::{Csc, Csr, Tick};
-use binn_engine::{CellId, Engine};
+use binn_engine::{Cell, CellId, Engine};
 
-use crate::eligibility::{self, Eligibility};
+use crate::eligibility::{Eligibility, EligibilityContext, EligibilityRule};
 use crate::modulators::Modulators;
 use crate::CreditSignal;
 
@@ -59,14 +59,20 @@ pub trait Learner {
 }
 
 /// Online three-factor learner: eligibility × modulator − weight decay.
+///
+/// Parameterized by a statically dispatched [`EligibilityRule`] (defaulting to
+/// single-timescale [`Eligibility`]) so callers can compose dual-timescale,
+/// surrogate, and dendritic plateau-gated rules with zero runtime overhead.
 #[derive(Clone, Debug)]
-pub struct ThreeFactor {
+pub struct ThreeFactor<E: EligibilityRule = Eligibility> {
     /// Learning rate `η`.
     pub eta: f32,
     /// Weight decay `λ`.
     pub lambda: f32,
-    /// Eligibility decay constant `τ_e`.
+    /// Eligibility decay constant `τ_e` (populated by [`ThreeFactor::new`]).
     pub tau_e: f32,
+    /// Statically dispatched eligibility trace rule.
+    pub rule: E,
     use_eligibility: bool,
     use_modulator: bool,
     last_update: Tick,
@@ -76,14 +82,15 @@ pub struct ThreeFactor {
     pending_candidates: Vec<CandidateSpike>,
 }
 
-impl ThreeFactor {
-    /// Construct the production learner.
+impl ThreeFactor<Eligibility> {
+    /// Construct the production learner with single-timescale [`Eligibility`].
     pub fn new(eta: f32, lambda: f32, tau_e: f32) -> Self {
-        assert!(tau_e > 0.0, "tau_e must be positive");
+        let rule = Eligibility::new(tau_e);
         Self {
             eta,
             lambda,
             tau_e,
+            rule,
             use_eligibility: true,
             use_modulator: true,
             last_update: 0,
@@ -91,6 +98,36 @@ impl ThreeFactor {
             last_spike: Vec::new(),
             pending_candidates: Vec::new(),
         }
+    }
+}
+
+impl<E: EligibilityRule> ThreeFactor<E> {
+    /// Construct a learner with an arbitrary statically dispatched [`EligibilityRule`].
+    pub fn with_rule(eta: f32, lambda: f32, rule: E) -> Self {
+        Self {
+            eta,
+            lambda,
+            tau_e: 0.0,
+            rule,
+            use_eligibility: true,
+            use_modulator: true,
+            last_update: 0,
+            spike_cursor: 0,
+            last_spike: Vec::new(),
+            pending_candidates: Vec::new(),
+        }
+    }
+
+    /// Borrow the active eligibility rule.
+    #[inline]
+    pub fn rule(&self) -> &E {
+        &self.rule
+    }
+
+    /// Mutably borrow the active eligibility rule.
+    #[inline]
+    pub fn rule_mut(&mut self) -> &mut E {
+        &mut self.rule
     }
 
     /// Ablation: ignore eligibility (`e ≡ 0`).
@@ -189,10 +226,10 @@ impl ThreeFactor {
     fn absorb_spikes(&mut self, engine: &mut Engine) {
         let n = engine.num_cells();
         self.ensure_cells(n);
-        let elig = Eligibility::new(self.tau_e);
 
         if self.pending_candidates.is_empty() {
-            let (spike_log, conn, conn_rev, syn) = engine.spikes_and_topology_with_syn_mut();
+            let (spike_log, cells, conn, conn_rev, syn) =
+                engine.spikes_cells_and_topology_with_syn_mut();
             let spikes = spike_log.as_slice();
             if self.spike_cursor > spikes.len() {
                 self.spike_cursor = 0;
@@ -203,10 +240,11 @@ impl ThreeFactor {
                 for sp in tail {
                     apply_spike_stdp(
                         syn,
+                        cells,
                         conn,
                         conn_rev,
                         &mut self.last_spike,
-                        &elig,
+                        &self.rule,
                         sp.cell,
                         sp.t,
                     );
@@ -217,7 +255,16 @@ impl ThreeFactor {
                 tail.iter().map(|sp| (sp.cell, sp.t)).collect();
             new_spikes.sort_by_key(|&(_, t)| t);
             for (cell, t) in new_spikes {
-                apply_spike_stdp(syn, conn, conn_rev, &mut self.last_spike, &elig, cell, t);
+                apply_spike_stdp(
+                    syn,
+                    cells,
+                    conn,
+                    conn_rev,
+                    &mut self.last_spike,
+                    &self.rule,
+                    cell,
+                    t,
+                );
             }
             return;
         }
@@ -234,10 +281,10 @@ impl ThreeFactor {
             .collect();
         new_spikes.sort_by_key(|&(_, t)| t);
         self.spike_cursor = spikes.len();
-        let (_, conn, conn_rev, syn) = engine.spikes_and_topology_with_syn_mut();
+        let (_, cells, conn, conn_rev, syn) = engine.spikes_cells_and_topology_with_syn_mut();
 
         // Near-miss deposits are interleaved into the same chronological stream
-        // rather than appended after it. `Eligibility::decay_to` rewinds a
+        // rather than appended after it. `EligibilityRule::decay_to` rewinds a
         // synapse's decay clock to whatever time it is handed, so depositing at
         // `winner_at` *after* absorbing a later action spike would re-decay that
         // synapse from an earlier instant and over-decay every trace on it.
@@ -259,16 +306,33 @@ impl ThreeFactor {
 
         for (t, is_candidate, cell, scale) in events {
             if is_candidate == 0 {
-                apply_spike_stdp(syn, conn, conn_rev, &mut self.last_spike, &elig, cell, t);
+                apply_spike_stdp(
+                    syn,
+                    cells,
+                    conn,
+                    conn_rev,
+                    &mut self.last_spike,
+                    &self.rule,
+                    cell,
+                    t,
+                );
             } else {
-                apply_candidate_stdp(syn, conn_rev, &self.last_spike, &elig, cell, t, scale);
+                apply_candidate_stdp(
+                    syn,
+                    cells,
+                    conn_rev,
+                    &self.last_spike,
+                    &self.rule,
+                    cell,
+                    t,
+                    scale,
+                );
             }
         }
         self.pending_candidates.clear();
     }
 
     fn apply_weights<S: CreditSignal>(&self, engine: &mut Engine, signal: &S, now: Tick) -> u64 {
-        let elig = Eligibility::new(self.tau_e);
         let posts = &engine.conn.col;
         let edge_w = &mut engine.edge_w;
         assert_eq!(engine.syn.len(), edge_w.len());
@@ -279,7 +343,7 @@ impl ThreeFactor {
 
         if zero_elig_noop && engine.syn.can_sparse_apply_weights() {
             engine.syn.apply_dirty_elig_weights(now, |i, syn| {
-                elig.decay_to(syn, now);
+                self.rule.decay_to(syn, now);
                 let e = if self.use_eligibility {
                     syn.eligibility
                 } else {
@@ -315,7 +379,7 @@ impl ThreeFactor {
 
         engine.syn.apply_all_weights(|i, syn| {
             if zero_elig_noop
-                && syn.eligibility.to_bits() == 0
+                && self.rule.is_zero_trace(syn)
                 && syn.weight.is_finite()
                 && syn.weight.to_bits() != (-0.0f32).to_bits()
             {
@@ -328,7 +392,7 @@ impl ThreeFactor {
                 return;
             }
             // Decay to weight-apply time from last STDP/touch.
-            elig.decay_to(syn, now);
+            self.rule.decay_to(syn, now);
             let e = if self.use_eligibility {
                 syn.eligibility
             } else {
@@ -394,19 +458,20 @@ impl ThreeFactor {
     }
 }
 
-impl Learner for ThreeFactor {
+impl<E: EligibilityRule> Learner for ThreeFactor<E> {
     fn update(&mut self, engine: &mut Engine, m: Modulators) {
         let _ = self.update_counted(engine, m);
     }
 }
 
-#[allow(clippy::needless_range_loop)]
-fn apply_spike_stdp(
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+fn apply_spike_stdp<E: EligibilityRule>(
     syns: &mut binn_engine::Synapses,
+    cells: &[Cell],
     conn: &Csr,
     conn_rev: &Csc,
     last_spike: &mut [Option<Tick>],
-    elig: &Eligibility,
+    rule: &E,
     cell: CellId,
     t: Tick,
 ) {
@@ -421,18 +486,21 @@ fn apply_spike_stdp(
             for e in start..end {
                 let post = conn.col[e] as usize;
                 let syn = &mut items[e];
-                elig.decay_to(syn, t);
+                rule.decay_to(syn, t);
                 if let Some(t_post) = last_spike[post] {
-                    syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
+                    let ctx = EligibilityContext::from_cell_edge(&cells[post], e, true);
+                    rule.add_stdp(syn, t, t_post, ctx);
                 }
             }
         }
         if c < conn_rev.ncols() {
             for (pre, edge) in conn_rev.incoming(c) {
-                let syn = &mut items[edge as usize];
-                elig.decay_to(syn, t);
+                let e = edge as usize;
+                let syn = &mut items[e];
+                rule.decay_to(syn, t);
                 if let Some(t_pre) = last_spike[pre as usize] {
-                    syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
+                    let ctx = EligibilityContext::from_cell_edge(&cells[c], e, true);
+                    rule.add_stdp(syn, t_pre, t, ctx);
                 }
             }
         }
@@ -448,11 +516,12 @@ fn apply_spike_stdp(
             let post = conn.col[e] as usize;
             if let Some(t_post) = last_spike[post] {
                 let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
-                syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
+                rule.decay_to(syn, t);
+                let ctx = EligibilityContext::from_cell_edge(&cells[post], e, true);
+                rule.add_stdp(syn, t, t_post, ctx);
             } else if syns.is_elig_dirty(e) {
                 let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
+                rule.decay_to(syn, t);
             } else {
                 syns.stamp_clean_elig_time(e, t);
             }
@@ -465,11 +534,12 @@ fn apply_spike_stdp(
             let e = edge as usize;
             if let Some(t_pre) = last_spike[pre as usize] {
                 let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
-                syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
+                rule.decay_to(syn, t);
+                let ctx = EligibilityContext::from_cell_edge(&cells[c], e, true);
+                rule.add_stdp(syn, t_pre, t, ctx);
             } else if syns.is_elig_dirty(e) {
                 let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
+                rule.decay_to(syn, t);
             } else {
                 syns.stamp_clean_elig_time(e, t);
             }
@@ -495,12 +565,13 @@ fn apply_spike_stdp(
 ///
 /// What remains is exactly the counterfactual question: of the inputs that
 /// arrived, which ones would have been responsible had this cell won?
-#[allow(clippy::needless_range_loop)]
-fn apply_candidate_stdp(
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+fn apply_candidate_stdp<E: EligibilityRule>(
     syns: &mut binn_engine::Synapses,
+    cells: &[Cell],
     conn_rev: &Csc,
     last_spike: &[Option<Tick>],
-    elig: &Eligibility,
+    rule: &E,
     cell: CellId,
     t: Tick,
     scale: f32,
@@ -513,10 +584,12 @@ fn apply_candidate_stdp(
     if syns.is_all_elig_dirty() {
         let items = syns.as_mut_slice_for_all_dirty_elig();
         for (pre, edge) in conn_rev.incoming(c) {
-            let syn = &mut items[edge as usize];
-            elig.decay_to(syn, t);
+            let e = edge as usize;
+            let syn = &mut items[e];
+            rule.decay_to(syn, t);
             if let Some(t_pre) = last_spike[pre as usize] {
-                syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
+                let ctx = EligibilityContext::from_cell_edge(&cells[c], e, false);
+                rule.add_stdp_scaled(syn, t_pre, t, scale, ctx);
             }
         }
         return;
@@ -525,11 +598,12 @@ fn apply_candidate_stdp(
         let e = edge as usize;
         if let Some(t_pre) = last_spike[pre as usize] {
             let syn = syns.touch_elig(e);
-            elig.decay_to(syn, t);
-            syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
+            rule.decay_to(syn, t);
+            let ctx = EligibilityContext::from_cell_edge(&cells[c], e, false);
+            rule.add_stdp_scaled(syn, t_pre, t, scale, ctx);
         } else if syns.is_elig_dirty(e) {
             let syn = syns.touch_elig(e);
-            elig.decay_to(syn, t);
+            rule.decay_to(syn, t);
         } else {
             syns.stamp_clean_elig_time(e, t);
         }
@@ -872,7 +946,7 @@ mod counterfactual_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eligibility::decay;
+    use crate::eligibility::{self, decay};
 
     #[test]
     fn coincidence_moves_eligible_modulated_weights() {
@@ -1253,5 +1327,100 @@ mod tests {
         learner.apply_weights(&mut fast_nan, &nan_mod, 25);
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
+    }
+
+    #[test]
+    fn three_factor_supports_all_eligibility_rules_and_plateau_gated_dual() {
+        use crate::eligibility::{
+            DualEligibility, PlateauGated, PlateauGatedEligibility, SurrogateEligibility,
+        };
+
+        // 1. DualEligibility preserves slow trace over long delay better than fast-only Eligibility.
+        let mut eng_fast = coincidence_engine(0.2);
+        let mut eng_dual = coincidence_engine(0.2);
+        let mut tf_fast = ThreeFactor::new(0.5, 0.0, 5.0);
+        let mut tf_dual = ThreeFactor::with_rule(0.5, 0.0, DualEligibility::new(5.0, 120.0, 0.5));
+        for eng in [&mut eng_fast, &mut eng_dual] {
+            eng.inject(0, 0, 10);
+            eng.inject(2, 0, 12);
+            eng.step_until(50);
+        }
+        tf_fast.update(&mut eng_fast, Modulators::reward(1.0));
+        tf_dual.update(&mut eng_dual, Modulators::reward(1.0));
+        assert!(
+            eng_dual.edge_w[EDGE_A] > eng_fast.edge_w[EDGE_A],
+            "dual-timescale trace should retain more credit after 38-tick delay: dual={} fast={}",
+            eng_dual.edge_w[EDGE_A],
+            eng_fast.edge_w[EDGE_A]
+        );
+
+        // 2. SurrogateEligibility uses pre-reset somatic (v, theta): overshoot attenuates more than threshold hit.
+        let mut eng_exact = coincidence_engine(0.2);
+        let mut eng_over = coincidence_engine(0.2);
+        let mut tf_exact = ThreeFactor::with_rule(0.5, 0.0, SurrogateEligibility::new(30.0, 3.0));
+        let mut tf_over = ThreeFactor::with_rule(0.5, 0.0, SurrogateEligibility::new(30.0, 3.0));
+        eng_exact.force_spike(0, 10);
+        eng_exact.force_spike(2, 12);
+        eng_exact.step_until(15);
+        eng_over.force_spike(0, 10);
+        eng_over.inject_weighted(2, 0, 12, 3.0); // large overshoot above theta=1.0
+        eng_over.step_until(15);
+        tf_exact.update(&mut eng_exact, Modulators::reward(1.0));
+        tf_over.update(&mut eng_over, Modulators::reward(1.0));
+        assert!(
+            eng_exact.edge_w[EDGE_A] > eng_over.edge_w[EDGE_A],
+            "surrogate rule should weight exact threshold crossing higher than large overshoot"
+        );
+
+        // 3. PlateauGatedEligibility & PlateauGated<DualEligibility> gate on Cell::branch_plateau((edge % K) as u8).
+        // EDGE_A = 0 -> branch 0; EDGE_B = 1 -> branch 1.
+        let mut eng_no_plat = coincidence_engine(0.2);
+        let mut eng_plat = coincidence_engine(0.2);
+        let mut eng_pg_dual = coincidence_engine(0.2);
+        let mut tf_no_plat =
+            ThreeFactor::with_rule(0.5, 0.0, PlateauGatedEligibility::new(30.0, 0.8));
+        let mut tf_plat = ThreeFactor::with_rule(0.5, 0.0, PlateauGatedEligibility::new(30.0, 0.8));
+        let mut tf_pg_dual = ThreeFactor::with_rule(
+            0.5,
+            0.0,
+            PlateauGated::new(DualEligibility::new(10.0, 100.0, 0.5)),
+        );
+
+        // Without plateau on branch 0 (forced spike leaves v_dend[0] == 0.0):
+        eng_no_plat.force_spike(0, 10);
+        eng_no_plat.force_spike(2, 12);
+        eng_no_plat.step_until(15);
+        tf_no_plat.update(&mut eng_no_plat, Modulators::reward(1.0));
+        assert_eq!(
+            eng_no_plat.edge_w[EDGE_A].to_bits(),
+            0.2f32.to_bits(),
+            "PlateauGatedEligibility must block STDP when branch has no plateau"
+        );
+
+        // With plateau on branch 0 (deposit 1.2 into branch 0 of cell 2 -> v_dend[0] >= 0.8):
+        for eng in [&mut eng_plat, &mut eng_pg_dual] {
+            eng.force_spike(0, 10);
+            eng.inject_weighted(2, 0, 12, 1.2);
+            eng.step_until(15);
+        }
+        tf_plat.update(&mut eng_plat, Modulators::reward(1.0));
+        tf_pg_dual.update(&mut eng_pg_dual, Modulators::reward(1.0));
+        assert!(
+            eng_plat.edge_w[EDGE_A] > 0.2,
+            "PlateauGatedEligibility must allow STDP when target branch has plateau"
+        );
+        assert!(
+            eng_pg_dual.edge_w[EDGE_A] > 0.2,
+            "PlateauGated<DualEligibility> must allow STDP when target branch has plateau"
+        );
+        assert!(
+            eng_pg_dual.syn.as_slice()[EDGE_A].elig_slow > 0.0,
+            "PlateauGated<DualEligibility> must populate slow trace on plateau branch"
+        );
+        assert_eq!(
+            eng_pg_dual.syn.as_slice()[EDGE_B].elig_slow.to_bits(),
+            0.0f32.to_bits(),
+            "non-plateau branch 1 must stay at zero slow trace"
+        );
     }
 }
