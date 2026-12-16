@@ -1,0 +1,190 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-15",
+  "domains": [
+    "temporal_credit",
+    "shd",
+    "continual_learning",
+    "efficiency",
+    "neuromorphic_vision",
+    "nonstationary_drift"
+  ],
+  "entries": [
+    {
+      "id": "temporal_credit_superspike_bptt",
+      "domain": "temporal_credit",
+      "method": "SuperSpike BPTT (Matched Dense-LIF)",
+      "metric_name": "accuracy",
+      "value": 0.995,
+      "uncertainty_band": 0.005,
+      "citation": "Zenke & Ganguli (2018), SuperSpike, Neural Computation 30(6):1514-1541; BINN matched-arch ceiling",
+      "protocol_tag": "coincidence-matched-lif-20seed",
+      "notes": "Matched dense-LIF surrogate-gradient reference ceiling on binary temporal coincidence."
+    },
+    {
+      "id": "temporal_credit_matched_dfa",
+      "domain": "temporal_credit",
+      "method": "Matched DFA (Graded Error x Fixed Random B)",
+      "metric_name": "accuracy",
+      "value": 0.9925,
+      "uncertainty_band": 0.006,
+      "citation": "Nokland (2016), Direct Feedback Alignment, NeurIPS; BINN c1-dfa-f79c01ea36fe27d7",
+      "protocol_tag": "coincidence-matched-dfa-20seed",
+      "notes": "Post-repair 20-seed matched dense-LIF DFA reference."
+    },
+    {
+      "id": "shd_frontier_lo_dcls",
+      "domain": "shd",
+      "method": "DCLS-Delays (Hammouamri et al. 2024)",
+      "metric_name": "accuracy",
+      "value": 0.9507,
+      "uncertainty_band": 0.0024,
+      "citation": "Hammouamri, Khalfaoui-Hassani, Masquelier (ICLR 2024), arXiv:2306.17670v3",
+      "protocol_tag": "shd-20class-bptt-delays",
+      "notes": "Matches paper_figures::FIELD_FRONTIER_LO (0.9507); 95.07 +/- 0.24% on SHD."
+    },
+    {
+      "id": "shd_frontier_hi_s7",
+      "domain": "shd",
+      "method": "S7 State-Space Model (Soydan et al. 2024)",
+      "metric_name": "accuracy",
+      "value": 0.963,
+      "uncertainty_band": 0.015,
+      "citation": "Soydan, Zubic, Messikommer, Mishra, Scaramuzza (2024), arXiv:2410.03464v1",
+      "protocol_tag": "shd-20class-ssm-augmented",
+      "notes": "Matches paper_figures::FIELD_FRONTIER_HI (0.963); continuous-output SSM with augmentation."
+    },
+    {
+      "id": "shd_stsc_snn",
+      "domain": "shd",
+      "method": "STSC-SNN (Yu et al. 2022)",
+      "metric_name": "accuracy",
+      "value": 0.9236,
+      "uncertainty_band": 0.015,
+      "citation": "C. Yu et al. (2022), Front. Neurosci. 16, arXiv:2210.05241v1",
+      "protocol_tag": "shd-20class-bptt-spatio-temporal",
+      "notes": "Matches paper_figures::FIELD_STSC_SNN (0.9236)."
+    },
+    {
+      "id": "shd_ta_snn",
+      "domain": "shd",
+      "method": "TA-SNN (Yao et al. 2021)",
+      "metric_name": "accuracy",
+      "value": 0.9108,
+      "uncertainty_band": 0.015,
+      "citation": "Yao et al. (ICCV 2021), arXiv:2107.11711v1",
+      "protocol_tag": "shd-20class-temporal-attention",
+      "notes": "Matches paper_figures::FIELD_TA_SNN (0.9108) at dt=60ms, T=10."
+    },
+    {
+      "id": "shd_no_delay_cramer",
+      "domain": "shd",
+      "method": "RSNN No-Delay Baseline (Cramer et al. 2022)",
+      "metric_name": "accuracy",
+      "value": 0.832,
+      "uncertainty_band": 0.013,
+      "citation": "Cramer, Stradmann, Schemmel, Zenke (2022), IEEE TNNLS 33(7):2744-2757, arXiv:1910.07407v3",
+      "protocol_tag": "shd-20class-rsnn-1024-augmented",
+      "notes": "Matches paper_figures::FIELD_NO_DELAY (0.832) and FIELD_NO_DELAY_SD (0.013)."
+    },
+    {
+      "id": "shd_unresolvable_band",
+      "domain": "shd",
+      "method": "SHD Test-vs-Validation Protocol Band (Baronig et al. 2025)",
+      "metric_name": "protocol_uncertainty",
+      "value": 0.015,
+      "uncertainty_band": 0.005,
+      "citation": "Baronig, Ferrand, Sabathiel, Legenstein (2025), Nat. Commun. 16(1):5776, arXiv:2408.07517v3",
+      "protocol_tag": "shd-20class-split-sensitivity",
+      "notes": "Matches paper_figures::FIELD_UNRESOLVABLE (0.015); SE-adLIF 95.81% test-val vs 93.79% held-out."
+    },
+    {
+      "id": "shd_ref_bptt_delays",
+      "domain": "shd",
+      "method": "BPTT + Learned Delays Reference (Rounded DCLS)",
+      "metric_name": "accuracy",
+      "value": 0.951,
+      "uncertainty_band": 0.003,
+      "citation": "Hammouamri et al. (ICLR 2024), DCLS-Delays (rounded 3-decimal reference)",
+      "protocol_tag": "shd-20class-ablation-ref",
+      "notes": "Matches shd_arch_ablation::REF_BPTT_DELAYS (0.951)."
+    },
+    {
+      "id": "shd_ref_eprop",
+      "domain": "shd",
+      "method": "e-prop Local Eligibility Reference",
+      "metric_name": "accuracy",
+      "value": 0.808,
+      "uncertainty_band": 0.015,
+      "citation": "Bellec et al. (2020), Nat. Commun. 11:3625; SHD e-prop benchmark",
+      "protocol_tag": "shd-20class-local-eprop",
+      "notes": "Matches shd_arch_ablation::REF_EPROP (0.808)."
+    },
+    {
+      "id": "shd_ref_etlp",
+      "domain": "shd",
+      "method": "ETLP Event-Based Three-Factor Local Plasticity",
+      "metric_name": "accuracy",
+      "value": 0.746,
+      "uncertainty_band": 0.015,
+      "citation": "Quintana et al. (2024), ETLP on SHD",
+      "protocol_tag": "shd-20class-local-etlp",
+      "notes": "Matches shd_arch_ablation::REF_ETLP (0.746)."
+    },
+    {
+      "id": "continual_learning_replay_sota",
+      "domain": "continual_learning",
+      "method": "Class-Incremental Experience Replay (van de Ven et al. 2022)",
+      "metric_name": "retention_accuracy",
+      "value": 0.862,
+      "uncertainty_band": 0.012,
+      "citation": "van de Ven, Tuytelaars, Tolias (2022), Nature Machine Intelligence 4:1185-1197",
+      "protocol_tag": "class-incremental-replay-budgeted",
+      "notes": "Published class-incremental continual learning retention benchmark."
+    },
+    {
+      "id": "efficiency_event_driven_f5",
+      "domain": "efficiency",
+      "method": "Event-Driven Sparse Spiking Accounting (GC7/F5 Reference)",
+      "metric_name": "scan_headroom",
+      "value": 0.95,
+      "uncertainty_band": 0.02,
+      "citation": "BINN U18-U20 / F1-F5 Systems Specification (results/f1_f5_systems.md)",
+      "protocol_tag": "event-driven-f1-f5-parity",
+      "notes": "Reference reset-aware scan headroom target with exact sequential parity."
+    },
+    {
+      "id": "neuromorphic_vision_nmnist_plif",
+      "domain": "neuromorphic_vision",
+      "method": "PLIF-SNN on N-MNIST (Fang et al. 2021)",
+      "metric_name": "accuracy",
+      "value": 0.9961,
+      "uncertainty_band": 0.001,
+      "citation": "Fang et al. (ICCV 2021), Incorporating Learnable Membrane Time Constant, arXiv:2007.05785; Orchard et al. (2015) N-MNIST",
+      "protocol_tag": "nmnist-10class-event-frames",
+      "notes": "Published N-MNIST event-camera digit classification SOTA."
+    },
+    {
+      "id": "neuromorphic_vision_dvs128_ta_snn",
+      "domain": "neuromorphic_vision",
+      "method": "TA-SNN on DVS128 Gesture (Yao et al. 2021)",
+      "metric_name": "accuracy",
+      "value": 0.9861,
+      "uncertainty_band": 0.005,
+      "citation": "Yao et al. (ICCV 2021), TA-SNN, arXiv:2107.11711v1; Amir et al. (CVPR 2017) DVS128 Gesture",
+      "protocol_tag": "dvs128-gesture-11class-bptt",
+      "notes": "Published DVS128 Gesture 11-class neuromorphic vision SOTA."
+    },
+    {
+      "id": "nonstationary_drift_adaptation",
+      "domain": "nonstationary_drift",
+      "method": "Adaptive Online Drift Learner (Gama et al. 2014)",
+      "metric_name": "post_drift_accuracy",
+      "value": 0.85,
+      "uncertainty_band": 0.02,
+      "citation": "Gama, Zliobaite, Bifet, Pechenizkiy, Bouchachia (2014), ACM Computing Surveys 46(4):44",
+      "protocol_tag": "concept-drift-abrupt-shift",
+      "notes": "Reference post-shift adaptation accuracy under abrupt non-stationary distribution drift."
+    }
+  ]
+}

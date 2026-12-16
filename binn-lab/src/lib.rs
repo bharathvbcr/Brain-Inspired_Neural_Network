@@ -49,6 +49,7 @@ pub mod runner_shd_cal;
 pub mod shd_cal_config;
 pub mod shd_dense;
 pub mod shd_sweep_runner;
+pub mod suite;
 pub mod timestamp;
 pub mod transfer_harness;
 
