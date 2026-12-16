@@ -5,11 +5,11 @@
 //! SuperSpike BPTT). Canonical C1 protocol v2 is never called or mutated.
 
 use binn_learn::{
-    MatchedGradient, MatchedLocal, DEFAULT_MATCHED_BETA, MATCHED_GRADIENT_LABEL,
-    MATCHED_LOCAL_LABEL, REFERENCE_SEQUENCE_LEN,
+    DEFAULT_MATCHED_BETA, MATCHED_GRADIENT_LABEL, MATCHED_LOCAL_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
 use crate::match_config::{MatchConfig, C1_MATCH_CHANCE_BASELINE};
+use crate::matched_arms::MatchedArmBuilder;
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 
 /// Per-seed paired accuracies and gap_closed_matched.
@@ -234,23 +234,12 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
     };
     let epochs = config.base.bptt_epochs;
 
-    let mut gradient = MatchedGradient::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.bptt_lr,
-        beta,
-        seed,
-    );
+    let arms = MatchedArmBuilder::new(config.forward, config.base.n_hidden, beta, seed);
+
+    let mut gradient = arms.gradient(config.base.bptt_lr);
     let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
 
-    let mut local = MatchedLocal::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.eta,
-        config.base.lambda,
-        beta,
-        seed,
-    );
+    let mut local = arms.local(config.base.eta, config.base.lambda);
     let local_report = local.train_and_evaluate(epochs, &train, &test);
 
     let gap = gap_closed_matched(

@@ -20,10 +20,12 @@ pub mod instrument_status;
 pub mod logging;
 pub mod mac_probe_config;
 pub mod match_config;
+pub mod matched_arms;
 pub mod mech_config;
 #[cfg(feature = "plots")]
 pub mod paper_figures;
 pub mod plots;
+pub mod positive_control;
 pub mod r1_config;
 pub mod r2_config;
 pub mod r2_credit_config;
@@ -131,10 +133,12 @@ pub use match_config::{
     C1_MATCH_PROTOCOL_VERSION, C1_MATCH_UNDERTRAIN_EPOCH_MULT, C1_MATCH_UNDERTRAIN_EXPERIMENT,
     C1_MATCH_UNDERTRAIN_PROTOCOL_VERSION,
 };
+pub use matched_arms::MatchedArmBuilder;
 pub use mech_config::{
     MechConfig, C1_MECH_EXPERIMENT, C1_MECH_HASH_PREFIX, C1_MECH_PROTOCOL_VERSION,
 };
 pub use plots::{PlotKind, PlotRequest, PlotResult, Plots};
+pub use positive_control::{PositiveControlOutcome, PositiveControlRunner, PositiveControlScope};
 pub use r1_config::{R1Config, R1_EXPERIMENT, R1_HASH_PREFIX, R1_PROTOCOL_VERSION};
 pub use r2_config::{R2Config, R2_EXPERIMENT, R2_HASH_PREFIX, R2_PROTOCOL_VERSION};
 pub use r2_credit_config::{
@@ -149,8 +153,8 @@ pub use rl_match_config::{
 pub use runner::{
     freeze_trials, mean, mean_or_nan, mean_var, samples_to_dense_temporal_examples,
     samples_to_gradient_examples, std_error, temporal_order_to_dense_examples,
-    temporal_order_to_shd_examples, BudgetDisclosure, C1Report, ConditionLabel, FrozenSplit,
-    GateG2Verdict, MacProbeDiagnostics, PairedSummary, RunRecord, Runner, SeedResult,
+    temporal_order_to_shd_examples, BudgetDisclosure, C1Report, C1Runner, ConditionLabel,
+    FrozenSplit, GateG2Verdict, MacProbeDiagnostics, PairedSummary, RunRecord, Runner, SeedResult,
 };
 pub use runner_c2::{C2Report, C2Runner, C2SeedResult, GateG3Verdict, OverlapIntervention};
 pub use runner_c3::{

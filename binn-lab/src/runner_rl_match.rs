@@ -10,11 +10,11 @@
 //! retune failed v11 `rl_graded` knobs.
 
 use binn_learn::{
-    MatchedGradient, MatchedRlFlat, MatchedRlGraded, MatchedRlReinforceFb, DEFAULT_MATCHED_BETA,
-    MATCHED_GRADIENT_LABEL, MATCHED_RL_FLAT_LABEL, MATCHED_RL_GRADED_LABEL,
+    DEFAULT_MATCHED_BETA, MATCHED_GRADIENT_LABEL, MATCHED_RL_FLAT_LABEL, MATCHED_RL_GRADED_LABEL,
     MATCHED_RL_REINFORCE_FB_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
+use crate::matched_arms::MatchedArmBuilder;
 use crate::rl_match_config::{RlMatchConfig, C1_RL_CHANCE_BASELINE, C1_RL_PRIMARY_ARM};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
@@ -271,43 +271,18 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
     };
     let epochs = config.base.bptt_epochs;
 
-    let mut gradient = MatchedGradient::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.bptt_lr,
-        beta,
-        seed,
-    );
+    let arms = MatchedArmBuilder::new(config.forward, config.base.n_hidden, beta, seed);
+
+    let mut gradient = arms.gradient(config.base.bptt_lr);
     let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
 
-    let mut graded = MatchedRlGraded::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.eta,
-        config.base.lambda,
-        beta,
-        seed,
-    );
+    let mut graded = arms.rl_graded(config.base.eta, config.base.lambda);
     let graded_report = graded.train_and_evaluate(epochs, &train, &test);
 
-    let mut fb = MatchedRlReinforceFb::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.eta,
-        config.base.lambda,
-        beta,
-        seed,
-    );
+    let mut fb = arms.rl_reinforce_fb(config.base.eta, config.base.lambda);
     let fb_report = fb.train_and_evaluate(epochs, &train, &test);
 
-    let mut flat = MatchedRlFlat::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.eta,
-        config.base.lambda,
-        beta,
-        seed,
-    );
+    let mut flat = arms.rl_flat(config.base.eta, config.base.lambda);
     let flat_report = flat.train_and_evaluate(epochs, &train, &test);
 
     // Primary gap uses reinforce_fb (v12), not graded (v11).

@@ -323,8 +323,10 @@ fn superspike_dwin(arch: &MatchedArch, cache: &ForwardCache, y: f32) -> Vec<f32>
         let mut du = vec![0.0f32; h];
         for i in 0..h {
             let mut ds = g_r[i] - du_next[i];
-            for m in 0..h {
-                ds += du_next[m] * arch.wrec[m * h + i];
+            if let Some(wrec) = arch.wrec.as_deref() {
+                for m in 0..h {
+                    ds += du_next[m] * wrec[m * h + i];
+                }
             }
             let surr = surrogate(cache.u[i][t] - theta, beta);
             du[i] = ds * surr + alpha * du_next[i];

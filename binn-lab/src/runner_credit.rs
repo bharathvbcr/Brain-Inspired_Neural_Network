@@ -17,10 +17,11 @@ use binn_learn::{
 };
 
 use crate::credit_config::{CreditArm, CreditConfig};
+use crate::positive_control::{PositiveControlOutcome, PositiveControlRunner};
 use crate::runner::{
     boost_readout_incoming, build_dense_local, build_sparse_assembly, clear_eligibility,
-    edge_index, freeze_trials, mean, mean_var, reset_c1_dynamic_state, run_positive_control,
-    FrozenSplit, GateG2Verdict,
+    edge_index, freeze_positive_control_trials, freeze_trials, mean, mean_var,
+    reset_c1_dynamic_state, FrozenSplit, GateG2Verdict,
 };
 
 /// Stable label for the exact-forward surrogate-gradient reference.
@@ -123,6 +124,20 @@ impl CreditReport {
 #[derive(Default)]
 pub struct CreditRunner;
 
+impl PositiveControlRunner for CreditRunner {
+    type Config = CreditConfig;
+
+    fn run_active_positive_control(
+        &self,
+        config: &Self::Config,
+        seed: u64,
+    ) -> PositiveControlOutcome {
+        let split = freeze_positive_control_trials(&config.base, seed);
+        let outcome = run_condition(config, seed, &split, CreditArm::BroadcastEpochMatched);
+        PositiveControlOutcome::active_rule(outcome.accuracy)
+    }
+}
+
 impl CreditRunner {
     pub fn new() -> Self {
         Self
@@ -151,7 +166,7 @@ impl CreditRunner {
                 Some(previous) => and_parity(previous, parity),
             });
             seeds.push(CreditSeedResult { seed, outcomes });
-            positive_controls.push(run_positive_control(&config.base, seed));
+            positive_controls.push(self.run_active_positive_control(config, seed).accuracy);
         }
 
         let positive_control_mean = mean(&positive_controls);

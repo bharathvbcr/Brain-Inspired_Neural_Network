@@ -80,6 +80,11 @@ impl MatchedBroadcastErr {
         }
     }
 
+    /// Read-only access to the underlying matched architecture.
+    pub fn arch(&self) -> &MatchedArch {
+        &self.arch
+    }
+
     /// Train with broadcast graded error and evaluate.
     pub fn train_and_evaluate(
         &mut self,
@@ -147,6 +152,11 @@ impl MatchedDfa {
             feedback,
             rng: Rng::new(seed ^ 0xDFA0_7012_0000_00F1),
         }
+    }
+
+    /// Read-only access to the underlying matched architecture.
+    pub fn arch(&self) -> &MatchedArch {
+        &self.arch
     }
 
     /// Train with DFA graded error and evaluate.

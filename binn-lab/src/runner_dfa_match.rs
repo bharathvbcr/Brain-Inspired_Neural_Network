@@ -8,11 +8,12 @@
 //! Does not reopen protocol-v2 or mutate protocol-v4 `c1-match-*`.
 
 use binn_learn::{
-    MatchedBroadcastErr, MatchedDfa, MatchedGradient, DEFAULT_MATCHED_BETA,
-    MATCHED_BROADCAST_ERR_LABEL, MATCHED_DFA_LABEL, MATCHED_GRADIENT_LABEL, REFERENCE_SEQUENCE_LEN,
+    DEFAULT_MATCHED_BETA, MATCHED_BROADCAST_ERR_LABEL, MATCHED_DFA_LABEL, MATCHED_GRADIENT_LABEL,
+    REFERENCE_SEQUENCE_LEN,
 };
 
 use crate::dfa_match_config::{DfaMatchConfig, C1_DFA_CHANCE_BASELINE};
+use crate::matched_arms::MatchedArmBuilder;
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
 
@@ -247,32 +248,15 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
     };
     let epochs = config.base.bptt_epochs;
 
-    let mut gradient = MatchedGradient::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.bptt_lr,
-        beta,
-        seed,
-    );
+    let arms = MatchedArmBuilder::new(config.forward, config.base.n_hidden, beta, seed);
+
+    let mut gradient = arms.gradient(config.base.bptt_lr);
     let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
 
-    let mut dfa = MatchedDfa::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.eta,
-        config.base.lambda,
-        beta,
-        seed,
-    );
+    let mut dfa = arms.dfa(config.base.eta, config.base.lambda);
     let dfa_report = dfa.train_and_evaluate(epochs, &train, &test);
 
-    let mut broadcast = MatchedBroadcastErr::new(
-        config.base.n_hidden,
-        config.base.eta,
-        config.base.lambda,
-        beta,
-        seed,
-    );
+    let mut broadcast = arms.broadcast_err(config.base.eta, config.base.lambda);
     let broadcast_report = broadcast.train_and_evaluate(epochs, &train, &test);
 
     let gap = gap_closed_matched(

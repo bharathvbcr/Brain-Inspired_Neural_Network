@@ -104,13 +104,18 @@ impl MatchedEventProp {
         }
     }
 
+    /// Read-only access to the underlying matched architecture.
+    pub fn arch(&self) -> &MatchedArch {
+        &self.arch
+    }
+
     /// Discrete EventProp-style reverse step (hard spike gate + inv-drive jump).
     fn eventprop_backward_step(&mut self, cache: &ForwardCache, dlogit: f32) {
         let h = self.arch.hidden;
         let theta = THETA_REST;
         let alpha = self.arch.alpha;
         let mut dwin = vec![0.0f32; h * N_IN];
-        let mut dwrec = vec![0.0f32; h * h];
+        let mut dwrec = self.arch.wrec.as_ref().map(|_| vec![0.0f32; h * h]);
         let mut dwout = vec![0.0f32; h];
         let dby = dlogit;
         let mut g_r = vec![0.0f32; h];
@@ -124,8 +129,10 @@ impl MatchedEventProp {
             for i in 0..h {
                 // Spike adjoint: rate loss + reset coupling + recurrent through spikes.
                 let mut ds = g_r[i] - du_next[i];
-                for m in 0..h {
-                    ds += du_next[m] * self.arch.wrec[m * h + i];
+                if let Some(wrec) = self.arch.wrec.as_deref() {
+                    for m in 0..h {
+                        ds += du_next[m] * wrec[m * h + i];
+                    }
                 }
                 let spiked = cache.s[i][t] > 0.5;
                 if spiked {
@@ -146,8 +153,10 @@ impl MatchedEventProp {
                 dwin[i * N_IN] += du[i] * cache.x[t][0];
                 dwin[i * N_IN + 1] += du[i] * cache.x[t][1];
                 if t > 0 {
-                    for k in 0..h {
-                        dwrec[i * h + k] += du[i] * cache.s[k][t - 1];
+                    if let Some(dwrec) = dwrec.as_mut() {
+                        for k in 0..h {
+                            dwrec[i * h + k] += du[i] * cache.s[k][t - 1];
+                        }
                     }
                 }
             }
@@ -156,8 +165,10 @@ impl MatchedEventProp {
         for (w, dw) in self.arch.win.iter_mut().zip(dwin.iter()) {
             *w -= self.lr * *dw;
         }
-        for (w, dw) in self.arch.wrec.iter_mut().zip(dwrec.iter()) {
-            *w -= self.lr * *dw;
+        if let (Some(wrec), Some(dwrec)) = (self.arch.wrec.as_mut(), dwrec.as_deref()) {
+            for (w, dw) in wrec.iter_mut().zip(dwrec.iter()) {
+                *w -= self.lr * *dw;
+            }
         }
         for (w, dw) in self.arch.wout.iter_mut().zip(dwout.iter()) {
             *w -= self.lr * *dw;
@@ -279,5 +290,25 @@ mod tests {
             "EventProp smoke should beat near-chance; acc={}",
             r.accuracy
         );
+    }
+
+    #[test]
+    fn feedforward_eventprop_never_allocates_or_updates_wrec() {
+        let mut ep = MatchedEventProp::on(
+            MatchedForward::FeedForward,
+            16,
+            0.05,
+            DEFAULT_MATCHED_BETA,
+            0xE7E7_0009,
+        );
+        assert!(ep.arch().wrec().is_none());
+        let train = gen_examples(64, 0xE7E7_0010);
+        let test = gen_examples(32, 0xE7E7_0011);
+        let _ = ep.train_and_evaluate(15, &train, &test);
+        assert!(
+            ep.arch().wrec().is_none(),
+            "feedforward MatchedEventProp must never allocate wrec during training"
+        );
+        assert_eq!(ep.arch().forward_kind(), MatchedForward::FeedForward);
     }
 }

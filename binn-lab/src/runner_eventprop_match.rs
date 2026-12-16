@@ -7,11 +7,11 @@
 //! Does not reopen protocol-v2 or mutate `c1-match-*` / `c1-dfa-*` / `c1-rl-*`.
 
 use binn_learn::{
-    MatchedEventProp, MatchedGradient, DEFAULT_MATCHED_BETA, MATCHED_EVENTPROP_LABEL,
-    MATCHED_GRADIENT_LABEL, REFERENCE_SEQUENCE_LEN,
+    DEFAULT_MATCHED_BETA, MATCHED_EVENTPROP_LABEL, MATCHED_GRADIENT_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
 use crate::eventprop_match_config::{EventPropMatchConfig, C1_EVENTPROP_CHANCE_BASELINE};
+use crate::matched_arms::MatchedArmBuilder;
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
 
@@ -242,22 +242,12 @@ fn run_seed(config: &EventPropMatchConfig, seed: u64) -> EventPropMatchSeedResul
     };
     let epochs = config.base.bptt_epochs;
 
-    let mut gradient = MatchedGradient::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.bptt_lr,
-        beta,
-        seed,
-    );
+    let arms = MatchedArmBuilder::new(config.forward, config.base.n_hidden, beta, seed);
+
+    let mut gradient = arms.gradient(config.base.bptt_lr);
     let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
 
-    let mut eventprop = MatchedEventProp::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.bptt_lr,
-        beta,
-        seed,
-    );
+    let mut eventprop = arms.eventprop(config.base.bptt_lr);
     let ep_report = eventprop.train_and_evaluate(epochs, &train, &test);
 
     let gap = gap_closed_matched(
