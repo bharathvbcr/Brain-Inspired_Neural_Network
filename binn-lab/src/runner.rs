@@ -22,7 +22,8 @@ use binn_engine::{CellId, Engine, K};
 use binn_learn::{
     margin_weight, reinforce_term, BpttBaseline, CandidateSpike, DenseTemporalExample,
     EpropReference, FixedRandomFeedback, GradientExample, LearnedReinforceFeedback, Modulators,
-    ReinforceFeedback, ShdExample, SurrogateLifReference, ThreeFactor, REFERENCE_SEQUENCE_LEN,
+    PostSynapticCredit, ReinforceFeedback, ShdExample, SurrogateLifReference, ThreeFactor,
+    REFERENCE_SEQUENCE_LEN,
 };
 
 use crate::config::{
@@ -1654,6 +1655,9 @@ fn run_spiking_condition(
     }
 
     let local_epochs = config.local_train_epochs();
+    let mut dfa_credit_buf = dfa_live_fb
+        .as_ref()
+        .map(|_| PostSynapticCredit::zeros(eng.num_cells()));
     let mut global_step = 0usize;
     for _epoch in 0..local_epochs {
         for (step, (seq, label)) in split.train.iter().enumerate() {
@@ -1699,6 +1703,7 @@ fn run_spiking_condition(
                 elig_preabsorb,
                 structured_target_teach,
                 dfa_live_fb.as_ref(),
+                dfa_credit_buf.as_mut(),
                 soft_wta_temp,
                 seed ^ (global_step as u64),
                 counterfactual,
@@ -1779,6 +1784,7 @@ fn run_spiking_condition(
             elig_preabsorb,
             structured_target_teach,
             dfa_live_fb.as_ref(),
+            dfa_credit_buf.as_mut(),
             soft_wta_temp,
             seed ^ 0x7E57_0000,
             counterfactual,
@@ -2073,6 +2079,7 @@ fn run_trial(
     elig_preabsorb: bool,
     structured_target_teach: bool,
     dfa_live_fb: Option<&FixedRandomFeedback>,
+    dfa_credit_buf: Option<&mut PostSynapticCredit>,
     soft_wta_temp: Option<f32>,
     soft_wta_seed: u64,
     counterfactual: Option<CounterfactualCredit>,
@@ -2345,9 +2352,9 @@ fn run_trial(
             None
         };
         if let Some(fb) = reinforce_fb {
-            plasticity_apps = learner.update_with_credit_counted(eng, &fb.credit(elig_scalar));
+            plasticity_apps = learner.update_with_credit_counted(eng, &fb.credit_view(elig_scalar));
         } else if let Some(ref mut fb) = b_learned_fb {
-            plasticity_apps = learner.update_with_credit_counted(eng, &fb.credit(elig_scalar));
+            plasticity_apps = learner.update_with_credit_counted(eng, &fb.credit_view(elig_scalar));
             let mut post_acts = vec![0.0f32; fb.weights().len()];
             for &c in &active_cells {
                 if (c as usize) < post_acts.len() {
@@ -2360,10 +2367,17 @@ fn run_trial(
             let p1 = policy;
             let p0 = 1.0 - p1;
             let errors = [1.0 - y1 - p0, y1 - p1];
-            let mut signal = fb.project(&errors);
-            signal.set(readout_0, errors[0]);
-            signal.set(readout_1, errors[1]);
-            plasticity_apps = learner.update_with_credit_counted(eng, &signal);
+            if let Some(signal) = dfa_credit_buf {
+                fb.project_into(&errors, signal);
+                signal.set(readout_0, errors[0]);
+                signal.set(readout_1, errors[1]);
+                plasticity_apps = learner.update_with_credit_counted(eng, signal);
+            } else {
+                let mut signal = fb.project(&errors);
+                signal.set(readout_0, errors[0]);
+                signal.set(readout_1, errors[1]);
+                plasticity_apps = learner.update_with_credit_counted(eng, &signal);
+            }
         } else {
             plasticity_apps = learner.update_counted(eng, Modulators::reward(reward));
         }
@@ -2395,7 +2409,7 @@ fn run_trial(
                             None
                         };
                         plasticity_apps = plasticity_apps.saturating_add(
-                            learner.update_with_credit_counted(eng, &fb.credit(1.0)),
+                            learner.update_with_credit_counted(eng, &fb.credit_view(1.0)),
                         );
                         if let (Some(hook), Some(before)) = (trace.as_mut(), w_before.as_ref()) {
                             let edges = collect_elig_edges(eng, before, TRACE_ELIG_EDGE_CAP);
@@ -3964,6 +3978,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 None,
                 None,
                 0,

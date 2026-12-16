@@ -49,10 +49,10 @@ pub use contrastive::ContrastiveWakeSleepLearner;
 pub use credit::{
     margin_weight, reinforce_term, CreditSignal, FixedRandomFeedback, LearnedReinforceFeedback,
     LearnedRpeCritic, MarginScaledCredit, MultiChannelComponents, MultiChannelNeuromodulator,
-    PostSynapticCredit, ReinforceFeedback, RunningMeanBaseline,
+    PostSynapticCredit, ReinforceFeedback, RunningMeanBaseline, ScaledFeedbackCredit,
 };
 pub use eligibility::{
-    decay, stdp, stdp_surrogate, DualEligibility, Eligibility, PlateauGatedEligibility,
+    decay, stdp, stdp_surrogate, stdp_ticks, DualEligibility, Eligibility, PlateauGatedEligibility,
     SurrogateEligibility,
 };
 pub use eprop_baseline::{EpropReference, DEFAULT_EPROP_BETA, EPROP_REFERENCE_LABEL};

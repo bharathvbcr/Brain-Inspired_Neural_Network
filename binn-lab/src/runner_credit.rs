@@ -320,6 +320,7 @@ struct ExactGraph {
     encoder: LatencyEncoder,
     learner: ThreeFactor,
     feedback: FixedRandomFeedback,
+    credit_buf: PostSynapticCredit,
     baseline: RunningMeanBaseline,
     readout_0: CellId,
     readout_1: CellId,
@@ -369,6 +370,7 @@ impl ExactGraph {
             encoder: LatencyEncoder::new(2, (config.base.sequence_len as Tick).max(1), 0),
             learner: ThreeFactor::new(config.base.eta, config.base.lambda, config.base.tau_e),
             feedback: FixedRandomFeedback::new(n_cells, 2, seed ^ 0xDFA0_5EED),
+            credit_buf: PostSynapticCredit::zeros(n_cells),
             baseline: RunningMeanBaseline::new(),
             readout_0,
             readout_1,
@@ -515,16 +517,16 @@ impl ExactGraph {
                         .update_counted(&mut self.engine, Modulators::reward(advantage));
                 }
                 CreditArm::EpropExactForward => {
-                    let signal = self.output_weight_credit(&trace);
+                    self.fill_output_weight_credit(&trace);
                     applications = self
                         .learner
-                        .update_with_credit_counted(&mut self.engine, &signal);
+                        .update_with_credit_counted(&mut self.engine, &self.credit_buf);
                 }
                 CreditArm::DfaExactForward => {
-                    let signal = self.dfa_credit(&trace);
+                    self.fill_dfa_credit(&trace);
                     applications = self
                         .learner
-                        .update_with_credit_counted(&mut self.engine, &signal);
+                        .update_with_credit_counted(&mut self.engine, &self.credit_buf);
                 }
                 CreditArm::SurrogateGradient => {
                     self.learner.observe_spikes(&mut self.engine);
@@ -582,11 +584,11 @@ impl ExactGraph {
         applications
     }
 
-    fn output_weight_credit(&self, trace: &TrialTrace) -> PostSynapticCredit {
+    fn fill_output_weight_credit(&mut self, trace: &TrialTrace) {
         let errors = output_error(trace);
-        let mut signal = PostSynapticCredit::zeros(self.engine.num_cells());
-        signal.set(self.readout_0, errors[0]);
-        signal.set(self.readout_1, errors[1]);
+        self.credit_buf.reset_zeros(self.engine.num_cells());
+        self.credit_buf.set(self.readout_0, errors[0]);
+        self.credit_buf.set(self.readout_1, errors[1]);
         for hidden in self.area.cells.clone() {
             let w0 = edge_index(&self.engine.conn, hidden, self.readout_0)
                 .map(|edge| self.engine.edge_w[edge])
@@ -594,17 +596,15 @@ impl ExactGraph {
             let w1 = edge_index(&self.engine.conn, hidden, self.readout_1)
                 .map(|edge| self.engine.edge_w[edge])
                 .unwrap_or(0.0);
-            signal.set(hidden, errors[0] * w0 + errors[1] * w1);
+            self.credit_buf.set(hidden, errors[0] * w0 + errors[1] * w1);
         }
-        signal
     }
 
-    fn dfa_credit(&self, trace: &TrialTrace) -> PostSynapticCredit {
+    fn fill_dfa_credit(&mut self, trace: &TrialTrace) {
         let errors = output_error(trace);
-        let mut signal = self.feedback.project(&errors);
-        signal.set(self.readout_0, errors[0]);
-        signal.set(self.readout_1, errors[1]);
-        signal
+        self.feedback.project_into(&errors, &mut self.credit_buf);
+        self.credit_buf.set(self.readout_0, errors[0]);
+        self.credit_buf.set(self.readout_1, errors[1]);
     }
 
     fn apply_surrogate_gradient(&mut self, trace: &TrialTrace, beta: f32) -> u64 {

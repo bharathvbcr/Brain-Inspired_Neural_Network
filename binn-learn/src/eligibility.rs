@@ -10,6 +10,8 @@
 //! STDP is the classic exponential nearest-neighbor kernel: pre-before-post
 //! (Δt = t_post − t_pre > 0) raises the trace; post-before-pre lowers it.
 
+use std::sync::OnceLock;
+
 use binn_core::Tick;
 use binn_engine::Synapse;
 
@@ -21,6 +23,45 @@ pub const A_MINUS: f32 = 1.0;
 pub const TAU_PLUS: f32 = 20.0;
 /// LTD time constant (ticks).
 pub const TAU_MINUS: f32 = 20.0;
+
+/// Integer tick cutoff beyond which `exp(-dt / TAU_PLUS)` underflows to exact `0.0` in `f32`.
+pub const STDP_LUT_LEN: usize = 2080;
+
+static STDP_LUT: OnceLock<[f32; STDP_LUT_LEN]> = OnceLock::new();
+
+#[inline]
+fn stdp_lut() -> &'static [f32; STDP_LUT_LEN] {
+    STDP_LUT.get_or_init(|| {
+        let mut lut = [0.0f32; STDP_LUT_LEN];
+        for (dt, slot) in lut.iter_mut().enumerate().skip(1) {
+            *slot = (-(dt as f32) / TAU_PLUS).exp();
+        }
+        lut
+    })
+}
+
+/// Integer-tick exponential STDP kernel on `(t_pre, t_post)`.
+///
+/// Uses a cached lookup table over `[1, 2080)` ticks and returns exact `0.0`
+/// when `t_pre == t_post` or `t_post.abs_diff(t_pre) >= 2080`.
+/// Bit-identical to [`stdp`] on all integer tick deltas where `t_post - t_pre`
+/// is exact in `f32` (and exact for large ticks without float cancellation).
+#[inline]
+pub fn stdp_ticks(t_pre: Tick, t_post: Tick) -> f32 {
+    if t_pre == t_post {
+        return 0.0;
+    }
+    let dt = t_post.abs_diff(t_pre);
+    if dt >= STDP_LUT_LEN as u64 {
+        return 0.0;
+    }
+    let mag = stdp_lut()[dt as usize];
+    if t_post > t_pre {
+        mag
+    } else {
+        -mag
+    }
+}
 
 /// Classic exponential STDP kernel on `dt = t_post − t_pre` (ticks as `f32`).
 ///
@@ -447,5 +488,40 @@ mod tests {
         assert_eq!(dsyn.eligibility.to_bits(), 0.0f32.to_bits());
         assert_eq!(dsyn.elig_slow.to_bits(), 0.0f32.to_bits());
         assert_eq!(dsyn.last_elig_update, 99);
+    }
+
+    #[test]
+    fn stdp_ticks_matches_scalar_stdp_bit_for_bit() {
+        assert_eq!(stdp_ticks(42, 42).to_bits(), stdp(0.0).to_bits());
+        assert_eq!(stdp_ticks(0, 0).to_bits(), 0.0f32.to_bits());
+
+        // Every integer tick delta in [1, 2080) must match scalar `stdp` bit-for-bit.
+        for dt in 1..STDP_LUT_LEN as u64 {
+            let ltp = stdp_ticks(100, 100 + dt);
+            let ltp_ref = stdp(dt as f32);
+            assert_eq!(
+                ltp.to_bits(),
+                ltp_ref.to_bits(),
+                "LTP bit mismatch at dt={dt}: got={ltp:?} ref={ltp_ref:?}"
+            );
+
+            let ltd = stdp_ticks(100 + dt, 100);
+            let ltd_ref = stdp(-(dt as f32));
+            assert_eq!(
+                ltd.to_bits(),
+                ltd_ref.to_bits(),
+                "LTD bit mismatch at dt={dt}: got={ltd:?} ref={ltd_ref:?}"
+            );
+        }
+
+        // Last nonzero subnormal is at dt = 2079; dt >= 2080 underflows to exact 0.0.
+        assert_ne!(stdp_ticks(0, 2079), 0.0);
+        assert_ne!(stdp_ticks(2079, 0), 0.0);
+        for dt in [2080u64, 2081, 5000, 1_000_000] {
+            assert_eq!(stdp_ticks(10, 10 + dt).to_bits(), 0.0f32.to_bits());
+            assert_eq!(stdp_ticks(10 + dt, 10).to_bits(), 0.0f32.to_bits());
+            assert_eq!(stdp(dt as f32), 0.0);
+            assert_eq!(stdp(-(dt as f32)), 0.0);
+        }
     }
 }

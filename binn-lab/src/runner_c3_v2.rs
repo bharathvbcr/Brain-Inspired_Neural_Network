@@ -323,6 +323,7 @@ struct C3ProductionGraph {
     engine: Engine,
     learner: ThreeFactor,
     feedback: FixedRandomFeedback,
+    credit_buf: PostSynapticCredit,
     baseline: RunningMeanBaseline,
     depth: usize,
     n_states: usize,
@@ -362,6 +363,7 @@ impl C3ProductionGraph {
         Self {
             learner: ThreeFactor::new(config.eta, config.lambda, config.tau_e),
             feedback: FixedRandomFeedback::new(n_cells, config.n_states, seed ^ 0xDFA0_C3F2),
+            credit_buf: PostSynapticCredit::zeros(n_cells),
             baseline: RunningMeanBaseline::new(),
             engine,
             depth,
@@ -455,16 +457,16 @@ impl C3ProductionGraph {
                         .update_counted(&mut self.engine, Modulators::reward(advantage));
                 }
                 C3V2Arm::Eprop => {
-                    let signal = self.eprop_credit(&trace);
+                    self.fill_eprop_credit(&trace);
                     applications = self
                         .learner
-                        .update_with_credit_counted(&mut self.engine, &signal);
+                        .update_with_credit_counted(&mut self.engine, &self.credit_buf);
                 }
                 C3V2Arm::Dfa => {
-                    let signal = self.dfa_credit(&trace);
+                    self.fill_dfa_credit(&trace);
                     applications = self
                         .learner
-                        .update_with_credit_counted(&mut self.engine, &signal);
+                        .update_with_credit_counted(&mut self.engine, &self.credit_buf);
                 }
                 C3V2Arm::MatchedGradient => {
                     // Consume the shared forward spikes. Supervised target
@@ -485,13 +487,14 @@ impl C3ProductionGraph {
             }
             let _ = self.engine.step_until(correction_at);
             if arm == C3V2Arm::MatchedGradient {
-                let mut signal = PostSynapticCredit::zeros(self.engine.num_cells());
+                self.credit_buf.reset_zeros(self.engine.num_cells());
                 for layer in &trace.layers {
-                    signal.set(self.output(layer.layer, layer.true_next), 1.0);
+                    let out = self.output(layer.layer, layer.true_next);
+                    self.credit_buf.set(out, 1.0);
                 }
                 applications = applications.saturating_add(
                     self.learner
-                        .update_with_credit_counted(&mut self.engine, &signal),
+                        .update_with_credit_counted(&mut self.engine, &self.credit_buf),
                 );
             } else {
                 self.learner.observe_spikes(&mut self.engine);
@@ -527,7 +530,7 @@ impl C3ProductionGraph {
             .collect()
     }
 
-    fn eprop_credit(&self, trace: &DepthTrace) -> PostSynapticCredit {
+    fn fill_eprop_credit(&mut self, trace: &DepthTrace) {
         let mut layer_signal = vec![vec![0.0f32; self.n_states]; self.depth];
         layer_signal[self.depth - 1] = self.terminal_error(trace);
         for layer in (0..self.depth - 1).rev() {
@@ -544,22 +547,22 @@ impl C3ProductionGraph {
                 }
             }
         }
-        let mut signal = PostSynapticCredit::zeros(self.engine.num_cells());
+        self.credit_buf.reset_zeros(self.engine.num_cells());
         for (layer, values) in layer_signal.iter().enumerate() {
             for (state, value) in values.iter().enumerate() {
-                signal.set(self.output(layer, state), *value);
+                let out = self.output(layer, state);
+                self.credit_buf.set(out, *value);
             }
         }
-        signal
     }
 
-    fn dfa_credit(&self, trace: &DepthTrace) -> PostSynapticCredit {
+    fn fill_dfa_credit(&mut self, trace: &DepthTrace) {
         let terminal = self.terminal_error(trace);
-        let mut signal = self.feedback.project(&terminal);
+        self.feedback.project_into(&terminal, &mut self.credit_buf);
         for (state, value) in terminal.iter().enumerate() {
-            signal.set(self.output(self.depth - 1, state), *value);
+            let out = self.output(self.depth - 1, state);
+            self.credit_buf.set(out, *value);
         }
-        signal
     }
 }
 
