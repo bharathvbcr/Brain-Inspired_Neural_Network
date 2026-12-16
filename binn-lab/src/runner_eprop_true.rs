@@ -194,6 +194,7 @@ struct TrueEpropGraph {
     t_cursor: Tick,
     /// Set when hybrid path calls STDP absorb (test introspection).
     stdp_absorb_used: bool,
+    credit_buf: PostSynapticCredit,
 }
 
 impl TrueEpropGraph {
@@ -225,6 +226,7 @@ impl TrueEpropGraph {
             eta: config.base.eta,
             t_cursor: 0,
             stdp_absorb_used: false,
+            credit_buf: PostSynapticCredit::zeros(n_cells),
         }
     }
 
@@ -345,11 +347,11 @@ impl TrueEpropGraph {
                     applications = self.apply_true_surrogate_eprop(&trace, beta);
                 }
                 EpropTrueArm::HybridStdp => {
-                    let signal = self.output_weight_credit(&trace);
+                    self.fill_output_weight_credit(&trace);
                     self.stdp_absorb_used = true;
                     applications = self
                         .learner
-                        .update_with_credit_counted(&mut self.engine, &signal);
+                        .update_with_credit_counted(&mut self.engine, &self.credit_buf);
                 }
             }
             clear_eligibility(&mut self.engine);
@@ -432,11 +434,11 @@ impl TrueEpropGraph {
         changed
     }
 
-    fn output_weight_credit(&self, trace: &TrialTrace) -> PostSynapticCredit {
+    fn fill_output_weight_credit(&mut self, trace: &TrialTrace) {
         let errors = output_error(trace);
-        let mut signal = PostSynapticCredit::zeros(self.engine.num_cells());
-        signal.set(self.readout_0, errors[0]);
-        signal.set(self.readout_1, errors[1]);
+        self.credit_buf.reset_zeros(self.engine.num_cells());
+        self.credit_buf.set(self.readout_0, errors[0]);
+        self.credit_buf.set(self.readout_1, errors[1]);
         for hidden in self.area.cells.clone() {
             let w0 = edge_index(&self.engine.conn, hidden, self.readout_0)
                 .map(|edge| self.engine.edge_w[edge])
@@ -444,9 +446,8 @@ impl TrueEpropGraph {
             let w1 = edge_index(&self.engine.conn, hidden, self.readout_1)
                 .map(|edge| self.engine.edge_w[edge])
                 .unwrap_or(0.0);
-            signal.set(hidden, errors[0] * w0 + errors[1] * w1);
+            self.credit_buf.set(hidden, errors[0] * w0 + errors[1] * w1);
         }
-        signal
     }
 }
 

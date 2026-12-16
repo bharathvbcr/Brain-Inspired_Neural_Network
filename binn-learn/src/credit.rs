@@ -102,6 +102,57 @@ impl PostSynapticCredit {
     pub fn values(&self) -> &[f32] {
         &self.values
     }
+
+    /// Reset all entries to `0.0` for `n_cells`, reusing existing heap capacity.
+    pub fn reset_zeros(&mut self, n_cells: usize) {
+        if self.values.len() == n_cells {
+            self.values.fill(0.0);
+        } else {
+            self.values.clear();
+            self.values.resize(n_cells, 0.0);
+        }
+    }
+}
+
+/// Zero-allocation borrowed view of `weights[post] * scale` implementing [`CreditSignal`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScaledFeedbackCredit<'a> {
+    weights: &'a [f32],
+    scale: f32,
+    guaranteed_finite: bool,
+}
+
+impl ScaledFeedbackCredit<'_> {
+    /// Number of addressable postsynaptic cells.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.weights.len()
+    }
+
+    /// Whether no postsynaptic cells are addressed.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.weights.is_empty()
+    }
+}
+
+impl CreditSignal for ScaledFeedbackCredit<'_> {
+    #[inline]
+    fn for_post(&self, post: CellId) -> f32 {
+        self.weights
+            .get(post as usize)
+            .map_or(0.0, |&b| b * self.scale)
+    }
+
+    #[inline]
+    fn is_guaranteed_finite(&self) -> bool {
+        self.guaranteed_finite
+    }
+}
+
+#[inline]
+fn max_abs(values: &[f32]) -> f32 {
+    values.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()))
 }
 
 impl CreditSignal for PostSynapticCredit {
@@ -185,8 +236,9 @@ impl FixedRandomFeedback {
         }
     }
 
-    /// Project one output-error vector into per-postsynaptic credit.
-    pub fn project(&self, output_error: &[f32]) -> PostSynapticCredit {
+    /// Project one output-error vector into an existing [`PostSynapticCredit`] buffer,
+    /// reusing its heap allocation.
+    pub fn project_into(&self, output_error: &[f32], out: &mut PostSynapticCredit) {
         assert_eq!(
             output_error.len(),
             self.n_outputs,
@@ -196,16 +248,26 @@ impl FixedRandomFeedback {
             output_error.iter().all(|x| x.is_finite()),
             "DFA output errors must be finite"
         );
-        let mut values = vec![0.0f32; self.n_posts];
-        for (post, value) in values.iter_mut().enumerate() {
+        out.values.resize(self.n_posts, 0.0);
+        for (post, value) in out.values.iter_mut().enumerate() {
             let row = &self.weights[post * self.n_outputs..(post + 1) * self.n_outputs];
-            *value = row
+            let sum: f32 = row
                 .iter()
                 .zip(output_error.iter())
                 .map(|(w, e)| w * e)
                 .sum();
+            assert!(sum.is_finite(), "credit values must be finite");
+            *value = sum;
         }
-        PostSynapticCredit::from_values(values)
+    }
+
+    /// Project one output-error vector into per-postsynaptic credit.
+    pub fn project(&self, output_error: &[f32]) -> PostSynapticCredit {
+        let mut out = PostSynapticCredit {
+            values: Vec::with_capacity(self.n_posts),
+        };
+        self.project_into(output_error, &mut out);
+        out
     }
 
     /// Immutable feedback weights; exposed for preregistration verification.
@@ -225,6 +287,7 @@ impl FixedRandomFeedback {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReinforceFeedback {
     weights: Vec<f32>,
+    max_abs_weight: f32,
 }
 
 impl ReinforceFeedback {
@@ -238,8 +301,12 @@ impl ReinforceFeedback {
             "reinforce feedback requires at least one postsynaptic cell"
         );
         let mut rng = Rng::new(seed ^ Self::SEED_MIX);
-        let weights = (0..n_posts).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
-        Self { weights }
+        let weights: Vec<f32> = (0..n_posts).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        let max_abs_weight = max_abs(&weights);
+        Self {
+            weights,
+            max_abs_weight,
+        }
     }
 
     /// Wrap already-drawn finite feedback weights (tests / replay).
@@ -252,13 +319,43 @@ impl ReinforceFeedback {
             weights.iter().all(|x| x.is_finite()),
             "reinforce feedback weights must be finite"
         );
-        Self { weights }
+        let max_abs_weight = max_abs(&weights);
+        Self {
+            weights,
+            max_abs_weight,
+        }
+    }
+
+    /// Zero-allocation borrowed credit view `B_i · directional`.
+    #[inline]
+    pub fn credit_view(&self, directional: f32) -> ScaledFeedbackCredit<'_> {
+        assert!(directional.is_finite(), "directional term must be finite");
+        let guaranteed_finite = (self.max_abs_weight * directional.abs()).is_finite();
+        ScaledFeedbackCredit {
+            weights: &self.weights,
+            scale: directional,
+            guaranteed_finite,
+        }
+    }
+
+    /// Fill `out` with per-postsynaptic credit `B_i · directional`, reusing its allocation.
+    pub fn credit_into(&self, directional: f32, out: &mut PostSynapticCredit) {
+        assert!(directional.is_finite(), "directional term must be finite");
+        out.values.resize(self.weights.len(), 0.0);
+        for (dst, &b) in out.values.iter_mut().zip(self.weights.iter()) {
+            let v = b * directional;
+            assert!(v.is_finite(), "credit values must be finite");
+            *dst = v;
+        }
     }
 
     /// Per-postsynaptic credit `B_i · directional` (typically [`reinforce_term`]).
     pub fn credit(&self, directional: f32) -> PostSynapticCredit {
-        assert!(directional.is_finite(), "directional term must be finite");
-        PostSynapticCredit::from_values(self.weights.iter().map(|b| b * directional).collect())
+        let mut out = PostSynapticCredit {
+            values: Vec::with_capacity(self.weights.len()),
+        };
+        self.credit_into(directional, &mut out);
+        out
     }
 
     /// Immutable feedback weights (preregistration / determinism).
@@ -334,6 +431,7 @@ impl LearnedRpeCritic {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LearnedReinforceFeedback {
     weights: Vec<f32>,
+    max_abs_weight: f32,
     pub lr_b: f32,
 }
 
@@ -341,22 +439,52 @@ impl LearnedReinforceFeedback {
     pub fn new(n_posts: usize, seed: u64, lr_b: f32) -> Self {
         let base = ReinforceFeedback::new(n_posts, seed);
         Self {
-            weights: base.weights().to_vec(),
+            max_abs_weight: base.max_abs_weight,
+            weights: base.weights,
             lr_b,
         }
     }
 
-    pub fn credit(&self, directional: f32) -> PostSynapticCredit {
+    /// Zero-allocation borrowed credit view `B_i · directional`.
+    #[inline]
+    pub fn credit_view(&self, directional: f32) -> ScaledFeedbackCredit<'_> {
         assert!(directional.is_finite(), "directional term must be finite");
-        PostSynapticCredit::from_values(self.weights.iter().map(|b| b * directional).collect())
+        let guaranteed_finite = (self.max_abs_weight * directional.abs()).is_finite();
+        ScaledFeedbackCredit {
+            weights: &self.weights,
+            scale: directional,
+            guaranteed_finite,
+        }
+    }
+
+    /// Fill `out` with per-postsynaptic credit `B_i · directional`, reusing its allocation.
+    pub fn credit_into(&self, directional: f32, out: &mut PostSynapticCredit) {
+        assert!(directional.is_finite(), "directional term must be finite");
+        out.values.resize(self.weights.len(), 0.0);
+        for (dst, &b) in out.values.iter_mut().zip(self.weights.iter()) {
+            let v = b * directional;
+            assert!(v.is_finite(), "credit values must be finite");
+            *dst = v;
+        }
+    }
+
+    pub fn credit(&self, directional: f32) -> PostSynapticCredit {
+        let mut out = PostSynapticCredit {
+            values: Vec::with_capacity(self.weights.len()),
+        };
+        self.credit_into(directional, &mut out);
+        out
     }
 
     pub fn update(&mut self, directional: f32, post_activities: &[f32]) {
         assert_eq!(post_activities.len(), self.weights.len());
+        let mut max_w = 0.0f32;
         for (b, &act) in self.weights.iter_mut().zip(post_activities.iter()) {
             let db = self.lr_b * directional * act;
             *b = (*b + db).clamp(-1.0, 1.0);
+            max_w = max_w.max(b.abs());
         }
+        self.max_abs_weight = max_w;
     }
 
     pub fn weights(&self) -> &[f32] {
@@ -600,23 +728,57 @@ impl MultiChannelNeuromodulator {
         }
     }
 
-    pub fn compute_signal(
+    /// Compute the combined multi-channel credit signal into `out` in a single pass,
+    /// reusing `out`'s heap allocation.
+    pub fn compute_signal_into(
         &self,
         _reward: f32,
         rpe: f32,
         v_soma: &[f32],
         theta: f32,
         beta: f32,
-    ) -> PostSynapticCredit {
-        let components = self.components(rpe, v_soma, theta, beta);
-        let mut credit = PostSynapticCredit::zeros(v_soma.len());
-        for i in 0..v_soma.len() {
-            let total_signal = self.da_weight * components.dopamine.for_post(i as u32)
-                + self.ach_weight * components.acetylcholine.for_post(i as u32)
-                + self.ne_weight * components.noradrenaline.for_post(i as u32);
-            credit.set(i as u32, total_signal);
-        }
+        out: &mut PostSynapticCredit,
+    ) {
+        assert!(rpe.is_finite(), "RPE must be finite");
+        assert!(theta.is_finite(), "threshold must be finite");
+        assert!(
+            beta.is_finite() && beta > 0.0,
+            "surrogate beta must be finite and positive"
+        );
+        let weights = self.feedback.weights();
+        assert_eq!(
+            v_soma.len(),
+            weights.len(),
+            "somatic-voltage width must match feedback width"
+        );
 
+        let rpe_abs = rpe.abs();
+        out.values.resize(v_soma.len(), 0.0);
+        for i in 0..v_soma.len() {
+            let da_i = weights[i] * rpe;
+            assert!(da_i.is_finite(), "credit values must be finite");
+            let ach = 1.0 / (1.0 + beta * (v_soma[i] - theta).abs()).powi(2);
+            let ach_i = ach * da_i;
+            let ne_i = rpe_abs * da_i;
+            let total_signal =
+                self.da_weight * da_i + self.ach_weight * ach_i + self.ne_weight * ne_i;
+            assert!(total_signal.is_finite(), "credit value must be finite");
+            out.values[i] = total_signal;
+        }
+    }
+
+    pub fn compute_signal(
+        &self,
+        reward: f32,
+        rpe: f32,
+        v_soma: &[f32],
+        theta: f32,
+        beta: f32,
+    ) -> PostSynapticCredit {
+        let mut credit = PostSynapticCredit {
+            values: Vec::with_capacity(v_soma.len()),
+        };
+        self.compute_signal_into(reward, rpe, v_soma, theta, beta, &mut credit);
         credit
     }
 }
@@ -893,5 +1055,86 @@ mod tests_extra {
         assert_eq!(margin_weight(5.0, 5.0, 0.0), 0.0);
         assert_eq!(margin_weight(5.0, 5.0, f32::NAN), 0.0);
         assert_eq!(margin_weight(f32::NAN, 5.0, sigma), 0.0);
+    }
+
+    #[test]
+    fn credit_view_and_reuse_apis_match_allocating_paths_bit_for_bit() {
+        // ReinforceFeedback: credit_view and credit_into vs credit.
+        let rfb = ReinforceFeedback::new(32, 999);
+        let directional = reinforce_term(1.0, 1.0, 0.37);
+        let owned = rfb.credit(directional);
+        let view = rfb.credit_view(directional);
+        assert!(view.is_guaranteed_finite());
+        assert_eq!(view.len(), 32);
+        assert!(!view.is_empty());
+        let mut reused = PostSynapticCredit::zeros(4);
+        rfb.credit_into(directional, &mut reused);
+        for post in 0..35u32 {
+            assert_eq!(
+                view.for_post(post).to_bits(),
+                owned.for_post(post).to_bits()
+            );
+            assert_eq!(
+                reused.for_post(post).to_bits(),
+                owned.for_post(post).to_bits()
+            );
+        }
+
+        // Overflow guard: max_abs_weight * scale.abs() overflowing to Inf must report !is_guaranteed_finite.
+        let huge_fb = ReinforceFeedback::from_weights(vec![2.0, -0.5]);
+        let overflow_view = huge_fb.credit_view(f32::MAX);
+        assert!(!overflow_view.is_guaranteed_finite());
+        assert!(overflow_view.for_post(0).is_infinite());
+
+        // LearnedReinforceFeedback: credit_view and credit_into after update.
+        let mut lfb = LearnedReinforceFeedback::new(16, 42, 0.15);
+        let acts: Vec<f32> = (0..16).map(|i| (i as f32) * 0.1).collect();
+        lfb.update(-0.6, &acts);
+        let l_owned = lfb.credit(-0.45);
+        let l_view = lfb.credit_view(-0.45);
+        assert!(l_view.is_guaranteed_finite());
+        lfb.credit_into(-0.45, &mut reused);
+        for post in 0..18u32 {
+            assert_eq!(
+                l_view.for_post(post).to_bits(),
+                l_owned.for_post(post).to_bits()
+            );
+            assert_eq!(
+                reused.for_post(post).to_bits(),
+                l_owned.for_post(post).to_bits()
+            );
+        }
+
+        // FixedRandomFeedback: project_into vs project, plus reset_zeros capacity reuse.
+        let dfa = FixedRandomFeedback::new(24, 3, 77);
+        let err = [-0.25f32, 0.5, -0.75];
+        let proj_owned = dfa.project(&err);
+        let mut proj_buf = PostSynapticCredit::zeros(24);
+        let ptr_before = proj_buf.values().as_ptr();
+        dfa.project_into(&err, &mut proj_buf);
+        assert_eq!(proj_buf.values().as_ptr(), ptr_before);
+        for (a, b) in proj_buf.values().iter().zip(proj_owned.values().iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        proj_buf.reset_zeros(24);
+        assert_eq!(proj_buf.values().as_ptr(), ptr_before);
+        assert!(proj_buf.values().iter().all(|&x| x.to_bits() == 0));
+
+        // MultiChannelNeuromodulator: compute_signal_into matches components-based sum bit-for-bit.
+        let mc = MultiChannelNeuromodulator::new(16, 123, 0.05);
+        let v_soma: Vec<f32> = (0..16).map(|i| (i as f32) * 0.12 - 0.5).collect();
+        let comps = mc.components(0.65, &v_soma, 1.0, 4.0);
+        let sig_owned = mc.compute_signal(1.0, 0.65, &v_soma, 1.0, 4.0);
+        let mut sig_buf = PostSynapticCredit::zeros(16);
+        let sig_ptr = sig_buf.values().as_ptr();
+        mc.compute_signal_into(1.0, 0.65, &v_soma, 1.0, 4.0, &mut sig_buf);
+        assert_eq!(sig_buf.values().as_ptr(), sig_ptr);
+        for i in 0..16 {
+            let expected = mc.da_weight * comps.dopamine.for_post(i as u32)
+                + mc.ach_weight * comps.acetylcholine.for_post(i as u32)
+                + mc.ne_weight * comps.noradrenaline.for_post(i as u32);
+            assert_eq!(sig_owned.for_post(i as u32).to_bits(), expected.to_bits());
+            assert_eq!(sig_buf.for_post(i as u32).to_bits(), expected.to_bits());
+        }
     }
 }

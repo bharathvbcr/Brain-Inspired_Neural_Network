@@ -283,6 +283,7 @@ struct DfaSpikeGraph {
     encoder: LatencyEncoder,
     learner: ThreeFactor,
     feedback: FixedRandomFeedback,
+    credit_buf: PostSynapticCredit,
     readout_0: CellId,
     readout_1: CellId,
     n_in: usize,
@@ -319,6 +320,7 @@ impl DfaSpikeGraph {
             encoder: LatencyEncoder::new(2, (config.base.sequence_len as Tick).max(1), 0),
             learner: ThreeFactor::new(config.base.eta, config.base.lambda, config.base.tau_e),
             feedback: FixedRandomFeedback::new(n_cells, 2, seed ^ 0xDFA0_5EED),
+            credit_buf: PostSynapticCredit::zeros(n_cells),
             readout_0,
             readout_1,
             n_in,
@@ -450,11 +452,11 @@ impl DfaSpikeGraph {
                     applications = self.apply_true_dfa(&trace, beta);
                 }
                 DfaSpikeArm::HybridStdpDfa => {
-                    let signal = self.dfa_credit(&trace);
+                    self.fill_dfa_credit(&trace);
                     self.stdp_absorb_used = true;
                     applications = self
                         .learner
-                        .update_with_credit_counted(&mut self.engine, &signal);
+                        .update_with_credit_counted(&mut self.engine, &self.credit_buf);
                 }
                 DfaSpikeArm::SurrogateGradient => {
                     applications = self.apply_surrogate_gradient(&trace, beta);
@@ -492,7 +494,7 @@ impl DfaSpikeGraph {
     /// True graded DFA: fixed-random B × output error × σ′ · pre; no STDP.
     fn apply_true_dfa(&mut self, trace: &TrialTrace, beta: f32) -> u64 {
         let errors = output_error(trace);
-        let dfa = self.feedback.project(&errors);
+        self.feedback.project_into(&errors, &mut self.credit_buf);
         let winner_set: std::collections::BTreeSet<CellId> =
             trace.winners.iter().copied().collect();
         let score_map: BTreeMap<CellId, f32> = trace.scores.iter().copied().collect();
@@ -505,7 +507,7 @@ impl DfaSpikeGraph {
         let lr = self.eta;
 
         for hidden in self.area.cells.clone() {
-            let hidden_error = dfa.for_post(hidden);
+            let hidden_error = self.credit_buf.for_post(hidden);
             let score = score_map.get(&hidden).copied().unwrap_or(0.0);
             let surrogate = 1.0 / (1.0 + beta * (score - cutoff).abs()).powi(2);
             for input in 0..self.n_in as CellId {
@@ -569,12 +571,11 @@ impl DfaSpikeGraph {
         apply_weight_updates(&mut self.engine, &updates)
     }
 
-    fn dfa_credit(&self, trace: &TrialTrace) -> PostSynapticCredit {
+    fn fill_dfa_credit(&mut self, trace: &TrialTrace) {
         let errors = output_error(trace);
-        let mut signal = self.feedback.project(&errors);
-        signal.set(self.readout_0, errors[0]);
-        signal.set(self.readout_1, errors[1]);
-        signal
+        self.feedback.project_into(&errors, &mut self.credit_buf);
+        self.credit_buf.set(self.readout_0, errors[0]);
+        self.credit_buf.set(self.readout_1, errors[1]);
     }
 }
 

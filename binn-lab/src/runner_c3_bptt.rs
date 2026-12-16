@@ -237,6 +237,7 @@ impl FrozenDepthSplit {
 struct C3BpttGraph {
     engine: Engine,
     learner: ThreeFactor,
+    credit_buf: PostSynapticCredit,
     depth: usize,
     n_states: usize,
     n_operations: usize,
@@ -272,6 +273,7 @@ impl C3BpttGraph {
         engine.set_connectivity(conn, weights);
         Self {
             learner: ThreeFactor::new(config.eta, config.lambda, config.tau_e),
+            credit_buf: PostSynapticCredit::zeros(n_cells),
             engine,
             depth,
             n_states: config.n_states,
@@ -360,13 +362,14 @@ impl C3BpttGraph {
                     self.learner.observe_spikes(&mut self.engine);
                     clear_eligibility(&mut self.engine);
                     applications = applications.saturating_add(self.apply_oracle_pulses(&trace));
-                    let mut signal = PostSynapticCredit::zeros(self.engine.num_cells());
+                    self.credit_buf.reset_zeros(self.engine.num_cells());
                     for layer in &trace.layers {
-                        signal.set(self.output(layer.layer, layer.true_next), 1.0);
+                        let out = self.output(layer.layer, layer.true_next);
+                        self.credit_buf.set(out, 1.0);
                     }
                     applications = applications.saturating_add(
                         self.learner
-                            .update_with_credit_counted(&mut self.engine, &signal),
+                            .update_with_credit_counted(&mut self.engine, &self.credit_buf),
                     );
                     clear_eligibility(&mut self.engine);
                 }

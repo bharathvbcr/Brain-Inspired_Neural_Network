@@ -58,6 +58,47 @@ pub trait Learner {
     fn update(&mut self, engine: &mut Engine, m: Modulators);
 }
 
+/// Number of integer tick deltas cached in [`DecayLut`].
+const DECAY_LUT_LEN: usize = 512;
+
+/// Per-`tau_e` exponential decay lookup table for dirty-edge STDP updates.
+#[derive(Clone, Debug)]
+struct DecayLut {
+    tau_e: f32,
+    tau_e_bits: u32,
+    factors: Vec<f32>,
+}
+
+impl DecayLut {
+    fn new(tau_e: f32) -> Self {
+        assert!(tau_e > 0.0, "tau_e must be positive");
+        let factors = (0..DECAY_LUT_LEN)
+            .map(|dt| (-(dt as f32) / tau_e).exp())
+            .collect();
+        Self {
+            tau_e,
+            tau_e_bits: tau_e.to_bits(),
+            factors,
+        }
+    }
+
+    #[inline]
+    fn decay_to(&self, syn: &mut binn_engine::Synapse, t: Tick) {
+        if t > syn.last_elig_update {
+            let dt = t - syn.last_elig_update;
+            let e = syn.eligibility;
+            if e != 0.0 || !self.tau_e.is_finite() {
+                if dt < self.factors.len() as u64 {
+                    syn.eligibility = e * self.factors[dt as usize];
+                } else {
+                    syn.eligibility = eligibility::decay(e, dt as f32, self.tau_e);
+                }
+            }
+        }
+        syn.last_elig_update = t;
+    }
+}
+
 /// Online three-factor learner: eligibility × modulator − weight decay.
 #[derive(Clone, Debug)]
 pub struct ThreeFactor {
@@ -74,6 +115,8 @@ pub struct ThreeFactor {
     last_spike: Vec<Option<Tick>>,
     /// Near-miss events to fold into the next absorb, then drained.
     pending_candidates: Vec<CandidateSpike>,
+    /// Cached per-`tau_e` decay factors; invalidated if `tau_e.to_bits()` changes.
+    decay_lut: Option<DecayLut>,
 }
 
 impl ThreeFactor {
@@ -90,6 +133,7 @@ impl ThreeFactor {
             spike_cursor: 0,
             last_spike: Vec::new(),
             pending_candidates: Vec::new(),
+            decay_lut: None,
         }
     }
 
@@ -112,6 +156,10 @@ impl ThreeFactor {
         std::mem::size_of::<Self>()
             + self.last_spike.capacity() * std::mem::size_of::<Option<Tick>>()
             + self.pending_candidates.capacity() * std::mem::size_of::<CandidateSpike>()
+            + self
+                .decay_lut
+                .as_ref()
+                .map_or(0, |lut| lut.factors.capacity() * std::mem::size_of::<f32>())
     }
 
     /// Number of cells tracked by the last-spike table.
@@ -189,7 +237,16 @@ impl ThreeFactor {
     fn absorb_spikes(&mut self, engine: &mut Engine) {
         let n = engine.num_cells();
         self.ensure_cells(n);
-        let elig = Eligibility::new(self.tau_e);
+        assert!(self.tau_e > 0.0, "tau_e must be positive");
+        let tau_bits = self.tau_e.to_bits();
+        if self
+            .decay_lut
+            .as_ref()
+            .is_none_or(|lut| lut.tau_e_bits != tau_bits)
+        {
+            self.decay_lut = Some(DecayLut::new(self.tau_e));
+        }
+        let decay_lut = self.decay_lut.as_ref().expect("decay LUT initialized");
 
         if self.pending_candidates.is_empty() {
             let (spike_log, conn, conn_rev, syn) = engine.spikes_and_topology_with_syn_mut();
@@ -206,7 +263,7 @@ impl ThreeFactor {
                         conn,
                         conn_rev,
                         &mut self.last_spike,
-                        &elig,
+                        decay_lut,
                         sp.cell,
                         sp.t,
                     );
@@ -217,7 +274,15 @@ impl ThreeFactor {
                 tail.iter().map(|sp| (sp.cell, sp.t)).collect();
             new_spikes.sort_by_key(|&(_, t)| t);
             for (cell, t) in new_spikes {
-                apply_spike_stdp(syn, conn, conn_rev, &mut self.last_spike, &elig, cell, t);
+                apply_spike_stdp(
+                    syn,
+                    conn,
+                    conn_rev,
+                    &mut self.last_spike,
+                    decay_lut,
+                    cell,
+                    t,
+                );
             }
             return;
         }
@@ -259,9 +324,17 @@ impl ThreeFactor {
 
         for (t, is_candidate, cell, scale) in events {
             if is_candidate == 0 {
-                apply_spike_stdp(syn, conn, conn_rev, &mut self.last_spike, &elig, cell, t);
+                apply_spike_stdp(
+                    syn,
+                    conn,
+                    conn_rev,
+                    &mut self.last_spike,
+                    decay_lut,
+                    cell,
+                    t,
+                );
             } else {
-                apply_candidate_stdp(syn, conn_rev, &self.last_spike, &elig, cell, t, scale);
+                apply_candidate_stdp(syn, conn_rev, &self.last_spike, decay_lut, cell, t, scale);
             }
         }
         self.pending_candidates.clear();
@@ -406,7 +479,7 @@ fn apply_spike_stdp(
     conn: &Csr,
     conn_rev: &Csc,
     last_spike: &mut [Option<Tick>],
-    elig: &Eligibility,
+    decay_lut: &DecayLut,
     cell: CellId,
     t: Tick,
 ) {
@@ -421,18 +494,18 @@ fn apply_spike_stdp(
             for e in start..end {
                 let post = conn.col[e] as usize;
                 let syn = &mut items[e];
-                elig.decay_to(syn, t);
+                decay_lut.decay_to(syn, t);
                 if let Some(t_post) = last_spike[post] {
-                    syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
+                    syn.eligibility += eligibility::stdp_ticks(t, t_post);
                 }
             }
         }
         if c < conn_rev.ncols() {
             for (pre, edge) in conn_rev.incoming(c) {
                 let syn = &mut items[edge as usize];
-                elig.decay_to(syn, t);
+                decay_lut.decay_to(syn, t);
                 if let Some(t_pre) = last_spike[pre as usize] {
-                    syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
+                    syn.eligibility += eligibility::stdp_ticks(t_pre, t);
                 }
             }
         }
@@ -446,15 +519,14 @@ fn apply_spike_stdp(
         let end = conn.row_ptr[c + 1] as usize;
         for e in start..end {
             let post = conn.col[e] as usize;
-            if let Some(t_post) = last_spike[post] {
+            let contrib = last_spike[post].map_or(0.0, |t_post| eligibility::stdp_ticks(t, t_post));
+            if contrib != 0.0 {
                 let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
-                syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
+                decay_lut.decay_to(syn, t);
+                syn.eligibility += contrib;
             } else if syns.is_elig_dirty(e) {
                 let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
-            } else {
-                syns.stamp_clean_elig_time(e, t);
+                decay_lut.decay_to(syn, t);
             }
         }
     }
@@ -463,15 +535,15 @@ fn apply_spike_stdp(
     if c < conn_rev.ncols() {
         for (pre, edge) in conn_rev.incoming(c) {
             let e = edge as usize;
-            if let Some(t_pre) = last_spike[pre as usize] {
+            let contrib =
+                last_spike[pre as usize].map_or(0.0, |t_pre| eligibility::stdp_ticks(t_pre, t));
+            if contrib != 0.0 {
                 let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
-                syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
+                decay_lut.decay_to(syn, t);
+                syn.eligibility += contrib;
             } else if syns.is_elig_dirty(e) {
                 let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
-            } else {
-                syns.stamp_clean_elig_time(e, t);
+                decay_lut.decay_to(syn, t);
             }
         }
     }
@@ -500,7 +572,7 @@ fn apply_candidate_stdp(
     syns: &mut binn_engine::Synapses,
     conn_rev: &Csc,
     last_spike: &[Option<Tick>],
-    elig: &Eligibility,
+    decay_lut: &DecayLut,
     cell: CellId,
     t: Tick,
     scale: f32,
@@ -514,24 +586,24 @@ fn apply_candidate_stdp(
         let items = syns.as_mut_slice_for_all_dirty_elig();
         for (pre, edge) in conn_rev.incoming(c) {
             let syn = &mut items[edge as usize];
-            elig.decay_to(syn, t);
+            decay_lut.decay_to(syn, t);
             if let Some(t_pre) = last_spike[pre as usize] {
-                syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
+                syn.eligibility += scale * eligibility::stdp_ticks(t_pre, t);
             }
         }
         return;
     }
     for (pre, edge) in conn_rev.incoming(c) {
         let e = edge as usize;
-        if let Some(t_pre) = last_spike[pre as usize] {
+        let contrib =
+            last_spike[pre as usize].map_or(0.0, |t_pre| scale * eligibility::stdp_ticks(t_pre, t));
+        if contrib != 0.0 {
             let syn = syns.touch_elig(e);
-            elig.decay_to(syn, t);
-            syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
+            decay_lut.decay_to(syn, t);
+            syn.eligibility += contrib;
         } else if syns.is_elig_dirty(e) {
             let syn = syns.touch_elig(e);
-            elig.decay_to(syn, t);
-        } else {
-            syns.stamp_clean_elig_time(e, t);
+            decay_lut.decay_to(syn, t);
         }
     }
 }
@@ -1253,5 +1325,83 @@ mod tests {
         learner.apply_weights(&mut fast_nan, &nan_mod, 25);
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
+    }
+
+    #[test]
+    fn sparse_zero_skip_and_lut_match_all_dirty_and_scalar_bit_for_bit() {
+        let build = || {
+            let mut eng = Engine::with_cells(6);
+            // 0 -> {2, 3, 4}, 1 -> {2, 3, 5}, 2 -> {4, 5}, 3 -> {5}
+            let row_ptr = vec![0u32, 3, 6, 8, 9, 9, 9];
+            let col = vec![2u32, 3, 4, 2, 3, 5, 4, 5, 5];
+            let conn = Csr::from_parts(row_ptr, col).expect("parity CSR");
+            eng.set_connectivity(conn, vec![0.15, 0.2, 0.1, 0.25, 0.3, 0.05, 0.4, 0.35, 0.22]);
+            eng
+        };
+
+        let mut sparse_eng = build();
+        let mut dense_eng = build();
+        // Force `dense_eng` onto the all-dirty reference path.
+        let _ = dense_eng.syn.as_mut_slice_keeping_delays();
+        assert!(!sparse_eng.syn.is_all_elig_dirty());
+        assert!(dense_eng.syn.is_all_elig_dirty());
+
+        let mut sparse_learner = ThreeFactor::new(0.1, 0.01, 25.0);
+        let mut dense_learner = ThreeFactor::new(0.1, 0.01, 25.0);
+
+        // Phase 1: unpaired spikes, simultaneous spikes (dt == 0), and paired spikes.
+        for eng in [&mut sparse_eng, &mut dense_eng] {
+            eng.force_spike(0, 10); // unpaired: clean edges must stay clean
+            eng.force_spike(2, 10); // dt == 0 with cell 0: clean edge 0->2 must stay clean
+            eng.force_spike(3, 15); // dt == +5 with cell 0: edge 0->3 becomes dirty
+            eng.force_spike(1, 22); // pairs with 2 (LTD) and 3 (LTD)
+            let _ = eng.step_until(25);
+        }
+
+        sparse_learner.observe_spikes(&mut sparse_eng);
+        dense_learner.observe_spikes(&mut dense_eng);
+
+        // Clean unpaired / dt==0 edges were not dirtied.
+        assert!(!sparse_eng.syn.is_elig_dirty(0)); // 0 -> 2 had dt == 0
+        assert!(!sparse_eng.syn.is_elig_dirty(2)); // 0 -> 4 had no post spike
+        assert!(sparse_eng.syn.is_elig_dirty(1)); // 0 -> 3 had dt == +5
+
+        let elig_bits = |eng: &Engine| -> Vec<u32> {
+            eng.syn
+                .as_slice()
+                .iter()
+                .map(|s| s.eligibility.to_bits())
+                .collect()
+        };
+        let weight_bits =
+            |eng: &Engine| -> Vec<u32> { eng.edge_w.iter().map(|w| w.to_bits()).collect() };
+        assert_eq!(elig_bits(&sparse_eng), elig_bits(&dense_eng));
+
+        // Phase 2: jump past STDP cutoff (>= 2080 ticks) so expired pairs return 0.0,
+        // while already-dirty edges still decay bit-identically. Also mutate `tau_e`
+        // to verify DecayLut invalidation, and include a CandidateSpike.
+        sparse_learner.tau_e = 40.0;
+        dense_learner.tau_e = 40.0;
+        for eng in [&mut sparse_eng, &mut dense_eng] {
+            eng.force_spike(4, 2200); // dt = 2190 >= 2080 vs cell 0 -> 0.0
+            eng.force_spike(0, 2205); // dt = -5 vs cell 4 (LTD), dt = 2190 vs cell 3 (expired)
+            let _ = eng.step_until(2210);
+        }
+        let cand = CandidateSpike {
+            cell: 5,
+            t: 2208,
+            scale: 0.4,
+        };
+        sparse_learner.queue_candidate_spikes([cand]);
+        dense_learner.queue_candidate_spikes([cand]);
+
+        let fb = crate::ReinforceFeedback::new(6, 123);
+        let view = fb.credit_view(0.75);
+        let credit = fb.credit(0.75);
+        sparse_learner.update_with_credit_counted(&mut sparse_eng, &view);
+        dense_learner.update_with_credit_counted(&mut dense_eng, &credit);
+
+        assert_eq!(elig_bits(&sparse_eng), elig_bits(&dense_eng));
+        assert_eq!(weight_bits(&sparse_eng), weight_bits(&dense_eng));
     }
 }
