@@ -47,7 +47,6 @@ pub fn simulate_resting(engine: &mut Engine, config: RestingConfig) -> RestingRa
     let n_cells = engine.num_cells();
     let mut rng = Rng::new(config.seed ^ 0xAE57_1A6E_0000_0001);
     let mut spikes_by_tick = Vec::with_capacity(config.ticks);
-    let mut previous_spike_len = engine.spikes().len();
     for _ in 0..config.ticks {
         let tick = engine.time() + 1;
         for cell in 0..n_cells as CellId {
@@ -55,16 +54,14 @@ pub fn simulate_resting(engine: &mut Engine, config: RestingConfig) -> RestingRa
                 engine.inject_weighted(cell, 0, tick, config.background_drive);
             }
         }
-        engine.step_until(tick);
-        let all = engine.spikes().as_slice();
-        let mut tick_spikes: Vec<CellId> = all[previous_spike_len..]
+        let mut tick_spikes: Vec<CellId> = engine
+            .step_until_slice(tick)
             .iter()
             .map(|spike| spike.cell)
             .collect();
         tick_spikes.sort_unstable();
         tick_spikes.dedup();
         spikes_by_tick.push(tick_spikes);
-        previous_spike_len = all.len();
     }
     RestingRaster {
         n_cells,

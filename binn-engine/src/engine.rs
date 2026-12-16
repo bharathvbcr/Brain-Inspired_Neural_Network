@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use crate::cell::{Cell, CellId, INJECT_WEIGHT, K};
 use crate::parallel::{ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
 use crate::queue::{Event, TimingWheel};
-use crate::spikelog::SpikeLog;
+use crate::spikelog::{Spike, SpikeLog};
 use crate::synapse::Synapses;
 
 /// Disjoint event-work counters for U12 / U13 efficiency disclosure.
@@ -191,6 +191,15 @@ impl Engine {
         self.queue.clear();
     }
 
+    /// Compact the retained spike log while advancing its monotonic base index.
+    ///
+    /// Call at trial boundaries after any spike-log readout or trace export
+    /// when full-run replay history is not needed.
+    #[inline]
+    pub fn compact_spikes(&mut self) {
+        self.spikes.clear_advancing_base();
+    }
+
     #[inline]
     fn clear_last_step_charge(&mut self) {
         if self.dirty_charge_cells.len() > self.last_step_charge.len() / 2 {
@@ -315,19 +324,17 @@ impl Engine {
         self.queue.insert(at, encode_event(cell, 0, 0.0, true));
     }
 
-    /// Advance simulation until tick `until` (inclusive upper bound on events).
-    ///
-    /// Processes every queued event with `at <= until` in tick order (insertion
-    /// order for ties). Returns the spikes produced during this call; the full
-    /// train is available via [`spikes`](Self::spikes).
-    pub fn step_until(&mut self, until: Tick) -> SpikeLog {
+    /// Advance simulation until tick `until` (inclusive upper bound on events),
+    /// returning the newly appended spikes as a borrowed slice without allocating
+    /// a temporary [`SpikeLog`].
+    pub fn step_until_slice(&mut self, until: Tick) -> &[Spike] {
         assert!(
             until >= self.t,
             "step_until requires until >= engine time (until={until}, t={})",
             self.t
         );
 
-        let mut produced = SpikeLog::new();
+        let start = self.spikes.len();
         self.clear_last_step_charge();
 
         while self
@@ -345,11 +352,20 @@ impl Engine {
             if !forced {
                 self.work.synaptic_deliveries = self.work.synaptic_deliveries.saturating_add(1);
             }
-            self.deliver(cell, branch, amount, forced, at, &mut produced);
+            self.deliver(cell, branch, amount, forced, at);
         }
 
         self.t = until;
-        produced
+        &self.spikes.as_slice()[start..]
+    }
+
+    /// Advance simulation until tick `until` (inclusive upper bound on events).
+    ///
+    /// Processes every queued event with `at <= until` in tick order (insertion
+    /// order for ties). Returns the spikes produced during this call; the full
+    /// train is available via [`spikes`](Self::spikes).
+    pub fn step_until(&mut self, until: Tick) -> SpikeLog {
+        SpikeLog::from_slice(self.step_until_slice(until))
     }
 
     /// Deterministic graph-partitioned delta stepping (U18 / F1).
@@ -383,6 +399,19 @@ impl Engine {
         plan: &PartitionPlan,
         parallel_threshold: usize,
     ) -> (SpikeLog, ParallelismProfile) {
+        let (slice, profile) =
+            self.step_until_partitioned_threshold_slice(until, plan, parallel_threshold);
+        (SpikeLog::from_slice(slice), profile)
+    }
+
+    /// Zero-allocation partitioned step with an explicit parallel-width threshold,
+    /// returning the newly appended spike slice alongside the [`ParallelismProfile`].
+    pub fn step_until_partitioned_threshold_slice(
+        &mut self,
+        until: Tick,
+        plan: &PartitionPlan,
+        parallel_threshold: usize,
+    ) -> (&[Spike], ParallelismProfile) {
         assert!(
             until >= self.t,
             "step_until_partitioned requires until >= engine time"
@@ -400,7 +429,7 @@ impl Engine {
             charge: f32,
         }
 
-        let mut produced = SpikeLog::new();
+        let start = self.spikes.len();
         let mut profile = ParallelismProfile::default();
         self.clear_last_step_charge();
 
@@ -429,7 +458,7 @@ impl Engine {
                 if !forced {
                     self.work.synaptic_deliveries = self.work.synaptic_deliveries.saturating_add(1);
                 }
-                self.deliver(cell, branch, amount, forced, tick, &mut produced);
+                self.deliver(cell, branch, amount, forced, tick);
                 continue;
             }
 
@@ -610,13 +639,12 @@ impl Engine {
             for &(_, cell) in &scratch.fired {
                 self.work.source_spikes = self.work.source_spikes.saturating_add(1);
                 self.spikes.push(tick, cell);
-                produced.push(tick, cell);
                 self.schedule_fan_out(cell, tick);
             }
         }
         self.scratch = scratch;
         self.t = until;
-        (produced, profile)
+        (&self.spikes.as_slice()[start..], profile)
     }
 
     /// Full recorded spike train.
@@ -682,15 +710,7 @@ impl Engine {
         self.last_step_charge[cell as usize]
     }
 
-    fn deliver(
-        &mut self,
-        cell: CellId,
-        branch: u8,
-        amount: f32,
-        forced: bool,
-        at: Tick,
-        produced: &mut SpikeLog,
-    ) {
+    fn deliver(&mut self, cell: CellId, branch: u8, amount: f32, forced: bool, at: Tick) {
         self.mark_cell_dirty(cell);
         let fired = {
             let c = &mut self.cells[cell as usize];
@@ -708,7 +728,6 @@ impl Engine {
         if fired {
             self.work.source_spikes = self.work.source_spikes.saturating_add(1);
             self.spikes.push(at, cell);
-            produced.push(at, cell);
             self.schedule_fan_out(cell, at);
         }
     }
@@ -1143,5 +1162,121 @@ mod tests {
             assert_eq!(eng.cell(id).v.to_bits(), fresh.cell(id).v.to_bits());
             assert_eq!(eng.cell(id).theta.to_bits(), fresh.cell(id).theta.to_bits());
         }
+    }
+
+    #[test]
+    fn step_until_slice_and_partitioned_slice_match_owned_wrappers_bit_for_bit() {
+        use crate::parallel::PartitionPlan;
+
+        let n = 32usize;
+        let rows: Vec<Vec<u32>> = (0..n)
+            .map(|r| vec![((r + 1) % n) as u32, ((r + 7) % n) as u32])
+            .collect();
+        let conn = Csr::from_adjacency(&rows);
+        let weights = vec![0.45f32; conn.nnz()];
+        let plan = PartitionPlan::degree_balanced(&conn, 4);
+
+        let mut owned_seq = Engine::with_cells(n);
+        owned_seq.set_connectivity(conn.clone(), weights.clone());
+        let mut slice_seq = Engine::with_cells(n);
+        slice_seq.set_connectivity(conn.clone(), weights.clone());
+        let mut owned_par = Engine::with_cells(n);
+        owned_par.set_connectivity(conn.clone(), weights.clone());
+        let mut slice_par = Engine::with_cells(n);
+        slice_par.set_connectivity(conn, weights);
+
+        for eng in [
+            &mut owned_seq,
+            &mut slice_seq,
+            &mut owned_par,
+            &mut slice_par,
+        ] {
+            for c in 0..20u32 {
+                if c % 4 == 0 {
+                    eng.force_spike(c, 3);
+                } else {
+                    eng.inject_weighted(c, (c as usize % K) as u8, 3, 1.15);
+                }
+            }
+            eng.inject_weighted(5, 1, 7, 1.2);
+        }
+
+        let seq_log = owned_seq.step_until(15);
+        let seq_slice = slice_seq.step_until_slice(15).to_vec();
+        assert_eq!(seq_slice.as_slice(), seq_log.as_slice());
+
+        let (par_log, par_prof) = owned_par.step_until_partitioned_threshold(15, &plan, 1);
+        let (par_slice_ref, par_slice_prof) =
+            slice_par.step_until_partitioned_threshold_slice(15, &plan, 1);
+        let par_slice = par_slice_ref.to_vec();
+        assert_eq!(par_slice.as_slice(), par_log.as_slice());
+        assert_eq!(par_slice.as_slice(), seq_log.as_slice());
+        assert_eq!(par_slice_prof, par_prof);
+        assert_eq!(slice_seq.work(), owned_seq.work());
+        assert_eq!(slice_par.work(), owned_par.work());
+    }
+
+    #[test]
+    fn multitrial_slice_stepping_with_compaction_matches_uncompacted_bit_for_bit() {
+        let n = 16usize;
+        let rows: Vec<Vec<u32>> = (0..n)
+            .map(|r| vec![((r + 1) % n) as u32, ((r + 3) % n) as u32])
+            .collect();
+        let conn = Csr::from_adjacency(&rows);
+        let weights = vec![0.6f32; conn.nnz()];
+
+        let mut uncompacted = Engine::with_cells(n);
+        uncompacted.set_connectivity(conn.clone(), weights.clone());
+        let mut compacted = Engine::with_cells(n);
+        compacted.set_connectivity(conn, weights);
+
+        let mut uncompacted_cursor = 0usize;
+        let mut compacted_cursor = 0usize;
+        for trial in 0..12u64 {
+            let t0 = trial * 25 + 1;
+            let pre = (trial as CellId) % (n as CellId);
+            let other = ((trial + 5) as CellId) % (n as CellId);
+            for eng in [&mut uncompacted, &mut compacted] {
+                eng.force_spike(pre, t0);
+                eng.inject_weighted(other, (trial as usize % K) as u8, t0 + 2, 1.1);
+            }
+            let until = t0 + 12;
+            let expected = uncompacted.step_until(until);
+            let got = compacted.step_until_slice(until).to_vec();
+            assert_eq!(got.as_slice(), expected.as_slice());
+
+            let (u_tail, u_next) = uncompacted.spikes().since_cursor(uncompacted_cursor);
+            let (c_tail, c_next) = compacted.spikes().since_cursor(compacted_cursor);
+            assert_eq!(c_tail, u_tail);
+            assert_eq!(c_next, u_next);
+            uncompacted_cursor = u_next;
+            compacted_cursor = c_next;
+
+            uncompacted.close_inhibited_cycle();
+            compacted.close_inhibited_cycle();
+            compacted.compact_spikes();
+            assert!(compacted.spikes().is_empty());
+            assert_eq!(
+                compacted.spikes().total_len(),
+                uncompacted.spikes().total_len()
+            );
+            assert_eq!(compacted.work(), uncompacted.work());
+            for id in 0..n as CellId {
+                assert_eq!(
+                    compacted.cell(id).v.to_bits(),
+                    uncompacted.cell(id).v.to_bits()
+                );
+                assert_eq!(
+                    compacted.cell(id).theta.to_bits(),
+                    uncompacted.cell(id).theta.to_bits()
+                );
+            }
+        }
+
+        // `reset_state()` must reset `base_index` back to 0.
+        assert!(compacted.spikes().base_index() > 0);
+        compacted.reset_state();
+        assert_eq!(compacted.spikes().base_index(), 0);
+        assert_eq!(compacted.spikes().total_len(), 0);
     }
 }

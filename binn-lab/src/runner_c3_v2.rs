@@ -397,7 +397,7 @@ impl C3ProductionGraph {
             }
             self.engine.force_spike(source, at);
             let score_at = at + self.engine.max_synaptic_delay().max(1);
-            let _ = self.engine.step_until(score_at);
+            let _ = self.engine.step_until_slice(score_at);
             let scores: Vec<(CellId, f32)> = outputs
                 .iter()
                 .map(|&output| {
@@ -414,7 +414,7 @@ impl C3ProductionGraph {
             }
             let winner_at = score_at + 1;
             self.engine.force_spike(winner, winner_at);
-            let _ = self.engine.step_until(winner_at + 1);
+            let _ = self.engine.step_until_slice(winner_at + 1);
             layers.push(LayerTrace {
                 layer,
                 operation,
@@ -483,7 +483,7 @@ impl C3ProductionGraph {
                 self.engine.force_spike(target_output, correction_at + 1);
                 correction_at += 3;
             }
-            let _ = self.engine.step_until(correction_at);
+            let _ = self.engine.step_until_slice(correction_at);
             if arm == C3V2Arm::MatchedGradient {
                 let mut signal = PostSynapticCredit::zeros(self.engine.num_cells());
                 for layer in &trace.layers {
