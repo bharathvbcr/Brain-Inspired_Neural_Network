@@ -21,6 +21,7 @@ from scripts.azure.plan_cells import NODE_COUNT
 # This copy was the only one that checked `mechanical_status`; that check is now
 # in the shared rule, so the AWS analysers get it too.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from campaign_plan_loader import validate_cell  # noqa: E402
 from cell_validity import stability_warnings, validity_problems  # noqa: E402,F401
 
 
@@ -45,7 +46,7 @@ def main() -> int:
             missing.append(cell_id)
             continue
         cell = json.loads(path.read_text())
-        problems = validity_problems(cell)
+        problems, _ = validate_cell(cell, cell_id, plan)
         if problems:
             voided[cell_id] = problems
         else:

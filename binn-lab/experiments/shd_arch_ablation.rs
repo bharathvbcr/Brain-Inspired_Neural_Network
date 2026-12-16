@@ -39,7 +39,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use binn_data::{default_shd_dir, load_fixture, load_shd_split_capped, SHD_CHANCE};
+use binn_data::{default_shd_dir, load_fixture, SHD_CHANCE};
 use binn_lab::guards::{wilson_interval, CeilingHealth, Verdict, Z_95};
 use binn_lab::{mean, shd_sample_to_example, std_error};
 use binn_learn::{
@@ -172,10 +172,13 @@ struct SplitMeta {
 }
 
 fn main() -> ExitCode {
-    if let Err(error) = binn_lab::authorize_campaign(binn_lab::CampaignKind::LocalLearning) {
-        eprintln!("shd-arch-ablation: {error}");
-        return ExitCode::from(3);
-    }
+    let auth = match binn_lab::authorize_campaign(binn_lab::CampaignKind::LocalLearning) {
+        Ok(auth) => auth,
+        Err(error) => {
+            eprintln!("shd-arch-ablation: {error}");
+            return ExitCode::from(3);
+        }
+    };
     let args: Vec<String> = env::args().skip(1).collect();
     let mut quick = false;
     let mut full = false;
@@ -276,7 +279,7 @@ fn main() -> ExitCode {
 
     // ---- Data ----
     let dir = default_shd_dir();
-    let split = match load_shd_split_capped(&dir, max_train, max_test) {
+    let split = match binn_lab::load_authorized_shd_split_capped(&auth, &dir, max_train, max_test) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("SHD cache unavailable ({e}); falling back to fixture");

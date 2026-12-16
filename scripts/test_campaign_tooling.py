@@ -247,7 +247,7 @@ class ValidityGateTest(unittest.TestCase):
         import analyse_wave8
         payload = self.healthy()
         payload.update(override)
-        return analyse_wave8.validity_problems(payload)
+        return analyse_wave8.validity_problems(payload, legacy_no_plan=True)
 
     def test_a_healthy_cell_reports_no_problem(self):
         self.assertEqual(self.problems(), [])
@@ -1305,17 +1305,17 @@ class SharedValidityOwnerTest(unittest.TestCase):
         shuffled = self.cell(temporal_condition="bin-shuffled",
                              temporal_audit={"counts_preserved": True,
                                              "relocated_fraction": 0.87})
-        self.assertEqual(cell_validity.validity_problems(shuffled), [])
+        self.assertEqual(cell_validity.validity_problems(shuffled, {}), [])
 
         no_audit = self.cell(temporal_condition="bin-shuffled")
         self.assertIn("temporal_audit missing for a manipulated cell",
-                      cell_validity.validity_problems(no_audit))
+                      cell_validity.validity_problems(no_audit, {}))
 
         counts_moved = self.cell(temporal_condition="bin-shuffled",
                                  temporal_audit={"counts_preserved": False,
                                                  "relocated_fraction": 0.87})
         self.assertIn("counts not preserved",
-                      cell_validity.validity_problems(counts_moved))
+                      cell_validity.validity_problems(counts_moved, {}))
 
         # A "shuffle" that barely moved anything is the case the manipulation
         # check exists for: it would score as a shuffled arm while being
@@ -1324,7 +1324,7 @@ class SharedValidityOwnerTest(unittest.TestCase):
                            temporal_audit={"counts_preserved": True,
                                            "relocated_fraction": 0.49})
         self.assertTrue(any("relocated_fraction" in p
-                            for p in cell_validity.validity_problems(barely)))
+                            for p in cell_validity.validity_problems(barely, {})))
 
     def test_a_cell_that_ran_the_wrong_condition_is_caught(self):
         import cell_validity
@@ -1341,13 +1341,13 @@ class SharedValidityOwnerTest(unittest.TestCase):
         """
         import cell_validity
         marginal = self.cell(epoch_max_gradient_norm=[1e3, 3.93e33])
-        self.assertEqual(cell_validity.validity_problems(marginal), [])
+        self.assertEqual(cell_validity.validity_problems(marginal, {}), [])
         self.assertTrue(any("five orders of f32 overflow" in w
                             for w in cell_validity.stability_warnings(marginal)))
 
         # The tier below: above anything recorded, not yet near overflow.
         loud = self.cell(epoch_max_gradient_norm=[1e3, 1e12])
-        self.assertEqual(cell_validity.validity_problems(loud), [])
+        self.assertEqual(cell_validity.validity_problems(loud, {}), [])
         self.assertTrue(any("exceeds every cell" in w
                             for w in cell_validity.stability_warnings(loud)))
 
@@ -1358,7 +1358,7 @@ class SharedValidityOwnerTest(unittest.TestCase):
         import cell_validity
         # JSON has no infinity literal, so a non-finite norm arrives as null.
         payload = self.cell(epoch_max_gradient_norm=[1.0, None, 2.0])
-        problems = cell_validity.validity_problems(payload)
+        problems = cell_validity.validity_problems(payload, {})
         self.assertTrue(any("non-finite" in p for p in problems), problems)
 
     #: Waves whose registered outcome is a completion RATE, so a voided cell is
@@ -1408,13 +1408,20 @@ class SharedValidityOwnerTest(unittest.TestCase):
         A gate that retroactively invalidates the record is not a hardening,
         it is a re-scoring, and it would need its own registration.
         """
-        import cell_validity
+        import campaign_plan_loader
+        plans_v1 = campaign_plan_loader.discover_corpus_plans(
+            ROOT / "results" / "shd_attention_campaign_v1" / "cells")
+        plans_v2 = campaign_plan_loader.discover_corpus_plans(
+            ROOT / "results" / "shd_attention_campaign_v2")
+        plans = {**plans_v1, **plans_v2}
         checked = 0
         for path, payload in self.campaign_cells():
             wave = path.name.split("__", 1)[0]
             if wave in self.COMPLETION_RATE_WAVES or self.is_recurrent(payload):
                 continue
-            self.assertEqual(cell_validity.validity_problems(payload), [],
+            problems, _ = campaign_plan_loader.validate_cell(
+                payload, path.stem, plans, legacy_no_plan=True)
+            self.assertEqual(problems, [],
                              f"{path.name} would now be voided")
             checked += 1
         self.assertGreater(checked, 600, f"only {checked} cells checked")
@@ -1432,11 +1439,15 @@ class SharedValidityOwnerTest(unittest.TestCase):
         self.assertFalse(self.is_recurrent({"arm": "ff+fixed"}))
         self.assertFalse(self.is_recurrent({}))
         # and every feed-forward cell of the newest wave is still checked
-        import cell_validity
+        import campaign_plan_loader
+        plans_v2 = campaign_plan_loader.discover_corpus_plans(
+            ROOT / "results" / "shd_attention_campaign_v2")
         seen = 0
         for path, payload in self.campaign_cells():
             if path.name.startswith("w25mec__") and not self.is_recurrent(payload):
-                self.assertEqual(cell_validity.validity_problems(payload), [],
+                problems, _ = campaign_plan_loader.validate_cell(
+                    payload, path.stem, plans_v2)
+                self.assertEqual(problems, [],
                                  f"{path.name} would now be voided")
                 seen += 1
         self.assertGreater(seen, 100, f"only {seen} wave-25 feed-forward cells checked")
@@ -1449,12 +1460,15 @@ class SharedValidityOwnerTest(unittest.TestCase):
         stopped voiding them the wave's completion table - and R-2's verdict -
         would silently change.
         """
-        import cell_validity
+        import campaign_plan_loader
+        plans_v2 = campaign_plan_loader.discover_corpus_plans(
+            ROOT / "results" / "shd_attention_campaign_v2")
         voided = []
         for path, payload in self.campaign_cells():
             if not path.name.startswith("w13rec"):
                 continue
-            problems = cell_validity.validity_problems(payload)
+            problems, _ = campaign_plan_loader.validate_cell(
+                payload, path.stem, plans_v2)
             if problems:
                 voided.append((path.name, problems))
         self.assertEqual(len(voided), 10, f"wave 13 voided {len(voided)}, not 10")
@@ -1993,7 +2007,7 @@ class AccuracyAndNonFiniteGateTest(unittest.TestCase):
             "accuracy": 0.83,
             "temporal_condition": "intact",
         }
-        self.assertEqual(self.gate.validity_problems(self.cell), [],
+        self.assertEqual(self.gate.validity_problems(self.cell, {}), [],
                          "the fixture must start valid or these checks prove nothing")
 
     def test_accuracy_must_be_a_finite_number_in_range(self):
@@ -2001,7 +2015,7 @@ class AccuracyAndNonFiniteGateTest(unittest.TestCase):
                     "0.83", True, [0.83]):
             cell = dict(self.cell, accuracy=bad)
             self.assertTrue(
-                self.gate.validity_problems(cell),
+                self.gate.validity_problems(cell, {}),
                 f"accuracy={bad!r} was accepted; every published number is "
                 "computed from this field",
             )
@@ -2011,7 +2025,7 @@ class AccuracyAndNonFiniteGateTest(unittest.TestCase):
                       "saturated_fraction", "non_finite_events",
                       "classes_predicted"):
             cell = dict(self.cell, **{field: float("nan")})
-            problems = self.gate.validity_problems(cell)
+            problems = self.gate.validity_problems(cell, {})
             self.assertTrue(problems, f"{field}=NaN passed the gate")
             self.assertIn("not finite", " ".join(problems))
 
@@ -2026,7 +2040,7 @@ class AccuracyAndNonFiniteGateTest(unittest.TestCase):
         for field in ("majority_prediction", "silent_fraction",
                       "saturated_fraction", "accuracy"):
             cell[field] = float("nan")
-        self.assertTrue(self.gate.validity_problems(cell))
+        self.assertTrue(self.gate.validity_problems(cell, {}))
 
     def test_the_archived_corpus_is_unaffected(self):
         """Hardening a gate must not re-score work that was already judged.
@@ -2046,9 +2060,11 @@ class AccuracyAndNonFiniteGateTest(unittest.TestCase):
         reviewed act rather than silent drift, and it no longer looks like the
         defect.
         """
+        import campaign_plan_loader
         root = Path(__file__).resolve().parent.parent / "results"
         observed = collections.defaultdict(list)
         cells_by_corpus = collections.defaultdict(list)
+        corpus_plans: dict[str, dict[str, dict]] = {}
         for path in sorted(root.rglob("*.json")):
             try:
                 cell = json.loads(path.read_text())
@@ -2058,9 +2074,15 @@ class AccuracyAndNonFiniteGateTest(unittest.TestCase):
                     and str(cell.get("schema", "")).startswith("shd-cal-cell")):
                 continue
             rel = path.relative_to(root)
-            valid = not self.gate.validity_problems(cell)
-            observed[rel.parts[0]].append((str(rel), valid))
-            cells_by_corpus[rel.parts[0]].append((str(rel), cell))
+            corpus_name = rel.parts[0]
+            if corpus_name not in corpus_plans:
+                corpus_plans[corpus_name] = campaign_plan_loader.discover_corpus_plans(
+                    root / corpus_name)
+            problems, _ = campaign_plan_loader.validate_cell(
+                cell, path.stem, corpus_plans[corpus_name], legacy_no_plan=True)
+            valid = not problems
+            observed[corpus_name].append((str(rel), valid))
+            cells_by_corpus[corpus_name].append((str(rel), cell))
 
         # One arithmetic per corpus directory, and it is the one the directory
         # is named for: an exact corpus never holds a blas cell, a `*_blas`
@@ -2139,21 +2161,21 @@ class NumericsValidityTest(unittest.TestCase):
 
     def test_absent_exact_and_a_platformed_blas_are_valid(self):
         for cell in (self.cell, dict(self.cell, numerics="exact"), self.blas()):
-            self.assertEqual(self.gate.validity_problems(cell), [], cell)
+            self.assertEqual(self.gate.validity_problems(cell, {}), [], cell)
 
     def test_an_unknown_or_mistyped_numerics_is_invalid(self):
         for bad in ("fast", "BLAS", "", None, 1, True, ["blas"]):
-            problems = self.gate.validity_problems(dict(self.cell, numerics=bad))
+            problems = self.gate.validity_problems(dict(self.cell, numerics=bad), {})
             self.assertTrue(any("numerics" in p for p in problems), (bad, problems))
 
     def test_blas_without_a_platform_is_invalid(self):
         for platform in (None, "", "   ", 26, ["macOS"]):
             cell = dict(self.cell, numerics="blas", numerics_platform=platform)
-            problems = self.gate.validity_problems(cell)
+            problems = self.gate.validity_problems(cell, {})
             self.assertTrue(any("numerics_platform" in p for p in problems),
                             (platform, problems))
         absent = dict(self.cell, numerics="blas")
-        self.assertTrue(self.gate.validity_problems(absent))
+        self.assertTrue(self.gate.validity_problems(absent, {}))
 
     def test_exact_does_not_need_a_platform(self):
         self.assertEqual(self.gate.numerics_problems(dict(self.cell, numerics="exact")), [])

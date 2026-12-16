@@ -70,7 +70,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use binn_data::{default_shd_dir, load_fixture, load_shd_split_capped, SHD_CHANCE};
+use binn_data::{default_shd_dir, load_fixture, SHD_CHANCE};
 use binn_lab::{mean_or_nan, shd_sample_to_example};
 use binn_learn::shd_attention::AttentionConfig;
 use binn_learn::{AlifEval, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdExample};
@@ -139,10 +139,13 @@ fn print_help() {
 
 fn main() -> ExitCode {
     // Same authorization class as the sibling ablation: this trains local rules.
-    if let Err(error) = binn_lab::authorize_campaign(binn_lab::CampaignKind::LocalLearning) {
-        eprintln!("{error}");
-        return ExitCode::from(2);
-    }
+    let auth = match binn_lab::authorize_campaign(binn_lab::CampaignKind::LocalLearning) {
+        Ok(auth) => auth,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(2);
+        }
+    };
 
     let mut quick = false;
     let mut full = false;
@@ -241,7 +244,7 @@ fn main() -> ExitCode {
         (Some(CAPPED_TRAIN), Some(CAPPED_TEST))
     };
     let dir = default_shd_dir();
-    let split = match load_shd_split_capped(&dir, max_train, max_test) {
+    let split = match binn_lab::load_authorized_shd_split_capped(&auth, &dir, max_train, max_test) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("SHD cache unavailable ({e}); falling back to fixture");

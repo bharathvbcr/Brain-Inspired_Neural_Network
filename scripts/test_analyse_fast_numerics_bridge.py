@@ -130,7 +130,8 @@ def drop_file(directory: Path, pattern: str) -> None:
 
 class TemplateIsValid(unittest.TestCase):
     def test_synthetic_cells_pass_the_repository_validity_gate(self):
-        problems = [an.validity_problems(template(k, c, 5170001, 0.7))
+        problems = [an.validity_problems(template(k, c, 5170001, 0.7),
+                                         {"temporal": c, "numerics": "exact"})
                     for k in an.KINDS for c in an.CONDITIONS]
         self.assertEqual(problems, [[], [], [], []])
 

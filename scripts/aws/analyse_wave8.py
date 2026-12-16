@@ -103,6 +103,7 @@ def load(directory: str, stem: str) -> list[dict]:
 # was scored through it, and wave 10 imports this name too. Re-exported rather
 # than wrapped so both stay on the same rule.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from campaign_plan_loader import discover_corpus_plans, validate_cell  # noqa: E402
 from cell_validity import stability_warnings, validity_problems  # noqa: E402
 
 
@@ -112,8 +113,13 @@ WARNINGS: list[str] = []
 
 
 def accs(cells: list[dict], label: str, voided: list[str]) -> list[float]:
+    plans = discover_corpus_plans(
+        Path("results/shd_attention_campaign_v1/cells"),
+        Path("results/shd_attention_campaign_v2"),
+    )
     for cell, seed in zip(cells, SEEDS):
-        problems = validity_problems(cell)
+        cid = cell.get("id") or ""
+        problems, _ = validate_cell(cell, cid, plans, legacy_no_plan=True)
         if problems:
             voided.append(f"{label} s{seed}: {', '.join(problems)}")
         for warning in stability_warnings(cell):

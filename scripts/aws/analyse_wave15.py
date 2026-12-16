@@ -48,7 +48,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from cell_validity import stability_warnings, validity_problems  # noqa: E402
+from campaign_plan_loader import discover_corpus_plans, load_validated_cell, validate_cell  # noqa: E402
+from cell_validity import stability_warnings, validity_problems  # noqa: E402,F401
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -82,16 +83,19 @@ ARCHIVE_V1 = ROOT / "results/shd_attention_campaign_v1/cells"
 ARCHIVE_V2 = ROOT / "results/shd_attention_campaign_v2"
 
 
-def load(root: Path, stem: str, seeds) -> dict[int, dict]:
+def load(root: Path, stem: str, seeds, plan_index: dict[str, dict] | None = None) -> dict[int, dict]:
     """Valid cells for one arm, keyed by seed. Invalid cells are dropped here
     and counted by the caller -- never silently."""
+    plans = discover_corpus_plans(root)
+    if plan_index:
+        plans.update(plan_index)
     out = {}
     for seed in seeds:
         path = root / f"{stem}__s{seed}.json"
         if not path.is_file():
             continue
-        cell = json.loads(path.read_text())
-        if validity_problems(cell):
+        cell, problems, _ = load_validated_cell(path, plans, legacy_no_plan=True)
+        if cell is None or problems:
             continue
         out[seed] = cell
     return out
@@ -177,7 +181,7 @@ def main() -> int:
     for cid in plan:
         path = res / f"{cid}.json"
         if path.is_file():
-            problems = validity_problems(json.loads(path.read_text()))
+            problems, _ = validate_cell(json.loads(path.read_text()), cid, plan)
             if problems:
                 invalid.append((cid, problems))
     failures = len(list(Path(args.failures).glob("*.json"))) if args.failures else 0

@@ -209,14 +209,23 @@ def _finite_max(values) -> tuple[float | None, int]:
     return (max(finite) if finite else None), non_finite
 
 
-def validity_problems(cell: dict, spec: dict | None = None) -> list[str]:
+def validity_problems(
+    cell: dict,
+    spec: dict | None = None,
+    *,
+    legacy_no_plan: bool = False,
+) -> list[str]:
     """Everything that disqualifies a cell from being scored.
 
-    ``spec`` is the plan entry when the caller has one. It is optional because
-    two of the three call sites did not have one, and the checks that do not
-    need it must run regardless — that is what let the wave-8 copy drop the
-    temporal audit in the first place.
+    ``spec`` is the preregistered plan entry for this cell and is required for
+    all planned corpora. ``legacy_no_plan=True`` is permitted only for archived
+    pre-plan corpora that predate committed plan JSON files.
     """
+    if spec is None and not legacy_no_plan:
+        raise ValueError(
+            "validity_problems requires a bound plan spec; pass "
+            "legacy_no_plan=True only for archived pre-plan corpora"
+        )
     problems: list[str] = []
 
     status = cell.get("mechanical_status")
@@ -440,6 +449,20 @@ def _plan_agreement_problems(cell: dict, spec: dict | None) -> list[str]:
             )
             continue
         observed = cell[cell_key]
+        if plan_key == "val_speakers":
+            norm_obs = (
+                ",".join(str(x) for x in observed)
+                if isinstance(observed, (list, tuple))
+                else str(observed)
+            )
+            norm_exp = (
+                ",".join(str(x) for x in expected)
+                if isinstance(expected, (list, tuple))
+                else str(expected)
+            )
+            if norm_obs != norm_exp:
+                problems.append(f"{cell_key}={observed!r} but the plan asked for {expected!r}")
+            continue
         # Floats are compared with a tolerance because a plan writes 10.05 and a
         # cell records the f32 that value rounds to.
         if isinstance(expected, float) or isinstance(observed, float):
@@ -472,23 +495,29 @@ def _temporal_problems(cell: dict, spec: dict | None) -> list[str]:
             f"temporal_condition={condition!r} but the plan asked for {spec['temporal']!r}"
         )
 
-    if condition == "intact":
-        return problems
-
     invariants = temporal_invariants(condition)
     if invariants is None:
         problems.append(f"temporal_condition={condition!r} has no registered invariants")
         return problems
 
     audit = cell.get("temporal_audit")
-    if not isinstance(audit, dict):
-        problems.append("temporal_audit missing for a manipulated cell")
-        return problems
+    if condition == "intact":
+        if audit is None:
+            # Legacy pre-audit intact cell: absence does not void retroactively,
+            # and `legacy_pre_audit_intact_cells()` counts these explicitly.
+            return problems
+        if not isinstance(audit, dict):
+            problems.append("temporal_audit is not a dict")
+            return problems
+    else:
+        if not isinstance(audit, dict):
+            problems.append("temporal_audit missing for a manipulated cell")
+            return problems
 
-    samples = audit.get("samples")
-    if isinstance(samples, int) and not isinstance(samples, bool) and samples == 0:
-        problems.append("temporal_audit covers zero samples - the manipulation never ran")
-        return problems
+        samples = audit.get("samples")
+        if isinstance(samples, int) and not isinstance(samples, bool) and samples == 0:
+            problems.append("temporal_audit covers zero samples - the manipulation never ran")
+            return problems
 
     low, high = invariants["relocated"]
     relocated = _audit_number(audit, "relocated_fraction", problems)
@@ -562,6 +591,29 @@ def _temporal_problems(cell: dict, spec: dict | None) -> list[str]:
                             f"{condition} registers {survival:.6f} +/- {deviation:.6f}"
                         )
     return problems
+
+
+def legacy_pre_audit_intact_cells(cells) -> int:
+    """How many ``intact`` cells predate per-sample intact temporal auditing.
+
+    An ``intact`` cell with no ``temporal_audit`` or with
+    ``temporal_audit.samples == 0`` was recorded before intact samples were
+    audited individually. It is not voided retroactively (its present fields
+    are still checked against ``temporal_invariants('intact')``), but must be
+    reported explicitly rather than counted as fully audited.
+    """
+    count = 0
+    for cell in cells:
+        if cell.get("temporal_condition") != "intact":
+            continue
+        audit = cell.get("temporal_audit")
+        if not isinstance(audit, dict):
+            count += 1
+            continue
+        samples = audit.get("samples")
+        if not isinstance(samples, int) or isinstance(samples, bool) or samples == 0:
+            count += 1
+    return count
 
 
 def temporal_fields_absent(cells: list[dict]) -> int:

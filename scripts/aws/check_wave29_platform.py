@@ -35,7 +35,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
-from cell_validity import validity_problems  # noqa: E402
+from campaign_plan_loader import discover_corpus_plans, validate_cell  # noqa: E402
+from cell_validity import validity_problems  # noqa: E402,F401
 
 #: The fleet's `ff+fixed` h128/e400 `published-2ms`/`adjacent-sum-5` intact mean,
 #: recomputed from the 12 `w26pos` cells for the amendment. Hard-coded rather
@@ -71,6 +72,7 @@ def intact_rate_cells(results: Path) -> tuple[list[float], int, int]:
     accuracies: list[float] = []
     voided = 0
     offblock = 0
+    plans = discover_corpus_plans(results)
     for path in sorted(results.glob("*.json")):
         if not path.name.startswith(WAVE + "__"):
             continue
@@ -92,7 +94,7 @@ def intact_rate_cells(results: Path) -> tuple[list[float], int, int]:
             continue
         if "d32l4" in path.name:
             continue
-        if validity_problems(cell):
+        if validate_cell(cell, path.stem, plans, legacy_no_plan=True)[0]:
             voided += 1
             continue
         accuracies.append(cell["accuracy"])
