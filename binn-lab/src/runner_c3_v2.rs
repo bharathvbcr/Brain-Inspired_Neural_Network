@@ -9,14 +9,15 @@ use std::collections::BTreeMap;
 
 use binn_areas::k_wta;
 use binn_core::{Csr, Rng, Tick};
-use binn_data::{draw_example, true_transition, CreditDepthExample};
+use binn_data::{partition_disjoint_split, true_transition, CreditDepthExample};
 use binn_engine::{Cell, CellId, Engine, K};
 use binn_learn::{
     FixedRandomFeedback, Modulators, PostSynapticCredit, RunningMeanBaseline, ThreeFactor,
 };
 
+use crate::c3_stats::{compute_ci_gated_d_star, summarize_seed_accuracies, DepthCiSummary};
 use crate::c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_PROTOCOL_VERSION};
-use crate::runner::{clear_eligibility, mean_var};
+use crate::runner::clear_eligibility;
 
 pub const C3_V2_MATCHED_GRADIENT_REFERENCE: &str =
     "C3_V2_MATCHED_FORWARD_ORACLE_SURROGATE_GRADIENT_REFERENCE";
@@ -27,6 +28,8 @@ pub struct C3V2DepthResult {
     pub depth: usize,
     pub mean_accuracy: f32,
     pub variance_accuracy: f32,
+    pub ci_lower: f32,
+    pub ci_upper: f32,
     pub seed_accuracies: Vec<f32>,
 }
 
@@ -110,9 +113,9 @@ impl C3V2Runner {
         );
         assert!(config.min_depth >= 1);
         assert!(config.max_depth >= config.min_depth);
-        assert_eq!(
-            config.n_operations, 2,
-            "credit-depth task oracle currently has two operations"
+        assert!(
+            config.n_operations >= 2,
+            "credit-depth task requires at least two operations"
         );
 
         let mut depth_results = Vec::new();
@@ -147,12 +150,14 @@ impl C3V2Runner {
             }
             for arm in C3V2Arm::ALL {
                 let values = per_arm.remove(arm.as_str()).expect("arm values");
-                let (mean_accuracy, variance_accuracy) = mean_var(&values);
+                let ci = summarize_seed_accuracies(depth, &values);
                 depth_results.push(C3V2DepthResult {
                     arm,
                     depth,
-                    mean_accuracy,
-                    variance_accuracy,
+                    mean_accuracy: ci.mean,
+                    variance_accuracy: ci.variance,
+                    ci_lower: ci.ci_lower,
+                    ci_upper: ci.ci_upper,
                     seed_accuracies: values,
                 });
             }
@@ -165,13 +170,12 @@ impl C3V2Runner {
         let arm_results = C3V2Arm::ALL
             .into_iter()
             .map(|arm| {
-                let d_star = depth_results
+                let summaries: Vec<DepthCiSummary> = depth_results
                     .iter()
-                    .filter(|result| {
-                        result.arm == arm && result.mean_accuracy >= config.accuracy_floor
-                    })
-                    .map(|result| result.depth)
-                    .max();
+                    .filter(|result| result.arm == arm)
+                    .map(|result| summarize_seed_accuracies(result.depth, &result.seed_accuracies))
+                    .collect();
+                let d_star = compute_ci_gated_d_star(&summaries, config.accuracy_floor);
                 C3V2ArmResult {
                     arm,
                     config_hash: config.hash_string_for_arm(arm),
@@ -238,13 +242,15 @@ impl C3V2Runner {
         }
 
         md.push_str("\n## Accuracy by depth\n\n");
-        md.push_str("| depth | arm | mean | variance |\n|---:|---|---:|---:|\n");
+        md.push_str("| depth | arm | mean | 95% t-CI | variance |\n|---:|---|---:|---|---:|\n");
         for result in &report.depth_results {
             md.push_str(&format!(
-                "| {} | `{}` | {:.4} | {:.6} |\n",
+                "| {} | `{}` | {:.4} | [{:.4}, {:.4}] | {:.6} |\n",
                 result.depth,
                 result.arm.as_str(),
                 result.mean_accuracy,
+                result.ci_lower,
+                result.ci_upper,
                 result.variance_accuracy
             ));
         }
@@ -302,18 +308,18 @@ struct FrozenDepthSplit {
 
 impl FrozenDepthSplit {
     fn new(config: &C3V2Config, seed: u64, depth: usize) -> Self {
-        let mut train_rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
-        let mut test_rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-        let train: Vec<_> = (0..config.n_train)
-            .map(|_| draw_example(&mut train_rng, depth, config.n_states))
-            .collect();
-        let test: Vec<_> = (0..config.n_test)
-            .map(|_| draw_example(&mut test_rng, depth, config.n_states))
-            .collect();
-        let fingerprint = fingerprint_examples(&train, &test);
+        let split = partition_disjoint_split(
+            seed,
+            depth,
+            config.n_states,
+            config.n_operations,
+            config.n_train,
+            config.n_test,
+        );
+        let fingerprint = fingerprint_examples(&split.train, &split.test);
         Self {
-            train,
-            test,
+            train: split.train,
+            test: split.test,
             fingerprint,
         }
     }
@@ -473,6 +479,7 @@ impl C3ProductionGraph {
                 }
             }
             clear_eligibility(&mut self.engine);
+            self.learner.reset_pairing_state();
 
             // Identical post-forward oracle correction pulses for every arm.
             // Only the matched reference converts them into a weight update.
@@ -499,6 +506,8 @@ impl C3ProductionGraph {
             clear_eligibility(&mut self.engine);
         }
 
+        // Prevent cross-trial STDP pairing leakage (including from oracle pulses).
+        self.learner.reset_pairing_state();
         self.reset_dynamic_state(&trace.saved_cells);
         self.engine.close_inhibited_cycle();
         self.t_cursor = self.engine.time() + 5;

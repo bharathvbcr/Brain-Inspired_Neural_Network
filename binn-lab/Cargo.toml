@@ -175,3 +175,11 @@ path = "experiments/shd_instrument.rs"
 [[bin]]
 name = "credit-depth-scaling"
 path = "experiments/credit_depth_scaling.rs"
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "c3_v3_spiking"
+path = "benches/c3_v3_spiking.rs"
+harness = false

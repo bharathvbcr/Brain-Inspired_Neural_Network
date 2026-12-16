@@ -20,7 +20,9 @@
 //! say so.
 
 use binn_core::Rng;
-use binn_data::credit_depth::{draw_example, CreditDepthConfig};
+use binn_data::credit_depth::{
+    draw_example_with_ops, partition_disjoint_split, CreditDepthConfig, CreditDepthExample,
+};
 use binn_learn::DenseTemporalExample;
 
 /// Input width for a given config: one-hot start state, then one-hot operation.
@@ -35,10 +37,74 @@ pub fn credit_depth_chance(config: &CreditDepthConfig) -> f32 {
     1.0 / config.n_states.max(1) as f32
 }
 
-/// Draw `n` examples in the dense temporal form.
+fn encode_dense_example(
+    config: &CreditDepthConfig,
+    example: &CreditDepthExample,
+) -> DenseTemporalExample {
+    let n_in = credit_depth_input_width(config);
+    let timesteps = config.depth.max(1);
+    let mut frames = vec![0.0f32; timesteps * n_in];
+    for step in 0..timesteps {
+        // Start state, held for the whole sequence. See the module header.
+        frames[step * n_in + example.start] = 1.0;
+        if let Some(&op) = example.operations.get(step) {
+            frames[step * n_in + config.n_states + (op % config.n_operations)] = 1.0;
+        }
+    }
+    DenseTemporalExample {
+        frames,
+        timesteps,
+        n_in,
+        label: example.target as u32,
+    }
+}
+
+/// Deterministically partition the credit-depth universe into strictly disjoint
+/// `(train, test)` dense temporal splits with 0.00% exact `(start, operations)`
+/// overlap.
 ///
-/// `rng` is threaded rather than seeded here so a caller can draw disjoint train
-/// and test splits from one stream without the two silently sharing draws.
+/// # Panics
+///
+/// Panics if `config.n_states < 2` or `config.n_operations < 2`.
+pub fn credit_depth_disjoint_splits(
+    config: &CreditDepthConfig,
+    seed: u64,
+    n_train: usize,
+    n_test: usize,
+) -> (Vec<DenseTemporalExample>, Vec<DenseTemporalExample>) {
+    assert!(
+        config.n_states >= 2,
+        "a task with <2 states has no labels to tell apart"
+    );
+    assert!(
+        config.n_operations >= 2,
+        "disjoint credit-depth splits require n_operations >= 2"
+    );
+    let split = partition_disjoint_split(
+        seed,
+        config.depth,
+        config.n_states,
+        config.n_operations,
+        n_train,
+        n_test,
+    );
+    let train = split
+        .train
+        .iter()
+        .map(|ex| encode_dense_example(config, ex))
+        .collect();
+    let test = split
+        .test
+        .iter()
+        .map(|ex| encode_dense_example(config, ex))
+        .collect();
+    (train, test)
+}
+
+/// Draw `n` i.i.d. examples in the dense temporal form (replacement sampling).
+///
+/// For train/test evaluation without overlap on finite universes, use
+/// [`credit_depth_disjoint_splits`].
 ///
 /// # Panics
 ///
@@ -57,25 +123,11 @@ pub fn credit_depth_examples(
         config.n_operations >= 1,
         "a task with no operations has no composition"
     );
-    let n_in = credit_depth_input_width(config);
-    let timesteps = config.depth.max(1);
     (0..n)
         .map(|_| {
-            let example = draw_example(rng, config.depth, config.n_states);
-            let mut frames = vec![0.0f32; timesteps * n_in];
-            for step in 0..timesteps {
-                // Start state, held for the whole sequence. See the module header.
-                frames[step * n_in + example.start] = 1.0;
-                if let Some(&op) = example.operations.get(step) {
-                    frames[step * n_in + config.n_states + (op % config.n_operations)] = 1.0;
-                }
-            }
-            DenseTemporalExample {
-                frames,
-                timesteps,
-                n_in,
-                label: example.target as u32,
-            }
+            let example =
+                draw_example_with_ops(rng, config.depth, config.n_states, config.n_operations);
+            encode_dense_example(config, &example)
         })
         .collect()
 }
@@ -169,5 +221,28 @@ mod tests {
     #[test]
     fn chance_is_one_over_the_state_count() {
         assert!((credit_depth_chance(&config()) - 0.125).abs() < 1e-6);
+    }
+
+    #[test]
+    fn disjoint_splits_have_zero_exact_frame_overlap_and_min_eval_samples() {
+        let cfg = config();
+        let (train, test) = credit_depth_disjoint_splits(&cfg, 99, 600, 300);
+        assert!(
+            test.len() >= crate::guards::MIN_EVAL_SAMPLES,
+            "held-out test len {} < MIN_EVAL_SAMPLES",
+            test.len()
+        );
+        let train_frames: std::collections::BTreeSet<Vec<u32>> = train
+            .iter()
+            .map(|e| e.frames.iter().map(|v| v.to_bits()).collect())
+            .collect();
+        let overlap = test
+            .iter()
+            .filter(|e| {
+                let key: Vec<u32> = e.frames.iter().map(|v| v.to_bits()).collect();
+                train_frames.contains(&key)
+            })
+            .count();
+        assert_eq!(overlap, 0, "dense disjoint split leaked {overlap} frames");
     }
 }

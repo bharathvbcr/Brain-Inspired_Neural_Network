@@ -4,7 +4,9 @@ pub mod bounded_command;
 pub mod c2_config;
 pub mod c3_bptt_config;
 pub mod c3_config;
+pub mod c3_stats;
 pub mod c3_v2_config;
+pub mod c3_v3_config;
 pub mod config;
 pub mod credit_config;
 pub mod credit_depth_dense;
@@ -34,6 +36,7 @@ pub mod runner_c2;
 pub mod runner_c3;
 pub mod runner_c3_bptt;
 pub mod runner_c3_v2;
+pub mod runner_c3_v3;
 pub mod runner_credit;
 pub mod runner_dfa_match;
 pub mod runner_dfa_spike;
@@ -55,7 +58,11 @@ pub mod transfer_harness;
 pub use c2_config::{C2Config, C2_EXPERIMENT, C2_HASH_PREFIX, C2_PROTOCOL_VERSION};
 pub use c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_HASH_PREFIX, C3_BPTT_PROTOCOL_VERSION};
 pub use c3_config::{C3Config, C3_EXPERIMENT, C3_HASH_PREFIX, C3_PROTOCOL_VERSION};
+pub use c3_stats::{
+    compute_ci_gated_d_star, summarize_seed_accuracies, t_critical_95, DepthCiSummary,
+};
 pub use c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_HASH_PREFIX, C3_V2_PROTOCOL_VERSION};
+pub use c3_v3_config::{C3V3Arm, C3V3Config, C3_V3_HASH_PREFIX, C3_V3_PROTOCOL_VERSION};
 pub use config::{
     n_for_80_percent_power, Config, C1_DEFAULT_HASH_PREFIX, C1_DFA_LIVE_EXPERIMENT_PREFIX,
     C1_DFA_LIVE_PROTOCOL_VERSION, C1_ELIG_RFB_EXPERIMENT_PREFIX, C1_ELIG_RFB_PROTOCOL_VERSION,
@@ -83,7 +90,8 @@ pub use credit_config::{
     CREDIT_ISOLATION_PROTOCOL_OFFSET, CREDIT_MATCHED_PROTOCOL_VERSION, CREDIT_RPE_PROTOCOL_VERSION,
 };
 pub use credit_depth_dense::{
-    credit_depth_chance, credit_depth_examples, credit_depth_input_width,
+    credit_depth_chance, credit_depth_disjoint_splits, credit_depth_examples,
+    credit_depth_input_width,
 };
 pub use dfa_match_config::{
     DfaMatchConfig, C1_DFA_CHANCE_BASELINE, C1_DFA_EXPERIMENT, C1_DFA_HASH_PREFIX,
@@ -164,6 +172,10 @@ pub use runner_c3_bptt::{
 pub use runner_c3_v2::{
     C3V2ArmResult, C3V2DepthResult, C3V2ParityEvidence, C3V2Report, C3V2Runner, C3V2Verdict,
     C3_V2_MATCHED_GRADIENT_REFERENCE,
+};
+pub use runner_c3_v3::{
+    C3V3ArmResult, C3V3DepthResult, C3V3LayerTrace, C3V3Report, C3V3Runner, C3V3SpikingGraph,
+    C3V3Trace, C3V3Verdict, C3_V3_SUPERSPIKE_BPTT_BASELINE,
 };
 pub use runner_credit::{
     CreditArmSummary, CreditConditionOutcome, CreditReport, CreditRunner, CreditSeedResult,

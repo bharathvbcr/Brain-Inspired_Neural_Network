@@ -37,12 +37,11 @@ use std::process::ExitCode;
 
 use rayon::prelude::*;
 
-use binn_core::Rng;
 use binn_data::credit_depth::CreditDepthConfig;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST};
 use binn_lab::guards::{CeilingHealth, Verdict};
 use binn_lab::{
-    credit_depth_chance, credit_depth_examples, credit_depth_input_width, mean, std_error,
+    credit_depth_chance, credit_depth_disjoint_splits, credit_depth_input_width, mean, std_error,
 };
 use binn_learn::{
     random_feedback, train_bptt, train_learned_feedback_adam, DenseTemporalExample,
@@ -250,9 +249,8 @@ fn main() -> ExitCode {
         .map(|s_idx| {
             let seed = master_seed ^ ((s_idx as u64) * 0x1000_0005_u64);
             let cfg = task_config(seed);
-            let mut rng = Rng::new(seed ^ 0x0DA7_A000);
-            let train = credit_depth_examples(&cfg, &mut rng, n_train);
-            let test = credit_depth_examples(&cfg, &mut rng, n_test);
+            let (train, test) =
+                credit_depth_disjoint_splits(&cfg, seed ^ 0x0DA7_A000, n_train, n_test);
             jobs.par_iter()
                 .map(|job| job.run(hidden, epochs, seed, &cfg, &train, &test))
                 .collect()
