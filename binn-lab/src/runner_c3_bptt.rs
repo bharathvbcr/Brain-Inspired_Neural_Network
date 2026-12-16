@@ -6,13 +6,18 @@
 //! to synapses — no oracle `force_spike` correction loop.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use binn_areas::k_wta;
 use binn_core::{Csr, Rng, Tick};
-use binn_data::{draw_example, true_transition, CreditDepthExample};
+use binn_data::{draw_example, true_transition, CreditDepthExample, WorkCounters};
 use binn_engine::{Cell, CellId, Engine};
 use binn_learn::{PostSynapticCredit, ThreeFactor};
 
+use crate::benchmark_harness::{
+    safe_work_per_accuracy, ArmRole, BenchmarkArm, BenchmarkHarness, BudgetTarget, MeasuredArm,
+    MeasuredArmSummary, ParityReport,
+};
 use crate::c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_PROTOCOL_VERSION};
 use crate::runner::{clear_eligibility, mean_var};
 
@@ -56,6 +61,8 @@ pub struct C3BpttReport {
     pub verdict: C3BpttVerdict,
     pub depth_results: Vec<C3BpttDepthResult>,
     pub arm_results: Vec<C3BpttArmResult>,
+    pub measured_arms: Vec<MeasuredArmSummary>,
+    pub harness_parity: ParityReport,
 }
 
 #[derive(Default)]
@@ -78,6 +85,10 @@ impl C3BpttRunner {
             "credit-depth task oracle currently has two operations"
         );
 
+        let harness = BenchmarkHarness::strict();
+        let mut last_measured_arms = Vec::new();
+        let mut last_harness_parity = None;
+
         let mut depth_results = Vec::new();
         for depth in config.min_depth..=config.max_depth {
             let mut per_arm: BTreeMap<&'static str, Vec<f32>> = C3BpttArm::ALL
@@ -86,13 +97,32 @@ impl C3BpttRunner {
                 .collect();
             for seed in config.seeds() {
                 let frozen = FrozenDepthSplit::new(config, seed, depth);
-                for arm in C3BpttArm::ALL {
-                    let outcome = run_arm(config, seed, depth, &frozen, arm);
+                let mut local_arm = C3BpttBenchmarkArm {
+                    config,
+                    seed,
+                    depth,
+                    split: &frozen,
+                    arm: C3BpttArm::OraclePulses,
+                };
+                let mut ref_arm = C3BpttBenchmarkArm {
+                    config,
+                    seed,
+                    depth,
+                    split: &frozen,
+                    arm: C3BpttArm::SuperSpikeBptt,
+                };
+                let mut others: [&mut dyn BenchmarkArm<Output = ArmOutcome>; 1] = [&mut ref_arm];
+                let run = harness.run(&mut local_arm, &mut others);
+                let summaries = run.summaries();
+                for measured in std::iter::once(run.local).chain(run.references) {
+                    let outcome = measured.payload;
                     per_arm
-                        .get_mut(arm.as_str())
+                        .get_mut(outcome.arm.as_str())
                         .expect("arm accumulator")
                         .push(outcome.accuracy);
                 }
+                last_measured_arms = summaries;
+                last_harness_parity = Some(run.parity);
             }
             for arm in C3BpttArm::ALL {
                 let values = per_arm.remove(arm.as_str()).expect("arm values");
@@ -106,6 +136,11 @@ impl C3BpttRunner {
                 });
             }
         }
+        let harness_parity = last_harness_parity.expect("at least one depth and seed");
+        assert!(
+            !harness_parity.requires_invalid_harness(),
+            "C3 BPTT budget-parity contract failed: {harness_parity:?}"
+        );
 
         let arm_results = C3BpttArm::ALL
             .into_iter()
@@ -134,6 +169,8 @@ impl C3BpttRunner {
             verdict,
             depth_results,
             arm_results,
+            measured_arms: last_measured_arms,
+            harness_parity,
         }
     }
 
@@ -203,6 +240,11 @@ impl C3BpttRunner {
                 result.variance_accuracy
             ));
         }
+
+        md.push_str(&format!(
+            "\n{}",
+            BenchmarkHarness::render_budget_section(&report.measured_arms, &report.harness_parity)
+        ));
 
         md.push_str(
             "\n## Interpretation contract\n\n\
@@ -486,7 +528,55 @@ struct DepthTrace {
 }
 
 struct ArmOutcome {
+    arm: C3BpttArm,
     accuracy: f32,
+    n_params: usize,
+    n_cells: usize,
+    work: WorkCounters,
+}
+
+struct C3BpttBenchmarkArm<'a> {
+    config: &'a C3BpttConfig,
+    seed: u64,
+    depth: usize,
+    split: &'a FrozenDepthSplit,
+    arm: C3BpttArm,
+}
+
+impl BenchmarkArm for C3BpttBenchmarkArm<'_> {
+    type Output = ArmOutcome;
+
+    fn label(&self) -> &str {
+        self.arm.as_str()
+    }
+
+    fn role(&self) -> ArmRole {
+        match self.arm {
+            C3BpttArm::OraclePulses => ArmRole::Local,
+            C3BpttArm::SuperSpikeBptt => ArmRole::Reference,
+        }
+    }
+
+    fn run(&mut self, _budget_target: Option<BudgetTarget>) -> MeasuredArm<ArmOutcome> {
+        let wall = Instant::now();
+        let outcome = run_arm(self.config, self.seed, self.depth, self.split, self.arm);
+        let wall_secs = wall.elapsed().as_secs_f64();
+        let sparsity = 1.0 / self.config.n_states.max(1) as f32;
+        MeasuredArm {
+            label: self.label().to_string(),
+            role: self.role(),
+            accuracy: outcome.accuracy,
+            activity_sparsity: sparsity,
+            n_cells: outcome.n_cells,
+            n_params: outcome.n_params,
+            train_epochs: 1,
+            work: outcome.work,
+            wall_secs,
+            peak_rss_bytes: 0,
+            work_per_accuracy: safe_work_per_accuracy(outcome.work, outcome.accuracy),
+            payload: outcome,
+        }
+    }
 }
 
 fn run_arm(
@@ -497,9 +587,15 @@ fn run_arm(
     arm: C3BpttArm,
 ) -> ArmOutcome {
     let mut graph = C3BpttGraph::new(config, seed, depth);
+    let mut plasticity_updates = 0u64;
     for example in &split.train {
         let trace = graph.forward(example);
-        let _ = graph.learn_and_finish(trace, arm, true, config.surrogate_beta);
+        plasticity_updates = plasticity_updates.saturating_add(graph.learn_and_finish(
+            trace,
+            arm,
+            true,
+            config.surrogate_beta,
+        ));
     }
     let mut correct = 0usize;
     for example in &split.test {
@@ -507,8 +603,19 @@ fn run_arm(
         correct += usize::from(trace.prediction == example.target);
         let _ = graph.learn_and_finish(trace, arm, false, config.surrogate_beta);
     }
+    let ew = graph.engine.work();
+    let work = WorkCounters {
+        source_spikes: ew.source_spikes,
+        synaptic_deliveries: ew.synaptic_deliveries,
+        cell_updates: ew.cell_updates,
+        plasticity_updates,
+    };
     ArmOutcome {
+        arm,
         accuracy: correct as f32 / split.test.len().max(1) as f32,
+        n_params: graph.engine.edge_w.len(),
+        n_cells: graph.engine.num_cells(),
+        work,
     }
 }
 

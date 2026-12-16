@@ -12,6 +12,8 @@
 
 use binn_core::Rng;
 
+use crate::parameter_count::ParameterCount;
+
 /// Stable label for C2 / G3 reporting.
 pub const C2_REPLAY_BASELINE_LABEL: &str = "C2_CAPACITY_REPLAY_GRADIENT_BASELINE";
 
@@ -160,6 +162,13 @@ impl C2ReplayBaseline {
             }
             self.b[c] -= self.lr * err;
         }
+    }
+}
+
+impl ParameterCount for C2ReplayBaseline {
+    #[inline]
+    fn n_params(&self) -> usize {
+        C2ReplayBaseline::n_params(self)
     }
 }
 

@@ -22,9 +22,14 @@ use binn_engine::{CellId, Engine, K};
 use binn_learn::{
     margin_weight, reinforce_term, BpttBaseline, CandidateSpike, DenseTemporalExample,
     EpropReference, FixedRandomFeedback, GradientExample, LearnedReinforceFeedback, Modulators,
-    ReinforceFeedback, ShdExample, SurrogateLifReference, ThreeFactor, REFERENCE_SEQUENCE_LEN,
+    ParameterCount, ReinforceFeedback, ShdExample, SurrogateLifReference, ThreeFactor,
+    REFERENCE_SEQUENCE_LEN,
 };
 
+use crate::benchmark_harness::{
+    ArmRole, BenchmarkArm, BenchmarkHarness, BudgetTarget, MeasuredArm, MeasuredArmSummary,
+    ParityReport,
+};
 use crate::config::{
     Config, CounterfactualCredit, C1_COUNTERFACTUAL_PROTOCOL_VERSION, C1_DFA_LIVE_PROTOCOL_VERSION,
     C1_ELIG_RFB_PROTOCOL_VERSION, C1_ELIG_RFB_TAU_E, C1_ISOLATION_PROTOCOL_VERSION,
@@ -219,6 +224,8 @@ pub struct C1Report {
     /// nothing — that case is `Some` with `deposited == 0`.
     pub counterfactual: Option<CounterfactualDiagnostics>,
     pub budgets: Vec<(ConditionLabel, BudgetDisclosure)>,
+    pub measured_arms: Vec<MeasuredArmSummary>,
+    pub parity: ParityReport,
     pub emitted: Vec<RunRecord>,
     pub plot_notes: Vec<String>,
 }
@@ -321,7 +328,18 @@ impl Runner {
     }
 
     /// Run C1: local-assembly vs gradient / eligibility refs vs dense-local.
+    ///
+    /// Uses [`BenchmarkHarness::legacy_compat`] so pinned historical presets
+    /// (`Config::c1_default()`, quick presets) preserve their exact hashes and
+    /// replay behavior while emitting an explicit mismatch banner in reports.
+    /// Call [`Self::run_c1_with_harness`] with [`BenchmarkHarness::strict`] to
+    /// enforce automatic budget sizing and strict parity gating.
     pub fn run_c1(&mut self, config: &Config) -> C1Report {
+        self.run_c1_with_harness(config, &BenchmarkHarness::legacy_compat())
+    }
+
+    /// Run C1 through an explicit [`BenchmarkHarness`].
+    pub fn run_c1_with_harness(&mut self, config: &Config, harness: &BenchmarkHarness) -> C1Report {
         assert!(
             config.n_seeds >= 5,
             "G2 requires ≥5 seeds (got {})",
@@ -334,49 +352,80 @@ impl Runner {
         let mut plot_notes = Vec::new();
         let mut positive_control_acc = Vec::new();
         let mut budget_acc: Vec<(ConditionLabel, BudgetDisclosure)> = Vec::new();
+        let mut first_seed_measured: Vec<MeasuredArmSummary> = Vec::new();
+        let mut parity_report: Option<ParityReport> = None;
         let mut cf_totals: Option<CounterfactualDiagnostics> = None;
+        let legacy_compat = harness.is_legacy_compat();
 
         for seed in config.seeds() {
             let split = freeze_trials(config, seed);
-            let local = run_condition_prefer_isolated(
+            let mut local_arm = C1ConditionArm::new(
                 config,
                 seed,
                 ConditionLabel::LocalAssembly,
                 &split,
-                None,
+                legacy_compat,
             );
-            let dense = run_condition_prefer_isolated(
+            let mut dense_arm = C1ConditionArm::new(
                 config,
                 seed,
                 ConditionLabel::DenseLocal,
                 &split,
-                None,
+                legacy_compat,
             );
-            let dense_matched = if config.matched_budget_repeat {
-                Some(run_condition_prefer_isolated(
-                    config,
-                    seed,
-                    ConditionLabel::DenseMatched,
-                    &split,
-                    Some(local.n_params),
-                ))
-            } else {
-                None
-            };
-            let grad = run_condition_prefer_isolated(
+            let mut dense_matched_arm = C1ConditionArm::new(
+                config,
+                seed,
+                ConditionLabel::DenseMatched,
+                &split,
+                legacy_compat,
+            );
+            let mut grad_arm = C1ConditionArm::new(
                 config,
                 seed,
                 ConditionLabel::GradientReference,
                 &split,
-                None,
+                legacy_compat,
             );
-            let eprop = run_condition_prefer_isolated(
+            let mut eprop_arm = C1ConditionArm::new(
                 config,
                 seed,
                 ConditionLabel::EligibilityReference,
                 &split,
-                None,
+                legacy_compat,
             );
+
+            let run = if config.matched_budget_repeat {
+                let mut others: [&mut dyn BenchmarkArm<Output = CondOutcome>; 4] = [
+                    &mut dense_arm,
+                    &mut dense_matched_arm,
+                    &mut grad_arm,
+                    &mut eprop_arm,
+                ];
+                harness.run(&mut local_arm, &mut others)
+            } else {
+                let mut others: [&mut dyn BenchmarkArm<Output = CondOutcome>; 3] =
+                    [&mut dense_arm, &mut grad_arm, &mut eprop_arm];
+                harness.run(&mut local_arm, &mut others)
+            };
+
+            if first_seed_measured.is_empty() {
+                first_seed_measured = run.summaries();
+            }
+            if parity_report.is_none() || run.parity.requires_invalid_harness() {
+                parity_report = Some(run.parity.clone());
+            }
+
+            let local = run.local.payload;
+            let mut ref_iter = run.references.into_iter();
+            let dense = ref_iter.next().expect("dense arm").payload;
+            let dense_matched = if config.matched_budget_repeat {
+                Some(ref_iter.next().expect("dense matched arm").payload)
+            } else {
+                None
+            };
+            let grad = ref_iter.next().expect("gradient ref arm").payload;
+            let eprop = ref_iter.next().expect("eligibility ref arm").payload;
             positive_control_acc.push(run_positive_control(config, seed));
 
             let mut cond_outcomes: Vec<(ConditionLabel, &CondOutcome)> = vec![
@@ -465,13 +514,17 @@ impl Runner {
         let (positive_control_mean, _) = mean_var(&positive_control_acc);
         let sparsities: Vec<f32> = seeds_out.iter().map(|s| s.activity_sparsity).collect();
         let (mean_activity_sparsity, _) = mean_var(&sparsities);
-        let verdict = decide_g2_verdict(
+        let parity = parity_report.unwrap_or_else(ParityReport::empty_ok);
+        let mut verdict = decide_g2_verdict(
             config,
             &summary,
             positive_control_mean,
             mean_activity_sparsity,
             required_n,
         );
+        if parity.requires_invalid_harness() {
+            verdict = GateG2Verdict::InvalidHarness;
+        }
 
         C1Report {
             config_hash,
@@ -483,6 +536,8 @@ impl Runner {
             required_scientific_n_seeds: required_n,
             counterfactual: cf_totals,
             budgets: budget_acc,
+            measured_arms: first_seed_measured,
+            parity,
             emitted,
             plot_notes,
         }
@@ -821,54 +876,10 @@ impl Runner {
             config.activity_sparsity_max,
             config.nominal_activity_fraction()
         ));
-        md.push_str("## Parameter / compute budgets\n\n");
-        md.push_str("| condition | n_cells | n_params | wall_secs | peak_rss_bytes | work_per_accuracy | spikes | deliveries | cell_updates | plasticity | event_work | naive_activity_work | work_vs_activity |\n");
-        md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
-        // Aggregate first-seed budgets for a compact disclosure table.
-        let mut seen = [false; 5];
-        for (cond, b) in &report.budgets {
-            let idx = match cond {
-                ConditionLabel::LocalAssembly => 0,
-                ConditionLabel::DenseLocal => 1,
-                ConditionLabel::DenseMatched => 2,
-                ConditionLabel::GradientReference => 3,
-                ConditionLabel::EligibilityReference => 4,
-            };
-            if seen[idx] {
-                continue;
-            }
-            seen[idx] = true;
-            let sparsity = match cond {
-                ConditionLabel::LocalAssembly => report.mean_activity_sparsity,
-                ConditionLabel::DenseLocal => {
-                    report
-                        .seeds
-                        .iter()
-                        .map(|s| s.dense_activity_sparsity)
-                        .sum::<f32>()
-                        / report.seeds.len().max(1) as f32
-                }
-                _ => report.mean_activity_sparsity,
-            };
-            let acct =
-                Metrics::activity_compute_account(b.work, WorkCosts::unit(), b.n_cells, sparsity);
-            md.push_str(&format!(
-                "| {} | {} | {} | {:.4} | {} | {:.4} | {} | {} | {} | {} | {:.1} | {:.1} | {:.2} |\n",
-                cond.as_str(),
-                b.n_cells,
-                b.n_params,
-                b.wall_secs,
-                b.peak_rss_bytes,
-                b.work_per_accuracy,
-                b.work.source_spikes,
-                b.work.synaptic_deliveries,
-                b.work.cell_updates,
-                b.work.plasticity_updates,
-                acct.event_work,
-                acct.naive_activity_work,
-                acct.work_vs_activity_ratio
-            ));
-        }
+        md.push_str(&BenchmarkHarness::render_budget_section(
+            &report.measured_arms,
+            &report.parity,
+        ));
         // Matched-budget summary row (mean accuracy across seeds) when present.
         let matched_accs: Vec<f32> = report
             .seeds
@@ -958,6 +969,162 @@ fn freeze_trials_shuffled(config: &Config, seed: u64) -> FrozenSplit {
         }
     }
     split
+}
+
+struct C1ConditionArm<'a> {
+    config: &'a Config,
+    seed: u64,
+    label: ConditionLabel,
+    split: &'a FrozenSplit,
+    legacy_compat: bool,
+}
+
+impl<'a> C1ConditionArm<'a> {
+    fn new(
+        config: &'a Config,
+        seed: u64,
+        label: ConditionLabel,
+        split: &'a FrozenSplit,
+        legacy_compat: bool,
+    ) -> Self {
+        Self {
+            config,
+            seed,
+            label,
+            split,
+            legacy_compat,
+        }
+    }
+}
+
+impl BenchmarkArm for C1ConditionArm<'_> {
+    type Output = CondOutcome;
+
+    fn label(&self) -> &str {
+        self.label.as_str()
+    }
+
+    fn role(&self) -> ArmRole {
+        match self.label {
+            ConditionLabel::LocalAssembly => ArmRole::Local,
+            ConditionLabel::GradientReference | ConditionLabel::EligibilityReference => {
+                ArmRole::Reference
+            }
+            ConditionLabel::DenseLocal | ConditionLabel::DenseMatched => ArmRole::Contrast,
+        }
+    }
+
+    fn run(&mut self, budget_target: Option<BudgetTarget>) -> MeasuredArm<CondOutcome> {
+        let (outcome, train_epochs) = match self.label {
+            ConditionLabel::LocalAssembly => (
+                run_condition_prefer_isolated(
+                    self.config,
+                    self.seed,
+                    ConditionLabel::LocalAssembly,
+                    self.split,
+                    None,
+                ),
+                self.config.local_train_epochs(),
+            ),
+            ConditionLabel::DenseLocal => (
+                run_condition_prefer_isolated(
+                    self.config,
+                    self.seed,
+                    ConditionLabel::DenseLocal,
+                    self.split,
+                    None,
+                ),
+                self.config.local_train_epochs(),
+            ),
+            ConditionLabel::DenseMatched => (
+                run_condition_prefer_isolated(
+                    self.config,
+                    self.seed,
+                    ConditionLabel::DenseMatched,
+                    self.split,
+                    budget_target.map(|t| t.n_params),
+                ),
+                self.config.local_train_epochs(),
+            ),
+            ConditionLabel::GradientReference => {
+                if !self.legacy_compat {
+                    if let Some(target) = budget_target {
+                        let out = run_gradient_reference_with_budget(
+                            self.config,
+                            self.seed,
+                            self.split,
+                            Some(target),
+                        );
+                        (out, target.train_epochs)
+                    } else {
+                        let out = run_condition_prefer_isolated(
+                            self.config,
+                            self.seed,
+                            ConditionLabel::GradientReference,
+                            self.split,
+                            None,
+                        );
+                        (out, self.config.bptt_epochs)
+                    }
+                } else {
+                    let out = run_condition_prefer_isolated(
+                        self.config,
+                        self.seed,
+                        ConditionLabel::GradientReference,
+                        self.split,
+                        None,
+                    );
+                    (out, self.config.bptt_epochs)
+                }
+            }
+            ConditionLabel::EligibilityReference => {
+                if !self.legacy_compat {
+                    if let Some(target) = budget_target {
+                        let out = run_eligibility_reference_with_budget(
+                            self.config,
+                            self.seed,
+                            self.split,
+                            Some(target),
+                        );
+                        (out, target.train_epochs)
+                    } else {
+                        let out = run_condition_prefer_isolated(
+                            self.config,
+                            self.seed,
+                            ConditionLabel::EligibilityReference,
+                            self.split,
+                            None,
+                        );
+                        (out, self.config.bptt_epochs)
+                    }
+                } else {
+                    let out = run_condition_prefer_isolated(
+                        self.config,
+                        self.seed,
+                        ConditionLabel::EligibilityReference,
+                        self.split,
+                        None,
+                    );
+                    (out, self.config.bptt_epochs)
+                }
+            }
+        };
+
+        MeasuredArm {
+            label: self.label.as_str().to_string(),
+            role: self.role(),
+            accuracy: outcome.accuracy,
+            activity_sparsity: outcome.activity_sparsity,
+            n_cells: outcome.budget.n_cells,
+            n_params: outcome.n_params,
+            train_epochs,
+            work: outcome.budget.work,
+            wall_secs: outcome.budget.wall_secs,
+            peak_rss_bytes: outcome.budget.peak_rss_bytes,
+            work_per_accuracy: outcome.budget.work_per_accuracy,
+            payload: outcome,
+        }
+    }
 }
 
 fn run_labeled_condition(
@@ -1190,41 +1357,59 @@ pub fn samples_to_gradient_examples(trials: &[(Vec<Sample>, u32)]) -> Vec<Gradie
 }
 
 fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> CondOutcome {
+    run_gradient_reference_with_budget(config, seed, split, None)
+}
+
+fn run_gradient_reference_with_budget(
+    config: &Config,
+    seed: u64,
+    split: &FrozenSplit,
+    budget_target: Option<BudgetTarget>,
+) -> CondOutcome {
     assert_eq!(
         config.sequence_len, REFERENCE_SEQUENCE_LEN,
         "C1 gradient reference currently requires sequence_len={REFERENCE_SEQUENCE_LEN}"
     );
     let train = samples_to_gradient_examples(&split.train);
     let test = samples_to_gradient_examples(&split.test);
+    let epochs = budget_target
+        .map(|t| t.train_epochs)
+        .unwrap_or(config.bptt_epochs);
     let wall = Instant::now();
     let rss0 = peak_rss_bytes();
-    let report = if config.use_surrogate_lif_reference {
-        let mut r = SurrogateLifReference::new(
-            config.n_hidden,
-            config.bptt_lr,
-            config.surrogate_beta,
-            seed,
-        );
-        r.train_and_evaluate(config.bptt_epochs, &train, &test)
+    let (report, n_params, hidden) = if config.use_surrogate_lif_reference {
+        let mut r = match budget_target {
+            Some(target) => SurrogateLifReference::for_param_budget(
+                target.n_params,
+                config.bptt_lr,
+                config.surrogate_beta,
+                seed,
+            ),
+            None => SurrogateLifReference::new(
+                config.n_hidden,
+                config.bptt_lr,
+                config.surrogate_beta,
+                seed,
+            ),
+        };
+        let n_params = r.n_params();
+        let hidden = r.hidden();
+        let rep = r.train_and_evaluate(epochs, &train, &test);
+        (rep, n_params, hidden)
     } else {
         let mut r = BpttBaseline::new(config.bptt_lr, seed);
-        r.train_and_evaluate(config.bptt_epochs, &train, &test)
+        let n_params = r.n_params();
+        let hidden = r.hidden();
+        let rep = r.train_and_evaluate(epochs, &train, &test);
+        (rep, n_params, hidden)
     };
     let wall_secs = wall.elapsed().as_secs_f64();
     let peak_rss = peak_rss_bytes().max(rss0);
-    let n_params = if config.use_surrogate_lif_reference {
-        // win + wrec + wout + bias
-        config.n_hidden * 2 + config.n_hidden * config.n_hidden + config.n_hidden + 1
-    } else {
-        // tanh RNN: hard-coded H=4 in BpttBaseline
-        4 * 2 + 4 * 4 + 4 + 1
-    };
     let work = WorkCounters {
         source_spikes: 0,
-        synaptic_deliveries: (config.bptt_epochs * train.len() * config.sequence_len) as u64,
-        cell_updates: (config.bptt_epochs * train.len() * config.n_hidden * config.sequence_len)
-            as u64,
-        plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
+        synaptic_deliveries: (epochs * train.len() * config.sequence_len) as u64,
+        cell_updates: (epochs * train.len() * hidden * config.sequence_len) as u64,
+        plasticity_updates: (epochs * train.len() * n_params) as u64,
     };
     let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy.max(1e-6) as f64);
     CondOutcome {
@@ -1234,7 +1419,7 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
         activity_sparsity: 1.0,
         n_params,
         budget: BudgetDisclosure {
-            n_cells: config.n_hidden + 2,
+            n_cells: hidden + 2,
             n_params,
             work,
             wall_secs,
@@ -1250,30 +1435,50 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
 }
 
 fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) -> CondOutcome {
+    run_eligibility_reference_with_budget(config, seed, split, None)
+}
+
+fn run_eligibility_reference_with_budget(
+    config: &Config,
+    seed: u64,
+    split: &FrozenSplit,
+    budget_target: Option<BudgetTarget>,
+) -> CondOutcome {
     assert_eq!(
         config.sequence_len, REFERENCE_SEQUENCE_LEN,
         "C1 eligibility reference currently requires sequence_len={REFERENCE_SEQUENCE_LEN}"
     );
     let train = samples_to_gradient_examples(&split.train);
     let test = samples_to_gradient_examples(&split.test);
+    let epochs = budget_target
+        .map(|t| t.train_epochs)
+        .unwrap_or(config.bptt_epochs);
     let wall = Instant::now();
     let rss0 = peak_rss_bytes();
-    let mut r = EpropReference::new(
-        config.n_hidden,
-        config.bptt_lr,
-        config.surrogate_beta,
-        seed ^ 0xE700_4EF1,
-    );
-    let report = r.train_and_evaluate(config.bptt_epochs, &train, &test);
+    let mut r = match budget_target {
+        Some(target) => EpropReference::for_param_budget(
+            target.n_params,
+            config.bptt_lr,
+            config.surrogate_beta,
+            seed ^ 0xE700_4EF1,
+        ),
+        None => EpropReference::new(
+            config.n_hidden,
+            config.bptt_lr,
+            config.surrogate_beta,
+            seed ^ 0xE700_4EF1,
+        ),
+    };
+    let n_params = r.n_params();
+    let hidden = r.hidden();
+    let report = r.train_and_evaluate(epochs, &train, &test);
     let wall_secs = wall.elapsed().as_secs_f64();
     let peak_rss = peak_rss_bytes().max(rss0);
-    let n_params = config.n_hidden * 2 + config.n_hidden + 1;
     let work = WorkCounters {
         source_spikes: 0,
-        synaptic_deliveries: (config.bptt_epochs * train.len() * config.sequence_len) as u64,
-        cell_updates: (config.bptt_epochs * train.len() * config.n_hidden * config.sequence_len)
-            as u64,
-        plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
+        synaptic_deliveries: (epochs * train.len() * config.sequence_len) as u64,
+        cell_updates: (epochs * train.len() * hidden * config.sequence_len) as u64,
+        plasticity_updates: (epochs * train.len() * n_params) as u64,
     };
     let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy.max(1e-6) as f64);
     CondOutcome {
@@ -1284,7 +1489,7 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
         activity_sparsity: 1.0,
         n_params,
         budget: BudgetDisclosure {
-            n_cells: config.n_hidden + 2,
+            n_cells: hidden + 2,
             n_params,
             work,
             wall_secs,
@@ -4208,6 +4413,8 @@ mod tests {
             required_scientific_n_seeds: 20,
             budgets: Vec::new(),
             emitted: Vec::new(),
+            measured_arms: Vec::new(),
+            parity: ParityReport::empty_ok(),
             plot_notes: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &cfg);
@@ -4303,6 +4510,8 @@ mod tests {
             required_scientific_n_seeds: 20,
             budgets: Vec::new(),
             emitted: Vec::new(),
+            measured_arms: Vec::new(),
+            parity: ParityReport::empty_ok(),
             plot_notes: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &iso);
@@ -4402,6 +4611,8 @@ mod tests {
             required_scientific_n_seeds: 20,
             budgets: Vec::new(),
             emitted: Vec::new(),
+            measured_arms: Vec::new(),
+            parity: ParityReport::empty_ok(),
             plot_notes: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &spike);
@@ -4444,6 +4655,8 @@ mod tests {
             required_scientific_n_seeds: 20,
             budgets: Vec::new(),
             emitted: Vec::new(),
+            measured_arms: Vec::new(),
+            parity: ParityReport::empty_ok(),
             plot_notes: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &spike_s);
@@ -4495,6 +4708,8 @@ mod tests {
             required_scientific_n_seeds: 20,
             budgets: Vec::new(),
             emitted: Vec::new(),
+            measured_arms: Vec::new(),
+            parity: ParityReport::empty_ok(),
             plot_notes: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &cfg);
@@ -4536,6 +4751,8 @@ mod tests {
             required_scientific_n_seeds: 20,
             budgets: Vec::new(),
             emitted: Vec::new(),
+            measured_arms: Vec::new(),
+            parity: ParityReport::empty_ok(),
             plot_notes: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &rfb);
@@ -4626,6 +4843,8 @@ mod tests {
                 required_scientific_n_seeds: 20,
                 budgets: Vec::new(),
                 emitted: Vec::new(),
+                measured_arms: Vec::new(),
+                parity: ParityReport::empty_ok(),
                 plot_notes: Vec::new(),
             };
             let md = Runner::render_results_markdown(&report, &cfg);
@@ -4712,5 +4931,47 @@ mod tests {
         assert!((soft_readout_policy(0.0, 0.0) - 0.5).abs() < 1e-6);
         assert!(soft_readout_policy(0.0, 5.0) > 0.9);
         assert!(soft_readout_policy(5.0, 0.0) < 0.1);
+    }
+
+    #[test]
+    fn c1_strict_harness_matches_budget_and_reports_parity_ok() {
+        let cfg = Config::c1_quick();
+        let mut runner = Runner::new();
+        let report = runner.run_c1_with_harness(&cfg, &BenchmarkHarness::strict());
+        assert!(
+            report.parity.is_ok(),
+            "strict parity run should auto-size references to PARITY_OK: {:?}",
+            report.parity
+        );
+        for check in &report.parity.checks {
+            assert_eq!(check.arm_epochs, check.local_epochs);
+            assert!(check.params_ok);
+        }
+        let md = Runner::render_results_markdown(&report, &cfg);
+        assert!(md.contains("PARITY_OK"));
+    }
+
+    #[test]
+    fn c1_strict_harness_flags_fixed_bptt_mismatch_as_invalid_harness() {
+        let mut cfg = Config::c1_quick();
+        cfg.use_surrogate_lif_reference = false;
+        let mut runner = Runner::new();
+        let report = runner.run_c1_with_harness(&cfg, &BenchmarkHarness::strict());
+        assert!(report.parity.requires_invalid_harness());
+        assert_eq!(report.verdict, GateG2Verdict::InvalidHarness);
+        let md = Runner::render_results_markdown(&report, &cfg);
+        assert!(md.contains("INVALID_HARNESS"));
+    }
+
+    #[test]
+    fn c1_legacy_compat_preserves_pilot_and_emits_mismatch_banner() {
+        let cfg = Config::c1_quick();
+        let mut runner = Runner::new();
+        let report = runner.run_c1(&cfg);
+        assert!(report.parity.is_legacy_mismatch());
+        assert_eq!(report.verdict, GateG2Verdict::Pilot);
+        let md = Runner::render_results_markdown(&report, &cfg);
+        assert!(md.contains("LEGACY COMPATIBILITY MISMATCH BANNER"));
+        assert!(md.contains("LEGACY_MISMATCH"));
     }
 }

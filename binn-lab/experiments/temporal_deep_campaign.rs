@@ -4,10 +4,14 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use binn_data::{
-    time_shuffle, TemporalDifficulty, TemporalOrderSplit, TEMPORAL_DIFFICULTIES,
+    time_shuffle, TemporalDifficulty, TemporalOrderSplit, WorkCounters, TEMPORAL_DIFFICULTIES,
     TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
+};
+use binn_lab::benchmark_harness::{
+    safe_work_per_accuracy, ArmRole, BenchmarkArm, BenchmarkHarness, BudgetTarget, MeasuredArm,
 };
 use binn_lab::guards::CeilingHealth;
 use binn_lab::{
@@ -15,7 +19,7 @@ use binn_lab::{
 };
 use binn_learn::{
     random_feedback, train_bptt, train_feedback, train_learned_feedback, InputRateClassifier,
-    InputRateConfig, SharedTemporalNet,
+    InputRateConfig, ParameterCount, SharedTemporalNet,
 };
 
 const CALIBRATION_PROTOCOL: u64 = 144;
@@ -88,12 +92,69 @@ fn run() -> Result<(), String> {
     }
 }
 
+struct TemporalArm<F> {
+    label: String,
+    role: ArmRole,
+    n_cells: usize,
+    n_params: usize,
+    epochs: usize,
+    n_train: usize,
+    exec: Option<F>,
+}
+
+impl<F> BenchmarkArm for TemporalArm<F>
+where
+    F: FnOnce(usize) -> f32,
+{
+    type Output = f32;
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn role(&self) -> ArmRole {
+        self.role
+    }
+
+    fn run(&mut self, budget_target: Option<BudgetTarget>) -> MeasuredArm<f32> {
+        let epochs = match (self.role, budget_target) {
+            (ArmRole::Reference, Some(target)) => target.train_epochs.max(1),
+            _ => self.epochs,
+        };
+        let wall = Instant::now();
+        let accuracy = (self.exec.take().expect("TemporalArm run once"))(epochs);
+        let wall_secs = wall.elapsed().as_secs_f64();
+        let work = WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (self.n_train * epochs * self.n_params) as u64,
+            cell_updates: (self.n_train * epochs * self.n_cells) as u64,
+            plasticity_updates: (self.n_train * epochs * self.n_params) as u64,
+        };
+        MeasuredArm {
+            label: self.label.clone(),
+            role: self.role,
+            accuracy,
+            activity_sparsity: 1.0,
+            n_cells: self.n_cells,
+            n_params: self.n_params,
+            train_epochs: epochs,
+            work,
+            wall_secs,
+            peak_rss_bytes: 0,
+            work_per_accuracy: safe_work_per_accuracy(work, accuracy),
+            payload: accuracy,
+        }
+    }
+}
+
 fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
     let n_seeds = if quick { 1 } else { 3 };
     let n_train = if quick { 40 } else { 200 };
     let n_test = if quick { 20 } else { 100 };
     let epochs = if quick { 3 } else { 20 };
     let hidden = if quick { 16 } else { 64 };
+    let harness = BenchmarkHarness::strict();
+    let mut last_budget_md = String::new();
     let mut results = Vec::new();
     for difficulty in TEMPORAL_DIFFICULTIES {
         let mut rfb = Vec::new();
@@ -123,32 +184,83 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
             if treatment.forward(&train[0]) != ceiling.forward(&train[0]) {
                 return Err("shared-forward clone parity failed".into());
             }
+            let net_params = ParameterCount::n_params(&initial);
+            let n_cells = TEMPORAL_ORDER_N_IN + hidden + TEMPORAL_ORDER_N_CLASSES;
             let feedback = random_feedback(&initial, seed);
-            train_feedback(&mut treatment, &feedback, &train, epochs, 0.005);
-            train_bptt(&mut ceiling, &train, epochs);
-            rfb.push(treatment.accuracy(&test));
-            bptt.push(ceiling.accuracy(&test));
-
             let raw_train = temporal_order_to_shd_examples(&split.train);
             let raw_test = temporal_order_to_shd_examples(&split.test);
-            let mut raw_model = InputRateClassifier::new(
-                InputRateConfig {
-                    n_in: TEMPORAL_ORDER_N_IN,
-                    n_classes: TEMPORAL_ORDER_N_CLASSES,
-                    lr: 0.005,
-                    epochs,
-                },
-                seed,
-            );
-            raw.push(raw_model.train_and_evaluate(&raw_train, &raw_test).accuracy);
-
             let shuffled_train =
                 temporal_order_to_dense_examples(&time_shuffle(&split.train, seed ^ 0x715A));
             let shuffled_test =
                 temporal_order_to_dense_examples(&time_shuffle(&split.test, seed ^ 0x7E57));
             let mut shuffled_model = initial.clone();
-            train_bptt(&mut shuffled_model, &shuffled_train, epochs);
-            shuffled.push(shuffled_model.accuracy(&shuffled_test));
+
+            let mut local_arm = TemporalArm {
+                label: "matched-rfb".into(),
+                role: ArmRole::Local,
+                n_cells,
+                n_params: net_params,
+                epochs,
+                n_train: train.len(),
+                exec: Some(|ep| {
+                    train_feedback(&mut treatment, &feedback, &train, ep, 0.005);
+                    treatment.accuracy(&test)
+                }),
+            };
+            let mut ceiling_arm = TemporalArm {
+                label: "bptt-ceiling".into(),
+                role: ArmRole::Reference,
+                n_cells,
+                n_params: net_params,
+                epochs,
+                n_train: train.len(),
+                exec: Some(|ep| {
+                    train_bptt(&mut ceiling, &train, ep);
+                    ceiling.accuracy(&test)
+                }),
+            };
+            let raw_params = TEMPORAL_ORDER_N_IN * TEMPORAL_ORDER_N_CLASSES;
+            let mut raw_arm = TemporalArm {
+                label: "raw-rate-control".into(),
+                role: ArmRole::Contrast,
+                n_cells: TEMPORAL_ORDER_N_IN + TEMPORAL_ORDER_N_CLASSES,
+                n_params: raw_params,
+                epochs,
+                n_train: raw_train.len(),
+                exec: Some(|ep| {
+                    let mut raw_model = InputRateClassifier::new(
+                        InputRateConfig {
+                            n_in: TEMPORAL_ORDER_N_IN,
+                            n_classes: TEMPORAL_ORDER_N_CLASSES,
+                            lr: 0.005,
+                            epochs: ep,
+                        },
+                        seed,
+                    );
+                    raw_model.train_and_evaluate(&raw_train, &raw_test).accuracy
+                }),
+            };
+            let mut shuffled_arm = TemporalArm {
+                label: "time-shuffled-bptt".into(),
+                role: ArmRole::Contrast,
+                n_cells,
+                n_params: net_params,
+                epochs,
+                n_train: shuffled_train.len(),
+                exec: Some(|ep| {
+                    train_bptt(&mut shuffled_model, &shuffled_train, ep);
+                    shuffled_model.accuracy(&shuffled_test)
+                }),
+            };
+            let mut others: [&mut dyn BenchmarkArm<Output = f32>; 3] =
+                [&mut ceiling_arm, &mut raw_arm, &mut shuffled_arm];
+            let run = harness.run(&mut local_arm, &mut others);
+            let summaries = run.summaries();
+            last_budget_md = BenchmarkHarness::render_budget_section(&summaries, &run.parity);
+            rfb.push(run.local.payload);
+            bptt.push(run.references[0].payload);
+            raw.push(run.references[1].payload);
+            shuffled.push(run.references[2].payload);
         }
         results.push(CalibrationResult {
             difficulty,
@@ -200,7 +312,8 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
          | (jitter, distractors) | Matched RFB | BPTT | Raw rate | Time shuffled | Selected |\n\
          |---|---:|---:|---:|---:|---|\n\
          {rows}\n\
-         Raw-rate insufficiency is structural: every quartet has byte-identical channel counts.\n",
+         Raw-rate insufficiency is structural: every quartet has byte-identical channel counts.\n\n\
+         {last_budget_md}",
         if quick {
             "QUICK / non-citable"
         } else {
@@ -243,8 +356,10 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
     let n_test = if quick { 20 } else { 500 };
     let epochs = if quick { 3 } else { 40 };
     let width = if quick { 16 } else { 128 };
+    let harness = BenchmarkHarness::strict();
     let mut rows = String::new();
     let mut any_inversion = false;
+    let mut last_budget_md = String::new();
     for depth in 1..=4 {
         let mut treatment_acc = Vec::new();
         let mut ceiling_acc = Vec::new();
@@ -267,10 +382,41 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
             let mut treatment = initial.clone();
             let mut ceiling = initial.clone();
             let mut feedback = random_feedback(&initial, seed);
-            train_learned_feedback(&mut treatment, &mut feedback, &train, epochs, 0.005, 0.01);
-            train_bptt(&mut ceiling, &train, epochs);
-            treatment_acc.push(treatment.accuracy(&test));
-            ceiling_acc.push(ceiling.accuracy(&test));
+            let base_params = ParameterCount::n_params(&initial);
+            let feedback_params: usize = feedback.iter().map(Vec::len).sum();
+            let n_cells = TEMPORAL_ORDER_N_IN + width * depth + TEMPORAL_ORDER_N_CLASSES;
+
+            let mut local_arm = TemporalArm {
+                label: format!("learned-feedback-d{depth}"),
+                role: ArmRole::Local,
+                n_cells,
+                n_params: base_params + feedback_params,
+                epochs,
+                n_train: train.len(),
+                exec: Some(|ep| {
+                    train_learned_feedback(&mut treatment, &mut feedback, &train, ep, 0.005, 0.01);
+                    treatment.accuracy(&test)
+                }),
+            };
+            let mut ceiling_arm = TemporalArm {
+                label: format!("bptt-ceiling-d{depth}"),
+                role: ArmRole::Reference,
+                n_cells,
+                n_params: base_params,
+                epochs,
+                n_train: train.len(),
+                exec: Some(|ep| {
+                    train_bptt(&mut ceiling, &train, ep);
+                    ceiling.accuracy(&test)
+                }),
+            };
+            let mut others: [&mut dyn BenchmarkArm<Output = f32>; 1] = [&mut ceiling_arm];
+            let run = harness.run(&mut local_arm, &mut others);
+            let summaries = run.summaries();
+            any_inversion |= run.parity.requires_invalid_harness();
+            last_budget_md = BenchmarkHarness::render_budget_section(&summaries, &run.parity);
+            treatment_acc.push(run.local.payload);
+            ceiling_acc.push(run.references[0].payload);
         }
         let treatment = mean_or_nan(&treatment_acc);
         let ceiling = mean_or_nan(&ceiling_acc);
@@ -298,7 +444,8 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
          **Verdict:** **{verdict}**\n\n\
          | Depth | Widths | Learned feedback | True BPTT | Ceiling health |\n\
          |---:|---|---:|---:|---|\n\
-         {rows}",
+         {rows}\n\
+         {last_budget_md}",
         if quick {
             "QUICK / non-citable"
         } else {

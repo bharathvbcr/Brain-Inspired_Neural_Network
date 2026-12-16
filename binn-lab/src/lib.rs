@@ -1,5 +1,6 @@
 //! BINN L7 experiment harness (U13–U17): seeds, config hashing, logging, plots, C1–R2.
 
+pub mod benchmark_harness;
 pub mod bounded_command;
 pub mod c2_config;
 pub mod c3_bptt_config;
@@ -52,6 +53,11 @@ pub mod shd_sweep_runner;
 pub mod timestamp;
 pub mod transfer_harness;
 
+pub use benchmark_harness::{
+    safe_work_per_accuracy, ArmParityCheck, ArmRole, BenchmarkArm, BenchmarkHarness, BudgetTarget,
+    HarnessRun, MeasuredArm, MeasuredArmSummary, ParityPolicy, ParityReport, ParityStatus,
+    DEFAULT_MAX_EPOCH_RATIO, DEFAULT_MAX_PARAM_REL_DIFF,
+};
 pub use c2_config::{C2Config, C2_EXPERIMENT, C2_HASH_PREFIX, C2_PROTOCOL_VERSION};
 pub use c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_HASH_PREFIX, C3_BPTT_PROTOCOL_VERSION};
 pub use c3_config::{C3Config, C3_EXPERIMENT, C3_HASH_PREFIX, C3_PROTOCOL_VERSION};

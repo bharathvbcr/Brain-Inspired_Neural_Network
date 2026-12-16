@@ -1806,6 +1806,13 @@ fn row_norms(values: &[f32], rows: usize, cols: usize) -> (f64, f64) {
     (sum / rows.max(1) as f64, largest)
 }
 
+impl crate::ParameterCount for AttentionParams {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.parameter_count()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
