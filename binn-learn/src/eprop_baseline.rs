@@ -112,6 +112,18 @@ impl EpropReference {
         }
     }
 
+    /// Per-example binary predictions and pre-readout hidden rate vectors on `test`.
+    pub fn predictions_and_states(&self, test: &[GradientExample]) -> (Vec<bool>, Vec<Vec<f32>>) {
+        let mut preds = Vec::with_capacity(test.len());
+        let mut states = Vec::with_capacity(test.len());
+        for (x1, x2, _) in test {
+            let (logit, rates) = self.forward_rates(x1, x2);
+            preds.push(sigmoid(logit) >= 0.5);
+            states.push(rates);
+        }
+        (preds, states)
+    }
+
     fn train_one(&mut self, x1: &[f32; T], x2: &[f32; T], y: f32) {
         let h = self.hidden;
         let mut u = vec![0.0f32; h];

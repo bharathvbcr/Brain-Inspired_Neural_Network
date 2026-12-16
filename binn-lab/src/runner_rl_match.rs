@@ -15,6 +15,7 @@ use binn_learn::{
     MATCHED_RL_REINFORCE_FB_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
+use crate::guards::{ReadoutAudit, StimulusProbe};
 use crate::rl_match_config::{RlMatchConfig, C1_RL_CHANCE_BASELINE, C1_RL_PRIMARY_ARM};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
@@ -49,6 +50,7 @@ pub struct RlMatchReport {
     pub gap_closed_rl_lower_95: f32,
     pub verdict: GateG2Verdict,
     pub pilot: bool,
+    pub readout_audits: Vec<(String, ReadoutAudit)>,
 }
 
 #[derive(Default)]
@@ -77,9 +79,55 @@ impl RlMatchRunner {
         );
 
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
+        let mut truths = Vec::new();
+        let mut fb_preds = Vec::new();
+        let mut fb_probe = StimulusProbe::new();
+        let mut graded_preds = Vec::new();
+        let mut graded_probe = StimulusProbe::new();
+        let mut flat_preds = Vec::new();
+        let mut flat_probe = StimulusProbe::new();
+        let mut grad_preds = Vec::new();
+        let mut grad_probe = StimulusProbe::new();
         for seed in config.seeds() {
-            seeds.push(run_seed(config, seed));
+            let outcome = run_seed(config, seed);
+            truths.extend(outcome.truths);
+            fb_preds.extend(outcome.fb_preds);
+            for state in &outcome.fb_states {
+                fb_probe.observe_f32(state);
+            }
+            graded_preds.extend(outcome.graded_preds);
+            for state in &outcome.graded_states {
+                graded_probe.observe_f32(state);
+            }
+            flat_preds.extend(outcome.flat_preds);
+            for state in &outcome.flat_states {
+                flat_probe.observe_f32(state);
+            }
+            grad_preds.extend(outcome.grad_preds);
+            for state in &outcome.grad_states {
+                grad_probe.observe_f32(state);
+            }
+            seeds.push(outcome.result);
         }
+
+        let readout_audits = vec![
+            (
+                MATCHED_RL_REINFORCE_FB_LABEL.to_string(),
+                ReadoutAudit::new(&fb_preds, &truths, Some(&fb_probe)),
+            ),
+            (
+                MATCHED_RL_GRADED_LABEL.to_string(),
+                ReadoutAudit::new(&graded_preds, &truths, Some(&graded_probe)),
+            ),
+            (
+                MATCHED_RL_FLAT_LABEL.to_string(),
+                ReadoutAudit::new(&flat_preds, &truths, Some(&flat_probe)),
+            ),
+            (
+                MATCHED_GRADIENT_LABEL.to_string(),
+                ReadoutAudit::new(&grad_preds, &truths, Some(&grad_probe)),
+            ),
+        ];
 
         let summary = summarize(config, &seeds);
         let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
@@ -100,6 +148,7 @@ impl RlMatchRunner {
             gap_closed_rl_lower_95: summary.gap_lcb,
             verdict: summary.verdict,
             pilot,
+            readout_audits,
         }
     }
 
@@ -214,6 +263,12 @@ impl RlMatchRunner {
             ));
         }
 
+        md.push_str("\n## Readout audit\n\n");
+        md.push_str(&format!("{}\n", ReadoutAudit::markdown_header()));
+        for (arm, audit) in &report.readout_audits {
+            md.push_str(&format!("{}\n", audit.markdown_row(arm)));
+        }
+
         md.push_str(
             "\n## Gate (unchanged thresholds)\n\n\
              Primary arm = `rl_reinforce_fb`. `gap_closed_rl = (matched_rl_reinforce_fb − 0.5) / \
@@ -260,10 +315,24 @@ struct SummaryParts {
     verdict: GateG2Verdict,
 }
 
-fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
+struct RlSeedOutcome {
+    result: RlMatchSeedResult,
+    truths: Vec<bool>,
+    fb_preds: Vec<bool>,
+    fb_states: Vec<Vec<f32>>,
+    graded_preds: Vec<bool>,
+    graded_states: Vec<Vec<f32>>,
+    flat_preds: Vec<bool>,
+    flat_states: Vec<Vec<f32>>,
+    grad_preds: Vec<bool>,
+    grad_states: Vec<Vec<f32>>,
+}
+
+fn run_seed(config: &RlMatchConfig, seed: u64) -> RlSeedOutcome {
     let split = freeze_trials(&config.base, seed);
     let train = samples_to_gradient_examples(&split.train);
     let test = samples_to_gradient_examples(&split.test);
+    let truths: Vec<bool> = test.iter().map(|(_, _, y)| *y >= 0.5).collect();
     let beta = if config.base.surrogate_beta > 0.0 {
         config.base.surrogate_beta
     } else {
@@ -279,6 +348,7 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
         seed,
     );
     let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
+    let (grad_preds, grad_states) = gradient.predictions_and_states(&test);
 
     let mut graded = MatchedRlGraded::on(
         config.forward,
@@ -289,6 +359,7 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
         seed,
     );
     let graded_report = graded.train_and_evaluate(epochs, &train, &test);
+    let (graded_preds, graded_states) = graded.predictions_and_states(&test);
 
     let mut fb = MatchedRlReinforceFb::on(
         config.forward,
@@ -299,6 +370,7 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
         seed,
     );
     let fb_report = fb.train_and_evaluate(epochs, &train, &test);
+    let (fb_preds, fb_states) = fb.predictions_and_states(&test);
 
     let mut flat = MatchedRlFlat::on(
         config.forward,
@@ -309,6 +381,7 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
         seed,
     );
     let flat_report = flat.train_and_evaluate(epochs, &train, &test);
+    let (flat_preds, flat_states) = flat.predictions_and_states(&test);
 
     // Primary gap uses reinforce_fb (v12), not graded (v11).
     let gap = gap_closed_matched(
@@ -317,13 +390,24 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
-    RlMatchSeedResult {
-        seed,
-        matched_rl_graded: graded_report.accuracy,
-        matched_rl_reinforce_fb: fb_report.accuracy,
-        matched_rl_flat: flat_report.accuracy,
-        matched_gradient: grad_report.accuracy,
-        gap_closed_rl: gap,
+    RlSeedOutcome {
+        result: RlMatchSeedResult {
+            seed,
+            matched_rl_graded: graded_report.accuracy,
+            matched_rl_reinforce_fb: fb_report.accuracy,
+            matched_rl_flat: flat_report.accuracy,
+            matched_gradient: grad_report.accuracy,
+            gap_closed_rl: gap,
+        },
+        truths,
+        fb_preds,
+        fb_states,
+        graded_preds,
+        graded_states,
+        flat_preds,
+        flat_states,
+        grad_preds,
+        grad_states,
     }
 }
 

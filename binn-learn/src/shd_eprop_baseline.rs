@@ -220,6 +220,17 @@ impl ShdArch {
             })
             .collect()
     }
+
+    fn predictions_and_states(&self, test: &[ShdExample]) -> (Vec<u32>, Vec<Vec<f32>>) {
+        let mut preds = Vec::with_capacity(test.len());
+        let mut states = Vec::with_capacity(test.len());
+        for example in test {
+            let (rates, logits, _) = self.forward(&example.frames);
+            preds.push(softmax_pred_nll(&logits, example.label as usize).0 as u32);
+            states.push(rates);
+        }
+        (preds, states)
+    }
 }
 
 /// Broadcast ±1 three-factor on SHD (sampled action → ±1 reward × eligibility).
@@ -256,6 +267,16 @@ impl ShdBroadcastPm1 {
             accuracy,
             loss,
         }
+    }
+
+    /// Per-example predictions on `test`.
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
+    }
+
+    /// Per-example predictions and pre-readout hidden rate vectors on `test`.
+    pub fn predictions_and_states(&self, test: &[ShdExample]) -> (Vec<u32>, Vec<Vec<f32>>) {
+        self.arch.predictions_and_states(test)
     }
 
     fn step(&mut self, ex: &ShdExample) {
@@ -351,6 +372,16 @@ impl ShdDfa {
         }
     }
 
+    /// Per-example predictions on `test`.
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
+    }
+
+    /// Per-example predictions and pre-readout hidden rate vectors on `test`.
+    pub fn predictions_and_states(&self, test: &[ShdExample]) -> (Vec<u32>, Vec<Vec<f32>>) {
+        self.arch.predictions_and_states(test)
+    }
+
     fn step(&mut self, ex: &ShdExample) {
         let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
         let y = ex.label as usize;
@@ -427,6 +458,16 @@ impl ShdRlReinforceFb {
         }
     }
 
+    /// Per-example predictions on `test`.
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
+    }
+
+    /// Per-example predictions and pre-readout hidden rate vectors on `test`.
+    pub fn predictions_and_states(&self, test: &[ShdExample]) -> (Vec<u32>, Vec<Vec<f32>>) {
+        self.arch.predictions_and_states(test)
+    }
+
     pub fn feedback_weights(&self) -> &[f32] {
         &self.feedback
     }
@@ -494,6 +535,16 @@ impl ShdRlLearnedFb {
             accuracy,
             loss,
         }
+    }
+
+    /// Per-example predictions on `test`.
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
+    }
+
+    /// Per-example predictions and pre-readout hidden rate vectors on `test`.
+    pub fn predictions_and_states(&self, test: &[ShdExample]) -> (Vec<u32>, Vec<Vec<f32>>) {
+        self.arch.predictions_and_states(test)
     }
 
     /// The current feedback vector `B`.
@@ -607,6 +658,16 @@ impl ShdEpropCeiling {
         }
     }
 
+    /// Per-example predictions on `test`.
+    pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
+        self.arch.predictions(test)
+    }
+
+    /// Per-example predictions and pre-readout hidden rate vectors on `test`.
+    pub fn predictions_and_states(&self, test: &[ShdExample]) -> (Vec<u32>, Vec<Vec<f32>>) {
+        self.arch.predictions_and_states(test)
+    }
+
     fn step(&mut self, ex: &ShdExample) {
         let (rates, e_in, logits) = forward_with_elig(&self.arch, &ex.frames);
         let y = ex.label as usize;
@@ -702,6 +763,11 @@ impl ShdSuperSpikeCeiling {
     /// Per-example predictions retained by the paired 0c-1 protocol.
     pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
         self.arch.predictions(test)
+    }
+
+    /// Per-example predictions and pre-readout hidden rate vectors on `test`.
+    pub fn predictions_and_states(&self, test: &[ShdExample]) -> (Vec<u32>, Vec<Vec<f32>>) {
+        self.arch.predictions_and_states(test)
     }
 
     fn step(&mut self, ex: &ShdExample) {

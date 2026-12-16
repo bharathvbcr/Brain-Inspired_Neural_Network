@@ -21,7 +21,7 @@
 //! The companion test `binn-lab/tests/report_verdict_guard.rs` fails the build
 //! if a verdict literal reappears in an experiment's report template.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Minimum evaluation-set size below which an accuracy is reported as
@@ -118,6 +118,15 @@ impl StimulusProbe {
         Self::default()
     }
 
+    /// Build a probe from a slice of per-sample pre-readout `f32` state vectors.
+    pub fn from_f32_states(states: &[Vec<f32>]) -> Self {
+        let mut probe = Self::new();
+        for state in states {
+            probe.observe_f32(state);
+        }
+        probe
+    }
+
     /// Record the state the readout is about to consume.
     pub fn observe_f32(&mut self, state: &[f32]) {
         // FNV-1a over the bit patterns; NaN-insensitive by canonicalising.
@@ -159,11 +168,11 @@ impl StimulusProbe {
     }
 }
 
-/// Full audit of a binary readout arm.
+/// Full audit of a binary or multiclass readout arm.
 ///
 /// Construct one for every accuracy an experiment reports. The `Display` impl
 /// is safe to paste directly into a markdown report.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ReadoutAudit {
     pub n: usize,
     pub n_correct: usize,
@@ -233,6 +242,93 @@ impl ReadoutAudit {
             defects.push(Degeneracy::UnderpoweredEvalSet);
         }
         if n > 0 && (n_true_labels == 0 || n_true_labels == n) {
+            defects.push(Degeneracy::SingleClassEvalSet);
+        }
+        if n > 0 && n_distinct_predictions <= 1 {
+            defects.push(Degeneracy::ConstantPrediction);
+        }
+        if n > 0 && (accuracy - constant_predictor_accuracy).abs() <= CONSTANT_PREDICTOR_EPS {
+            defects.push(Degeneracy::EqualsMajorityClass);
+        }
+        let n_distinct_states = probe.map(|p| p.n_distinct_states());
+        if let Some(states) = n_distinct_states {
+            if n > 1 && states <= 1 {
+                defects.push(Degeneracy::StimulusNotDelivered);
+            }
+        }
+        defects.sort_unstable();
+        defects.dedup();
+
+        Self {
+            n,
+            n_correct,
+            accuracy,
+            majority_class_rate,
+            constant_predictor_accuracy,
+            n_predicted_true,
+            n_distinct_predictions,
+            n_distinct_states,
+            accuracy_lcb95,
+            accuracy_ucb95,
+            defects,
+        }
+    }
+
+    /// Audit multiclass predictions against ground truth.
+    ///
+    /// Computes exact majority-class frequency, distinct predicted class count,
+    /// Wilson 95% bounds, and all [`Degeneracy`] checks using standard-library
+    /// collections only (GC1/GC2).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `predictions.len() != truths.len()`.
+    pub fn new_multiclass(
+        predictions: &[u32],
+        truths: &[u32],
+        probe: Option<&StimulusProbe>,
+    ) -> Self {
+        assert_eq!(
+            predictions.len(),
+            truths.len(),
+            "predictions and truths must be the same length"
+        );
+        let n = predictions.len();
+        let n_correct = predictions
+            .iter()
+            .zip(truths.iter())
+            .filter(|(p, t)| p == t)
+            .count();
+        let accuracy = if n == 0 {
+            0.0
+        } else {
+            n_correct as f32 / n as f32
+        };
+
+        let mut truth_counts: BTreeMap<u32, usize> = BTreeMap::new();
+        for &t in truths {
+            *truth_counts.entry(t).or_insert(0) += 1;
+        }
+        let n_distinct_truths = truth_counts.len();
+        let max_truth_count = truth_counts.values().copied().max().unwrap_or(0);
+        let majority_class_rate = if n == 0 {
+            0.0
+        } else {
+            max_truth_count as f32 / n as f32
+        };
+        let constant_predictor_accuracy = majority_class_rate;
+
+        let n_predicted_true = predictions.iter().filter(|&&p| p != 0).count();
+        let distinct_predictions: BTreeSet<u32> = predictions.iter().copied().collect();
+        let n_distinct_predictions = distinct_predictions.len();
+
+        let (accuracy_lcb95, accuracy_ucb95) = wilson_interval(n_correct, n, Z_95);
+
+        let mut defects = Vec::new();
+        if n < MIN_EVAL_SAMPLES {
+            defects.push(Degeneracy::UnderpoweredEvalSet);
+        }
+        if n > 0 && n_distinct_truths <= 1 {
             defects.push(Degeneracy::SingleClassEvalSet);
         }
         if n > 0 && n_distinct_predictions <= 1 {
@@ -875,5 +971,98 @@ mod tests {
         p.observe_indices(&[4, 5]);
         assert_eq!(p.n_observed(), 3);
         assert_eq!(p.n_distinct_states(), 2);
+    }
+
+    #[test]
+    fn multiclass_constant_predictor_is_flagged_on_shd_shape() {
+        // 20-way SHD-shaped split (200 samples, 10 per class -> majority = 0.05).
+        let truths: Vec<u32> = (0..200).map(|i| (i % 20) as u32).collect();
+        let preds = vec![0u32; 200];
+        let audit = ReadoutAudit::new_multiclass(&preds, &truths, None);
+        assert_eq!(audit.n, 200);
+        assert_eq!(audit.n_distinct_predictions, 1);
+        assert!((audit.majority_class_rate - 0.05).abs() < 1e-6);
+        assert!((audit.accuracy - 0.05).abs() < 1e-6);
+        assert!(audit.defects.contains(&Degeneracy::ConstantPrediction));
+        assert!(audit.defects.contains(&Degeneracy::EqualsMajorityClass));
+        assert!(audit.is_degenerate());
+        assert_eq!(Verdict::evaluate(&audit, 0.20, true), Verdict::Degenerate);
+    }
+
+    #[test]
+    fn multiclass_single_class_split_is_flagged() {
+        let truths = vec![7u32; 100];
+        let preds: Vec<u32> = (0..100).map(|i| (i % 20) as u32).collect();
+        let audit = ReadoutAudit::new_multiclass(&preds, &truths, None);
+        assert!(audit.defects.contains(&Degeneracy::SingleClassEvalSet));
+        assert!(audit.is_degenerate());
+        assert_eq!(Verdict::evaluate(&audit, 0.20, true), Verdict::Degenerate);
+    }
+
+    #[test]
+    fn multiclass_majority_class_tie_is_reported_but_non_fatal() {
+        // 20-way balanced split (200 samples, majority = 0.05 = 10/200).
+        // Predictions span all 20 classes, landing on exactly 10/200 correct.
+        let truths: Vec<u32> = (0..200).map(|i| (i % 20) as u32).collect();
+        let preds: Vec<u32> = truths
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| if i < 10 { t } else { (t + 1) % 20 })
+            .collect();
+        let audit = ReadoutAudit::new_multiclass(&preds, &truths, None);
+        assert_eq!(audit.n_distinct_predictions, 20);
+        assert!(audit.defects.contains(&Degeneracy::EqualsMajorityClass));
+        assert!(!audit.defects.contains(&Degeneracy::ConstantPrediction));
+        assert!(!audit.is_degenerate());
+    }
+
+    #[test]
+    fn multiclass_underpowered_split_is_flagged() {
+        // 40 samples across 20 classes (< MIN_EVAL_SAMPLES = 50).
+        let truths: Vec<u32> = (0..40).map(|i| (i % 20) as u32).collect();
+        let preds = truths.clone();
+        let audit = ReadoutAudit::new_multiclass(&preds, &truths, None);
+        assert!(audit.defects.contains(&Degeneracy::UnderpoweredEvalSet));
+        assert!(!audit.is_degenerate());
+        assert_eq!(Verdict::evaluate(&audit, 0.20, true), Verdict::Underpowered);
+    }
+
+    #[test]
+    fn multiclass_stimulus_not_delivered_is_flagged() {
+        let truths: Vec<u32> = (0..200).map(|i| (i % 20) as u32).collect();
+        let preds = truths.clone();
+        let mut probe = StimulusProbe::new();
+        for _ in 0..200 {
+            probe.observe_f32(&[0.0; 16]);
+        }
+        let audit = ReadoutAudit::new_multiclass(&preds, &truths, Some(&probe));
+        assert!(audit.defects.contains(&Degeneracy::StimulusNotDelivered));
+        assert_eq!(audit.n_distinct_states, Some(1));
+        assert!(audit.is_degenerate());
+        assert_eq!(Verdict::evaluate(&audit, 0.20, true), Verdict::Degenerate);
+    }
+
+    #[test]
+    fn multiclass_healthy_shd_readout_passes() {
+        let truths: Vec<u32> = (0..200).map(|i| (i % 20) as u32).collect();
+        // 80% accurate across all 20 classes.
+        let preds: Vec<u32> = truths
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| if (i / 20) % 5 == 0 { (t + 1) % 20 } else { t })
+            .collect();
+        let mut probe = StimulusProbe::new();
+        for i in 0..200 {
+            probe.observe_f32(&[i as f32 * 0.1, (i % 20) as f32]);
+        }
+        let audit = ReadoutAudit::new_multiclass(&preds, &truths, Some(&probe));
+        assert!(!audit.is_degenerate(), "{audit}");
+        assert!(audit.defects.is_empty(), "{audit}");
+        assert_eq!(audit.n_distinct_predictions, 20);
+        assert_eq!(audit.n_distinct_states, Some(200));
+        assert!((audit.majority_class_rate - 0.05).abs() < 1e-6);
+        assert!(audit.beats_constant_predictor());
+        assert_eq!(Verdict::evaluate(&audit, 0.20, true), Verdict::Pass);
+        audit.assert_non_degenerate("healthy-shd");
     }
 }

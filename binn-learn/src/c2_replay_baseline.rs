@@ -129,7 +129,8 @@ impl C2ReplayBaseline {
         ok as f32 / probe.len() as f32
     }
 
-    fn logits(&self, features: &[f32]) -> Vec<f32> {
+    /// Raw per-class logits for `features`.
+    pub fn logits(&self, features: &[f32]) -> Vec<f32> {
         let mut out = self.b.clone();
         for c in 0..self.n_classes {
             let row = c * self.n_in;

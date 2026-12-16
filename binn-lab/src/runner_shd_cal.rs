@@ -14,6 +14,7 @@ use binn_learn::{
     SHD_SUPERSPIKE_CEILING_LABEL,
 };
 
+use crate::guards::{CeilingHealth, ReadoutAudit, StimulusProbe};
 use crate::shd_cal_config::{
     ShdCalConfig, C1_SHD_FULL_PROTOCOL_VERSION, C1_SHD_FULL_SCIENTIFIC_HASH,
 };
@@ -65,6 +66,10 @@ pub struct ShdCalReport {
     pub modulator_rms_ratio: f32,
     /// True when a ceiling arm scored below the DFA treatment it is meant to bound.
     pub ceiling_inverted: bool,
+    /// Canonical ceiling-health classification against chance and DFA treatment.
+    pub ceiling_health: CeilingHealth,
+    /// Multiclass readout audits pooled across seeds for every evaluated SHD arm.
+    pub readout_audits: Vec<(String, ReadoutAudit)>,
 }
 
 #[derive(Default)]
@@ -123,27 +128,69 @@ impl ShdCalRunner {
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
         let mut dfa_modulator = ModulatorScale::new();
         let mut eprop_modulator = ModulatorScale::new();
+        let test_truths: Vec<u32> = test.iter().map(|ex| ex.label).collect();
+        let mut pm1_preds = Vec::new();
+        let mut pm1_truths = Vec::new();
+        let mut pm1_probe = StimulusProbe::new();
+        let mut dfa_preds = Vec::new();
+        let mut dfa_truths = Vec::new();
+        let mut dfa_probe = StimulusProbe::new();
+        let mut rlb_preds = Vec::new();
+        let mut rlb_truths = Vec::new();
+        let mut rlb_probe = StimulusProbe::new();
+        let mut ceiling_preds = Vec::new();
+        let mut ceiling_truths = Vec::new();
+        let mut ceiling_probe = StimulusProbe::new();
         for seed in config.seeds() {
             let mut pm1 = ShdBroadcastPm1::new(&train[0], cfg, seed);
             let mut dfa = ShdDfa::new(&train[0], cfg, seed ^ 0xDFA);
             let r_pm1 = pm1.train_and_evaluate(cfg.epochs, &train, &test);
+            let (preds, states) = pm1.predictions_and_states(&test);
+            pm1_preds.extend(preds);
+            pm1_truths.extend_from_slice(&test_truths);
+            for state in &states {
+                pm1_probe.observe_f32(state);
+            }
             let r_dfa = dfa.train_and_evaluate(cfg.epochs, &train, &test);
+            let (preds, states) = dfa.predictions_and_states(&test);
+            dfa_preds.extend(preds);
+            dfa_truths.extend_from_slice(&test_truths);
+            for state in &states {
+                dfa_probe.observe_f32(state);
+            }
             dfa_modulator.merge(&dfa.modulator_scale());
             let r_rlb = if config.include_rl_fb {
                 let mut rlb = ShdRlReinforceFb::new(&train[0], cfg, seed ^ 0xF1B0);
-                rlb.train_and_evaluate(cfg.epochs, &train, &test).accuracy
+                let acc = rlb.train_and_evaluate(cfg.epochs, &train, &test).accuracy;
+                let (preds, states) = rlb.predictions_and_states(&test);
+                rlb_preds.extend(preds);
+                rlb_truths.extend_from_slice(&test_truths);
+                for state in &states {
+                    rlb_probe.observe_f32(state);
+                }
+                acc
             } else {
                 f32::NAN
             };
             let (r_ep, r_ss) = if config.include_superspike {
                 let mut ss = ShdSuperSpikeCeiling::new(&train[0], cfg, seed ^ 0x5055);
-                (
-                    f32::NAN,
-                    ss.train_and_evaluate(cfg.epochs, &train, &test).accuracy,
-                )
+                let acc = ss.train_and_evaluate(cfg.epochs, &train, &test).accuracy;
+                let (preds, states) = ss.predictions_and_states(&test);
+                ceiling_preds.extend(preds);
+                ceiling_truths.extend_from_slice(&test_truths);
+                for state in &states {
+                    ceiling_probe.observe_f32(state);
+                }
+                (f32::NAN, acc)
             } else {
                 let mut eprop = ShdEpropCeiling::new(&train[0], cfg, seed ^ 0xE940);
                 let acc = eprop.train_and_evaluate(cfg.epochs, &train, &test).accuracy;
+                let (preds, states) = eprop.predictions_and_states(&test);
+                ceiling_preds.extend(preds);
+                ceiling_truths.extend_from_slice(&test_truths);
+                for state in &states {
+                    ceiling_probe.observe_f32(state);
+                }
                 eprop_modulator.merge(&eprop.modulator_scale());
                 (acc, f32::NAN)
             };
@@ -156,6 +203,32 @@ impl ShdCalRunner {
                 superspike_ceiling: r_ss,
             });
         }
+
+        let mut readout_audits = vec![
+            (
+                SHD_BROADCAST_PM1_LABEL.to_string(),
+                ReadoutAudit::new_multiclass(&pm1_preds, &pm1_truths, Some(&pm1_probe)),
+            ),
+            (
+                SHD_DFA_LABEL.to_string(),
+                ReadoutAudit::new_multiclass(&dfa_preds, &dfa_truths, Some(&dfa_probe)),
+            ),
+        ];
+        if config.include_rl_fb {
+            readout_audits.push((
+                SHD_RL_REINFORCE_FB_LABEL.to_string(),
+                ReadoutAudit::new_multiclass(&rlb_preds, &rlb_truths, Some(&rlb_probe)),
+            ));
+        }
+        let ceiling_label = if config.include_superspike {
+            SHD_SUPERSPIKE_CEILING_LABEL
+        } else {
+            SHD_EPROP_CEILING_LABEL
+        };
+        readout_audits.push((
+            ceiling_label.to_string(),
+            ReadoutAudit::new_multiclass(&ceiling_preds, &ceiling_truths, Some(&ceiling_probe)),
+        ));
 
         let mean_broadcast_pm1 = mean(seeds.iter().map(|s| s.broadcast_pm1));
         let mean_dfa = mean(seeds.iter().map(|s| s.dfa));
@@ -215,14 +288,19 @@ impl ShdCalRunner {
             )
         };
 
-        // A ceiling must bound the arm it is compared against. When it does not,
-        // the usual cause is a modulator-scale mismatch, so both are reported.
+        // A ceiling must clear chance and bound the arm it is compared against.
+        // Route through the canonical `CeilingHealth::evaluate` owner so dead
+        // references at chance are flagged even when the treatment scores lower.
         let ceiling_arm = if config.include_superspike {
             mean_superspike_ceiling
         } else {
             mean_eprop_ceiling
         };
-        let ceiling_inverted = ceiling_arm.is_finite() && ceiling_arm < mean_dfa;
+        let ceiling_health = CeilingHealth::evaluate(ceiling_arm, mean_dfa, config.chance_baseline);
+        let ceiling_inverted = matches!(
+            ceiling_health,
+            CeilingHealth::Inverted | CeilingHealth::DeadAndInverted
+        );
 
         Ok(ShdCalReport {
             config_hash: config.hash_string(),
@@ -246,6 +324,8 @@ impl ShdCalRunner {
             eprop_modulator_rms: eprop_modulator.rms(),
             modulator_rms_ratio: ModulatorScale::ratio(&dfa_modulator, &eprop_modulator),
             ceiling_inverted,
+            ceiling_health,
+            readout_audits,
         })
     }
 
@@ -471,15 +551,19 @@ impl ShdCalRunner {
              ```\n"
         ));
 
-        // ---- Ceiling health (2026-07-25) ----
+        // ---- Ceiling health ----
         md.push_str("\n## Ceiling health\n\n");
         md.push_str(&format!(
             "| Quantity | Value |\n|---|---:|\n\
+             | Ceiling health status | {} |\n\
              | DFA hidden-modulator RMS | {:.4e} |\n\
              | E-prop hidden-modulator RMS | {:.4e} |\n\
              | RMS ratio (larger / smaller) | {:.2} |\n\
              | Parity tolerance | {MODULATOR_PARITY_TOLERANCE:.2} |\n\n",
-            report.dfa_modulator_rms, report.eprop_modulator_rms, report.modulator_rms_ratio,
+            report.ceiling_health.label(),
+            report.dfa_modulator_rms,
+            report.eprop_modulator_rms,
+            report.modulator_rms_ratio,
         ));
         if report.modulator_rms_ratio > MODULATOR_PARITY_TOLERANCE {
             md.push_str(&format!(
@@ -490,20 +574,27 @@ impl ShdCalRunner {
                 report.modulator_rms_ratio, config.shd_lr,
             ));
         }
-        if report.ceiling_inverted {
+        if !report.ceiling_health.is_usable() {
             md.push_str(&format!(
-                "> **CEILING INVERTED.** The ceiling arm ({:.4}) scored below the DFA \
-                 treatment ({:.4}) it is meant to bound. A ceiling below its own treatment \
-                 invalidates the comparison; do not cite a DFA-vs-ceiling conclusion from \
-                 this run.\n\n",
+                "> **CEILING UNUSABLE ({}).** Ceiling arm = {:.4}, DFA treatment = {:.4}, \
+                 chance = {:.4}. Do not cite a DFA-vs-ceiling conclusion from this run.\n\n",
+                report.ceiling_health.label(),
                 if config.include_superspike {
                     report.mean_superspike_ceiling
                 } else {
                     report.mean_eprop_ceiling
                 },
                 report.mean_dfa,
+                report.chance_baseline,
             ));
         }
+
+        md.push_str("## Readout audit\n\n");
+        md.push_str(&format!("{}\n", ReadoutAudit::markdown_header()));
+        for (arm, audit) in &report.readout_audits {
+            md.push_str(&format!("{}\n", audit.markdown_row(arm)));
+        }
+        md.push('\n');
 
         md.push_str(
             "\n## Non-claims\n\n\

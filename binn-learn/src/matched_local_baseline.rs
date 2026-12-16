@@ -283,6 +283,21 @@ impl MatchedArch {
             loss_sum / test.len().max(1) as f32,
         )
     }
+
+    pub(crate) fn predictions_and_states(
+        &self,
+        test: &[GradientExample],
+    ) -> (Vec<bool>, Vec<Vec<f32>>) {
+        let mut preds = Vec::with_capacity(test.len());
+        let mut states = Vec::with_capacity(test.len());
+        for (x1, x2, _) in test {
+            let cache = self.forward(x1, x2);
+            let p = sigmoid(cache.logit);
+            preds.push(p >= 0.5);
+            states.push(cache.rates);
+        }
+        (preds, states)
+    }
 }
 
 /// Matched-gradient ceiling arm: SuperSpike BPTT on the shared forward.
@@ -340,6 +355,16 @@ impl MatchedGradient {
 
     pub fn evaluate(&self, test: &[GradientExample]) -> f32 {
         self.arch.evaluate(test).0
+    }
+
+    /// Per-example binary predictions on `test`.
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        self.arch.predictions_and_states(test).0
+    }
+
+    /// Per-example binary predictions and pre-readout hidden rate vectors on `test`.
+    pub fn predictions_and_states(&self, test: &[GradientExample]) -> (Vec<bool>, Vec<Vec<f32>>) {
+        self.arch.predictions_and_states(test)
     }
 
     fn backward_step(&mut self, cache: &ForwardCache, dlogit: f32) {
@@ -451,6 +476,16 @@ impl MatchedLocal {
             accuracy,
             loss,
         }
+    }
+
+    /// Per-example binary predictions on `test`.
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        self.arch.predictions_and_states(test).0
+    }
+
+    /// Per-example binary predictions and pre-readout hidden rate vectors on `test`.
+    pub fn predictions_and_states(&self, test: &[GradientExample]) -> (Vec<bool>, Vec<Vec<f32>>) {
+        self.arch.predictions_and_states(test)
     }
 
     /// One online three-factor update on a single example.

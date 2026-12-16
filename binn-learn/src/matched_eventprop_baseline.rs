@@ -104,6 +104,16 @@ impl MatchedEventProp {
         }
     }
 
+    /// Per-example binary predictions on `test`.
+    pub fn predictions(&self, test: &[GradientExample]) -> Vec<bool> {
+        self.arch.predictions_and_states(test).0
+    }
+
+    /// Per-example binary predictions and pre-readout hidden rate vectors on `test`.
+    pub fn predictions_and_states(&self, test: &[GradientExample]) -> (Vec<bool>, Vec<Vec<f32>>) {
+        self.arch.predictions_and_states(test)
+    }
+
     /// Discrete EventProp-style reverse step (hard spike gate + inv-drive jump).
     fn eventprop_backward_step(&mut self, cache: &ForwardCache, dlogit: f32) {
         let h = self.arch.hidden;

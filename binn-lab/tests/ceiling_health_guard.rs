@@ -39,10 +39,6 @@ const CANONICAL: &str = "CeilingHealth";
 /// marker without making the claim itself.
 const OPT_OUT: &str = "ceiling-health-ok";
 
-fn experiments_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("experiments")
-}
-
 fn collect_sources(dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = fs::read_dir(dir)
         .expect("read experiments dir")
@@ -57,12 +53,19 @@ fn collect_sources(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn every_ceiling_claim_goes_through_the_canonical_owner() {
-    let dir = experiments_dir();
-    let sources = collect_sources(&dir);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut sources = collect_sources(&root.join("experiments"));
+    sources.extend(collect_sources(&root.join("src")).into_iter().filter(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("runner"))
+    }));
+    sources.sort();
     assert!(
-        !sources.is_empty(),
-        "found no experiment sources under {} - the guard would pass vacuously",
-        dir.display()
+        sources.len() > 20,
+        "found only {} sources under experiments/ and src/runner*.rs - \
+         the guard would pass vacuously",
+        sources.len()
     );
 
     let mut violations = Vec::new();

@@ -131,6 +131,18 @@ impl BpttBaseline {
         }
     }
 
+    /// Per-example binary predictions and final hidden states on `test`.
+    pub fn predictions_and_states(&self, test: &[GradientExample]) -> (Vec<bool>, Vec<Vec<f32>>) {
+        let mut preds = Vec::with_capacity(test.len());
+        let mut states = Vec::with_capacity(test.len());
+        for (x1, x2, _) in test {
+            let (logit, cache) = self.forward(x1, x2);
+            preds.push(sigmoid(logit) >= 0.5);
+            states.push(cache.hs[T - 1].to_vec());
+        }
+        (preds, states)
+    }
+
     fn forward(&self, x1: &[f32; T], x2: &[f32; T]) -> (f32, ForwardCache) {
         let mut h = [0.0f32; H];
         let mut hs = [[0.0f32; H]; T];
