@@ -230,6 +230,7 @@ dependencies = [
  "binn-data",
  "binn-engine",
  "binn-learn",
+ "criterion",
  "plotters",
  "polars",
  "rayon",

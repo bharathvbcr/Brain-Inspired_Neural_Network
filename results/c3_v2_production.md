@@ -1,5 +1,15 @@
 # C3 v2 — production-engine credit assignment versus depth
 
+> **SUPERSEDED — replaced by `c3v3-*` (`results/c3_v3_multilayer_spiking.md`).**
+> Do not cite the `D*` claims or accuracy tables below as evidence of multi-layer spiking credit assignment.
+> Four methodological defects invalidated this protocol:
+> 1. **Memorized duplicates (85.83%–100.00% train/test overlap):** `draw_example` sampled with replacement from finite universes of size `4 * 2^depth` (8 to 1024 examples) across 2000 training draws, so test examples overlapped heavily with training draws.
+> 2. **Un-gated point-mean `D*`:** `D*` was selected from the maximum depth where point-mean accuracy `>= 0.65` without two-sided 95% Student-t CI lower bounds or shallower-depth monotonicity (e.g., `broadcast-three-factor` at depth 3 had mean `0.7371`, variance `0.052049`, `n = 20`, 95% t-CI lower bound `0.6303 < 0.65`).
+> 3. **Zero inter-layer CSR synapses:** `C3ProductionGraph::new` wired only intra-layer `source(layer, state, op) -> output(layer, next)` edges; Rust control flow (`state = predicted_next`) routed winners between layers instead of inter-layer spiking dynamics.
+> 4. **Oracle `last_spike` pairing leak:** non-oracle arms executed post-forward oracle correction pulses and called `observe_spikes` without `reset_pairing_state()` at trial boundaries.
+>
+> Frozen `c3v2-*` presets and hashes remain preserved for historical provenance; all prior tables below are retained verbatim.
+
 **Exploratory post-G2 preregistration.** Canonical C1 protocol-v2 hash `c1-118207fbc3eaba53` remains a FAIL. C3 v1 remains preserved as a tabular terminal-reward proxy and is not evidence about the production `ThreeFactor` learner.
 
 - protocol version: 2

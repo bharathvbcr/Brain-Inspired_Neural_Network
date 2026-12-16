@@ -1,5 +1,14 @@
 # C3 BPTT — real surrogate backprop on production credit-depth
 
+> **SUPERSEDED — replaced by `c3v3-*` (`results/c3_v3_multilayer_spiking.md`).**
+> Do not cite the `D*` claims or accuracy tables below as evidence of multi-layer spiking credit assignment.
+> Three methodological defects invalidated this protocol:
+> 1. **Memorized duplicates (85.83%–100.00% train/test overlap):** `draw_example` sampled with replacement from finite universes of size `4 * 2^depth` (8 to 1024 examples) across 2000 training draws, so test examples overlapped heavily with training draws.
+> 2. **Un-gated point-mean `D*`:** `D*` was selected from point means without two-sided 95% Student-t CI lower bounds or shallower-depth monotonicity (e.g., `superspike-bptt` at depth 4 had mean `0.7031`, variance `0.030049`, `n = 20`, 95% t-CI lower bound `0.6219 < 0.65`).
+> 3. **Zero inter-layer CSR synapses:** `C3BpttGraph::new` wired only intra-layer `source(layer, state, op) -> output(layer, next)` edges; Rust control flow (`state = predicted_next`) routed winners between layers instead of inter-layer spiking dynamics.
+>
+> Frozen `c3-bptt-*` presets and hashes remain preserved for historical provenance; all prior tables below are retained verbatim.
+
 **Exploratory post-G2 preregistration.** Canonical C1 protocol-v2 hash `c1-118207fbc3eaba53` remains a FAIL. Frozen `c3v2-*` [`matched-forward-oracle-gradient-reference`] is **not** BPTT — it injects oracle target pulses after forward. This family (`c3-bptt-*`) tests true SuperSpike surrogate BPTT through layer transitions.
 
 ## Mechanism disclosure

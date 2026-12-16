@@ -8,10 +8,10 @@
 //! Production-faithful claims belong to `runner_c3_v2`.
 
 use binn_core::Rng;
-use binn_data::{draw_example, true_transition, CreditDepthExample};
+use binn_data::{partition_disjoint_split, true_transition, CreditDepthExample};
 
 use crate::c3_config::C3Config;
-use crate::runner::mean;
+use crate::c3_stats::{compute_ci_gated_d_star, summarize_seed_accuracies, DepthCiSummary};
 
 /// Honest label for the disclosed teacher-forced oracle reference.
 pub const C3_ORACLE_TEACHER_FORCED_REFERENCE: &str = "C3_V1_ORACLE_TEACHER_FORCED_REFERENCE";
@@ -26,6 +26,10 @@ pub struct DepthResult {
     pub mean_accuracy_local: f32,
     pub mean_accuracy_gradient: f32,
     pub variance_local: f32,
+    pub ci_lower_local: f32,
+    pub ci_upper_local: f32,
+    pub ci_lower_gradient: f32,
+    pub ci_upper_gradient: f32,
     pub seed_accuracies_local: Vec<f32>,
     pub seed_accuracies_gradient: Vec<f32>,
 }
@@ -92,28 +96,32 @@ impl C3Runner {
                 seed_local.push(run_local_at_depth(config, seed, depth));
                 seed_grad.push(run_gradient_at_depth(config, seed, depth));
             }
-            let mean_local = mean(&seed_local);
-            let mean_grad = mean(&seed_grad);
+            let local_ci = summarize_seed_accuracies(depth, &seed_local);
+            let grad_ci = summarize_seed_accuracies(depth, &seed_grad);
             depth_results.push(DepthResult {
                 depth,
-                mean_accuracy_local: mean_local,
-                mean_accuracy_gradient: mean_grad,
-                variance_local: sample_variance(&seed_local, mean_local),
+                mean_accuracy_local: local_ci.mean,
+                mean_accuracy_gradient: grad_ci.mean,
+                variance_local: local_ci.variance,
+                ci_lower_local: local_ci.ci_lower,
+                ci_upper_local: local_ci.ci_upper,
+                ci_lower_gradient: grad_ci.ci_lower,
+                ci_upper_gradient: grad_ci.ci_upper,
                 seed_accuracies_local: seed_local,
                 seed_accuracies_gradient: seed_grad,
             });
         }
 
-        let d_star = depth_results
+        let local_summaries: Vec<DepthCiSummary> = depth_results
             .iter()
-            .filter(|r| r.mean_accuracy_local >= config.accuracy_floor)
-            .map(|r| r.depth)
-            .max();
-        let d_star_gradient = depth_results
+            .map(|r| summarize_seed_accuracies(r.depth, &r.seed_accuracies_local))
+            .collect();
+        let grad_summaries: Vec<DepthCiSummary> = depth_results
             .iter()
-            .filter(|r| r.mean_accuracy_gradient >= config.accuracy_floor)
-            .map(|r| r.depth)
-            .max();
+            .map(|r| summarize_seed_accuracies(r.depth, &r.seed_accuracies_gradient))
+            .collect();
+        let d_star = compute_ci_gated_d_star(&local_summaries, config.accuracy_floor);
+        let d_star_gradient = compute_ci_gated_d_star(&grad_summaries, config.accuracy_floor);
 
         let verdict = if config.quick || config.n_seeds < config.scientific_n_seeds {
             C3Verdict::Pilot
@@ -186,14 +194,22 @@ impl C3Runner {
         }
         md.push_str("## Accuracy versus depth\n\n");
         md.push_str(
-            "| depth | local mean | local var | oracle mean | chance |\n\
-             |---:|---:|---:|---:|---:|\n",
+            "| depth | local mean | local 95% t-CI | local var | oracle mean | oracle 95% t-CI | chance |\n\
+             |---:|---:|---|---:|---:|---|---:|\n",
         );
         let chance = 1.0 / config.n_states.max(1) as f32;
         for r in &report.depth_results {
             md.push_str(&format!(
-                "| {} | {:.4} | {:.6} | {:.4} | {:.4} |\n",
-                r.depth, r.mean_accuracy_local, r.variance_local, r.mean_accuracy_gradient, chance
+                "| {} | {:.4} | [{:.4}, {:.4}] | {:.6} | {:.4} | [{:.4}, {:.4}] | {:.4} |\n",
+                r.depth,
+                r.mean_accuracy_local,
+                r.ci_lower_local,
+                r.ci_upper_local,
+                r.variance_local,
+                r.mean_accuracy_gradient,
+                r.ci_lower_gradient,
+                r.ci_upper_gradient,
+                chance
             ));
         }
         md.push_str(
@@ -222,52 +238,47 @@ fn opt_depth(d: Option<usize>) -> String {
     d.map(|x| x.to_string()).unwrap_or_else(|| "none".into())
 }
 
-fn sample_variance(values: &[f32], mean_value: f32) -> f32 {
-    if values.len() < 2 {
-        return 0.0;
-    }
-    values
-        .iter()
-        .map(|x| {
-            let d = *x - mean_value;
-            d * d
-        })
-        .sum::<f32>()
-        / (values.len() - 1) as f32
-}
-
 fn run_local_at_depth(config: &C3Config, seed: u64, depth: usize) -> f32 {
-    let mut train_rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
+    let split = partition_disjoint_split(
+        seed,
+        depth,
+        config.n_states,
+        config.n_operations,
+        config.n_train,
+        config.n_test,
+    );
+    let mut explore_rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
     let mut learner = LocalCreditLearner::new(config, depth, seed ^ 0x51A7_EC3D_0000_0001);
-    for _ in 0..config.n_train {
-        let ex = draw_example(&mut train_rng, depth, config.n_states);
-        learner.observe(&ex, &mut train_rng);
+    for ex in &split.train {
+        learner.observe(ex, &mut explore_rng);
     }
-    let mut test_rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    let correct = (0..config.n_test)
-        .filter(|_| {
-            let ex = draw_example(&mut test_rng, depth, config.n_states);
-            learner.predict(&ex) == ex.target
-        })
+    let correct = split
+        .test
+        .iter()
+        .filter(|ex| learner.predict(ex) == ex.target)
         .count();
-    correct as f32 / config.n_test.max(1) as f32
+    correct as f32 / split.test.len().max(1) as f32
 }
 
 fn run_gradient_at_depth(config: &C3Config, seed: u64, depth: usize) -> f32 {
-    let mut train_rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
+    let split = partition_disjoint_split(
+        seed,
+        depth,
+        config.n_states,
+        config.n_operations,
+        config.n_train,
+        config.n_test,
+    );
     let mut learner = GradientCreditReference::new(config, depth, seed ^ 0xC3A0_D1E7_0000_0001);
-    for _ in 0..config.n_train {
-        let ex = draw_example(&mut train_rng, depth, config.n_states);
-        learner.observe_supervised(&ex);
+    for ex in &split.train {
+        learner.observe_supervised(ex);
     }
-    let mut test_rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    let correct = (0..config.n_test)
-        .filter(|_| {
-            let ex = draw_example(&mut test_rng, depth, config.n_states);
-            learner.predict(&ex) == ex.target
-        })
+    let correct = split
+        .test
+        .iter()
+        .filter(|ex| learner.predict(ex) == ex.target)
         .count();
-    correct as f32 / config.n_test.max(1) as f32
+    correct as f32 / split.test.len().max(1) as f32
 }
 
 /// Reward-modulated local transition learner (terminal reward only).
@@ -456,13 +467,18 @@ mod tests {
 
     #[test]
     fn gradient_reference_beats_chance_at_shallow_depth() {
+        // Under 0% train/test overlap, depth 2 is the shallowest compositional
+        // depth where per-layer transitions learned from training compositions
+        // generalize to unseen (start, operations) test compositions.
         let mut cfg = C3Config::c3_quick();
         cfg.kill_gate_override = true;
         cfg.n_seeds = 1;
-        cfg.min_depth = 1;
-        cfg.max_depth = 1;
+        cfg.min_depth = 2;
+        cfg.max_depth = 2;
+        cfg.n_states = 4;
+        cfg.n_operations = 4;
         cfg.n_train = 400;
-        cfg.n_test = 100;
+        cfg.n_test = 32;
         let mut runner = C3Runner::new();
         let report = runner.run_c3(&cfg);
         let r = &report.depth_results[0];
