@@ -12,6 +12,7 @@ fn main() -> ExitCode {
     let mut quick = false;
     let mut enabled = false;
     let mut bptt_reference = false;
+    let mut ablation_matrix = false;
     let mut hash: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut list_hashes = false;
@@ -22,6 +23,7 @@ fn main() -> ExitCode {
             "--list-hashes" => list_hashes = true,
             "--enable-c3-v2" => enabled = true,
             "--bptt-reference" => bptt_reference = true,
+            "--ablation-matrix" => ablation_matrix = true,
             "--override-g2-for" => {
                 i += 1;
                 let Some(value) = args.get(i) else {
@@ -123,6 +125,12 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    } else if ablation_matrix {
+        if quick {
+            (C3V2Config::ablation_quick(), None)
+        } else {
+            (C3V2Config::ablation_scientific(), None)
+        }
     } else if quick {
         (C3V2Config::quick(), None)
     } else {
@@ -143,7 +151,7 @@ fn main() -> ExitCode {
             arm.as_str()
         );
     }
-    for arm in C3V2Arm::ALL {
+    for &arm in config.active_arms() {
         println!(
             "  {} hash={}",
             arm.as_str(),

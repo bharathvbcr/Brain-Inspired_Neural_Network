@@ -1,5 +1,8 @@
 //! Experiment config + stable config hashing (U13).
 
+use binn_engine::PLATEAU_THRESHOLD;
+use binn_learn::EligibilityMode;
+
 /// Prefix used when printing the default C1 config hash in docs / notes.
 pub const C1_DEFAULT_HASH_PREFIX: &str = "c1-";
 
@@ -181,6 +184,41 @@ pub const C1_CF_SIGMA_FRAC: f32 = 0.5;
 /// be told apart from a cap that bound.
 pub const C1_CF_CANDIDATE_MULTIPLE: usize = 2;
 
+/// Margin-scaled credit paired with counterfactual loser eligibility (protocol 30).
+///
+/// Pairs [`binn_learn::MarginScaledCredit`] with [`binn_learn::CandidateSpike`]
+/// counterfactual eligibility on the matched v15 SFB forward pass so near-miss
+/// losers receive non-zero credit-scaled weight updates.
+pub const C1_MARGIN_CREDIT_PROTOCOL_VERSION: u64 = 30;
+
+/// Straight-through k-WTA credit relaxation (protocol 31).
+///
+/// Uses [`binn_areas::k_wta_straight_through`] for hard forward winners +
+/// softmax-relaxed credit and loser eligibility weights.
+pub const C1_STRAIGHT_THROUGH_PROTOCOL_VERSION: u64 = 31;
+
+/// Disclosed default temperature for protocol 31 (`k_wta_straight_through`).
+pub const C1_STRAIGHT_THROUGH_TEMPERATURE: f32 = 1.0;
+
+/// Opt-in `ThreeFactor` eligibility mode ablations (protocol 32):
+/// `Dual`, `Surrogate`, and `PlateauGated` on the structured-FB C1 substrate.
+pub const C1_ELIG_ABLATION_PROTOCOL_VERSION: u64 = 32;
+
+/// Experiment-name prefix for protocol 30 (`MarginScaledCredit` + `CandidateSpike`).
+pub const C1_MARGIN_CREDIT_EXPERIMENT_PREFIX: &str = "c1-sfb-margin";
+
+/// Experiment-name prefix for protocol 31 (`k_wta_straight_through`).
+pub const C1_STRAIGHT_THROUGH_EXPERIMENT_PREFIX: &str = "c1-sfb-st";
+
+/// Experiment-name prefix for protocol 32 dual-timescale eligibility.
+pub const C1_ELIG_DUAL_EXPERIMENT_PREFIX: &str = "c1-elig-dual";
+
+/// Experiment-name prefix for protocol 32 surrogate-weighted eligibility.
+pub const C1_ELIG_SURROGATE_EXPERIMENT_PREFIX: &str = "c1-elig-surr";
+
+/// Experiment-name prefix for protocol 32 dendritic plateau-gated eligibility.
+pub const C1_ELIG_PLATEAU_EXPERIMENT_PREFIX: &str = "c1-elig-plateau";
+
 /// Experiment-name prefix that marks a Tier-B sensitivity preset.
 pub const C1_SENSITIVITY_EXPERIMENT_PREFIX: &str = "c1-sens";
 
@@ -339,6 +377,10 @@ pub struct Config {
     pub cf_sigma_frac: f32,
     /// Protocol 29 candidate budget as a multiple of `k_wta`.
     pub cf_candidate_multiple: usize,
+    /// Protocol 31 straight-through k-WTA temperature (`0.0` when inactive).
+    pub straight_through_temp: f32,
+    /// Protocol 32 opt-in `ThreeFactor` eligibility mode (defaults to `Standard`).
+    pub eligibility_mode: EligibilityMode,
 }
 
 impl Config {
@@ -381,6 +423,8 @@ impl Config {
             cf_lambda: 0.0,
             cf_sigma_frac: 0.0,
             cf_candidate_multiple: 0,
+            straight_through_temp: 0.0,
+            eligibility_mode: EligibilityMode::Standard,
         }
     }
 
@@ -820,6 +864,98 @@ impl Config {
         self
     }
 
+    /// Protocol 30: `MarginScaledCredit` paired with `CandidateSpike` loser eligibility.
+    pub fn c1_margin_credit() -> Self {
+        let mut c = Self::c1_counterfactual();
+        c.experiment = C1_MARGIN_CREDIT_EXPERIMENT_PREFIX.into();
+        c
+    }
+
+    /// Quick/PILOT for protocol 30 (`MarginScaledCredit` + `CandidateSpike`).
+    pub fn c1_margin_credit_quick() -> Self {
+        let mut c = Self::c1_counterfactual_quick();
+        c.experiment = C1_MARGIN_CREDIT_EXPERIMENT_PREFIX.into();
+        c
+    }
+
+    /// Protocol 31: `k_wta_straight_through` hard forward + soft credit/loser eligibility.
+    pub fn c1_straight_through() -> Self {
+        let mut c = Self::c1_structured_fb();
+        c.experiment = C1_STRAIGHT_THROUGH_EXPERIMENT_PREFIX.into();
+        c.straight_through_temp = C1_STRAIGHT_THROUGH_TEMPERATURE;
+        c.cf_candidate_multiple = C1_CF_CANDIDATE_MULTIPLE;
+        c
+    }
+
+    /// Quick/PILOT for protocol 31 (`k_wta_straight_through`).
+    pub fn c1_straight_through_quick() -> Self {
+        let mut c = Self::c1_structured_fb_quick();
+        c.experiment = C1_STRAIGHT_THROUGH_EXPERIMENT_PREFIX.into();
+        c.straight_through_temp = C1_STRAIGHT_THROUGH_TEMPERATURE;
+        c.cf_candidate_multiple = C1_CF_CANDIDATE_MULTIPLE;
+        c
+    }
+
+    /// Protocol 32: `DualEligibility` ablation on the structured-FB C1 substrate.
+    pub fn c1_elig_dual() -> Self {
+        let mut c = Self::c1_structured_fb();
+        c.experiment = C1_ELIG_DUAL_EXPERIMENT_PREFIX.into();
+        c.eligibility_mode = EligibilityMode::Dual {
+            tau_fast: 10.0,
+            tau_slow: 80.0,
+            alpha: 0.5,
+        };
+        c
+    }
+
+    /// Quick/PILOT for protocol 32 (`DualEligibility`).
+    pub fn c1_elig_dual_quick() -> Self {
+        let mut c = Self::c1_structured_fb_quick();
+        c.experiment = C1_ELIG_DUAL_EXPERIMENT_PREFIX.into();
+        c.eligibility_mode = EligibilityMode::Dual {
+            tau_fast: 10.0,
+            tau_slow: 80.0,
+            alpha: 0.5,
+        };
+        c
+    }
+
+    /// Protocol 32: `SurrogateEligibility` ablation on the structured-FB C1 substrate.
+    pub fn c1_elig_surrogate() -> Self {
+        let mut c = Self::c1_structured_fb();
+        c.experiment = C1_ELIG_SURROGATE_EXPERIMENT_PREFIX.into();
+        c.eligibility_mode = EligibilityMode::Surrogate { beta: 2.0 };
+        c
+    }
+
+    /// Quick/PILOT for protocol 32 (`SurrogateEligibility`).
+    pub fn c1_elig_surrogate_quick() -> Self {
+        let mut c = Self::c1_structured_fb_quick();
+        c.experiment = C1_ELIG_SURROGATE_EXPERIMENT_PREFIX.into();
+        c.eligibility_mode = EligibilityMode::Surrogate { beta: 2.0 };
+        c
+    }
+
+    /// Protocol 32: `PlateauGatedEligibility` ablation on the structured-FB C1 substrate.
+    pub fn c1_elig_plateau() -> Self {
+        let mut c = Self::c1_structured_fb();
+        c.experiment = C1_ELIG_PLATEAU_EXPERIMENT_PREFIX.into();
+        c.eligibility_mode = EligibilityMode::PlateauGated {
+            plateau_threshold: PLATEAU_THRESHOLD,
+        };
+        c
+    }
+
+    /// Quick/PILOT for protocol 32 (`PlateauGatedEligibility`).
+    pub fn c1_elig_plateau_quick() -> Self {
+        let mut c = Self::c1_structured_fb_quick();
+        c.experiment = C1_ELIG_PLATEAU_EXPERIMENT_PREFIX.into();
+        c.eligibility_mode = EligibilityMode::PlateauGated {
+            plateau_threshold: PLATEAU_THRESHOLD,
+        };
+        c
+    }
+
     /// Protocol 28: adaptive k-WTA schedule (k=16 -> 2 over training).
     pub fn c1_k_anneal() -> Self {
         let mut c = Self::c1_default();
@@ -941,6 +1077,8 @@ impl Config {
             && !self.is_structured_fb_finth_protocol()
             && !self.is_structured_fb_cont_protocol()
             && !self.is_counterfactual_protocol()
+            && !self.is_margin_credit_protocol()
+            && !self.is_straight_through_protocol()
     }
 
     /// True when this config is the v13 single-pass live `ReinforceFeedback` preset
@@ -973,16 +1111,64 @@ impl Config {
             .starts_with(C1_COUNTERFACTUAL_EXPERIMENT_PREFIX)
     }
 
+    /// True when this config is `MarginScaledCredit` + `CandidateSpike` (protocol 30).
+    #[inline]
+    pub fn is_margin_credit_protocol(&self) -> bool {
+        self.experiment
+            .starts_with(C1_MARGIN_CREDIT_EXPERIMENT_PREFIX)
+    }
+
+    /// True when this config is `k_wta_straight_through` (protocol 31).
+    #[inline]
+    pub fn is_straight_through_protocol(&self) -> bool {
+        self.experiment
+            .starts_with(C1_STRAIGHT_THROUGH_EXPERIMENT_PREFIX)
+    }
+
+    /// True when this config is a protocol-32 `EligibilityMode` ablation.
+    #[inline]
+    pub fn is_elig_ablation_protocol(&self) -> bool {
+        self.experiment.starts_with(C1_ELIG_DUAL_EXPERIMENT_PREFIX)
+            || self
+                .experiment
+                .starts_with(C1_ELIG_SURROGATE_EXPERIMENT_PREFIX)
+            || self
+                .experiment
+                .starts_with(C1_ELIG_PLATEAU_EXPERIMENT_PREFIX)
+    }
+
+    /// Active straight-through temperature for protocol 31, or `None` when inactive.
+    #[inline]
+    pub fn straight_through_temperature(&self) -> Option<f32> {
+        if self.is_straight_through_protocol()
+            && self.straight_through_temp.is_finite()
+            && self.straight_through_temp > 0.0
+        {
+            Some(self.straight_through_temp)
+        } else {
+            None
+        }
+    }
+
+    /// Active `EligibilityMode` for protocol 32; `EligibilityMode::Standard` otherwise.
+    #[inline]
+    pub fn active_eligibility_mode(&self) -> EligibilityMode {
+        if self.is_elig_ablation_protocol() {
+            self.eligibility_mode
+        } else {
+            EligibilityMode::Standard
+        }
+    }
+
     /// Counterfactual credit parameters, or `None` when the mechanism is off.
     ///
-    /// `None` for every protocol but 29, and also for a protocol-29 config whose
-    /// `λ_c` is zero: that rung must take the same code path as v15, not a path
-    /// that deposits nothing. A zero-scale deposit still advances a synapse's
-    /// lazy-decay clock, which would put the control rung a few float ulps away
-    /// from the arm it exists to be compared against.
+    /// Active for protocol 29 and protocol 30 (`MarginScaledCredit` paired with
+    /// `CandidateSpike` loser eligibility), and `None` whenever `λ_c <= 0`.
     #[inline]
     pub fn counterfactual_credit(&self) -> Option<CounterfactualCredit> {
-        if !self.is_counterfactual_protocol() || self.cf_lambda <= 0.0 {
+        if !(self.is_counterfactual_protocol() || self.is_margin_credit_protocol())
+            || self.cf_lambda <= 0.0
+        {
             return None;
         }
         Some(CounterfactualCredit {
@@ -993,7 +1179,7 @@ impl Config {
     }
 
     /// True when main-arm plasticity uses production `ReinforceFeedback` credit
-    /// (v13–v19, v21, v23–v25). Excludes graded-DFA live (v20).
+    /// (v13–v19, v21, v23–v25, v29–v32). Excludes graded-DFA live (v20).
     #[inline]
     pub fn uses_live_reinforce_feedback(&self) -> bool {
         self.is_reinforce_fb_protocol()
@@ -1008,9 +1194,12 @@ impl Config {
             || self.is_structured_fb_finth_protocol()
             || self.is_structured_fb_cont_protocol()
             || self.is_counterfactual_protocol()
+            || self.is_margin_credit_protocol()
+            || self.is_straight_through_protocol()
+            || self.is_elig_ablation_protocol()
     }
 
-    /// True when hidden `B` is structured from readout columns (v15–v19, v21, v23–v24, v29).
+    /// True when hidden `B` is structured from readout columns (v15–v19, v21, v23–v24, v29–v32).
     #[inline]
     pub fn uses_structured_feedback_weights(&self) -> bool {
         self.is_structured_fb_protocol()
@@ -1022,6 +1211,9 @@ impl Config {
             || self.is_structured_fb_finth_protocol()
             || self.is_structured_fb_cont_protocol()
             || self.is_counterfactual_protocol()
+            || self.is_margin_credit_protocol()
+            || self.is_straight_through_protocol()
+            || self.is_elig_ablation_protocol()
     }
 
     /// True when structured `B` uses continuous/normalized Δw (protocol 24).
@@ -1080,7 +1272,13 @@ impl Config {
     /// Protocol version mixed into [`Self::hash`].
     #[inline]
     pub fn protocol_version(&self) -> u64 {
-        if self.is_k_anneal_protocol() {
+        if self.is_elig_ablation_protocol() {
+            C1_ELIG_ABLATION_PROTOCOL_VERSION
+        } else if self.is_straight_through_protocol() {
+            C1_STRAIGHT_THROUGH_PROTOCOL_VERSION
+        } else if self.is_margin_credit_protocol() {
+            C1_MARGIN_CREDIT_PROTOCOL_VERSION
+        } else if self.is_k_anneal_protocol() {
             C1_K_ANNEAL_PROTOCOL_VERSION
         } else if self.is_reinforce_fb_learned_protocol() {
             C1_RFB_LEARNED_PROTOCOL_VERSION
@@ -1186,6 +1384,16 @@ impl Config {
             // the one run that could not be reproduced from its own note.
             Self::c1_counterfactual().with_cf_lambda(0.0),
             Self::c1_counterfactual_quick().with_cf_lambda(0.0),
+            Self::c1_margin_credit(),
+            Self::c1_margin_credit_quick(),
+            Self::c1_straight_through(),
+            Self::c1_straight_through_quick(),
+            Self::c1_elig_dual(),
+            Self::c1_elig_dual_quick(),
+            Self::c1_elig_surrogate(),
+            Self::c1_elig_surrogate_quick(),
+            Self::c1_elig_plateau(),
+            Self::c1_elig_plateau_quick(),
         ]
     }
 
@@ -1251,10 +1459,37 @@ impl Config {
         // Counterfactual knobs are the scientific object of protocol 29 and must
         // separate its rungs, but they did not exist when v2-v28 were frozen.
         // Mixing them only under 29 keeps every archived hash byte-for-byte.
-        if self.is_counterfactual_protocol() {
+        if self.is_counterfactual_protocol() || self.is_margin_credit_protocol() {
             mix(&mut h, self.cf_lambda.to_bits() as u64);
             mix(&mut h, self.cf_sigma_frac.to_bits() as u64);
             mix(&mut h, self.cf_candidate_multiple as u64);
+        }
+        if self.is_straight_through_protocol() {
+            mix(&mut h, self.straight_through_temp.to_bits() as u64);
+            mix(&mut h, self.cf_candidate_multiple as u64);
+        }
+        if self.is_elig_ablation_protocol() {
+            match self.eligibility_mode {
+                EligibilityMode::Standard => mix(&mut h, 0),
+                EligibilityMode::Dual {
+                    tau_fast,
+                    tau_slow,
+                    alpha,
+                } => {
+                    mix(&mut h, 1);
+                    mix(&mut h, tau_fast.to_bits() as u64);
+                    mix(&mut h, tau_slow.to_bits() as u64);
+                    mix(&mut h, alpha.to_bits() as u64);
+                }
+                EligibilityMode::Surrogate { beta } => {
+                    mix(&mut h, 2);
+                    mix(&mut h, beta.to_bits() as u64);
+                }
+                EligibilityMode::PlateauGated { plateau_threshold } => {
+                    mix(&mut h, 3);
+                    mix(&mut h, plateau_threshold.to_bits() as u64);
+                }
+            }
         }
         // Mac-probe geometry knobs: mix only when active so frozen C1 hashes stay.
         if self.is_mac_probe_geometry() {
@@ -1853,6 +2088,54 @@ mod tests {
                 p.experiment,
                 p.quick
             );
+        }
+    }
+
+    #[test]
+    fn new_ablation_knobs_do_not_disturb_legacy_hashes_and_mint_distinct_hashes() {
+        let legacy_default = Config::c1_default();
+        assert_eq!(legacy_default.hash_string(), "c1-118207fbc3eaba53");
+
+        let mut mutated_default = legacy_default.clone();
+        mutated_default.eligibility_mode = EligibilityMode::Surrogate { beta: 3.0 };
+        mutated_default.straight_through_temp = 0.75;
+        assert_eq!(
+            mutated_default.hash(),
+            legacy_default.hash(),
+            "inactive ablation fields must never perturb legacy C1 hashes"
+        );
+
+        let mut v15 = Config::c1_structured_fb();
+        let v15_hash = v15.hash();
+        v15.eligibility_mode = EligibilityMode::Dual {
+            tau_fast: 10.0,
+            tau_slow: 80.0,
+            alpha: 0.5,
+        };
+        v15.straight_through_temp = 1.0;
+        assert_eq!(v15.hash(), v15_hash);
+
+        let new_presets = [
+            Config::c1_margin_credit(),
+            Config::c1_margin_credit_quick(),
+            Config::c1_straight_through(),
+            Config::c1_straight_through_quick(),
+            Config::c1_elig_dual(),
+            Config::c1_elig_dual_quick(),
+            Config::c1_elig_surrogate(),
+            Config::c1_elig_surrogate_quick(),
+            Config::c1_elig_plateau(),
+            Config::c1_elig_plateau_quick(),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for p in &new_presets {
+            let h = p.hash_string();
+            assert!(
+                seen.insert(h.clone()),
+                "duplicate ablation preset hash: {h}"
+            );
+            assert_ne!(h, "c1-118207fbc3eaba53");
+            assert_eq!(Config::from_hash(&h), Some(p.clone()));
         }
     }
 }

@@ -5,9 +5,10 @@ use binn_engine::Engine;
 use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
     shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
-    ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    AttentionConfig, AttentionParams, EligibilityMode, Learner, MatchedArm, MatchedShdSample,
+    Modulators, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights,
+    ShdArmWorkspace, ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor,
+    MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -61,6 +62,42 @@ fn plasticity_update(c: &mut Criterion) {
             black_box(sparse_engine.edge_w[0]);
         });
     });
+    for (name, mode) in [
+        (
+            "dual_n1024_nnz64k",
+            EligibilityMode::Dual {
+                tau_fast: 10.0,
+                tau_slow: 80.0,
+                alpha: 0.5,
+            },
+        ),
+        (
+            "surrogate_n1024_nnz64k",
+            EligibilityMode::Surrogate { beta: 2.0 },
+        ),
+        (
+            "plateau_gated_n1024_nnz64k",
+            EligibilityMode::PlateauGated {
+                plateau_threshold: binn_engine::PLATEAU_THRESHOLD,
+            },
+        ),
+    ] {
+        let mut mode_engine = build_sparse_engine(1024, 64);
+        let mut mode_learner = ThreeFactor::new(0.05, 1e-4, 30.0).with_eligibility_mode(mode);
+        let mut mode_tick = 10u64;
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                for k in 0..10u32 {
+                    let cell = ((mode_tick as u32).wrapping_mul(37).wrapping_add(k * 97)) & 1023;
+                    mode_engine.inject_weighted(cell, 0, mode_tick, 2.0);
+                }
+                mode_engine.step_until(mode_tick + 2);
+                mode_learner.update(&mut mode_engine, Modulators::reward(1.0));
+                mode_tick += 5;
+                black_box(mode_engine.edge_w[0]);
+            });
+        });
+    }
     group.finish();
 
     // Wave 4 SHD training & eval mega-kernels (sparse 700-channel & 140-channel rasters).

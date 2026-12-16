@@ -11,7 +11,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use binn_areas::{
-    boundary_below, k_wta, project, soft_k_wta, wire, Area, AreaRole, Assembly, Pos, WiringPrior,
+    boundary_below, k_wta, k_wta_straight_through, project, soft_k_wta, wire, Area, AreaRole,
+    Assembly, Pos, WiringPrior,
 };
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
@@ -20,8 +21,9 @@ use binn_data::{
 };
 use binn_engine::{CellId, Engine, K};
 use binn_learn::{
-    margin_weight, reinforce_term, BpttBaseline, CandidateSpike, DenseTemporalExample,
-    EpropReference, FixedRandomFeedback, GradientExample, LearnedReinforceFeedback, Modulators,
+    margin_weight, reinforce_term, BpttBaseline, CandidateSpike, CreditSignal,
+    DenseTemporalExample, EligibilityMode, EpropReference, FixedRandomFeedback, GradientExample,
+    LearnedReinforceFeedback, MarginScaledCredit, Modulators, PostSynapticCredit,
     ReinforceFeedback, ShdExample, SurrogateLifReference, ThreeFactor, REFERENCE_SEQUENCE_LEN,
 };
 
@@ -1504,7 +1506,8 @@ fn run_spiking_condition(
         .collect();
 
     let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, config.k_wta);
-    let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
+    let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e)
+        .with_eligibility_mode(config.active_eligibility_mode());
     // Spike / project protocols also isolate trial boundaries so new mechanisms
     // are not confounded by sticky last_spike / dendrite residue.
     let trial_isolation = config.is_isolation_protocol()
@@ -1547,6 +1550,9 @@ fn run_spiking_condition(
     };
     let soft_wta_temp = config.soft_k_wta_temperature();
     let counterfactual = config.counterfactual_credit();
+    let use_margin_credit = config.is_margin_credit_protocol();
+    let straight_through_temp = config.straight_through_temperature();
+    let st_candidate_cap = config.cf_candidate_multiple.saturating_mul(config.k_wta);
     let elig_preabsorb = config.uses_elig_rfb_preabsorb();
     let structured_target_teach = config.uses_structured_target_teach();
     // REINFORCE action sampler for live RFB family (Bernoulli from soft policy).
@@ -1702,6 +1708,9 @@ fn run_spiking_condition(
                 soft_wta_temp,
                 seed ^ (global_step as u64),
                 counterfactual,
+                use_margin_credit,
+                straight_through_temp,
+                st_candidate_cap,
                 trial_trace.as_mut(),
             );
             plasticity_updates = plasticity_updates.saturating_add(trial_work.plasticity_apps);
@@ -1782,6 +1791,9 @@ fn run_spiking_condition(
             soft_wta_temp,
             seed ^ 0x7E57_0000,
             counterfactual,
+            use_margin_credit,
+            straight_through_temp,
+            st_candidate_cap,
             trial_trace.as_mut(),
         );
         if pred_ok {
@@ -1888,6 +1900,19 @@ fn run_spiking_condition(
         }
     }
 
+    if (use_margin_credit || straight_through_temp.is_some())
+        && assembly
+        && config.n_train > 0
+        && cf_considered > 0
+    {
+        assert!(
+            cf_deposited > 0,
+            "protocol {} refused silent zero-update run: considered={} losers but deposited=0",
+            config.protocol_version(),
+            cf_considered
+        );
+    }
+
     CondOutcome {
         accuracy,
         activity_sparsity,
@@ -1904,11 +1929,15 @@ fn run_spiking_condition(
         raster_cell,
         weight_steps,
         weight_trace,
-        counterfactual: counterfactual.map(|_| CounterfactualDiagnostics {
-            considered: cf_considered,
-            deposited: cf_deposited,
-            trials: cf_train_trials,
-        }),
+        counterfactual: if counterfactual.is_some() || straight_through_temp.is_some() {
+            Some(CounterfactualDiagnostics {
+                considered: cf_considered,
+                deposited: cf_deposited,
+                trials: cf_train_trials,
+            })
+        } else {
+            None
+        },
         mac_probe: Some(MacProbeDiagnostics {
             measured_nnz: nnz,
             max_fan_out: config.max_fan_out,
@@ -2076,6 +2105,9 @@ fn run_trial(
     soft_wta_temp: Option<f32>,
     soft_wta_seed: u64,
     counterfactual: Option<CounterfactualCredit>,
+    use_margin_credit: bool,
+    straight_through_temp: Option<f32>,
+    st_candidate_cap: usize,
     mut trace: Option<&mut TraceTrialHook<'_>>,
 ) -> (bool, SparsitySample, TrialWork) {
     // True temporal input: encode every frame (no peak collapse).
@@ -2095,7 +2127,7 @@ fn run_trial(
         )
     };
 
-    let (scores, active_cells, selection_until) = if use_project {
+    let (scores, active_cells, st_soft_weights, selection_until) = if use_project {
         // Assembly-Calculus scientific path: `project` force-fires the input
         // assembly, measures delivered charge, applies k-WTA, and Hebbian-imprints.
         let mut members = Vec::new();
@@ -2120,7 +2152,7 @@ fn run_trial(
             .filter(|(_, v)| v.is_finite() && *v > 0.0)
             .collect();
         let selection_until = eng.time();
-        (scores, active_cells, selection_until)
+        (scores, active_cells, None, selection_until)
     } else {
         // Canonical / isolation / spike paths mute or keep finite θ then score.
         if !natural_spiking {
@@ -2195,12 +2227,18 @@ fn run_trial(
                 })
                 .collect()
         };
-        let active_cells = if let Some(temp) = soft_wta_temp {
-            soft_k_wta(&scores, area.effective_k(), temp, soft_wta_seed ^ t0)
+        let (active_cells, st_soft_weights) = if let Some(temp) = straight_through_temp {
+            let (hard_winners, soft_w) = k_wta_straight_through(&scores, area.effective_k(), temp);
+            (hard_winners, Some(soft_w))
+        } else if let Some(temp) = soft_wta_temp {
+            (
+                soft_k_wta(&scores, area.effective_k(), temp, soft_wta_seed ^ t0),
+                None,
+            )
         } else {
-            k_wta(&scores, area.effective_k())
+            (k_wta(&scores, area.effective_k()), None)
         };
-        (scores, active_cells, selection_until)
+        (scores, active_cells, st_soft_weights, selection_until)
     };
 
     let active = active_cells.len();
@@ -2235,6 +2273,23 @@ fn run_trial(
         }
     }
 
+    if matches!(
+        learner.eligibility_mode(),
+        EligibilityMode::Surrogate { .. }
+    ) {
+        for (idx, cell) in hidden_range.clone().enumerate() {
+            let c = eng.cell(cell);
+            let theta = if c.theta.is_finite() {
+                c.theta
+            } else if let Some(ref saved) = saved_thresholds {
+                saved[idx]
+            } else {
+                binn_engine::THETA_REST
+            };
+            learner.record_pre_reset_soma(cell, c.v, theta);
+        }
+    }
+
     for cell in hidden_range.clone() {
         eng.cell_mut(cell).v = 0.0;
     }
@@ -2260,6 +2315,26 @@ fn run_trial(
             let (considered, candidates) =
                 counterfactual_candidates(&scores, &active_cells, winner_at, cf);
             work.cf_considered = considered;
+            work.cf_deposited = learner.queue_candidate_spikes(candidates) as u64;
+        } else if let Some(ref soft_w) = st_soft_weights {
+            let mut losers: Vec<(CellId, f32)> = soft_w
+                .iter()
+                .copied()
+                .filter(|(id, w)| w.is_finite() && *w > 0.0 && !active_cells.contains(id))
+                .collect();
+            work.cf_considered = losers.len() as u64;
+            losers.sort_by(|a, b| match b.1.partial_cmp(&a.1) {
+                Some(ord) => ord.then_with(|| a.0.cmp(&b.0)),
+                None => a.0.cmp(&b.0),
+            });
+            if st_candidate_cap > 0 {
+                losers.truncate(st_candidate_cap);
+            }
+            let candidates = losers.into_iter().map(|(cell, scale)| CandidateSpike {
+                cell,
+                t: winner_at,
+                scale,
+            });
             work.cf_deposited = learner.queue_candidate_spikes(candidates) as u64;
         }
     }
@@ -2345,7 +2420,33 @@ fn run_trial(
             None
         };
         if let Some(fb) = reinforce_fb {
-            plasticity_apps = learner.update_with_credit_counted(eng, &fb.credit(elig_scalar));
+            if use_margin_credit {
+                let mut margin_credit =
+                    MarginScaledCredit::new(fb.credit(elig_scalar), eng.num_cells());
+                let v_boundary = boundary_below(&scores, &active_cells);
+                let v_top = scores
+                    .iter()
+                    .filter(|(_, v)| v.is_finite())
+                    .map(|&(_, v)| v)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let sigma_frac = counterfactual.map(|c| c.sigma_frac).unwrap_or(0.5);
+                let sigma = sigma_frac * (v_top - v_boundary);
+                margin_credit.update_margins_for(&scores, v_boundary, sigma);
+                plasticity_apps = learner.update_with_credit_counted(eng, &margin_credit);
+            } else if let Some(ref soft_w) = st_soft_weights {
+                let base = fb.credit(elig_scalar);
+                let n_cells = eng.num_cells();
+                let mut st_credit = PostSynapticCredit::zeros(n_cells);
+                for cell in 0..n_cells as CellId {
+                    st_credit.set(cell, base.for_post(cell));
+                }
+                for &(cell, w) in soft_w {
+                    st_credit.set(cell, base.for_post(cell) * w);
+                }
+                plasticity_apps = learner.update_with_credit_counted(eng, &st_credit);
+            } else {
+                plasticity_apps = learner.update_with_credit_counted(eng, &fb.credit(elig_scalar));
+            }
         } else if let Some(ref mut fb) = b_learned_fb {
             plasticity_apps = learner.update_with_credit_counted(eng, &fb.credit(elig_scalar));
             let mut post_acts = vec![0.0f32; fb.weights().len()];
@@ -3349,6 +3450,65 @@ mod tests {
     }
 
     #[test]
+    fn margin_credit_and_straight_through_produce_nonzero_loser_updates_with_matched_forward() {
+        let seed = 0xC1_0000_0030;
+        let baseline = cf_local(&Config::c1_structured_fb_quick(), seed);
+        let margin = cf_local(&Config::c1_margin_credit_quick(), seed);
+        let st = cf_local(&Config::c1_straight_through_quick(), seed);
+
+        // Matched forward pass: same sparsity regime and non-zero credited losers.
+        let d_margin = margin
+            .counterfactual
+            .expect("protocol 30 must record loser credit diagnostics");
+        assert!(d_margin.considered > 0 && d_margin.deposited > 0);
+        let d_st = st
+            .counterfactual
+            .expect("protocol 31 must record loser credit diagnostics");
+        assert!(d_st.considered > 0 && d_st.deposited > 0);
+
+        let base_trace: Vec<u64> = baseline.weight_trace.iter().map(|w| w.to_bits()).collect();
+        let margin_trace: Vec<u64> = margin.weight_trace.iter().map(|w| w.to_bits()).collect();
+        let st_trace: Vec<u64> = st.weight_trace.iter().map(|w| w.to_bits()).collect();
+        assert_ne!(
+            base_trace, margin_trace,
+            "MarginScaledCredit + CandidateSpike must produce non-zero weight divergence from v15"
+        );
+        assert_ne!(
+            base_trace, st_trace,
+            "k_wta_straight_through must produce non-zero weight divergence from v15"
+        );
+    }
+
+    #[test]
+    fn eligibility_mode_presets_run_and_diverge_from_standard_baseline() {
+        let seed = 0xC1_0000_0032;
+        let baseline = cf_local(&Config::c1_structured_fb_quick(), seed);
+        let dual = cf_local(&Config::c1_elig_dual_quick(), seed);
+        let surr = cf_local(&Config::c1_elig_surrogate_quick(), seed);
+        let plateau = cf_local(&Config::c1_elig_plateau_quick(), seed);
+
+        let base_trace: Vec<u64> = baseline.weight_trace.iter().map(|w| w.to_bits()).collect();
+        assert_ne!(
+            base_trace,
+            dual.weight_trace
+                .iter()
+                .map(|w| w.to_bits())
+                .collect::<Vec<_>>(),
+            "DualEligibility must diverge from Standard STDP"
+        );
+        assert_ne!(
+            base_trace,
+            surr.weight_trace
+                .iter()
+                .map(|w| w.to_bits())
+                .collect::<Vec<_>>(),
+            "SurrogateEligibility must diverge from Standard STDP"
+        );
+        // PlateauGated runs cleanly and preserves GC7 sparsity.
+        assert!(plateau.activity_sparsity > 0.0 && plateau.activity_sparsity <= 0.1);
+    }
+
+    #[test]
     fn counterfactual_deposits_respect_the_disclosed_budget() {
         let seed = 0xC1_0000_0029;
         let cfg = Config::c1_counterfactual_quick();
@@ -3968,6 +4128,9 @@ mod tests {
                 None,
                 0,
                 None,
+                false,
+                None,
+                0,
                 None,
             );
             t_cursor = eng.time() + 20;

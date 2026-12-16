@@ -99,6 +99,11 @@ fn main() -> ExitCode {
     let mut structured_fb_finth = false;
     let mut structured_fb_cont = false;
     let mut counterfactual = false;
+    let mut margin_credit = false;
+    let mut straight_through = false;
+    let mut elig_dual = false;
+    let mut elig_surrogate = false;
+    let mut elig_plateau = false;
     let mut cf_lambda: Option<f32> = None;
     let mut match_undertrain = false;
     let mut export_trace: Option<PathBuf> = None;
@@ -177,6 +182,11 @@ fn main() -> ExitCode {
             }
             "--structured-fb-cont" | "--sfb-cont" | "--continuous-sfb" => structured_fb_cont = true,
             "--counterfactual" | "--sfb-cf" | "--cf" => counterfactual = true,
+            "--margin-credit" | "--sfb-margin" => margin_credit = true,
+            "--straight-through" | "--sfb-st" => straight_through = true,
+            "--elig-dual" => elig_dual = true,
+            "--elig-surrogate" | "--elig-surr" => elig_surrogate = true,
+            "--elig-plateau" => elig_plateau = true,
             "--cf-lambda" | "--lambda-c" => {
                 i += 1;
                 counterfactual = true;
@@ -1096,6 +1106,36 @@ fn main() -> ExitCode {
             Config::c1_structured_fb_epoch_quick()
         } else {
             Config::c1_structured_fb_epoch()
+        }
+    } else if elig_dual {
+        if quick {
+            Config::c1_elig_dual_quick()
+        } else {
+            Config::c1_elig_dual()
+        }
+    } else if elig_surrogate {
+        if quick {
+            Config::c1_elig_surrogate_quick()
+        } else {
+            Config::c1_elig_surrogate()
+        }
+    } else if elig_plateau {
+        if quick {
+            Config::c1_elig_plateau_quick()
+        } else {
+            Config::c1_elig_plateau()
+        }
+    } else if straight_through {
+        if quick {
+            Config::c1_straight_through_quick()
+        } else {
+            Config::c1_straight_through()
+        }
+    } else if margin_credit {
+        if quick {
+            Config::c1_margin_credit_quick()
+        } else {
+            Config::c1_margin_credit()
         }
     } else if counterfactual {
         let base = if quick {

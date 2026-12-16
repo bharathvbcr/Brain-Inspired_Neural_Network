@@ -92,7 +92,6 @@ const KNOWN_UNAUDITED: &[&str] = &[
     "src/runner_c2.rs",
     "src/runner_c3.rs",
     "src/runner_c3_bptt.rs",
-    "src/runner_c3_v2.rs",
     "src/runner_credit.rs",
     "src/runner_dfa_match.rs",
     "src/runner_dfa_spike.rs",

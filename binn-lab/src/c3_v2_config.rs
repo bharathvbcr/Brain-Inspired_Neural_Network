@@ -13,6 +13,16 @@ pub enum C3V2Arm {
     Eprop,
     Dfa,
     MatchedGradient,
+    /// Opt-in ablation: DFA credit + `DualEligibility`.
+    DfaDualElig,
+    /// Opt-in ablation: DFA credit + `SurrogateEligibility`.
+    DfaSurrogateElig,
+    /// Opt-in ablation: DFA credit + `PlateauGatedEligibility` (`Cell::branch_plateau`).
+    DfaPlateauElig,
+    /// Opt-in ablation: DFA credit + `MarginScaledCredit` + `CandidateSpike`.
+    DfaMarginCredit,
+    /// Opt-in ablation: DFA credit + `k_wta_straight_through` + `CandidateSpike`.
+    DfaStraightThrough,
 }
 
 impl C3V2Arm {
@@ -24,6 +34,38 @@ impl C3V2Arm {
         Self::MatchedGradient,
     ];
 
+    pub const ABLATION_ARMS: [Self; 5] = [
+        Self::DfaDualElig,
+        Self::DfaSurrogateElig,
+        Self::DfaPlateauElig,
+        Self::DfaMarginCredit,
+        Self::DfaStraightThrough,
+    ];
+
+    pub const ALL_WITH_ABLATIONS: [Self; 10] = [
+        Self::Broadcast,
+        Self::Rpe,
+        Self::Eprop,
+        Self::Dfa,
+        Self::MatchedGradient,
+        Self::DfaDualElig,
+        Self::DfaSurrogateElig,
+        Self::DfaPlateauElig,
+        Self::DfaMarginCredit,
+        Self::DfaStraightThrough,
+    ];
+
+    pub fn is_ablation(self) -> bool {
+        matches!(
+            self,
+            Self::DfaDualElig
+                | Self::DfaSurrogateElig
+                | Self::DfaPlateauElig
+                | Self::DfaMarginCredit
+                | Self::DfaStraightThrough
+        )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Broadcast => "broadcast-three-factor",
@@ -31,6 +73,11 @@ impl C3V2Arm {
             Self::Eprop => "eprop-postsynaptic",
             Self::Dfa => "dfa-fixed-feedback",
             Self::MatchedGradient => "matched-forward-oracle-gradient-reference",
+            Self::DfaDualElig => "dfa-dual-eligibility",
+            Self::DfaSurrogateElig => "dfa-surrogate-eligibility",
+            Self::DfaPlateauElig => "dfa-plateau-eligibility",
+            Self::DfaMarginCredit => "dfa-margin-credit",
+            Self::DfaStraightThrough => "dfa-straight-through",
         }
     }
 }
@@ -53,6 +100,9 @@ pub struct C3V2Config {
     pub scientific_n_seeds: usize,
     pub quick: bool,
     pub kill_gate_override: bool,
+    /// When true, also execute the opt-in eligibility & credit ablation arms.
+    /// Defaults to `false` so canonical presets and hashes are untouched.
+    pub include_ablation_arms: bool,
 }
 
 impl C3V2Config {
@@ -74,6 +124,7 @@ impl C3V2Config {
             scientific_n_seeds: 20,
             quick: false,
             kill_gate_override: false,
+            include_ablation_arms: false,
         }
     }
 
@@ -86,6 +137,29 @@ impl C3V2Config {
         c.n_test = 80;
         c.quick = true;
         c
+    }
+
+    /// 20-seed scientific schedule with opt-in eligibility & credit ablation arms enabled.
+    pub fn ablation_scientific() -> Self {
+        let mut c = Self::scientific();
+        c.include_ablation_arms = true;
+        c
+    }
+
+    /// Quick pilot schedule with opt-in eligibility & credit ablation arms enabled.
+    pub fn ablation_quick() -> Self {
+        let mut c = Self::quick();
+        c.include_ablation_arms = true;
+        c
+    }
+
+    /// Arms executed by [`crate::C3V2Runner`] for this config.
+    pub fn active_arms(&self) -> &'static [C3V2Arm] {
+        if self.include_ablation_arms {
+            &C3V2Arm::ALL_WITH_ABLATIONS
+        } else {
+            &C3V2Arm::ALL
+        }
     }
 
     pub fn known_presets() -> Vec<Self> {
@@ -128,6 +202,11 @@ impl C3V2Config {
         ] {
             mix(&mut h, word);
         }
+        // Mix ablation marker only when an opt-in ablation arm is hashed so
+        // canonical arm hashes remain bit-identical.
+        if arm.is_ablation() {
+            mix(&mut h, 0xAB1A_7100_0000_0001);
+        }
         h
     }
 
@@ -142,6 +221,16 @@ impl C3V2Config {
     pub fn from_hash(hash: &str) -> Option<(Self, C3V2Arm)> {
         for preset in Self::known_presets() {
             for arm in C3V2Arm::ALL {
+                if hash
+                    .trim()
+                    .eq_ignore_ascii_case(&preset.hash_string_for_arm(arm))
+                {
+                    return Some((preset, arm));
+                }
+            }
+        }
+        for preset in [Self::ablation_scientific(), Self::ablation_quick()] {
+            for arm in C3V2Arm::ABLATION_ARMS {
                 if hash
                     .trim()
                     .eq_ignore_ascii_case(&preset.hash_string_for_arm(arm))
@@ -194,5 +283,29 @@ mod tests {
             .seeds()
             .iter()
             .all(|seed| !quick.seeds().contains(seed)));
+    }
+
+    #[test]
+    fn ablation_arms_mint_distinct_hashes_without_altering_canonical_hashes() {
+        let base = C3V2Config::scientific();
+        let abl = C3V2Config::ablation_scientific();
+        for arm in C3V2Arm::ALL {
+            assert_eq!(
+                base.hash_for_arm(arm),
+                abl.hash_for_arm(arm),
+                "canonical arm {} hash must be unchanged when ablation arms are enabled",
+                arm.as_str()
+            );
+        }
+        let mut seen = std::collections::HashSet::new();
+        for arm in C3V2Arm::ALL_WITH_ABLATIONS {
+            let h = abl.hash_string_for_arm(arm);
+            assert!(seen.insert(h.clone()), "duplicate C3 v2 arm hash: {h}");
+            if arm.is_ablation() {
+                let (decoded, decoded_arm) = C3V2Config::from_hash(&h).unwrap();
+                assert_eq!(decoded, abl);
+                assert_eq!(decoded_arm, arm);
+            }
+        }
     }
 }
