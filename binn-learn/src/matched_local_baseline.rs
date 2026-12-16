@@ -105,7 +105,7 @@ pub struct MatchedArch {
     /// Membrane leak `α = exp(−1/τ_m)`, τ_m shared with the engine.
     pub(crate) alpha: f32,
     pub(crate) win: Vec<f32>,
-    pub(crate) wrec: Vec<f32>,
+    pub(crate) wrec: Option<Vec<f32>>,
     pub(crate) wout: Vec<f32>,
     pub(crate) by: f32,
 }
@@ -187,6 +187,20 @@ impl MatchedArch {
         Self::with_scales(hidden, beta, seed, recurrent, MATCHED_INPUT_SCALE)
     }
 
+    /// Returns the forward topology encoded by this architecture.
+    pub fn forward_kind(&self) -> MatchedForward {
+        if self.wrec.is_some() {
+            MatchedForward::Recurrent
+        } else {
+            MatchedForward::FeedForward
+        }
+    }
+
+    /// Returns the recurrent weight buffer if and only if this architecture is recurrent.
+    pub fn wrec(&self) -> Option<&[f32]> {
+        self.wrec.as_deref()
+    }
+
     pub(crate) fn with_scales(
         hidden: usize,
         beta: f32,
@@ -202,14 +216,20 @@ impl MatchedArch {
         let win: Vec<f32> = (0..hidden * N_IN)
             .map(|_| (rng.next_f32() * 2.0 - 1.0) * in_scale)
             .collect();
-        let mut wrec: Vec<f32> = (0..hidden * hidden)
-            .map(|_| (rng.next_f32() * 2.0 - 1.0) * rec_scale)
-            .collect();
-        if !recurrent {
-            for w in wrec.iter_mut() {
-                *w = 0.0;
+        let wrec: Option<Vec<f32>> = if recurrent {
+            Some(
+                (0..hidden * hidden)
+                    .map(|_| (rng.next_f32() * 2.0 - 1.0) * rec_scale)
+                    .collect(),
+            )
+        } else {
+            // Advance the PRNG by hidden * hidden draws so wout stays bit-identical
+            // to existing feedforward DFA and RL baselines.
+            for _ in 0..hidden * hidden {
+                let _ = rng.next_f32();
             }
-        }
+            None
+        };
         let wout: Vec<f32> = (0..hidden)
             .map(|_| (rng.next_f32() * 2.0 - 1.0) * out_scale)
             .collect();
@@ -239,8 +259,10 @@ impl MatchedArch {
             for i in 0..h {
                 let mut cur = self.win[i * N_IN] * x[t][0] + self.win[i * N_IN + 1] * x[t][1];
                 if t > 0 {
-                    for k in 0..h {
-                        cur += self.wrec[i * h + k] * s[k][t - 1];
+                    if let Some(wrec) = self.wrec.as_deref() {
+                        for k in 0..h {
+                            cur += wrec[i * h + k] * s[k][t - 1];
+                        }
                     }
                 }
                 let u_prev = if t > 0 { u[i][t - 1] } else { V_RESET };
@@ -342,13 +364,18 @@ impl MatchedGradient {
         self.arch.evaluate(test).0
     }
 
+    /// Read-only access to the underlying matched architecture.
+    pub fn arch(&self) -> &MatchedArch {
+        &self.arch
+    }
+
     fn backward_step(&mut self, cache: &ForwardCache, dlogit: f32) {
         let h = self.arch.hidden;
         let theta = THETA_REST;
         let alpha = self.arch.alpha;
         let beta = self.arch.beta;
         let mut dwin = vec![0.0f32; h * N_IN];
-        let mut dwrec = vec![0.0f32; h * h];
+        let mut dwrec = self.arch.wrec.as_ref().map(|_| vec![0.0f32; h * h]);
         let mut dwout = vec![0.0f32; h];
         let dby = dlogit;
         let mut g_r = vec![0.0f32; h];
@@ -361,8 +388,10 @@ impl MatchedGradient {
             let mut du = vec![0.0f32; h];
             for i in 0..h {
                 let mut ds = g_r[i] - du_next[i];
-                for m in 0..h {
-                    ds += du_next[m] * self.arch.wrec[m * h + i];
+                if let Some(wrec) = self.arch.wrec.as_deref() {
+                    for m in 0..h {
+                        ds += du_next[m] * wrec[m * h + i];
+                    }
                 }
                 let surr = surrogate(cache.u[i][t] - theta, beta);
                 du[i] = ds * surr + alpha * du_next[i];
@@ -371,8 +400,10 @@ impl MatchedGradient {
                 dwin[i * N_IN] += du[i] * cache.x[t][0];
                 dwin[i * N_IN + 1] += du[i] * cache.x[t][1];
                 if t > 0 {
-                    for k in 0..h {
-                        dwrec[i * h + k] += du[i] * cache.s[k][t - 1];
+                    if let Some(dwrec) = dwrec.as_mut() {
+                        for k in 0..h {
+                            dwrec[i * h + k] += du[i] * cache.s[k][t - 1];
+                        }
                     }
                 }
             }
@@ -381,8 +412,10 @@ impl MatchedGradient {
         for (w, dw) in self.arch.win.iter_mut().zip(dwin.iter()) {
             *w -= self.lr * *dw;
         }
-        for (w, dw) in self.arch.wrec.iter_mut().zip(dwrec.iter()) {
-            *w -= self.lr * *dw;
+        if let (Some(wrec), Some(dwrec)) = (self.arch.wrec.as_mut(), dwrec.as_deref()) {
+            for (w, dw) in wrec.iter_mut().zip(dwrec.iter()) {
+                *w -= self.lr * *dw;
+            }
         }
         for (w, dw) in self.arch.wout.iter_mut().zip(dwout.iter()) {
             *w -= self.lr * *dw;
@@ -453,6 +486,11 @@ impl MatchedLocal {
         }
     }
 
+    /// Read-only access to the underlying matched architecture.
+    pub fn arch(&self) -> &MatchedArch {
+        &self.arch
+    }
+
     /// One online three-factor update on a single example.
     fn local_step(&mut self, x1: &[f32; T], x2: &[f32; T], y: f32) {
         let h = self.arch.hidden;
@@ -467,32 +505,36 @@ impl MatchedLocal {
         let m = reward; // broadcast modulator M (attention·(reward+novelty), att=1)
 
         // Per-synapse hidden eligibility: e_ij = Σ_t α·e + σ'(u_i[t]) · pre_j[t].
-        // Input eligibility (pre = x_j) and recurrent eligibility (pre = s_k[t-1]).
+        // Input eligibility (pre = x_j) and, when recurrent, recurrent eligibility (pre = s_k[t-1]).
         let mut e_in = vec![0.0f32; h * N_IN];
-        let mut e_rec = vec![0.0f32; h * h];
+        let mut e_rec = self.arch.wrec.as_ref().map(|_| vec![0.0f32; h * h]);
         let theta = THETA_REST;
         for i in 0..h {
             let mut ei0 = 0.0f32;
             let mut ei1 = 0.0f32;
-            let mut erow = vec![0.0f32; h];
+            let mut erow = e_rec.as_ref().map(|_| vec![0.0f32; h]);
             for t in 0..T {
                 let surr = surrogate(cache.u[i][t] - theta, beta);
                 ei0 = alpha * ei0 + surr * cache.x[t][0];
                 ei1 = alpha * ei1 + surr * cache.x[t][1];
-                if t > 0 {
-                    for k in 0..h {
-                        erow[k] = alpha * erow[k] + surr * cache.s[k][t - 1];
-                    }
-                } else {
-                    for k in 0..h {
-                        erow[k] *= alpha;
+                if let Some(erow) = erow.as_mut() {
+                    if t > 0 {
+                        for k in 0..h {
+                            erow[k] = alpha * erow[k] + surr * cache.s[k][t - 1];
+                        }
+                    } else {
+                        for k in 0..h {
+                            erow[k] *= alpha;
+                        }
                     }
                 }
             }
             e_in[i * N_IN] = ei0;
             e_in[i * N_IN + 1] = ei1;
-            for k in 0..h {
-                e_rec[i * h + k] = erow[k];
+            if let (Some(e_rec), Some(erow)) = (e_rec.as_mut(), erow.as_deref()) {
+                for k in 0..h {
+                    e_rec[i * h + k] = erow[k];
+                }
             }
         }
 
@@ -513,10 +555,14 @@ impl MatchedLocal {
                 let w = &mut self.arch.win[idx];
                 *w += self.eta * m * e_in[idx] - self.lambda * *w;
             }
-            for k in 0..h {
-                let idx = i * h + k;
-                let w = &mut self.arch.wrec[idx];
-                *w += self.eta * m * e_rec[idx] - self.lambda * *w;
+        }
+        if let (Some(wrec), Some(e_rec)) = (self.arch.wrec.as_mut(), e_rec.as_deref()) {
+            for i in 0..h {
+                for k in 0..h {
+                    let idx = i * h + k;
+                    let w = &mut wrec[idx];
+                    *w += self.eta * m * e_rec[idx] - self.lambda * *w;
+                }
             }
         }
     }
@@ -801,5 +847,68 @@ mod tests {
         assert_eq!(r.label, MATCHED_LOCAL_LABEL);
         assert!(r.accuracy.is_finite() && (0.0..=1.0).contains(&r.accuracy));
         assert!(r.loss.is_finite() && r.loss >= 0.0);
+    }
+
+    #[test]
+    fn feedforward_arch_omits_wrec_and_preserves_wout_prng_sequence() {
+        let ff = MatchedArch::on(
+            MatchedForward::FeedForward,
+            16,
+            DEFAULT_MATCHED_BETA,
+            0xBEEF,
+        );
+        let rec = MatchedArch::on(MatchedForward::Recurrent, 16, DEFAULT_MATCHED_BETA, 0xBEEF);
+        assert_eq!(ff.forward_kind(), MatchedForward::FeedForward);
+        assert_eq!(rec.forward_kind(), MatchedForward::Recurrent);
+        assert!(ff.wrec().is_none(), "feedforward arch must hold no wrec");
+        assert_eq!(
+            rec.wrec().map(<[f32]>::len),
+            Some(16 * 16),
+            "recurrent arch must hold hidden*hidden wrec"
+        );
+        assert_eq!(ff.win, rec.win, "win init must match across topologies");
+        assert_eq!(
+            ff.wout, rec.wout,
+            "wout init must stay bit-identical when skipping wrec allocation"
+        );
+    }
+
+    #[test]
+    fn feedforward_gradient_and_local_never_allocate_or_update_wrec() {
+        let train = gen_examples(64, 0xF00D);
+        let test = gen_examples(32, 0xCAFE);
+
+        let mut g = MatchedGradient::on(
+            MatchedForward::FeedForward,
+            16,
+            0.05,
+            DEFAULT_MATCHED_BETA,
+            99,
+        );
+        assert!(g.arch().wrec().is_none());
+        let win_before = g.arch().win.clone();
+        let _ = g.train_and_evaluate(10, &train, &test);
+        assert!(
+            g.arch().wrec().is_none(),
+            "feedforward MatchedGradient must never allocate wrec during training"
+        );
+        assert_ne!(g.arch().win, win_before, "win should still train");
+
+        let mut l = MatchedLocal::on(
+            MatchedForward::FeedForward,
+            16,
+            0.1,
+            0.001,
+            DEFAULT_MATCHED_BETA,
+            99,
+        );
+        assert!(l.arch().wrec().is_none());
+        let l_win_before = l.arch().win.clone();
+        let _ = l.train_and_evaluate(10, &train, &test);
+        assert!(
+            l.arch().wrec().is_none(),
+            "feedforward MatchedLocal must never allocate wrec during training"
+        );
+        assert_ne!(l.arch().win, l_win_before, "win should still train");
     }
 }

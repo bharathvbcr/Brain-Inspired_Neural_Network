@@ -16,9 +16,10 @@ use binn_engine::{CellId, Engine};
 use binn_learn::{PostSynapticCredit, ThreeFactor};
 
 use crate::eprop_true_config::{EpropTrueArm, EpropTrueConfig, EPROP_TRUE_PROTOCOL_VERSION};
+use crate::positive_control::{PositiveControlOutcome, PositiveControlRunner};
 use crate::runner::{
-    boost_readout_incoming, build_sparse_assembly, clear_eligibility, edge_index, freeze_trials,
-    mean, mean_var, run_positive_control, FrozenSplit,
+    boost_readout_incoming, build_sparse_assembly, clear_eligibility, edge_index,
+    freeze_positive_control_trials, freeze_trials, mean, mean_var, FrozenSplit,
 };
 
 pub const TRUE_SURROGATE_EPROP_REFERENCE: &str = "TRUE_SURROGATE_DERIVATIVE_EPROP_REFERENCE";
@@ -55,6 +56,20 @@ pub struct EpropTrueReport {
 #[derive(Default)]
 pub struct EpropTrueRunner;
 
+impl PositiveControlRunner for EpropTrueRunner {
+    type Config = EpropTrueConfig;
+
+    fn run_active_positive_control(
+        &self,
+        config: &Self::Config,
+        seed: u64,
+    ) -> PositiveControlOutcome {
+        let split = freeze_positive_control_trials(&config.base, seed);
+        let outcome = run_arm(config, seed, &split, EpropTrueArm::TrueSurrogate);
+        PositiveControlOutcome::active_rule(outcome.accuracy)
+    }
+}
+
 impl EpropTrueRunner {
     pub fn new() -> Self {
         Self
@@ -79,7 +94,7 @@ impl EpropTrueRunner {
                 true_surrogate_updates: true_out.training_updates,
                 hybrid_stdp_updates: hybrid_out.training_updates,
             });
-            positive_controls.push(run_positive_control(&config.base, seed));
+            positive_controls.push(self.run_active_positive_control(config, seed).accuracy);
         }
 
         let summaries = EpropTrueArm::ALL
@@ -228,7 +243,7 @@ impl TrueEpropGraph {
         }
     }
 
-    fn forward(&mut self, seq: &[Sample], label: u32) -> TrialTrace {
+    fn forward_eval(&mut self, seq: &[Sample]) -> EvalTrace {
         let t0 = self.t_cursor;
         let frame_stride = self.encoder.max_delay().saturating_add(1);
         let hidden_cells: Vec<CellId> = self.area.cells.clone().collect();
@@ -301,8 +316,7 @@ impl TrueEpropGraph {
                 }
             }
         };
-        TrialTrace {
-            label,
+        EvalTrace {
             prediction,
             scores,
             winners,
@@ -315,14 +329,13 @@ impl TrueEpropGraph {
         }
     }
 
-    fn finish_trial(
-        &mut self,
-        trace: TrialTrace,
-        arm: EpropTrueArm,
-        train: bool,
-        beta: f32,
-    ) -> u64 {
-        let selected = if trace.prediction == 0 {
+    fn forward_train(&mut self, seq: &[Sample], label: u32) -> TrainTrace {
+        let eval = self.forward_eval(seq);
+        TrainTrace { label, eval }
+    }
+
+    fn finish_train_trial(&mut self, trace: TrainTrace, arm: EpropTrueArm, beta: f32) -> u64 {
+        let selected = if trace.eval.prediction == 0 {
             self.readout_0
         } else {
             self.readout_1
@@ -332,44 +345,47 @@ impl TrueEpropGraph {
         } else {
             self.readout_1
         };
-        let action_at = trace.readout_until.checked_add(1).expect("action overflow");
+        let action_at = trace
+            .eval
+            .readout_until
+            .checked_add(1)
+            .expect("action overflow");
         let delay = self.engine.max_synaptic_delay().max(1) + 4;
         self.engine.force_spike(selected, action_at);
         let until_selected = action_at.checked_add(delay).expect("selected overflow");
         let _ = self.engine.step_until(until_selected);
 
-        let mut applications = 0u64;
-        if train {
-            match arm {
-                EpropTrueArm::TrueSurrogate => {
-                    applications = self.apply_true_surrogate_eprop(&trace, beta);
-                }
-                EpropTrueArm::HybridStdp => {
-                    let signal = self.output_weight_credit(&trace);
-                    self.stdp_absorb_used = true;
-                    applications = self
-                        .learner
-                        .update_with_credit_counted(&mut self.engine, &signal);
-                }
+        let applications = match arm {
+            EpropTrueArm::TrueSurrogate => self.apply_true_surrogate_eprop(&trace, beta),
+            EpropTrueArm::HybridStdp => {
+                let signal = self.output_weight_credit(&trace);
+                self.stdp_absorb_used = true;
+                self.learner
+                    .update_with_credit_counted(&mut self.engine, &signal)
             }
-            clear_eligibility(&mut self.engine);
-        }
+        };
+        clear_eligibility(&mut self.engine);
 
-        if trace.prediction != trace.label && target != selected {
+        if trace.eval.prediction != trace.label && target != selected {
             let target_at = until_selected.checked_add(2).expect("target overflow");
             self.engine.force_spike(target, target_at);
             let until_target = target_at
                 .checked_add(delay)
                 .expect("target horizon overflow");
             let _ = self.engine.step_until(until_target);
-            if train && arm == EpropTrueArm::HybridStdp {
+            if arm == EpropTrueArm::HybridStdp {
                 self.learner.observe_spikes(&mut self.engine);
                 self.stdp_absorb_used = true;
             }
             clear_eligibility(&mut self.engine);
         }
 
-        for (&cell, &theta) in trace.hidden_cells.iter().zip(trace.saved_thresholds.iter()) {
+        for (&cell, &theta) in trace
+            .eval
+            .hidden_cells
+            .iter()
+            .zip(trace.eval.saved_thresholds.iter())
+        {
             let hidden = self.engine.cell_mut(cell);
             hidden.theta = theta;
             hidden.v = 0.0;
@@ -379,13 +395,27 @@ impl TrueEpropGraph {
         applications
     }
 
+    fn finish_eval_trial(&mut self, trace: EvalTrace) {
+        // Evaluation is strictly label-free: never call force_spike or
+        // step_until for a target spike, and never mutate weights.
+        clear_eligibility(&mut self.engine);
+        for (&cell, &theta) in trace.hidden_cells.iter().zip(trace.saved_thresholds.iter()) {
+            let hidden = self.engine.cell_mut(cell);
+            hidden.theta = theta;
+            hidden.v = 0.0;
+        }
+        self.engine.close_inhibited_cycle();
+        self.t_cursor = self.engine.time() + 20;
+    }
+
     /// True surrogate e-prop: explicit σ′ eligibility, no STDP absorb.
-    fn apply_true_surrogate_eprop(&mut self, trace: &TrialTrace, beta: f32) -> u64 {
+    fn apply_true_surrogate_eprop(&mut self, trace: &TrainTrace, beta: f32) -> u64 {
         let errors = output_error(trace);
         let winner_set: std::collections::BTreeSet<CellId> =
-            trace.winners.iter().copied().collect();
-        let score_map: BTreeMap<CellId, f32> = trace.scores.iter().copied().collect();
+            trace.eval.winners.iter().copied().collect();
+        let score_map: BTreeMap<CellId, f32> = trace.eval.scores.iter().copied().collect();
         let cutoff = trace
+            .eval
             .scores
             .iter()
             .map(|(_, score)| *score)
@@ -405,8 +435,10 @@ impl TrueEpropGraph {
             let surrogate = 1.0 / (1.0 + beta * (score - cutoff).abs()).powi(2);
             for input in 0..self.n_in as CellId {
                 if let Some(edge) = edge_index(&self.engine.conn, input, hidden) {
-                    updates[edge] +=
-                        lr * hidden_error * surrogate * trace.input_counts[input as usize] as f32;
+                    updates[edge] += lr
+                        * hidden_error
+                        * surrogate
+                        * trace.eval.input_counts[input as usize] as f32;
                 }
             }
             if winner_set.contains(&hidden) {
@@ -432,7 +464,7 @@ impl TrueEpropGraph {
         changed
     }
 
-    fn output_weight_credit(&self, trace: &TrialTrace) -> PostSynapticCredit {
+    fn output_weight_credit(&self, trace: &TrainTrace) -> PostSynapticCredit {
         let errors = output_error(trace);
         let mut signal = PostSynapticCredit::zeros(self.engine.num_cells());
         signal.set(self.readout_0, errors[0]);
@@ -450,9 +482,10 @@ impl TrueEpropGraph {
     }
 }
 
+/// Label-free evaluation trace: omits ground-truth labels so test evaluation
+/// cannot inject target spikes at compile time.
 #[derive(Clone, Debug)]
-struct TrialTrace {
-    label: u32,
+struct EvalTrace {
     prediction: u32,
     scores: Vec<(CellId, f32)>,
     winners: Vec<CellId>,
@@ -462,6 +495,13 @@ struct TrialTrace {
     readout_until: Tick,
     hidden_cells: Vec<CellId>,
     saved_thresholds: Vec<f32>,
+}
+
+/// Supervised training trace pairing a ground-truth label with the forward trace.
+#[derive(Clone, Debug)]
+struct TrainTrace {
+    label: u32,
+    eval: EvalTrace,
 }
 
 fn run_arm(
@@ -474,11 +514,10 @@ fn run_arm(
     let mut training_updates = 0u64;
     for _ in 0..config.matched_epochs {
         for (sequence, label) in &split.train {
-            let trace = graph.forward(sequence, *label);
-            training_updates = training_updates.saturating_add(graph.finish_trial(
+            let trace = graph.forward_train(sequence, *label);
+            training_updates = training_updates.saturating_add(graph.finish_train_trial(
                 trace,
                 arm,
-                true,
                 config.surrogate_beta,
             ));
         }
@@ -487,10 +526,10 @@ fn run_arm(
     let mut active = 0usize;
     let population = graph.n_hidden;
     for (sequence, label) in &split.test {
-        let trace = graph.forward(sequence, *label);
+        let trace = graph.forward_eval(sequence);
         correct += usize::from(trace.prediction == *label);
         active += trace.winners.len();
-        let _ = graph.finish_trial(trace, arm, false, config.surrogate_beta);
+        graph.finish_eval_trial(trace);
     }
     ArmOutcome {
         accuracy: correct as f32 / split.test.len().max(1) as f32,
@@ -521,8 +560,8 @@ fn summarize_arm(
     }
 }
 
-fn output_error(trace: &TrialTrace) -> [f32; 2] {
-    let p1 = sigmoid(trace.charge_1 - trace.charge_0);
+fn output_error(trace: &TrainTrace) -> [f32; 2] {
+    let p1 = sigmoid(trace.eval.charge_1 - trace.eval.charge_0);
     let p0 = 1.0 - p1;
     let y1 = trace.label as f32;
     [1.0 - y1 - p0, y1 - p1]
@@ -548,11 +587,10 @@ mod tests {
         let (sequence, label) = &split.train[0];
 
         let mut true_graph = TrueEpropGraph::new(&config, seed);
-        let trace = true_graph.forward(sequence, *label);
-        let updates = true_graph.finish_trial(
+        let trace = true_graph.forward_train(sequence, *label);
+        let updates = true_graph.finish_train_trial(
             trace,
             EpropTrueArm::TrueSurrogate,
-            true,
             config.surrogate_beta,
         );
         assert!(!true_graph.stdp_absorb_used);
@@ -563,11 +601,10 @@ mod tests {
         assert!(updates > 0, "true path should apply direct weight updates");
 
         let mut hybrid_graph = TrueEpropGraph::new(&config, seed);
-        let hybrid_trace = hybrid_graph.forward(sequence, *label);
-        let _ = hybrid_graph.finish_trial(
+        let hybrid_trace = hybrid_graph.forward_train(sequence, *label);
+        let _ = hybrid_graph.finish_train_trial(
             hybrid_trace,
             EpropTrueArm::HybridStdp,
-            true,
             config.surrogate_beta,
         );
         assert!(
@@ -601,5 +638,49 @@ mod tests {
         assert!(md.contains("true surrogate"));
         assert!(md.contains("hybrid"));
         assert!(md.contains("c1x-eprop-exact-forward-fcedc76a80ff0f0e"));
+    }
+
+    #[test]
+    fn eval_path_is_label_free_and_leaves_weights_and_time_independent() {
+        let mut config = EpropTrueConfig::quick();
+        config.base.n_seeds = 1;
+        config.base.n_train = 4;
+        config.base.n_test = 4;
+        config.matched_epochs = 1;
+        let seed = config.seeds()[0];
+        let split = freeze_trials(&config.base, seed);
+        let (sequence, _) = &split.test[0];
+
+        let mut graph = TrueEpropGraph::new(&config, seed);
+        let weights_before = graph.engine.edge_w.clone();
+        let trace = graph.forward_eval(sequence);
+        let time_after_forward = graph.engine.time();
+        graph.finish_eval_trial(trace);
+
+        assert_eq!(
+            graph.engine.edge_w, weights_before,
+            "eval must never mutate synaptic weights"
+        );
+        assert_eq!(
+            graph.engine.time(),
+            time_after_forward,
+            "finish_eval_trial must not step_until or force_spike a target"
+        );
+    }
+
+    #[test]
+    fn eprop_true_runner_positive_control_uses_active_rule() {
+        let mut config = EpropTrueConfig::quick();
+        config.base.n_seeds = 1;
+        config.base.n_train = 4;
+        config.base.n_test = 4;
+        config.matched_epochs = 1;
+        let runner = EpropTrueRunner::new();
+        let outcome = runner.run_active_positive_control(&config, config.seeds()[0]);
+        assert_eq!(
+            outcome.scope,
+            crate::positive_control::PositiveControlScope::ActiveRule
+        );
+        assert!(outcome.accuracy.is_finite() && (0.0..=1.0).contains(&outcome.accuracy));
     }
 }

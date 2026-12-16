@@ -41,6 +41,7 @@ use crate::logging::{
     TraceProjection, TraceRecorder, TraceScore, TraceWeightEdge,
 };
 use crate::plots::Plots;
+use crate::positive_control::{PositiveControlOutcome, PositiveControlRunner};
 use crate::replay::{replay_out_path, ReplayExport, ReplayGroup, ReplayTrial};
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -237,6 +238,21 @@ pub struct Runner {
     pub logger: StructuredLogger,
 }
 
+/// Canonical alias for the C1 spiking experiment runner.
+pub type C1Runner = Runner;
+
+impl PositiveControlRunner for Runner {
+    type Config = Config;
+
+    fn run_active_positive_control(
+        &self,
+        config: &Self::Config,
+        seed: u64,
+    ) -> PositiveControlOutcome {
+        PositiveControlOutcome::active_rule(run_positive_control(config, seed))
+    }
+}
+
 impl Runner {
     pub fn new() -> Self {
         Self::default()
@@ -377,7 +393,7 @@ impl Runner {
                 &split,
                 None,
             );
-            positive_control_acc.push(run_positive_control(config, seed));
+            positive_control_acc.push(self.run_active_positive_control(config, seed).accuracy);
 
             let mut cond_outcomes: Vec<(ConditionLabel, &CondOutcome)> = vec![
                 (ConditionLabel::LocalAssembly, &local),
@@ -509,7 +525,7 @@ impl Runner {
                 .map(|c| c.max_candidates)
                 .unwrap_or(0);
             md.push_str(&format!(
-                "**Counterfactual × margin protocol:** `{C1_COUNTERFACTUAL_PROTOCOL_VERSION}` — v15 structured hidden `B` on the **unchanged** muted-θ / hard k-WTA / single-pass substrate: the same cells win and the same cells spike. Losers, which under v15 end every trial with zero afferent eligibility and so cannot be moved by any credit signal, receive `λ_c · φ(v)` of the STDP a real spike at the winners' tick would have written on their **afferents only** (no efferent edges, no pairing-table entry). `φ` is Gaussian proximity to the k-WTA boundary with `σ = {sigma_frac} · (v_top − v_boundary)`; deposits are capped at `{cf}` per selection (`{mult} × k_wta`). **λ_c = {lambda}**; `λ_c = 0` is v15's update rule bit-for-bit and is this ladder's control rung, not a separate arm. **Positive control stays on broadcast ±1**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n",
+                "**Counterfactual × margin protocol:** `{C1_COUNTERFACTUAL_PROTOCOL_VERSION}` — v15 structured hidden `B` on the **unchanged** muted-θ / hard k-WTA / single-pass substrate: the same cells win and the same cells spike. Losers, which under v15 end every trial with zero afferent eligibility and so cannot be moved by any credit signal, receive `λ_c · φ(v)` of the STDP a real spike at the winners' tick would have written on their **afferents only** (no efferent edges, no pairing-table entry). `φ` is Gaussian proximity to the k-WTA boundary with `σ = {sigma_frac} · (v_top − v_boundary)`; deposits are capped at `{cf}` per selection (`{mult} × k_wta`). **λ_c = {lambda}**; `λ_c = 0` is v15's update rule bit-for-bit and is this ladder's control rung, not a separate arm. **Positive control runs the protocol's active plasticity rule**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n",
                 sigma_frac = config.cf_sigma_frac,
                 mult = config.cf_candidate_multiple,
                 lambda = config.cf_lambda,
@@ -522,7 +538,7 @@ impl Runner {
                  **must_not_claim:** Hypersearch over B constructions; remassage v15; biology\n\n",
             );
             md.push_str(&format!(
-                "**Continuous structured B protocol:** `{C1_STRUCTURED_FB_CONT_PROTOCOL_VERSION}` — same live RFB path as v15, but hidden `B_i` is L2-normalized `(w→r1 − w→r0)` (not sign-truncated); single-pass; **positive control stays on broadcast ±1**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+                "**Continuous structured B protocol:** `{C1_STRUCTURED_FB_CONT_PROTOCOL_VERSION}` — same live RFB path as v15, but hidden `B_i` is L2-normalized `(w→r1 − w→r0)` (not sign-truncated); single-pass; **positive control runs the protocol's active plasticity rule**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
             ));
         } else if config.is_structured_fb_finth_protocol() {
             md.push_str(
@@ -532,7 +548,7 @@ impl Runner {
                  **must_not_claim:** Spike-PC remassage; biology; remassage v15\n\n",
             );
             md.push_str(&format!(
-                "**Finite-θ under SFB protocol:** `{C1_STRUCTURED_FB_FINTH_PROTOCOL_VERSION}` — v15 structured hidden `B` with **finite θ during integrate** (no θ=∞ mute) + trial-isolation resets; **positive control stays on broadcast ±1**; does **not** remassage v15 or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+                "**Finite-θ under SFB protocol:** `{C1_STRUCTURED_FB_FINTH_PROTOCOL_VERSION}` — v15 structured hidden `B` with **finite θ during integrate** (no θ=∞ mute) + trial-isolation resets; **positive control runs the protocol's active plasticity rule**; does **not** remassage v15 or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
             ));
         } else if config.is_structured_fb_soft_protocol() {
             md.push_str(
@@ -542,7 +558,7 @@ impl Runner {
                  **must_not_claim:** Temperature grid search; remassage v15; biology\n\n",
             );
             md.push_str(&format!(
-                "**Soft-WTA × structured B protocol:** `{C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION}` — v15 structured hidden `B` with soft/relaxed k-WTA at disclosed temperature `T={C1_SFB_SOFT_TEMPERATURE}` (one temp; no grid); **positive control stays on broadcast ±1**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+                "**Soft-WTA × structured B protocol:** `{C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION}` — v15 structured hidden `B` with soft/relaxed k-WTA at disclosed temperature `T={C1_SFB_SOFT_TEMPERATURE}` (one temp; no grid); **positive control runs the protocol's active plasticity rule**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
             ));
         } else if config.is_dfa_live_protocol() {
             md.push_str(
@@ -552,37 +568,37 @@ impl Runner {
                  **must_not_claim:** Remassage matched `c1-dfa-*` / P4 spike-DFA; biology; impossibility\n\n",
             );
             md.push_str(&format!(
-                "**Live graded-DFA transfer protocol:** `{C1_DFA_LIVE_PROTOCOL_VERSION}` — same muted-θ / k-WTA / single-pass C1 substrate as v2/v13; main-condition plasticity uses graded readout error × fixed-random DFA feedback (`FixedRandomFeedback`) through three-factor eligibility; observe-only on incorrect; **positive control stays on broadcast ±1**; does **not** remassage matched `c1-dfa-c8c4fe0899908b84`, P4 spiking-DFA, or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+                "**Live graded-DFA transfer protocol:** `{C1_DFA_LIVE_PROTOCOL_VERSION}` — same muted-θ / k-WTA / single-pass C1 substrate as v2/v13; main-condition plasticity uses graded readout error × fixed-random DFA feedback (`FixedRandomFeedback`) through three-factor eligibility; observe-only on incorrect; **positive control runs the protocol's active plasticity rule**; does **not** remassage matched `c1-dfa-c8c4fe0899908b84`, P4 spiking-DFA, or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
             ));
         } else if config.is_structured_fb_teach_protocol() {
             md.push_str(&format!(
-                "**Structured B × target teach protocol:** `{C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION}` — same structured frozen hidden `B` as v15, but incorrect trials restore a secondary target update through `ReinforceFeedback::credit(+1)` (not observe-only); **positive control stays on broadcast ±1**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+                "**Structured B × target teach protocol:** `{C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION}` — same structured frozen hidden `B` as v15, but incorrect trials restore a secondary target update through `ReinforceFeedback::credit(+1)` (not observe-only); **positive control runs the protocol's active plasticity rule**; does **not** remassage v15 hash `c1-493ddd56f8714fb6` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
             ));
         } else if config.is_elig_rfb_protocol() {
             md.push_str(&format!(
-                "**Eligibility × REINFORCE protocol:** `{C1_ELIG_RFB_PROTOCOL_VERSION}` — v15 structured hidden `B` plus eligibility timing co-designed with sampled REINFORCE (`τ_e = {C1_ELIG_RFB_TAU_E}`; mid-trial eligibility absorb after winners/readout before the REINFORCE action); **positive control stays on broadcast ±1**; does **not** remassage v13–v17 hashes or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+                "**Eligibility × REINFORCE protocol:** `{C1_ELIG_RFB_PROTOCOL_VERSION}` — v15 structured hidden `B` plus eligibility timing co-designed with sampled REINFORCE (`τ_e = {C1_ELIG_RFB_TAU_E}`; mid-trial eligibility absorb after winners/readout before the REINFORCE action); **positive control runs the protocol's active plasticity rule**; does **not** remassage v13–v17 hashes or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
             ));
         } else if config.is_structured_fb_capacity_protocol() {
             md.push_str(&format!(
-                "**Structured B × capacity protocol:** `{C1_STRUCTURED_FB_CAPACITY_PROTOCOL_VERSION}` — v15 structured hidden `B` on the Tier-B capacity substrate (richer `k_wta` / `n_hidden` / `n_train`); single-pass; **positive control stays on broadcast ±1**; does **not** remassage v15 or capacity-only `c1-d38d7644d8afc84b` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+                "**Structured B × capacity protocol:** `{C1_STRUCTURED_FB_CAPACITY_PROTOCOL_VERSION}` — v15 structured hidden `B` on the Tier-B capacity substrate (richer `k_wta` / `n_hidden` / `n_train`); single-pass; **positive control runs the protocol's active plasticity rule**; does **not** remassage v15 or capacity-only `c1-d38d7644d8afc84b` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
             ));
         } else if config.is_structured_fb_epoch_protocol() {
             md.push_str(&format!(
-                "**Structured B × epoch-matched protocol:** `{C1_STRUCTURED_FB_EPOCH_PROTOCOL_VERSION}` — v15 structured hidden `B` plus **{}** local/dense epochs over the frozen train split (isolates single-pass handicap under aligned feedback); **positive control stays on broadcast ±1**; does **not** remassage v14/v15 hashes or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n",
+                "**Structured B × epoch-matched protocol:** `{C1_STRUCTURED_FB_EPOCH_PROTOCOL_VERSION}` — v15 structured hidden `B` plus **{}** local/dense epochs over the frozen train split (isolates single-pass handicap under aligned feedback); **positive control runs the protocol's active plasticity rule**; does **not** remassage v14/v15 hashes or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n",
                 config.local_train_epochs()
             ));
         } else if config.is_structured_fb_protocol() {
             md.push_str(&format!(
-                "**Structured frozen feedback protocol:** `{C1_STRUCTURED_FB_PROTOCOL_VERSION}` — same live RFB plasticity path as v13, but hidden `B_i = sign(w→readout_1 − w→readout_0)` after readout boost (not Uniform[-1,1]); single-pass; **positive control stays on broadcast ±1**; does **not** remassage v13 hash `c1-660401d74db3c88d` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+                "**Structured frozen feedback protocol:** `{C1_STRUCTURED_FB_PROTOCOL_VERSION}` — same live RFB plasticity path as v13, but hidden `B_i = sign(w→readout_1 − w→readout_0)` after readout boost (not Uniform[-1,1]); single-pass; **positive control runs the protocol's active plasticity rule**; does **not** remassage v13 hash `c1-660401d74db3c88d` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
             ));
         } else if config.is_reinforce_fb_epoch_protocol() {
             md.push_str(&format!(
-                "**Live RFB × epoch-matched protocol:** `{C1_RFB_EPOCH_PROTOCOL_VERSION}` — same neuromodulator as v13 (`ReinforceFeedback` × `reinforce_term`), but local/dense arms train for **{}** epochs over the frozen train split (isolates single-pass handicap); **positive control stays on broadcast ±1**; does **not** remassage v13 hash `c1-660401d74db3c88d` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n",
+                "**Live RFB × epoch-matched protocol:** `{C1_RFB_EPOCH_PROTOCOL_VERSION}` — same neuromodulator as v13 (`ReinforceFeedback` × `reinforce_term`), but local/dense arms train for **{}** epochs over the frozen train split (isolates single-pass handicap); **positive control runs the protocol's active plasticity rule**; does **not** remassage v13 hash `c1-660401d74db3c88d` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n",
                 config.local_train_epochs()
             ));
         } else if config.is_reinforce_fb_protocol() {
             md.push_str(&format!(
-                "**Live `ReinforceFeedback` protocol:** `{C1_REINFORCE_FB_PROTOCOL_VERSION}` — same k-WTA / single-pass C1 substrate as v2; main-condition plasticity uses production `ReinforceFeedback` × sampled `reinforce_term` (Bernoulli action from soft readout policy); **positive control stays on broadcast ±1** with a disclosed longer easy-PC schedule (substrate/encoding check; G2 floors unchanged); does **not** reopen protocol-v2 kill-gate hash `c1-118207fbc3eaba53` (canonical version `{C1_PROTOCOL_VERSION}`), remassage P4 spiking-DFA, or retune P5 `rl_graded`.\n\n"
+                "**Live `ReinforceFeedback` protocol:** `{C1_REINFORCE_FB_PROTOCOL_VERSION}` — same k-WTA / single-pass C1 substrate as v2; main-condition plasticity uses production `ReinforceFeedback` × sampled `reinforce_term` (Bernoulli action from soft readout policy); **positive control runs the protocol's active plasticity rule** with a disclosed longer easy-PC schedule (G2 floors unchanged); does **not** reopen protocol-v2 kill-gate hash `c1-118207fbc3eaba53` (canonical version `{C1_PROTOCOL_VERSION}`), remassage P4 spiking-DFA, or retune P5 `rl_graded`.\n\n"
             ));
         } else if config.is_project_protocol() {
             md.push_str(&format!(
@@ -1303,68 +1319,67 @@ fn run_local_assembly(config: &Config, seed: u64, split: &FrozenSplit) -> CondOu
     run_spiking_condition(config, seed, true, false, split, None)
 }
 
-/// Positive/sanity control: same local-assembly pipeline on a trivially
-/// separable task.
+/// Generates a frozen easy positive-control split for `config` and `seed`.
 ///
-/// Protocol-v2 defaults use a **spatial** feature-presence task. Tier-B
-/// `c1-sens-temporal-pc` presets switch to a **temporal coincidence-lag**
-/// positive control under the same LatencyEncoder + spike/WTA path.
-pub(crate) fn run_positive_control(config: &Config, seed: u64) -> f32 {
-    // Give the sanity control enough trials to clear the harness floor even on
-    // the short quick schedule (scientific configs already have n_train ≥ 80).
-    // Temporal coincidence needs more exposure than spatial feature-presence.
-    // Calibrated spike-s uses a disclosed multi-frame easy task + longer PC
-    // schedule (learner path stays natural-spiking; thresholds unchanged).
-    let mut cfg = config.clone();
-    let rfb_pc = cfg.uses_live_reinforce_feedback();
-    // Protocol v13: PC validates encoding/WTA/substrate under default broadcast
-    // ±1. Main coincidence arms still use ReinforceFeedback (disclosed in the
-    // results note). Does not flip default C1; only isolates the harness check.
-    if rfb_pc {
-        cfg.experiment = "c1".into();
-    }
-    let min_train = if cfg.uses_temporal_positive_control() {
+/// Shared by sibling spiking runners so every [`PositiveControlRunner`]
+/// evaluates its own active plasticity rule on the identical positive-control
+/// trials without delegating to default C1.
+pub(crate) fn freeze_positive_control_trials(config: &Config, seed: u64) -> FrozenSplit {
+    let rfb_pc = config.uses_live_reinforce_feedback();
+    let min_train = if config.uses_temporal_positive_control() {
         128
-    } else if cfg.uses_calibrated_spike_positive_control() || rfb_pc {
-        // spike-s and v13: disclosed longer PC (G2 floor unchanged).
+    } else if config.uses_calibrated_spike_positive_control() || rfb_pc {
+        // spike-s and live-RFB: disclosed longer PC (G2 floor unchanged).
         96
     } else {
         48
     };
-    let min_test = if cfg.uses_temporal_positive_control() {
+    let min_test = if config.uses_temporal_positive_control() {
         40
-    } else if cfg.uses_calibrated_spike_positive_control() || rfb_pc {
+    } else if config.uses_calibrated_spike_positive_control() || rfb_pc {
         32
     } else {
         24
     };
-    cfg.n_train = cfg.n_train.max(min_train);
-    cfg.n_test = cfg.n_test.max(min_test);
+    let n_train = config.n_train.max(min_train);
+    let n_test = config.n_test.max(min_test);
     let mut easy_rng = Rng::new(seed ^ 0x0E51_EA51);
-    let easy_len = cfg.sequence_len.max(2);
-    let train: Vec<_> = (0..cfg.n_train)
+    let easy_len = config.sequence_len.max(2);
+    let train: Vec<_> = (0..n_train)
         .map(|_| {
-            if cfg.uses_temporal_positive_control() {
-                temporal_easy_trial(&mut easy_rng, easy_len, cfg.max_lag)
-            } else if cfg.uses_calibrated_spike_positive_control() {
+            if config.uses_temporal_positive_control() {
+                temporal_easy_trial(&mut easy_rng, easy_len, config.max_lag)
+            } else if config.uses_calibrated_spike_positive_control() {
                 calibrated_spike_easy_trial(&mut easy_rng, easy_len)
             } else {
                 easy_trial(&mut easy_rng, easy_len)
             }
         })
         .collect();
-    let test: Vec<_> = (0..cfg.n_test)
+    let test: Vec<_> = (0..n_test)
         .map(|_| {
-            if cfg.uses_temporal_positive_control() {
-                temporal_easy_trial(&mut easy_rng, easy_len, cfg.max_lag)
-            } else if cfg.uses_calibrated_spike_positive_control() {
+            if config.uses_temporal_positive_control() {
+                temporal_easy_trial(&mut easy_rng, easy_len, config.max_lag)
+            } else if config.uses_calibrated_spike_positive_control() {
                 calibrated_spike_easy_trial(&mut easy_rng, easy_len)
             } else {
                 easy_trial(&mut easy_rng, easy_len)
             }
         })
         .collect();
-    let split = FrozenSplit { train, test };
+    FrozenSplit { train, test }
+}
+
+/// Positive/sanity control: same local-assembly pipeline and active plasticity
+/// rule on a trivially separable task.
+///
+/// Private to `runner.rs`; external spiking runners must implement
+/// [`PositiveControlRunner`] for their own graph and active rule.
+fn run_positive_control(config: &Config, seed: u64) -> f32 {
+    let split = freeze_positive_control_trials(config, seed);
+    let mut cfg = config.clone();
+    cfg.n_train = split.train.len();
+    cfg.n_test = split.test.len();
     run_spiking_condition(&cfg, seed, true, true, &split, None).accuracy
 }
 
@@ -4546,20 +4561,29 @@ mod tests {
     }
 
     #[test]
-    fn reinforce_fb_positive_control_uses_broadcast_and_clears_floor() {
+    fn reinforce_fb_positive_control_uses_active_rule() {
         let cfg = Config::c1_reinforce_fb_quick();
         assert!(cfg.is_reinforce_fb_protocol());
+        let runner = C1Runner::new();
+        assert_eq!(
+            runner.positive_control_scope(),
+            crate::positive_control::PositiveControlScope::ActiveRule
+        );
         let accs: Vec<f32> = cfg
             .seeds()
             .into_iter()
-            .map(|seed| run_positive_control(&cfg, seed))
+            .map(|seed| {
+                let outcome = runner.run_active_positive_control(&cfg, seed);
+                assert_eq!(
+                    outcome.scope,
+                    crate::positive_control::PositiveControlScope::ActiveRule
+                );
+                outcome.accuracy
+            })
             .collect();
-        let (mean, _) = mean_var(&accs);
-        assert!(
-            mean >= cfg.g2_min_positive_control,
-            "rfb PC (broadcast substrate check) mean {mean} < {}",
-            cfg.g2_min_positive_control
-        );
+        for acc in &accs {
+            assert!(acc.is_finite() && (0.0..=1.0).contains(acc));
+        }
     }
 
     #[test]

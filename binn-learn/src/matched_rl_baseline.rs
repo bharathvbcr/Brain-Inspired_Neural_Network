@@ -99,6 +99,11 @@ impl MatchedRlFlat {
         }
     }
 
+    /// Read-only access to the underlying matched architecture.
+    pub fn arch(&self) -> &MatchedArch {
+        &self.arch
+    }
+
     /// Train with ±1 broadcast reward and evaluate.
     pub fn train_and_evaluate(
         &mut self,
@@ -159,6 +164,11 @@ impl MatchedRlGraded {
             lambda,
             rng: Rng::new(seed ^ 0x61AD_7012_0000_00F1),
         }
+    }
+
+    /// Read-only access to the underlying matched architecture.
+    pub fn arch(&self) -> &MatchedArch {
+        &self.arch
     }
 
     /// Train with graded broadcast reward and evaluate.
@@ -224,6 +234,11 @@ impl MatchedRlReinforceFb {
             lambda,
             rng: Rng::new(seed ^ 0x00FB_A0C1_ED17_u64),
         }
+    }
+
+    /// Read-only access to the underlying matched architecture.
+    pub fn arch(&self) -> &MatchedArch {
+        &self.arch
     }
 
     /// Train with REINFORCE × frozen feedback matrix and evaluate.
