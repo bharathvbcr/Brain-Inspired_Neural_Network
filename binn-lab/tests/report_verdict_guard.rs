@@ -41,8 +41,8 @@ const VERDICT_LITERALS: &[&str] = &[
 
 const OPT_OUT: &str = "verdict-literal-ok";
 
-fn experiments_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("experiments")
+fn manifest_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
 }
 
 /// Strip markdown emphasis and whitespace from a table cell.
@@ -67,15 +67,31 @@ fn contains_placeholder(cell: &str) -> bool {
     cell.contains('{') && cell.contains('}')
 }
 
-fn collect_sources(dir: &Path) -> Vec<PathBuf> {
+/// Collect all report-emitting sources: `experiments/*.rs` and `src/runner*.rs`.
+fn collect_report_sources() -> Vec<(String, PathBuf)> {
+    let root = manifest_dir();
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        panic!("cannot read experiments dir: {}", dir.display());
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
+    for (dir, prefix) in [
+        (root.join("experiments"), "experiments"),
+        (root.join("src"), "src"),
+    ] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            panic!("cannot read dir: {}", dir.display());
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            if prefix == "src" && !name.starts_with("runner") {
+                continue;
+            }
+            out.push((format!("{prefix}/{name}"), path));
         }
     }
     out.sort();
@@ -84,18 +100,17 @@ fn collect_sources(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn no_hardcoded_verdicts_in_report_templates() {
-    let dir = experiments_dir();
-    let sources = collect_sources(&dir);
+    let sources = collect_report_sources();
     assert!(
-        !sources.is_empty(),
-        "found no experiment sources under {}",
-        dir.display()
+        sources.len() > 20,
+        "found only {} sources under experiments/ and src/runner*.rs",
+        sources.len()
     );
 
     let mut violations: Vec<String> = Vec::new();
 
-    for path in &sources {
-        let text = fs::read_to_string(path).expect("read experiment source");
+    for (label, path) in &sources {
+        let text = fs::read_to_string(path).expect("read report source");
         let lines: Vec<&str> = text.lines().collect();
 
         for (idx, line) in lines.iter().enumerate() {
@@ -128,8 +143,7 @@ fn no_hardcoded_verdicts_in_report_templates() {
                     .any(|lit| normalised.eq_ignore_ascii_case(lit))
                 {
                     violations.push(format!(
-                        "{}:{}: hardcoded verdict cell `{}` in\n    {}",
-                        path.file_name().unwrap().to_string_lossy(),
+                        "{label}:{}: hardcoded verdict cell `{}` in\n    {}",
                         idx + 1,
                         normalised,
                         line.trim()

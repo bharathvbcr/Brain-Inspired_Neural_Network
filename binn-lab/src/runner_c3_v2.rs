@@ -16,6 +16,7 @@ use binn_learn::{
 };
 
 use crate::c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_PROTOCOL_VERSION};
+use crate::guards::{ReadoutAudit, StimulusProbe};
 use crate::runner::{clear_eligibility, mean_var};
 
 pub const C3_V2_MATCHED_GRADIENT_REFERENCE: &str =
@@ -84,6 +85,7 @@ pub struct C3V2Report {
     pub depth_results: Vec<C3V2DepthResult>,
     pub arm_results: Vec<C3V2ArmResult>,
     pub parity: C3V2ParityEvidence,
+    pub readout_audits: Vec<(String, ReadoutAudit)>,
 }
 
 impl C3V2Report {
@@ -116,6 +118,7 @@ impl C3V2Runner {
         );
 
         let mut depth_results = Vec::new();
+        let mut readout_audits = Vec::new();
         let mut parity = C3V2ParityEvidence {
             topology_equal: true,
             initialization_equal: true,
@@ -132,6 +135,11 @@ impl C3V2Runner {
                 .into_iter()
                 .map(|arm| (arm.as_str(), Vec::with_capacity(config.n_seeds)))
                 .collect();
+            type MulticlassAuditCapture = (Vec<u32>, Vec<u32>, Vec<Vec<f32>>);
+            let mut per_arm_audit: BTreeMap<&'static str, MulticlassAuditCapture> = C3V2Arm::ALL
+                .into_iter()
+                .map(|arm| (arm.as_str(), (Vec::new(), Vec::new(), Vec::new())))
+                .collect();
             for seed in config.seeds() {
                 let frozen = FrozenDepthSplit::new(config, seed, depth);
                 let probe = parity_probe(config, seed, depth, &frozen);
@@ -143,6 +151,12 @@ impl C3V2Runner {
                         .get_mut(arm.as_str())
                         .expect("arm accumulator")
                         .push(outcome.accuracy);
+                    let entry = per_arm_audit
+                        .get_mut(arm.as_str())
+                        .expect("arm audit accumulator");
+                    entry.0.extend(outcome.predictions);
+                    entry.1.extend(outcome.truths);
+                    entry.2.extend(outcome.states);
                 }
             }
             for arm in C3V2Arm::ALL {
@@ -155,6 +169,14 @@ impl C3V2Runner {
                     variance_accuracy,
                     seed_accuracies: values,
                 });
+                let (preds, truths, states) = per_arm_audit
+                    .remove(arm.as_str())
+                    .expect("arm audit values");
+                let probe = StimulusProbe::from_f32_states(&states);
+                readout_audits.push((
+                    format!("d{depth}:{}", arm.as_str()),
+                    ReadoutAudit::new_multiclass(&preds, &truths, Some(&probe)),
+                ));
             }
         }
         assert!(
@@ -190,6 +212,7 @@ impl C3V2Runner {
             depth_results,
             arm_results,
             parity,
+            readout_audits,
         }
     }
 
@@ -247,6 +270,12 @@ impl C3V2Runner {
                 result.mean_accuracy,
                 result.variance_accuracy
             ));
+        }
+
+        md.push_str("\n## Readout audit\n\n");
+        md.push_str(ReadoutAudit::markdown_header());
+        for (name, audit) in &report.readout_audits {
+            md.push_str(&audit.markdown_row(name));
         }
 
         md.push_str(
@@ -609,6 +638,9 @@ impl From<&DepthTrace> for DepthSignature {
 struct ArmOutcome {
     accuracy: f32,
     test_weights_unchanged: bool,
+    predictions: Vec<u32>,
+    truths: Vec<u32>,
+    states: Vec<Vec<f32>>,
 }
 
 fn run_arm(
@@ -625,15 +657,30 @@ fn run_arm(
     }
     let before_test = fingerprint_weights(&graph.engine.edge_w);
     let mut correct = 0usize;
+    let mut predictions = Vec::with_capacity(split.test.len());
+    let mut truths = Vec::with_capacity(split.test.len());
+    let mut states = Vec::with_capacity(split.test.len());
     for example in &split.test {
         let trace = graph.forward(example);
         correct += usize::from(trace.prediction == example.target);
+        predictions.push(trace.prediction as u32);
+        truths.push(example.target as u32);
+        states.push(
+            trace
+                .layers
+                .last()
+                .map(|layer| layer.scores.clone())
+                .unwrap_or_default(),
+        );
         let _ = graph.learn_and_finish(trace, arm, false);
     }
     let after_test = fingerprint_weights(&graph.engine.edge_w);
     ArmOutcome {
         accuracy: correct as f32 / split.test.len().max(1) as f32,
         test_weights_unchanged: before_test == after_test,
+        predictions,
+        truths,
+        states,
     }
 }
 

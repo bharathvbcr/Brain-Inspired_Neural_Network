@@ -40,7 +40,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use binn_data::{default_shd_dir, load_fixture, load_shd_split_capped, SHD_CHANCE};
-use binn_lab::guards::{wilson_interval, CeilingHealth, Verdict, Z_95};
+use binn_lab::guards::{
+    wilson_interval, CeilingHealth, ReadoutAudit, StimulusProbe, Verdict, Z_95,
+};
 use binn_lab::{mean, shd_sample_to_example, std_error};
 use binn_learn::{
     shuffle_labels, AlifEval, ModulatorScale, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdExample,
@@ -106,6 +108,7 @@ struct Cell {
     lr: f32,
     accs: Vec<f32>,
     evals: Vec<AlifEval>,
+    audit: ReadoutAudit,
     modulator: ModulatorScale,
     wall_secs: f64,
 }
@@ -139,7 +142,7 @@ impl Cell {
     }
 
     fn is_degenerate(&self) -> bool {
-        !self.defects().is_empty()
+        !self.defects().is_empty() || self.audit.is_degenerate()
     }
 
     fn defect_text(&self) -> String {
@@ -358,6 +361,7 @@ fn main() -> ExitCode {
     let total = ARCH_ORDER.len() * rules.len() * lrs.len();
     let mut done = 0usize;
 
+    let test_truths: Vec<u32> = test.iter().map(|ex| ex.label).collect();
     for &rule in &rules {
         for arch in ARCH_ORDER {
             for &lr in &lrs {
@@ -372,15 +376,27 @@ fn main() -> ExitCode {
                     lr,
                     accs: Vec::with_capacity(n_seeds),
                     evals: Vec::with_capacity(n_seeds),
+                    audit: ReadoutAudit::new_multiclass(&[], &[], None),
                     modulator: ModulatorScale::new(),
                     wall_secs: 0.0,
                 };
+                let mut cell_preds = Vec::new();
+                let mut cell_truths = Vec::new();
+                let mut cell_probe = StimulusProbe::new();
                 let t0 = Instant::now();
                 for s in 0..n_seeds {
                     let seed =
                         0x00A1_1F00_0000_0001u64 ^ (s as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
                     let mut arm = ShdAlifArm::new(&train[0], &cfg, rule, seed);
                     let e = arm.train_and_evaluate_detailed(epochs, &train, &test);
+                    if !e.diverged {
+                        let (preds, states) = arm.predictions_and_states(&test);
+                        cell_preds.extend(preds);
+                        cell_truths.extend_from_slice(&test_truths);
+                        for state in &states {
+                            cell_probe.observe_f32(state);
+                        }
+                    }
                     println!(
                         "  {:>9} lr={lr:<6.4} {:<24} seed {}/{}: acc={:.4} act={:.4} classes={} [{}]",
                         arch.label(),
@@ -396,6 +412,8 @@ fn main() -> ExitCode {
                     cell.evals.push(e);
                     cell.modulator.merge(&arm.modulator_scale());
                 }
+                cell.audit =
+                    ReadoutAudit::new_multiclass(&cell_preds, &cell_truths, Some(&cell_probe));
                 cell.wall_secs = t0.elapsed().as_secs_f64();
                 done += 1;
                 println!(
@@ -665,6 +683,13 @@ fn render(
         )
     };
 
+    let mut audit_rows = String::new();
+    for c in cells {
+        let label = format!("{} / {} / lr={}", c.arch.label(), c.rule.label(), c.lr);
+        audit_rows.push_str(&format!("{}\n", c.audit.markdown_row(&label)));
+    }
+    let audit_header = ReadoutAudit::markdown_header();
+
     let mode = if lr_sweep {
         "LR-SWEEP PILOT (DFA only, reduced schedule — a pilot, not a confirmatory run)"
     } else if quick {
@@ -703,6 +728,9 @@ fn render(
         {rows}\n\
         ### Degeneracy\n\n\
         {degeneracy_line}\n\n\
+        ### Readout audit\n\n\
+        {audit_header}\n\
+        {audit_rows}\n\
         A collapsed, silent or saturated arm scores near chance. Read as a bare number that \
         is indistinguishable from \"this credit rule does not work\", which would invert the \
         conclusion — hence the explicit health column.\n\n\

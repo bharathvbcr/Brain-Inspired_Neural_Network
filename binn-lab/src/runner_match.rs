@@ -9,6 +9,7 @@ use binn_learn::{
     MATCHED_LOCAL_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
+use crate::guards::{ReadoutAudit, StimulusProbe};
 use crate::match_config::{MatchConfig, C1_MATCH_CHANCE_BASELINE};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 
@@ -36,6 +37,7 @@ pub struct MatchReport {
     pub gap_closed_matched_lower_95: f32,
     pub verdict: GateG2Verdict,
     pub pilot: bool,
+    pub readout_audits: Vec<(String, ReadoutAudit)>,
 }
 
 #[derive(Default)]
@@ -60,9 +62,37 @@ impl MatchRunner {
         );
 
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
+        let mut local_preds = Vec::new();
+        let mut local_truths = Vec::new();
+        let mut local_probe = StimulusProbe::new();
+        let mut grad_preds = Vec::new();
+        let mut grad_truths = Vec::new();
+        let mut grad_probe = StimulusProbe::new();
         for seed in config.seeds() {
-            seeds.push(run_seed(config, seed));
+            let (seed_res, l_p, l_t, l_s, g_p, g_t, g_s) = run_seed_audited(config, seed);
+            local_preds.extend(l_p);
+            local_truths.extend(l_t);
+            for state in &l_s {
+                local_probe.observe_f32(state);
+            }
+            grad_preds.extend(g_p);
+            grad_truths.extend(g_t);
+            for state in &g_s {
+                grad_probe.observe_f32(state);
+            }
+            seeds.push(seed_res);
         }
+
+        let readout_audits = vec![
+            (
+                MATCHED_LOCAL_LABEL.to_string(),
+                ReadoutAudit::new(&local_preds, &local_truths, Some(&local_probe)),
+            ),
+            (
+                MATCHED_GRADIENT_LABEL.to_string(),
+                ReadoutAudit::new(&grad_preds, &grad_truths, Some(&grad_probe)),
+            ),
+        ];
 
         let summary = summarize(config, &seeds);
         let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
@@ -79,6 +109,7 @@ impl MatchRunner {
             gap_closed_matched_lower_95: summary.gap_lcb,
             verdict: summary.verdict,
             pilot,
+            readout_audits,
         }
     }
 
@@ -194,6 +225,12 @@ impl MatchRunner {
             ));
         }
 
+        md.push_str("\n## Readout audit\n\n");
+        md.push_str(&format!("{}\n", ReadoutAudit::markdown_header()));
+        for (arm, audit) in &report.readout_audits {
+            md.push_str(&format!("{}\n", audit.markdown_row(arm)));
+        }
+
         md.push_str(
             "\n## Gate (unchanged thresholds)\n\n\
              `gap_closed_matched = (matched_local − 0.5) / (matched_gradient − 0.5)`, \
@@ -223,10 +260,28 @@ struct SummaryParts {
     verdict: GateG2Verdict,
 }
 
+#[cfg(test)]
 fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
+    run_seed_audited(config, seed).0
+}
+
+#[allow(clippy::type_complexity)]
+fn run_seed_audited(
+    config: &MatchConfig,
+    seed: u64,
+) -> (
+    MatchSeedResult,
+    Vec<bool>,
+    Vec<bool>,
+    Vec<Vec<f32>>,
+    Vec<bool>,
+    Vec<bool>,
+    Vec<Vec<f32>>,
+) {
     let split = freeze_trials(&config.base, seed);
     let train = samples_to_gradient_examples(&split.train);
     let test = samples_to_gradient_examples(&split.test);
+    let truths: Vec<bool> = test.iter().map(|(_, _, y)| *y >= 0.5).collect();
     let beta = if config.base.surrogate_beta > 0.0 {
         config.base.surrogate_beta
     } else {
@@ -242,6 +297,7 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
         seed,
     );
     let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
+    let (grad_preds, grad_states) = gradient.predictions_and_states(&test);
 
     let mut local = MatchedLocal::on(
         config.forward,
@@ -252,6 +308,7 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
         seed,
     );
     let local_report = local.train_and_evaluate(epochs, &train, &test);
+    let (local_preds, local_states) = local.predictions_and_states(&test);
 
     let gap = gap_closed_matched(
         local_report.accuracy,
@@ -259,12 +316,20 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
-    MatchSeedResult {
-        seed,
-        matched_local: local_report.accuracy,
-        matched_gradient: grad_report.accuracy,
-        gap_closed_matched: gap,
-    }
+    (
+        MatchSeedResult {
+            seed,
+            matched_local: local_report.accuracy,
+            matched_gradient: grad_report.accuracy,
+            gap_closed_matched: gap,
+        },
+        local_preds,
+        truths.clone(),
+        local_states,
+        grad_preds,
+        truths,
+        grad_states,
+    )
 }
 
 /// Preregistered gap metric with chance baseline 0.5.

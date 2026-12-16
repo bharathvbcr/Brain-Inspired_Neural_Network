@@ -16,6 +16,7 @@ use binn_engine::{CellId, Engine};
 use binn_learn::{PostSynapticCredit, ThreeFactor};
 
 use crate::eprop_true_config::{EpropTrueArm, EpropTrueConfig, EPROP_TRUE_PROTOCOL_VERSION};
+use crate::guards::{ReadoutAudit, StimulusProbe};
 use crate::runner::{
     boost_readout_incoming, build_sparse_assembly, clear_eligibility, edge_index, freeze_trials,
     mean, mean_var, run_positive_control, FrozenSplit,
@@ -50,6 +51,7 @@ pub struct EpropTrueReport {
     pub positive_control_mean: f32,
     pub mean_activity_sparsity: f32,
     pub pilot: bool,
+    pub readout_audits: Vec<(String, ReadoutAudit)>,
 }
 
 #[derive(Default)]
@@ -66,11 +68,25 @@ impl EpropTrueRunner {
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
         let mut positive_controls = Vec::with_capacity(config.base.n_seeds);
         let mut sparsities = Vec::with_capacity(config.base.n_seeds);
+        type BinaryAuditCapture = (Vec<bool>, Vec<bool>, Vec<Vec<f32>>);
+        let mut per_arm_audit: BTreeMap<&'static str, BinaryAuditCapture> = EpropTrueArm::ALL
+            .into_iter()
+            .map(|arm| (arm.as_str(), (Vec::new(), Vec::new(), Vec::new())))
+            .collect();
 
         for seed in config.seeds() {
             let split = freeze_trials(&config.base, seed);
             let true_out = run_arm(config, seed, &split, EpropTrueArm::TrueSurrogate);
             let hybrid_out = run_arm(config, seed, &split, EpropTrueArm::HybridStdp);
+            for (arm, out) in [
+                (EpropTrueArm::TrueSurrogate, &true_out),
+                (EpropTrueArm::HybridStdp, &hybrid_out),
+            ] {
+                let entry = per_arm_audit.get_mut(arm.as_str()).expect("arm audit");
+                entry.0.extend(&out.predictions);
+                entry.1.extend(&out.truths);
+                entry.2.extend(out.states.iter().cloned());
+            }
             sparsities.push(true_out.activity_sparsity);
             seeds.push(EpropTrueSeedResult {
                 seed,
@@ -87,6 +103,20 @@ impl EpropTrueRunner {
             .map(|arm| summarize_arm(config, &seeds, arm))
             .collect();
 
+        let readout_audits = EpropTrueArm::ALL
+            .into_iter()
+            .map(|arm| {
+                let (preds, truths, states) = per_arm_audit
+                    .remove(arm.as_str())
+                    .expect("arm audit values");
+                let probe = StimulusProbe::from_f32_states(&states);
+                (
+                    arm.as_str().to_string(),
+                    ReadoutAudit::new(&preds, &truths, Some(&probe)),
+                )
+            })
+            .collect();
+
         EpropTrueReport {
             protocol_version: EPROP_TRUE_PROTOCOL_VERSION,
             seeds,
@@ -94,6 +124,7 @@ impl EpropTrueRunner {
             positive_control_mean: mean(&positive_controls),
             mean_activity_sparsity: mean(&sparsities),
             pilot: config.quick || config.base.n_seeds < config.scientific_n_seeds,
+            readout_audits,
         }
     }
 
@@ -163,6 +194,12 @@ impl EpropTrueRunner {
             ));
         }
 
+        md.push_str("\n## Readout audit\n\n");
+        md.push_str(ReadoutAudit::markdown_header());
+        for (name, audit) in &report.readout_audits {
+            md.push_str(&audit.markdown_row(name));
+        }
+
         md.push_str(
             "\n## Interpretation contract\n\n\
              - True surrogate e-prop tests whether explicit σ′ eligibility (not STDP \
@@ -179,6 +216,9 @@ struct ArmOutcome {
     accuracy: f32,
     activity_sparsity: f32,
     training_updates: u64,
+    predictions: Vec<bool>,
+    truths: Vec<bool>,
+    states: Vec<Vec<f32>>,
 }
 
 struct TrueEpropGraph {
@@ -486,9 +526,15 @@ fn run_arm(
     let mut correct = 0usize;
     let mut active = 0usize;
     let population = graph.n_hidden;
+    let mut predictions = Vec::with_capacity(split.test.len());
+    let mut truths = Vec::with_capacity(split.test.len());
+    let mut states = Vec::with_capacity(split.test.len());
     for (sequence, label) in &split.test {
         let trace = graph.forward(sequence, *label);
         correct += usize::from(trace.prediction == *label);
+        predictions.push(trace.prediction != 0);
+        truths.push(*label != 0);
+        states.push(vec![trace.charge_0, trace.charge_1]);
         active += trace.winners.len();
         let _ = graph.finish_trial(trace, arm, false, config.surrogate_beta);
     }
@@ -496,6 +542,9 @@ fn run_arm(
         accuracy: correct as f32 / split.test.len().max(1) as f32,
         activity_sparsity: Metrics::sparsity(active.min(population), population.max(1)),
         training_updates,
+        predictions,
+        truths,
+        states,
     }
 }
 

@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 // looked "audited" without one of them having grown a ReadoutAudit. Keeping the
 // markers apart is what stops a fix to one guard from silently discharging debt
 // against the other.
-const AUDIT_MARKERS: &[&str] = &["ReadoutAudit", "Degeneracy"];
+const AUDIT_MARKERS: &[&str] = &["ReadoutAudit"];
 
 /// Modules reporting an accuracy with no degeneracy audit, as of 2026-08-22.
 ///
@@ -88,19 +88,6 @@ const KNOWN_UNAUDITED: &[&str] = &[
     "experiments/synthetic_arm_smoke.rs",
     "experiments/shortcut_accessibility_contrast.rs",
     "experiments/temporal_eligibility_diagnostic.rs",
-    "src/runner.rs",
-    "src/runner_c2.rs",
-    "src/runner_c3.rs",
-    "src/runner_c3_bptt.rs",
-    "src/runner_c3_v2.rs",
-    "src/runner_credit.rs",
-    "src/runner_dfa_match.rs",
-    "src/runner_dfa_spike.rs",
-    "src/runner_eprop_true.rs",
-    "src/runner_eventprop_match.rs",
-    "src/runner_match.rs",
-    "src/runner_rl_match.rs",
-    "src/runner_shd_cal.rs",
 ];
 
 fn manifest_dir() -> PathBuf {
@@ -205,12 +192,143 @@ fn strip_comments(text: &str) -> String {
     out
 }
 
+/// Source with comments and string literals removed.
+///
+/// Used by [`has_audit`] so a module cannot satisfy the audit check merely by
+/// printing `"ReadoutAudit"` in a report string or raw string literal.
+fn strip_comments_and_strings(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+
+    while i < len {
+        if block_depth > 0 {
+            if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        let b = bytes[i];
+
+        // Line comment: // ... \n
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < len {
+                out.push('\n');
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment: /* ... */ (supports nesting)
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+
+        // Raw string literal: r"...", r#"..."#, br"...", br#"..."#
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_ident && (b == b'r' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'r')) {
+            let r_start = if b == b'b' { i + 1 } else { i };
+            let mut j = r_start + 1;
+            let mut hashes = 0usize;
+            while j < len && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                // Consume raw string body until `"` followed by `hashes` `#`s.
+                j += 1;
+                while j < len {
+                    if bytes[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && k < len && bytes[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            j = k;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                out.push(' ');
+                i = j;
+                continue;
+            }
+        }
+
+        // Char literal (e.g. '"', '\'', '\\') so `'"'` does not open a string.
+        // Lifetimes like `'a` are left intact.
+        if b == b'\'' {
+            if i + 2 < len && bytes[i + 1] == b'\\' {
+                // Escaped char literal like '\'' or '\n' or '\x7f' or '\u{...}'
+                let mut j = i + 3;
+                while j < len && j <= i + 12 && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'\'' {
+                    out.push(' ');
+                    i = j + 1;
+                    continue;
+                }
+            } else if i + 2 < len
+                && bytes[i + 1] != b'\''
+                && bytes[i + 1] != b'\n'
+                && bytes[i + 2] == b'\''
+            {
+                out.push(' ');
+                i += 3;
+                continue;
+            }
+        }
+
+        // Regular string literal: "..."
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+
+        // Preserve UTF-8 character.
+        let ch = text[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn reports_accuracy(text: &str) -> bool {
     strip_comments(text).contains("accuracy")
 }
 
 fn has_audit(text: &str) -> bool {
-    let code = strip_comments(text);
+    let code = strip_comments_and_strings(text);
     AUDIT_MARKERS.iter().any(|marker| code.contains(marker))
 }
 
@@ -262,4 +380,22 @@ fn the_known_unaudited_list_only_shrinks() {
          {fixed:#?}\n\n\
          Leaving a fixed file on the list is how an exemption outlives its reason."
     );
+}
+
+#[test]
+fn has_audit_ignores_comments_and_string_literals() {
+    assert!(!has_audit("// ReadoutAudit::new(&p, &t, None)"));
+    assert!(!has_audit("/* nested /* ReadoutAudit */ still comment */"));
+    assert!(!has_audit("let s = \"ReadoutAudit\";"));
+    assert!(!has_audit("let s = \"escaped \\\" ReadoutAudit\";"));
+    assert!(!has_audit("let s = r\"ReadoutAudit\";"));
+    assert!(!has_audit("let s = r#\"ReadoutAudit\"#;"));
+    assert!(!has_audit("let c = '\"'; let s = \"ReadoutAudit\";"));
+    assert!(!has_audit("let d = Degeneracy::ConstantPredictor;"));
+    assert!(has_audit(
+        "let c = '\"'; let a = ReadoutAudit::new(&p, &t, None);"
+    ));
+    assert!(has_audit(
+        "let a = ReadoutAudit::new_multiclass(&p, &t, None);"
+    ));
 }

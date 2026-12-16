@@ -17,6 +17,7 @@ use binn_learn::{
 };
 
 use crate::credit_config::{CreditArm, CreditConfig};
+use crate::guards::{ReadoutAudit, StimulusProbe};
 use crate::runner::{
     boost_readout_incoming, build_dense_local, build_sparse_assembly, clear_eligibility,
     edge_index, freeze_trials, mean, mean_var, reset_c1_dynamic_state, run_positive_control,
@@ -109,6 +110,7 @@ pub struct CreditReport {
     pub mean_activity_sparsity: f32,
     pub parity: ForwardParityEvidence,
     pub pilot: bool,
+    pub readout_audits: Vec<(String, ReadoutAudit)>,
 }
 
 impl CreditReport {
@@ -135,14 +137,25 @@ impl CreditRunner {
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
         let mut positive_controls = Vec::with_capacity(config.base.n_seeds);
         let mut parity_acc: Option<ForwardParityEvidence> = None;
+        type BinaryAuditCapture = (Vec<bool>, Vec<bool>, Vec<Vec<f32>>);
+        let mut per_arm_audit: BTreeMap<&'static str, BinaryAuditCapture> = CreditArm::ALL
+            .into_iter()
+            .map(|arm| (arm.as_str(), (Vec::new(), Vec::new(), Vec::new())))
+            .collect();
 
         for seed in config.seeds() {
             let split = freeze_trials(&config.base, seed);
             let mut parity = parity_probe(config, seed, &split);
-            let outcomes: Vec<_> = CreditArm::ALL
-                .into_iter()
-                .map(|arm| run_condition(config, seed, &split, arm))
-                .collect();
+            let mut outcomes = Vec::with_capacity(CreditArm::ALL.len());
+            for arm in CreditArm::ALL {
+                let (outcome, preds, truths, states) =
+                    run_condition_audited(config, seed, &split, arm);
+                let entry = per_arm_audit.get_mut(arm.as_str()).expect("arm audit");
+                entry.0.extend(preds);
+                entry.1.extend(truths);
+                entry.2.extend(states);
+                outcomes.push(outcome);
+            }
             parity.test_updates_absent = outcomes
                 .iter()
                 .all(|outcome| outcome.test_weights_unchanged);
@@ -184,6 +197,20 @@ impl CreditRunner {
             })
             .collect();
 
+        let readout_audits = CreditArm::ALL
+            .into_iter()
+            .map(|arm| {
+                let (preds, truths, states) = per_arm_audit
+                    .remove(arm.as_str())
+                    .expect("arm audit values");
+                let probe = StimulusProbe::from_f32_states(&states);
+                (
+                    arm.as_str().to_string(),
+                    ReadoutAudit::new(&preds, &truths, Some(&probe)),
+                )
+            })
+            .collect();
+
         CreditReport {
             seeds,
             summaries,
@@ -191,6 +218,7 @@ impl CreditRunner {
             mean_activity_sparsity,
             parity,
             pilot: config.quick || config.base.n_seeds < config.scientific_n_seeds,
+            readout_audits,
         }
     }
 
@@ -270,6 +298,12 @@ impl CreditRunner {
                 summary.gap_closed_lower_95,
                 summary.verdict.as_str()
             ));
+        }
+
+        md.push_str("\n## Readout audit\n\n");
+        md.push_str(ReadoutAudit::markdown_header());
+        for (name, audit) in &report.readout_audits {
+            md.push_str(&audit.markdown_row(name));
         }
 
         md.push_str("\n## Exact-forward contract\n\n");
@@ -693,12 +727,22 @@ impl From<&TrialTrace> for TraceSignature {
     }
 }
 
+#[cfg(test)]
 fn run_condition(
     config: &CreditConfig,
     seed: u64,
     split: &FrozenSplit,
     arm: CreditArm,
 ) -> CreditConditionOutcome {
+    run_condition_audited(config, seed, split, arm).0
+}
+
+fn run_condition_audited(
+    config: &CreditConfig,
+    seed: u64,
+    split: &FrozenSplit,
+    arm: CreditArm,
+) -> (CreditConditionOutcome, Vec<bool>, Vec<bool>, Vec<Vec<f32>>) {
     let assembly = arm != CreditArm::DenseEpochMatched;
     let mut graph = ExactGraph::new(config, seed, assembly);
     let topology_fingerprint = graph.topology_fingerprint;
@@ -720,26 +764,37 @@ fn run_condition(
     let mut correct = 0usize;
     let mut active = 0usize;
     let mut population = 0usize;
+    let mut predictions = Vec::with_capacity(split.test.len());
+    let mut truths = Vec::with_capacity(split.test.len());
+    let mut states = Vec::with_capacity(split.test.len());
     for (sequence, label) in &split.test {
         let trace = graph.forward(sequence, *label);
         correct += usize::from(trace.prediction == *label);
+        predictions.push(trace.prediction != 0);
+        truths.push(*label != 0);
+        states.push(vec![trace.charge_0, trace.charge_1]);
         active += trace.winners.len();
         population += graph.n_hidden;
         let _ = graph.finish_trial(trace, arm, false, config.surrogate_beta);
     }
     let weights_after_test = fingerprint_weights(&graph.engine.edge_w);
-    CreditConditionOutcome {
-        arm,
-        accuracy: correct as f32 / split.test.len().max(1) as f32,
-        activity_sparsity: Metrics::sparsity(active.min(population), population.max(1)),
-        n_params: graph.engine.edge_w.len(),
-        training_exposures,
-        topology_fingerprint,
-        initial_weight_fingerprint,
-        split_fingerprint,
-        exposure_fingerprint,
-        test_weights_unchanged: weights_before_test == weights_after_test,
-    }
+    (
+        CreditConditionOutcome {
+            arm,
+            accuracy: correct as f32 / split.test.len().max(1) as f32,
+            activity_sparsity: Metrics::sparsity(active.min(population), population.max(1)),
+            n_params: graph.engine.edge_w.len(),
+            training_exposures,
+            topology_fingerprint,
+            initial_weight_fingerprint,
+            split_fingerprint,
+            exposure_fingerprint,
+            test_weights_unchanged: weights_before_test == weights_after_test,
+        },
+        predictions,
+        truths,
+        states,
+    )
 }
 
 fn parity_probe(config: &CreditConfig, seed: u64, split: &FrozenSplit) -> ForwardParityEvidence {

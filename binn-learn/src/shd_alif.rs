@@ -689,6 +689,27 @@ impl ShdAlifArch {
             .collect()
     }
 
+    /// Per-example predictions and pre-readout hidden rate vectors on `test`.
+    pub fn predictions_and_states(&self, test: &[ShdExample]) -> (Vec<u32>, Vec<Vec<f32>>) {
+        let mut ws = AlifWorkspace::default();
+        let mut preds = Vec::with_capacity(test.len());
+        let mut states = Vec::with_capacity(test.len());
+        for ex in test {
+            self.forward_into(&ex.frames, false, &mut ws);
+            softmax_into(&ws.logits, &mut ws.probs);
+            let pred = ws
+                .probs
+                .iter()
+                .enumerate()
+                .max_by(|left, right| left.1.total_cmp(right.1))
+                .map(|(index, _)| index as u32)
+                .unwrap_or(0);
+            preds.push(pred);
+            states.push(ws.features.clone());
+        }
+        (preds, states)
+    }
+
     /// Evaluation with the diagnostics needed to detect a degenerate arm.
     ///
     /// # Why the extra fields
@@ -860,6 +881,11 @@ impl ShdAlifArm {
     /// Per-example predictions retained by the paired 0c-1 protocol.
     pub fn predictions(&self, test: &[ShdExample]) -> Vec<u32> {
         self.arch.predictions(test)
+    }
+
+    /// Per-example predictions and pre-readout hidden rate vectors on `test`.
+    pub fn predictions_and_states(&self, test: &[ShdExample]) -> (Vec<u32>, Vec<Vec<f32>>) {
+        self.arch.predictions_and_states(test)
     }
 
     /// Train for `epochs` and evaluate on `test`.

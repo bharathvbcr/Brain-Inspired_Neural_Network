@@ -7,6 +7,7 @@
 //! - **gradient-reference** — labeled surrogate-LIF BPTT (primary); optional tanh
 //! - **eligibility-reference** — labeled e-prop-compatible eligibility local ref
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -36,6 +37,7 @@ use crate::config::{
     C1_STRUCTURED_FB_PROTOCOL_VERSION, C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION,
     C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION,
 };
+use crate::guards::{ReadoutAudit, StimulusProbe};
 use crate::logging::{
     trace_export_seed, trace_out_path, RunLog, StructuredLogger, TraceArea, TraceEligEdge,
     TraceProjection, TraceRecorder, TraceScore, TraceWeightEdge,
@@ -221,6 +223,7 @@ pub struct C1Report {
     pub budgets: Vec<(ConditionLabel, BudgetDisclosure)>,
     pub emitted: Vec<RunRecord>,
     pub plot_notes: Vec<String>,
+    pub readout_audits: Vec<(String, ReadoutAudit)>,
 }
 
 /// Frozen train/test identities shared by every condition for one seed.
@@ -335,6 +338,7 @@ impl Runner {
         let mut positive_control_acc = Vec::new();
         let mut budget_acc: Vec<(ConditionLabel, BudgetDisclosure)> = Vec::new();
         let mut cf_totals: Option<CounterfactualDiagnostics> = None;
+        let mut audit_acc: BTreeMap<&'static str, BinaryAuditCapture> = BTreeMap::new();
 
         for seed in config.seeds() {
             let split = freeze_trials(config, seed);
@@ -421,6 +425,14 @@ impl Runner {
                     .expect("activity_sparsity set");
                 emitted.push(RunRecord { line });
                 budget_acc.push((cond, outcome.budget.clone()));
+                if let Some((ref preds, ref truths, ref states)) = outcome.audit_capture {
+                    let entry = audit_acc
+                        .entry(cond.as_str())
+                        .or_insert_with(|| (Vec::new(), Vec::new(), Vec::new()));
+                    entry.0.extend(preds);
+                    entry.1.extend(truths);
+                    entry.2.extend(states.iter().cloned());
+                }
             }
 
             if let Some(d) = local.counterfactual {
@@ -473,6 +485,17 @@ impl Runner {
             required_n,
         );
 
+        let readout_audits = audit_acc
+            .into_iter()
+            .map(|(name, (preds, truths, states))| {
+                let probe = StimulusProbe::from_f32_states(&states);
+                (
+                    name.to_string(),
+                    ReadoutAudit::new(&preds, &truths, Some(&probe)),
+                )
+            })
+            .collect();
+
         C1Report {
             config_hash,
             seeds: seeds_out,
@@ -485,6 +508,7 @@ impl Runner {
             budgets: budget_acc,
             emitted,
             plot_notes,
+            readout_audits,
         }
     }
 
@@ -884,6 +908,14 @@ impl Runner {
             ));
         }
         md.push('\n');
+        if !report.readout_audits.is_empty() {
+            md.push_str("## Readout audit\n\n");
+            md.push_str(ReadoutAudit::markdown_header());
+            for (name, audit) in &report.readout_audits {
+                md.push_str(&audit.markdown_row(name));
+            }
+            md.push('\n');
+        }
         md.push_str("## Plots\n\n");
         for note in &report.plot_notes {
             md.push_str(&format!("- {note}\n"));
@@ -916,6 +948,8 @@ pub struct MacProbeDiagnostics {
     pub empty_winner_rate: f32,
 }
 
+type BinaryAuditCapture = (Vec<bool>, Vec<bool>, Vec<Vec<f32>>);
+
 #[derive(Clone, Debug)]
 struct CondOutcome {
     accuracy: f32,
@@ -928,6 +962,7 @@ struct CondOutcome {
     weight_trace: Vec<f64>,
     mac_probe: Option<MacProbeDiagnostics>,
     counterfactual: Option<CounterfactualDiagnostics>,
+    audit_capture: Option<BinaryAuditCapture>,
 }
 
 pub fn freeze_trials(config: &Config, seed: u64) -> FrozenSplit {
@@ -1092,6 +1127,7 @@ fn parse_condition_json(line: &str) -> Option<CondOutcome> {
         weight_steps: Vec::new(),
         weight_trace: Vec::new(),
         mac_probe: None,
+        audit_capture: None,
     })
 }
 
@@ -1198,18 +1234,23 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
     let test = samples_to_gradient_examples(&split.test);
     let wall = Instant::now();
     let rss0 = peak_rss_bytes();
-    let report = if config.use_surrogate_lif_reference {
+    let (report, preds, states) = if config.use_surrogate_lif_reference {
         let mut r = SurrogateLifReference::new(
             config.n_hidden,
             config.bptt_lr,
             config.surrogate_beta,
             seed,
         );
-        r.train_and_evaluate(config.bptt_epochs, &train, &test)
+        let report = r.train_and_evaluate(config.bptt_epochs, &train, &test);
+        let (preds, states) = r.predictions_and_states(&test);
+        (report, preds, states)
     } else {
         let mut r = BpttBaseline::new(config.bptt_lr, seed);
-        r.train_and_evaluate(config.bptt_epochs, &train, &test)
+        let report = r.train_and_evaluate(config.bptt_epochs, &train, &test);
+        let (preds, states) = r.predictions_and_states(&test);
+        (report, preds, states)
     };
+    let truths: Vec<bool> = test.iter().map(|e| e.2 > 0.5).collect();
     let wall_secs = wall.elapsed().as_secs_f64();
     let peak_rss = peak_rss_bytes().max(rss0);
     let n_params = if config.use_surrogate_lif_reference {
@@ -1246,6 +1287,7 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
         weight_steps: Vec::new(),
         weight_trace: Vec::new(),
         mac_probe: None,
+        audit_capture: Some((preds, truths, states)),
     }
 }
 
@@ -1265,6 +1307,8 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
         seed ^ 0xE700_4EF1,
     );
     let report = r.train_and_evaluate(config.bptt_epochs, &train, &test);
+    let (preds, states) = r.predictions_and_states(&test);
+    let truths: Vec<bool> = test.iter().map(|e| e.2 > 0.5).collect();
     let wall_secs = wall.elapsed().as_secs_f64();
     let peak_rss = peak_rss_bytes().max(rss0);
     let n_params = config.n_hidden * 2 + config.n_hidden + 1;
@@ -1296,6 +1340,7 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
         weight_steps: Vec::new(),
         weight_trace: Vec::new(),
         mac_probe: None,
+        audit_capture: Some((preds, truths, states)),
     }
 }
 
@@ -1745,6 +1790,9 @@ fn run_spiking_condition(
     let mut raster_t = Vec::new();
     let mut raster_cell = Vec::new();
 
+    let mut audit_preds = Vec::with_capacity(split.test.len());
+    let mut audit_truths = Vec::with_capacity(split.test.len());
+    let mut audit_states = Vec::with_capacity(split.test.len());
     for (trial_i, (seq, label)) in split.test.iter().enumerate() {
         let trial_t0 = t_cursor;
         let trial_idx = (config.n_train + trial_i) as u32;
@@ -1787,6 +1835,9 @@ fn run_spiking_condition(
         if pred_ok {
             correct += 1;
         }
+        audit_preds.push(sample.pred != 0);
+        audit_truths.push(*label != 0);
+        audit_states.push(sample.readout_charges.to_vec());
         active_total += sample.active;
         pop_total += sample.population;
         sparsity_trials += 1;
@@ -1939,6 +1990,7 @@ fn run_spiking_condition(
                 empty_winner_trials as f32 / sparsity_trials as f32
             },
         }),
+        audit_capture: Some((audit_preds, audit_truths, audit_states)),
     }
 }
 
@@ -1969,6 +2021,8 @@ struct TraceTrialHook<'a> {
 struct SparsitySample {
     active: usize,
     population: usize,
+    pred: u32,
+    readout_charges: [f32; 2],
 }
 
 /// What one training trial spent, and what the counterfactual arm deposited.
@@ -2478,6 +2532,8 @@ fn run_trial(
         SparsitySample {
             active,
             population: population.max(1),
+            pred,
+            readout_charges: [charge_0, charge_1],
         },
         work,
     )
@@ -4209,6 +4265,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            readout_audits: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &cfg);
         assert!(md.contains("INVALID_HARNESS"));
@@ -4304,6 +4361,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            readout_audits: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &iso);
         assert!(md.contains("Trial-isolation protocol"));
@@ -4403,6 +4461,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            readout_audits: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &spike);
         assert!(md.contains("Natural-hidden-spiking protocol"));
@@ -4445,6 +4504,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            readout_audits: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &spike_s);
         assert!(md.contains("Calibrated natural-spiking protocol"));
@@ -4496,6 +4556,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            readout_audits: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &cfg);
         assert!(md.contains("Assembly-Calculus `project` protocol") || md.contains("project"));
@@ -4537,6 +4598,7 @@ mod tests {
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
+            readout_audits: Vec::new(),
         };
         let md = Runner::render_results_markdown(&report, &rfb);
         assert!(md.contains("Live `ReinforceFeedback` protocol"));
@@ -4627,6 +4689,7 @@ mod tests {
                 budgets: Vec::new(),
                 emitted: Vec::new(),
                 plot_notes: Vec::new(),
+                readout_audits: Vec::new(),
             };
             let md = Runner::render_results_markdown(&report, &cfg);
             assert!(

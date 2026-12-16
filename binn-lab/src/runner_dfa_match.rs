@@ -13,6 +13,7 @@ use binn_learn::{
 };
 
 use crate::dfa_match_config::{DfaMatchConfig, C1_DFA_CHANCE_BASELINE};
+use crate::guards::{ReadoutAudit, StimulusProbe};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
 
@@ -43,6 +44,7 @@ pub struct DfaMatchReport {
     pub gap_closed_dfa_lower_95: f32,
     pub verdict: GateG2Verdict,
     pub pilot: bool,
+    pub readout_audits: Vec<(String, ReadoutAudit)>,
 }
 
 #[derive(Default)]
@@ -67,9 +69,45 @@ impl DfaMatchRunner {
         );
 
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
+        let mut dfa_preds = Vec::new();
+        let mut bc_preds = Vec::new();
+        let mut grad_preds = Vec::new();
+        let mut truths = Vec::new();
+        let mut dfa_probe = StimulusProbe::new();
+        let mut bc_probe = StimulusProbe::new();
+        let mut grad_probe = StimulusProbe::new();
         for seed in config.seeds() {
-            seeds.push(run_seed(config, seed));
+            let outcome = run_seed(config, seed);
+            truths.extend(outcome.truths);
+            dfa_preds.extend(outcome.dfa_preds);
+            for state in &outcome.dfa_states {
+                dfa_probe.observe_f32(state);
+            }
+            bc_preds.extend(outcome.bc_preds);
+            for state in &outcome.bc_states {
+                bc_probe.observe_f32(state);
+            }
+            grad_preds.extend(outcome.grad_preds);
+            for state in &outcome.grad_states {
+                grad_probe.observe_f32(state);
+            }
+            seeds.push(outcome.result);
         }
+
+        let readout_audits = vec![
+            (
+                MATCHED_DFA_LABEL.to_string(),
+                ReadoutAudit::new(&dfa_preds, &truths, Some(&dfa_probe)),
+            ),
+            (
+                MATCHED_BROADCAST_ERR_LABEL.to_string(),
+                ReadoutAudit::new(&bc_preds, &truths, Some(&bc_probe)),
+            ),
+            (
+                MATCHED_GRADIENT_LABEL.to_string(),
+                ReadoutAudit::new(&grad_preds, &truths, Some(&grad_probe)),
+            ),
+        ];
 
         let summary = summarize(config, &seeds);
         let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
@@ -88,6 +126,7 @@ impl DfaMatchRunner {
             gap_closed_dfa_lower_95: summary.gap_lcb,
             verdict: summary.verdict,
             pilot,
+            readout_audits,
         }
     }
 
@@ -193,6 +232,12 @@ impl DfaMatchRunner {
             ));
         }
 
+        md.push_str("\n## Readout audit\n\n");
+        md.push_str(&format!("{}\n", ReadoutAudit::markdown_header()));
+        for (arm, audit) in &report.readout_audits {
+            md.push_str(&format!("{}\n", audit.markdown_row(arm)));
+        }
+
         md.push_str(
             "\n## Gate (unchanged thresholds)\n\n\
              Primary arm = DFA. `gap_closed_dfa = (matched_dfa − 0.5) / \
@@ -236,10 +281,22 @@ struct SummaryParts {
     verdict: GateG2Verdict,
 }
 
-fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
+struct DfaSeedOutcome {
+    result: DfaMatchSeedResult,
+    truths: Vec<bool>,
+    dfa_preds: Vec<bool>,
+    dfa_states: Vec<Vec<f32>>,
+    bc_preds: Vec<bool>,
+    bc_states: Vec<Vec<f32>>,
+    grad_preds: Vec<bool>,
+    grad_states: Vec<Vec<f32>>,
+}
+
+fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaSeedOutcome {
     let split = freeze_trials(&config.base, seed);
     let train = samples_to_gradient_examples(&split.train);
     let test = samples_to_gradient_examples(&split.test);
+    let truths: Vec<bool> = test.iter().map(|(_, _, y)| *y >= 0.5).collect();
     let beta = if config.base.surrogate_beta > 0.0 {
         config.base.surrogate_beta
     } else {
@@ -255,6 +312,7 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
         seed,
     );
     let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
+    let (grad_preds, grad_states) = gradient.predictions_and_states(&test);
 
     let mut dfa = MatchedDfa::on(
         config.forward,
@@ -265,6 +323,7 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
         seed,
     );
     let dfa_report = dfa.train_and_evaluate(epochs, &train, &test);
+    let (dfa_preds, dfa_states) = dfa.predictions_and_states(&test);
 
     let mut broadcast = MatchedBroadcastErr::new(
         config.base.n_hidden,
@@ -274,6 +333,7 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
         seed,
     );
     let broadcast_report = broadcast.train_and_evaluate(epochs, &train, &test);
+    let (bc_preds, bc_states) = broadcast.predictions_and_states(&test);
 
     let gap = gap_closed_matched(
         dfa_report.accuracy,
@@ -281,12 +341,21 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
-    DfaMatchSeedResult {
-        seed,
-        matched_dfa: dfa_report.accuracy,
-        matched_broadcast_err: broadcast_report.accuracy,
-        matched_gradient: grad_report.accuracy,
-        gap_closed_dfa: gap,
+    DfaSeedOutcome {
+        result: DfaMatchSeedResult {
+            seed,
+            matched_dfa: dfa_report.accuracy,
+            matched_broadcast_err: broadcast_report.accuracy,
+            matched_gradient: grad_report.accuracy,
+            gap_closed_dfa: gap,
+        },
+        truths,
+        dfa_preds,
+        dfa_states,
+        bc_preds,
+        bc_states,
+        grad_preds,
+        grad_states,
     }
 }
 

@@ -14,6 +14,7 @@ use binn_engine::{Cell, CellId, Engine};
 use binn_learn::{PostSynapticCredit, ThreeFactor};
 
 use crate::c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_PROTOCOL_VERSION};
+use crate::guards::{ReadoutAudit, StimulusProbe};
 use crate::runner::{clear_eligibility, mean_var};
 
 pub const C3_BPTT_SUPERSPIKE_REFERENCE: &str = "C3_SUPERSPIKE_SURROGATE_BPTT_REFERENCE";
@@ -56,6 +57,7 @@ pub struct C3BpttReport {
     pub verdict: C3BpttVerdict,
     pub depth_results: Vec<C3BpttDepthResult>,
     pub arm_results: Vec<C3BpttArmResult>,
+    pub readout_audits: Vec<(String, ReadoutAudit)>,
 }
 
 #[derive(Default)]
@@ -79,10 +81,16 @@ impl C3BpttRunner {
         );
 
         let mut depth_results = Vec::new();
+        let mut readout_audits = Vec::new();
         for depth in config.min_depth..=config.max_depth {
             let mut per_arm: BTreeMap<&'static str, Vec<f32>> = C3BpttArm::ALL
                 .into_iter()
                 .map(|arm| (arm.as_str(), Vec::with_capacity(config.n_seeds)))
+                .collect();
+            type MulticlassAuditCapture = (Vec<u32>, Vec<u32>, Vec<Vec<f32>>);
+            let mut per_arm_audit: BTreeMap<&'static str, MulticlassAuditCapture> = C3BpttArm::ALL
+                .into_iter()
+                .map(|arm| (arm.as_str(), (Vec::new(), Vec::new(), Vec::new())))
                 .collect();
             for seed in config.seeds() {
                 let frozen = FrozenDepthSplit::new(config, seed, depth);
@@ -92,6 +100,12 @@ impl C3BpttRunner {
                         .get_mut(arm.as_str())
                         .expect("arm accumulator")
                         .push(outcome.accuracy);
+                    let entry = per_arm_audit
+                        .get_mut(arm.as_str())
+                        .expect("arm audit accumulator");
+                    entry.0.extend(outcome.predictions);
+                    entry.1.extend(outcome.truths);
+                    entry.2.extend(outcome.states);
                 }
             }
             for arm in C3BpttArm::ALL {
@@ -104,6 +118,14 @@ impl C3BpttRunner {
                     variance_accuracy,
                     seed_accuracies: values,
                 });
+                let (preds, truths, states) = per_arm_audit
+                    .remove(arm.as_str())
+                    .expect("arm audit values");
+                let probe = StimulusProbe::from_f32_states(&states);
+                readout_audits.push((
+                    format!("d{depth}:{}", arm.as_str()),
+                    ReadoutAudit::new_multiclass(&preds, &truths, Some(&probe)),
+                ));
             }
         }
 
@@ -134,6 +156,7 @@ impl C3BpttRunner {
             verdict,
             depth_results,
             arm_results,
+            readout_audits,
         }
     }
 
@@ -202,6 +225,12 @@ impl C3BpttRunner {
                 result.mean_accuracy,
                 result.variance_accuracy
             ));
+        }
+
+        md.push_str("\n## Readout audit\n\n");
+        md.push_str(ReadoutAudit::markdown_header());
+        for (name, audit) in &report.readout_audits {
+            md.push_str(&audit.markdown_row(name));
         }
 
         md.push_str(
@@ -487,6 +516,9 @@ struct DepthTrace {
 
 struct ArmOutcome {
     accuracy: f32,
+    predictions: Vec<u32>,
+    truths: Vec<u32>,
+    states: Vec<Vec<f32>>,
 }
 
 fn run_arm(
@@ -502,13 +534,28 @@ fn run_arm(
         let _ = graph.learn_and_finish(trace, arm, true, config.surrogate_beta);
     }
     let mut correct = 0usize;
+    let mut predictions = Vec::with_capacity(split.test.len());
+    let mut truths = Vec::with_capacity(split.test.len());
+    let mut states = Vec::with_capacity(split.test.len());
     for example in &split.test {
         let trace = graph.forward(example);
         correct += usize::from(trace.prediction == example.target);
+        predictions.push(trace.prediction as u32);
+        truths.push(example.target as u32);
+        states.push(
+            trace
+                .layers
+                .last()
+                .map(|layer| layer.scores.clone())
+                .unwrap_or_default(),
+        );
         let _ = graph.learn_and_finish(trace, arm, false, config.surrogate_beta);
     }
     ArmOutcome {
         accuracy: correct as f32 / split.test.len().max(1) as f32,
+        predictions,
+        truths,
+        states,
     }
 }
 

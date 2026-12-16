@@ -19,6 +19,7 @@ use binn_learn::{CreditSignal, FixedRandomFeedback, PostSynapticCredit, ThreeFac
 use crate::dfa_spike_config::{
     DfaSpikeArm, DfaSpikeConfig, DFA_SPIKE_CHANCE_BASELINE, DFA_SPIKE_PROTOCOL_VERSION,
 };
+use crate::guards::{ReadoutAudit, StimulusProbe};
 use crate::runner::{
     boost_readout_incoming, build_sparse_assembly, clear_eligibility, edge_index, freeze_trials,
     mean, mean_var, reset_c1_dynamic_state, run_positive_control, FrozenSplit, GateG2Verdict,
@@ -65,6 +66,7 @@ pub struct DfaSpikeReport {
     pub mean_activity_sparsity: f32,
     pub verdict: GateG2Verdict,
     pub pilot: bool,
+    pub readout_audits: Vec<(String, ReadoutAudit)>,
 }
 
 #[derive(Default)]
@@ -87,12 +89,27 @@ impl DfaSpikeRunner {
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
         let mut positive_controls = Vec::with_capacity(config.base.n_seeds);
         let mut sparsities = Vec::with_capacity(config.base.n_seeds);
+        type BinaryAuditCapture = (Vec<bool>, Vec<bool>, Vec<Vec<f32>>);
+        let mut per_arm_audit: BTreeMap<&'static str, BinaryAuditCapture> = DfaSpikeArm::ALL
+            .into_iter()
+            .map(|arm| (arm.as_str(), (Vec::new(), Vec::new(), Vec::new())))
+            .collect();
 
         for seed in config.seeds() {
             let split = freeze_trials(&config.base, seed);
             let true_out = run_arm(config, seed, &split, DfaSpikeArm::TrueDfa);
             let hybrid_out = run_arm(config, seed, &split, DfaSpikeArm::HybridStdpDfa);
             let grad_out = run_arm(config, seed, &split, DfaSpikeArm::SurrogateGradient);
+            for (arm, out) in [
+                (DfaSpikeArm::TrueDfa, &true_out),
+                (DfaSpikeArm::HybridStdpDfa, &hybrid_out),
+                (DfaSpikeArm::SurrogateGradient, &grad_out),
+            ] {
+                let entry = per_arm_audit.get_mut(arm.as_str()).expect("arm audit");
+                entry.0.extend(&out.predictions);
+                entry.1.extend(&out.truths);
+                entry.2.extend(out.states.iter().cloned());
+            }
             sparsities.push(true_out.activity_sparsity);
             let gap = gap_closed_matched(
                 true_out.accuracy,
@@ -150,6 +167,20 @@ impl DfaSpikeRunner {
             pilot,
         );
 
+        let readout_audits = DfaSpikeArm::ALL
+            .into_iter()
+            .map(|arm| {
+                let (preds, truths, states) = per_arm_audit
+                    .remove(arm.as_str())
+                    .expect("arm audit values");
+                let probe = StimulusProbe::from_f32_states(&states);
+                (
+                    arm.as_str().to_string(),
+                    ReadoutAudit::new(&preds, &truths, Some(&probe)),
+                )
+            })
+            .collect();
+
         DfaSpikeReport {
             protocol_version: DFA_SPIKE_PROTOCOL_VERSION,
             seeds,
@@ -164,6 +195,7 @@ impl DfaSpikeRunner {
             mean_activity_sparsity,
             verdict,
             pilot,
+            readout_audits,
         }
     }
 
@@ -259,6 +291,12 @@ impl DfaSpikeRunner {
             ));
         }
 
+        md.push_str("\n## Readout audit\n\n");
+        md.push_str(ReadoutAudit::markdown_header());
+        for (name, audit) in &report.readout_audits {
+            md.push_str(&audit.markdown_row(name));
+        }
+
         md.push_str("\n## Interpretation contract\n\n");
         md.push_str(
             "- True graded DFA tests whether the matched dense-LIF recipe can \
@@ -275,6 +313,9 @@ struct ArmOutcome {
     accuracy: f32,
     activity_sparsity: f32,
     training_updates: u64,
+    predictions: Vec<bool>,
+    truths: Vec<bool>,
+    states: Vec<Vec<f32>>,
 }
 
 struct DfaSpikeGraph {
@@ -628,9 +669,15 @@ fn run_arm(
     let mut correct = 0usize;
     let mut active = 0usize;
     let mut population = 0usize;
+    let mut predictions = Vec::with_capacity(split.test.len());
+    let mut truths = Vec::with_capacity(split.test.len());
+    let mut states = Vec::with_capacity(split.test.len());
     for (sequence, label) in &split.test {
         let trace = graph.forward(sequence, *label);
         correct += usize::from(trace.prediction == *label);
+        predictions.push(trace.prediction != 0);
+        truths.push(*label != 0);
+        states.push(vec![trace.charge_0, trace.charge_1]);
         active += trace.winners.len();
         population += graph.n_hidden;
         let _ = graph.finish_trial(trace, arm, false, config.surrogate_beta);
@@ -639,6 +686,9 @@ fn run_arm(
         accuracy: correct as f32 / split.test.len().max(1) as f32,
         activity_sparsity: Metrics::sparsity(active.min(population), population.max(1)),
         training_updates,
+        predictions,
+        truths,
+        states,
     }
 }
 

@@ -175,6 +175,18 @@ impl SurrogateLifReference {
         }
     }
 
+    /// Per-example binary predictions and pre-readout hidden rate vectors on `test`.
+    pub fn predictions_and_states(&self, test: &[GradientExample]) -> (Vec<bool>, Vec<Vec<f32>>) {
+        let mut preds = Vec::with_capacity(test.len());
+        let mut states = Vec::with_capacity(test.len());
+        for (x1, x2, _) in test {
+            let cache = self.forward(x1, x2);
+            preds.push(sigmoid(cache.logit) >= 0.5);
+            states.push(cache.rates);
+        }
+        (preds, states)
+    }
+
     fn forward(&self, x1: &[f32; T], x2: &[f32; T]) -> ForwardCache {
         let h = self.hidden;
         let theta = THETA_REST;
