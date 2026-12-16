@@ -15,6 +15,12 @@ use binn_learn::{
     MATCHED_RL_REINFORCE_FB_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
+use crate::guards::ReadoutAudit;
+use crate::matched_grid_tuner::{
+    build_binary_readout_audit, dense_grid_work_ceiling, dense_model_work, partition_nested_split,
+    ArmBudgetContract, CandidateEval, HyperparamGrid, MatchedGridComparisonReport,
+    MatchedGridTuner, TestEval, TunedArmSummary,
+};
 use crate::rl_match_config::{RlMatchConfig, C1_RL_CHANCE_BASELINE, C1_RL_PRIMARY_ARM};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
@@ -101,6 +107,234 @@ impl RlMatchRunner {
             verdict: summary.verdict,
             pilot,
         }
+    }
+
+    /// Opt-in matched-grid tuning with nested train/val/test splits and strict
+    /// matched-budget enforcement (`MatchedRlReinforceFb` vs `MatchedGradient`).
+    pub fn run_matched_grid(
+        &mut self,
+        config: &RlMatchConfig,
+    ) -> Result<MatchedGridComparisonReport, String> {
+        let grid = config
+            .grid
+            .clone()
+            .unwrap_or_else(HyperparamGrid::c1_matched_default);
+        let tuner = MatchedGridTuner::new(grid.clone())?;
+        if config.base.sequence_len != REFERENCE_SEQUENCE_LEN {
+            return Err(format!(
+                "matched-rl grid requires sequence_len={REFERENCE_SEQUENCE_LEN}"
+            ));
+        }
+        let beta = if config.base.surrogate_beta > 0.0 {
+            config.base.surrogate_beta
+        } else {
+            DEFAULT_MATCHED_BETA
+        };
+
+        let mut rl_outcomes = Vec::with_capacity(config.base.n_seeds);
+        let mut grad_outcomes = Vec::with_capacity(config.base.n_seeds);
+        let mut rl_params = 0usize;
+        let mut grad_params = 0usize;
+        let mut n_inner_train = 0usize;
+
+        for seed in config.seeds() {
+            let split = freeze_trials(&config.base, seed);
+            let train_pool = samples_to_gradient_examples(&split.train);
+            let test = samples_to_gradient_examples(&split.test);
+            let nested = partition_nested_split(
+                &train_pool,
+                &test,
+                grid.val_fraction,
+                seed,
+                |(_, _, y)| u32::from(*y >= 0.5),
+            )?;
+            n_inner_train = nested.train.len();
+
+            let probe_rl = MatchedRlReinforceFb::on(
+                config.forward,
+                config.base.n_hidden,
+                config.base.eta,
+                config.base.lambda,
+                beta,
+                seed,
+            );
+            let probe_grad = MatchedGradient::on_with_decay(
+                config.forward,
+                config.base.n_hidden,
+                config.base.bptt_lr,
+                0.0,
+                beta,
+                seed,
+            );
+            rl_params = probe_rl.parameter_count(config.forward);
+            grad_params = probe_grad.parameter_count(config.forward);
+
+            let rl_outcome = tuner.tune_seed(
+                seed,
+                &nested,
+                |pt, tr, val| {
+                    let mut arm = MatchedRlReinforceFb::on(
+                        config.forward,
+                        config.base.n_hidden,
+                        pt.lr,
+                        pt.decay,
+                        beta,
+                        seed,
+                    );
+                    arm.train_epochs(pt.epochs, tr);
+                    let eval = arm.evaluate_detailed(val);
+                    CandidateEval {
+                        val_accuracy: eval.accuracy,
+                        work: dense_model_work(
+                            pt.epochs,
+                            tr.len(),
+                            REFERENCE_SEQUENCE_LEN,
+                            config.base.n_hidden,
+                            rl_params,
+                        ),
+                    }
+                },
+                |pt, tr, te| {
+                    let mut arm = MatchedRlReinforceFb::on(
+                        config.forward,
+                        config.base.n_hidden,
+                        pt.lr,
+                        pt.decay,
+                        beta,
+                        seed,
+                    );
+                    arm.train_epochs(pt.epochs, tr);
+                    let eval = arm.evaluate_detailed(te);
+                    let readout_audit: ReadoutAudit = build_binary_readout_audit(
+                        &eval.predictions,
+                        &eval.truths,
+                        &eval.hidden_rates,
+                    );
+                    TestEval {
+                        test_accuracy: eval.accuracy,
+                        parameter_fingerprint: arm.parameter_fingerprint(),
+                        readout_audit,
+                        work: dense_model_work(
+                            pt.epochs,
+                            tr.len(),
+                            REFERENCE_SEQUENCE_LEN,
+                            config.base.n_hidden,
+                            rl_params,
+                        ),
+                        activity_sparsity: eval.activity_sparsity,
+                    }
+                },
+            )?;
+
+            let grad_outcome = tuner.tune_seed(
+                seed,
+                &nested,
+                |pt, tr, val| {
+                    let mut arm = MatchedGradient::on_with_decay(
+                        config.forward,
+                        config.base.n_hidden,
+                        pt.lr,
+                        pt.decay,
+                        beta,
+                        seed,
+                    );
+                    arm.train_epochs(pt.epochs, tr);
+                    let eval = arm.evaluate_detailed(val);
+                    CandidateEval {
+                        val_accuracy: eval.accuracy,
+                        work: dense_model_work(
+                            pt.epochs,
+                            tr.len(),
+                            REFERENCE_SEQUENCE_LEN,
+                            config.base.n_hidden,
+                            grad_params,
+                        ),
+                    }
+                },
+                |pt, tr, te| {
+                    let mut arm = MatchedGradient::on_with_decay(
+                        config.forward,
+                        config.base.n_hidden,
+                        pt.lr,
+                        pt.decay,
+                        beta,
+                        seed,
+                    );
+                    arm.train_epochs(pt.epochs, tr);
+                    let eval = arm.evaluate_detailed(te);
+                    let readout_audit: ReadoutAudit = build_binary_readout_audit(
+                        &eval.predictions,
+                        &eval.truths,
+                        &eval.hidden_rates,
+                    );
+                    TestEval {
+                        test_accuracy: eval.accuracy,
+                        parameter_fingerprint: arm.parameter_fingerprint(),
+                        readout_audit,
+                        work: dense_model_work(
+                            pt.epochs,
+                            tr.len(),
+                            REFERENCE_SEQUENCE_LEN,
+                            config.base.n_hidden,
+                            grad_params,
+                        ),
+                        activity_sparsity: eval.activity_sparsity,
+                    }
+                },
+            )?;
+
+            rl_outcomes.push(rl_outcome);
+            grad_outcomes.push(grad_outcome);
+        }
+
+        let rl_ceiling = dense_grid_work_ceiling(
+            &grid,
+            n_inner_train,
+            REFERENCE_SEQUENCE_LEN,
+            config.base.n_hidden,
+            rl_params,
+        );
+        let grad_ceiling = dense_grid_work_ceiling(
+            &grid,
+            n_inner_train,
+            REFERENCE_SEQUENCE_LEN,
+            config.base.n_hidden,
+            grad_params,
+        );
+        let treatment = TunedArmSummary::from_outcomes(
+            ArmBudgetContract {
+                arm_name: MATCHED_RL_REINFORCE_FB_LABEL.into(),
+                grid_cardinality: grid.cardinality(),
+                parameter_count: rl_params,
+                modeled_work_ceiling: rl_ceiling,
+            },
+            rl_outcomes,
+        );
+        let reference = TunedArmSummary::from_outcomes(
+            ArmBudgetContract {
+                arm_name: MATCHED_GRADIENT_LABEL.into(),
+                grid_cardinality: grid.cardinality(),
+                parameter_count: grad_params,
+                modeled_work_ceiling: grad_ceiling,
+            },
+            grad_outcomes,
+        );
+        let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
+        MatchedGridComparisonReport::build(
+            "BINN matched-architecture RL recipe — matched-grid tuned (C1-RL-GRID)",
+            config.hash_string(),
+            config.protocol_version,
+            config.forward.label(),
+            grid,
+            config.chance_baseline,
+            config.base.g2_min_accuracy,
+            config.base.g2_min_gap_closed,
+            config.base.g2_min_reference_gap,
+            config.base.g2_confidence_z,
+            pilot,
+            treatment,
+            reference,
+        )
     }
 
     /// Render a self-contained results note.

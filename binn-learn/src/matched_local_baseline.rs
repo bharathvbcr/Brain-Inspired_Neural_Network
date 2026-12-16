@@ -110,6 +110,17 @@ pub struct MatchedArch {
     pub(crate) by: f32,
 }
 
+/// Detailed evaluation output for `ReadoutAudit`, `StimulusProbe`, and GC7 sparsity logging.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchedEvalDetails {
+    pub accuracy: f32,
+    pub loss: f32,
+    pub predictions: Vec<bool>,
+    pub truths: Vec<bool>,
+    pub hidden_rates: Vec<Vec<f32>>,
+    pub activity_sparsity: f32,
+}
+
 /// Forward cache shared by both update rules.
 pub struct ForwardCache {
     pub(crate) x: [[f32; N_IN]; T],
@@ -283,6 +294,77 @@ impl MatchedArch {
             loss_sum / test.len().max(1) as f32,
         )
     }
+
+    /// Detailed evaluation returning predictions, truths, per-sample hidden rates
+    /// (for `StimulusProbe`), and mean firing activity sparsity (`rates / T`).
+    pub fn evaluate_detailed(&self, examples: &[GradientExample]) -> MatchedEvalDetails {
+        let mut correct = 0usize;
+        let mut loss_sum = 0.0f32;
+        let mut predictions = Vec::with_capacity(examples.len());
+        let mut truths = Vec::with_capacity(examples.len());
+        let mut hidden_rates = Vec::with_capacity(examples.len());
+        let mut spike_sum = 0.0f64;
+        let mut slot_count = 0usize;
+        for (x1, x2, y) in examples {
+            let cache = self.forward(x1, x2);
+            let p = sigmoid(cache.logit);
+            loss_sum += bce(p, *y);
+            let pred_bool = p >= 0.5;
+            let truth_bool = *y >= 0.5;
+            if pred_bool == truth_bool {
+                correct += 1;
+            }
+            predictions.push(pred_bool);
+            truths.push(truth_bool);
+            for &r in &cache.rates {
+                spike_sum += f64::from(r);
+                slot_count += T;
+            }
+            hidden_rates.push(cache.rates);
+        }
+        let n = examples.len().max(1) as f32;
+        let activity_sparsity = if slot_count == 0 {
+            0.0
+        } else {
+            (spike_sum / slot_count as f64) as f32
+        };
+        MatchedEvalDetails {
+            accuracy: correct as f32 / n,
+            loss: loss_sum / n,
+            predictions,
+            truths,
+            hidden_rates,
+            activity_sparsity,
+        }
+    }
+
+    /// Number of active parameters for the given forward graph.
+    pub fn parameter_count(&self, forward: MatchedForward) -> usize {
+        self.win.len()
+            + if forward.is_recurrent() {
+                self.wrec.len()
+            } else {
+                0
+            }
+            + self.wout.len()
+            + 1
+    }
+
+    /// Deterministic FNV-1a fingerprint over all weight bit patterns.
+    pub fn parameter_fingerprint(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        for &w in self
+            .win
+            .iter()
+            .chain(self.wrec.iter())
+            .chain(self.wout.iter())
+            .chain(std::iter::once(&self.by))
+        {
+            h ^= w.to_bits() as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
 }
 
 /// Matched-gradient ceiling arm: SuperSpike BPTT on the shared forward.
@@ -290,6 +372,7 @@ impl MatchedArch {
 pub struct MatchedGradient {
     pub(crate) arch: MatchedArch,
     lr: f32,
+    lambda: f32,
 }
 
 impl MatchedGradient {
@@ -298,6 +381,7 @@ impl MatchedGradient {
         Self {
             arch: MatchedArch::new(hidden, beta, seed),
             lr,
+            lambda: 0.0,
         }
     }
 
@@ -308,10 +392,50 @@ impl MatchedGradient {
 
     /// Ceiling arm on an explicitly named graph. See [`MatchedForward`].
     pub fn on(forward: MatchedForward, hidden: usize, lr: f32, beta: f32, seed: u64) -> Self {
+        Self::on_with_decay(forward, hidden, lr, 0.0, beta, seed)
+    }
+
+    /// Ceiling arm on an explicitly named graph with explicit weight decay `lambda`.
+    pub fn on_with_decay(
+        forward: MatchedForward,
+        hidden: usize,
+        lr: f32,
+        lambda: f32,
+        beta: f32,
+        seed: u64,
+    ) -> Self {
         Self {
             arch: MatchedArch::on(forward, hidden, beta, seed),
             lr,
+            lambda,
         }
+    }
+
+    /// Train by BPTT for `epochs` without evaluating.
+    pub fn train_epochs(&mut self, epochs: usize, train: &[GradientExample]) {
+        assert!(!train.is_empty(), "matched gradient needs training data");
+        for _ in 0..epochs {
+            for (x1, x2, y) in train {
+                let cache = self.arch.forward(x1, x2);
+                let dlogit = sigmoid(cache.logit) - *y;
+                self.backward_step(&cache, dlogit);
+            }
+        }
+    }
+
+    /// Detailed evaluation on `examples`.
+    pub fn evaluate_detailed(&self, examples: &[GradientExample]) -> MatchedEvalDetails {
+        self.arch.evaluate_detailed(examples)
+    }
+
+    /// Parameter count for the given forward graph.
+    pub fn parameter_count(&self, forward: MatchedForward) -> usize {
+        self.arch.parameter_count(forward)
+    }
+
+    /// Deterministic parameter fingerprint.
+    pub fn parameter_fingerprint(&self) -> u64 {
+        self.arch.parameter_fingerprint()
     }
 
     /// Train by BPTT and evaluate. Same contract as the other references.
@@ -378,14 +502,26 @@ impl MatchedGradient {
             }
             du_next = du;
         }
-        for (w, dw) in self.arch.win.iter_mut().zip(dwin.iter()) {
-            *w -= self.lr * *dw;
-        }
-        for (w, dw) in self.arch.wrec.iter_mut().zip(dwrec.iter()) {
-            *w -= self.lr * *dw;
-        }
-        for (w, dw) in self.arch.wout.iter_mut().zip(dwout.iter()) {
-            *w -= self.lr * *dw;
+        if self.lambda > 0.0 {
+            for (w, dw) in self.arch.win.iter_mut().zip(dwin.iter()) {
+                *w -= self.lr * *dw + self.lambda * *w;
+            }
+            for (w, dw) in self.arch.wrec.iter_mut().zip(dwrec.iter()) {
+                *w -= self.lr * *dw + self.lambda * *w;
+            }
+            for (w, dw) in self.arch.wout.iter_mut().zip(dwout.iter()) {
+                *w -= self.lr * *dw + self.lambda * *w;
+            }
+        } else {
+            for (w, dw) in self.arch.win.iter_mut().zip(dwin.iter()) {
+                *w -= self.lr * *dw;
+            }
+            for (w, dw) in self.arch.wrec.iter_mut().zip(dwrec.iter()) {
+                *w -= self.lr * *dw;
+            }
+            for (w, dw) in self.arch.wout.iter_mut().zip(dwout.iter()) {
+                *w -= self.lr * *dw;
+            }
         }
         self.arch.by -= self.lr * dby;
     }
@@ -429,6 +565,31 @@ impl MatchedLocal {
             lambda,
             rng: Rng::new(seed ^ 0x3FAC_7012_0000_00F1),
         }
+    }
+
+    /// Train with the local rule for `epochs` without evaluating.
+    pub fn train_epochs(&mut self, epochs: usize, train: &[GradientExample]) {
+        assert!(!train.is_empty(), "matched local needs training data");
+        for _ in 0..epochs {
+            for (x1, x2, y) in train {
+                self.local_step(x1, x2, *y);
+            }
+        }
+    }
+
+    /// Detailed evaluation on `examples`.
+    pub fn evaluate_detailed(&self, examples: &[GradientExample]) -> MatchedEvalDetails {
+        self.arch.evaluate_detailed(examples)
+    }
+
+    /// Parameter count for the given forward graph.
+    pub fn parameter_count(&self, forward: MatchedForward) -> usize {
+        self.arch.parameter_count(forward)
+    }
+
+    /// Deterministic parameter fingerprint.
+    pub fn parameter_fingerprint(&self) -> u64 {
+        self.arch.parameter_fingerprint()
     }
 
     /// Train with the local rule and evaluate. Same contract as the references.

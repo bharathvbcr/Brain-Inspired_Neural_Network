@@ -20,6 +20,7 @@ pub mod instrument_status;
 pub mod logging;
 pub mod mac_probe_config;
 pub mod match_config;
+pub mod matched_grid_tuner;
 pub mod mech_config;
 #[cfg(feature = "plots")]
 pub mod paper_figures;
@@ -86,8 +87,8 @@ pub use credit_depth_dense::{
     credit_depth_chance, credit_depth_examples, credit_depth_input_width,
 };
 pub use dfa_match_config::{
-    DfaMatchConfig, C1_DFA_CHANCE_BASELINE, C1_DFA_EXPERIMENT, C1_DFA_HASH_PREFIX,
-    C1_DFA_PROTOCOL_VERSION,
+    DfaMatchConfig, C1_DFA_CHANCE_BASELINE, C1_DFA_EXPERIMENT, C1_DFA_GRID_EXPERIMENT,
+    C1_DFA_GRID_PROTOCOL_VERSION, C1_DFA_HASH_PREFIX, C1_DFA_PROTOCOL_VERSION,
 };
 pub use dfa_spike_config::{
     DfaSpikeArm, DfaSpikeConfig, DFA_SPIKE_CHANCE_BASELINE, DFA_SPIKE_EXPERIMENT,
@@ -127,9 +128,16 @@ pub use mac_probe_config::{
     MICRO_ACTIVITY_MAX, MICRO_ACTIVITY_MIN, MICRO_MAX_FAN_OUT, MICRO_TARGET_ACTIVITY,
 };
 pub use match_config::{
-    MatchConfig, C1_MATCH_CHANCE_BASELINE, C1_MATCH_EXPERIMENT, C1_MATCH_HASH_PREFIX,
-    C1_MATCH_PROTOCOL_VERSION, C1_MATCH_UNDERTRAIN_EPOCH_MULT, C1_MATCH_UNDERTRAIN_EXPERIMENT,
+    MatchConfig, C1_MATCH_CHANCE_BASELINE, C1_MATCH_EXPERIMENT, C1_MATCH_GRID_EXPERIMENT,
+    C1_MATCH_GRID_PROTOCOL_VERSION, C1_MATCH_HASH_PREFIX, C1_MATCH_PROTOCOL_VERSION,
+    C1_MATCH_UNDERTRAIN_EPOCH_MULT, C1_MATCH_UNDERTRAIN_EXPERIMENT,
     C1_MATCH_UNDERTRAIN_PROTOCOL_VERSION,
+};
+pub use matched_grid_tuner::{
+    build_binary_readout_audit, dense_grid_work_ceiling, dense_model_work, partition_nested_split,
+    verify_matched_contracts, ArmBudgetContract, CandidateEval, GridPoint, HyperparamGrid,
+    MatchedGridComparisonReport, MatchedGridTuner, NestedSplit, SeedSelectionOutcome, TestEval,
+    TunedArmSummary,
 };
 pub use mech_config::{
     MechConfig, C1_MECH_EXPERIMENT, C1_MECH_HASH_PREFIX, C1_MECH_PROTOCOL_VERSION,
@@ -143,8 +151,8 @@ pub use r2_credit_config::{
 };
 pub use replay::{ReplayExport, ReplayGroup, ReplayTrial, REPLAY_FORMAT, REPLAY_OUT_ENV};
 pub use rl_match_config::{
-    RlMatchConfig, C1_RL_CHANCE_BASELINE, C1_RL_EXPERIMENT, C1_RL_HASH_PREFIX, C1_RL_PRIMARY_ARM,
-    C1_RL_PROTOCOL_VERSION,
+    RlMatchConfig, C1_RL_CHANCE_BASELINE, C1_RL_EXPERIMENT, C1_RL_GRID_EXPERIMENT,
+    C1_RL_GRID_PROTOCOL_VERSION, C1_RL_HASH_PREFIX, C1_RL_PRIMARY_ARM, C1_RL_PROTOCOL_VERSION,
 };
 pub use runner::{
     freeze_trials, mean, mean_or_nan, mean_var, samples_to_dense_temporal_examples,

@@ -66,8 +66,8 @@ pub use matched_dfa_baseline::{
 };
 pub use matched_eventprop_baseline::{MatchedEventProp, MATCHED_EVENTPROP_LABEL};
 pub use matched_local_baseline::{
-    MatchedArch, MatchedForward, MatchedGradient, MatchedLocal, DEFAULT_MATCHED_BETA,
-    MATCHED_GRADIENT_LABEL, MATCHED_INPUT_SCALE, MATCHED_LOCAL_LABEL,
+    MatchedArch, MatchedEvalDetails, MatchedForward, MatchedGradient, MatchedLocal,
+    DEFAULT_MATCHED_BETA, MATCHED_GRADIENT_LABEL, MATCHED_INPUT_SCALE, MATCHED_LOCAL_LABEL,
 };
 pub use matched_mech_baseline::{
     run_mech_diagnostic, MechArmMetrics, MechDiagnosticReport, MECH_ARM_BROADCAST_PM1,
@@ -84,10 +84,11 @@ pub use numerics::{Numerics, BLAS_UNAVAILABLE};
 pub use pruning::{prune, PruneReport, PruningStrategy};
 pub use scan_training::{forward_scan_training, ScanTrainingTrace};
 pub use shared_bptt::{
-    mean_step_rms, random_feedback, train_bptt, train_bptt_sgd, train_feedback,
-    train_learned_feedback, train_learned_feedback_adam, Adam, DenseTemporalExample,
-    NonFiniteGradient, SharedForward, SharedGradients, SharedTemporalNet, StepDiagnostics,
-    ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_LR, GRADIENT_CLIP_NORM, SHARED_BPTT_LABEL,
+    mean_step_rms, random_feedback, train_bptt, train_bptt_sgd, train_bptt_sgd_with_decay,
+    train_bptt_with_hyperparams, train_feedback, train_feedback_with_decay, train_learned_feedback,
+    train_learned_feedback_adam, Adam, DenseTemporalExample, NonFiniteGradient, SharedForward,
+    SharedGradients, SharedTemporalNet, StepDiagnostics, ADAM_BETA1, ADAM_BETA2, ADAM_EPS, ADAM_LR,
+    GRADIENT_CLIP_NORM, SHARED_BPTT_LABEL,
 };
 pub use shd_alif::{
     shuffle_labels, AlifEval, ShdAlifArch, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ACTIVITY_MAX,

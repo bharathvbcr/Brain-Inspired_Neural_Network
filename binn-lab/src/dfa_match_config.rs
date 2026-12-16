@@ -7,11 +7,18 @@
 //! Does **not** reopen `c1-118207fbc3eaba53`. G2 thresholds unchanged.
 
 use crate::match_config::FORWARD_HASH_TAG;
+use crate::matched_grid_tuner::HyperparamGrid;
 use crate::Config;
 use binn_learn::MatchedForward;
 
 /// Protocol version for the matched-architecture DFA recipe.
 pub const C1_DFA_PROTOCOL_VERSION: u64 = 5;
+
+/// Protocol version for the opt-in matched-grid C1-DFA suite.
+pub const C1_DFA_GRID_PROTOCOL_VERSION: u64 = 32;
+
+/// Experiment name for the opt-in matched-grid C1-DFA preset.
+pub const C1_DFA_GRID_EXPERIMENT: &str = "c1-dfa-grid";
 
 /// Experiment name hashed into the scientific preset.
 pub const C1_DFA_EXPERIMENT: &str = "c1-dfa";
@@ -45,6 +52,9 @@ pub struct DfaMatchConfig {
     /// named so that a number can be read without consulting the source, and
     /// so that the same arm can be run on the other graph.
     pub forward: MatchedForward,
+    /// Optional preregistered hyperparameter grid for opt-in matched-grid tuning.
+    /// `None` preserves legacy fixed-schedule presets and hashes verbatim.
+    pub grid: Option<HyperparamGrid>,
 }
 
 impl DfaMatchConfig {
@@ -66,6 +76,7 @@ impl DfaMatchConfig {
             scientific_n_seeds: 20,
             quick: false,
             forward: DFAMATCHCONFIG_DEFAULT_FORWARD,
+            grid: None,
             base,
         }
     }
@@ -85,8 +96,43 @@ impl DfaMatchConfig {
         c
     }
 
+    /// Opt-in protocol 32: scientific matched-grid DFA tuning with nested validation.
+    pub fn matched_grid() -> Self {
+        let mut c = Self::scientific();
+        c.base.experiment = C1_DFA_GRID_EXPERIMENT.into();
+        c.base.master_seed = 0xC1D5_6A1D_0032;
+        c.protocol_version = C1_DFA_GRID_PROTOCOL_VERSION;
+        c.grid = Some(HyperparamGrid::c1_matched_default());
+        c
+    }
+
+    /// Opt-in protocol 32 quick/PILOT matched-grid DFA schedule.
+    pub fn matched_grid_quick() -> Self {
+        let mut c = Self::quick();
+        c.base.experiment = format!("{C1_DFA_GRID_EXPERIMENT}-quick");
+        c.base.master_seed = 0xC1D5_6A1D_D332;
+        c.protocol_version = C1_DFA_GRID_PROTOCOL_VERSION;
+        c.base.n_seeds = 3;
+        c.base.n_train = 32;
+        c.base.n_test = 16;
+        c.base.n_hidden = 64;
+        c.grid = Some(HyperparamGrid::c1_matched_quick());
+        c
+    }
+
+    /// True when this config enables opt-in matched-grid tuning.
+    #[inline]
+    pub fn is_matched_grid(&self) -> bool {
+        self.grid.is_some()
+    }
+
     pub fn known_presets() -> Vec<Self> {
-        vec![Self::scientific(), Self::quick()]
+        vec![
+            Self::scientific(),
+            Self::quick(),
+            Self::matched_grid(),
+            Self::matched_grid_quick(),
+        ]
     }
 
     /// Stable hash over protocol 5 + all public scientific fields.
@@ -138,6 +184,9 @@ impl DfaMatchConfig {
         mix(&mut h, FORWARD_HASH_TAG);
         mix(&mut h, u64::from(self.forward.is_recurrent()));
         mix(&mut h, binn_learn::MATCHED_INPUT_SCALE.to_bits() as u64);
+        if let Some(grid) = &self.grid {
+            grid.hash_into(&mut h);
+        }
         h
     }
 
@@ -242,5 +291,27 @@ mod tests {
             let hash = preset.hash_string();
             assert_eq!(DfaMatchConfig::from_hash(&hash).as_ref(), Some(&preset));
         }
+    }
+
+    #[test]
+    fn matched_grid_preset_has_fresh_hash_and_resolves() {
+        let grid_sci = DfaMatchConfig::matched_grid();
+        let grid_quick = DfaMatchConfig::matched_grid_quick();
+        assert_eq!(grid_sci.protocol_version, C1_DFA_GRID_PROTOCOL_VERSION);
+        assert!(grid_sci.is_matched_grid());
+        assert!(grid_quick.is_matched_grid());
+        assert_ne!(
+            grid_sci.hash_string(),
+            DfaMatchConfig::scientific().hash_string()
+        );
+        assert_ne!(grid_sci.hash_string(), grid_quick.hash_string());
+        assert_eq!(
+            DfaMatchConfig::from_hash(&grid_sci.hash_string()).as_ref(),
+            Some(&grid_sci)
+        );
+        assert_eq!(
+            DfaMatchConfig::from_hash(&grid_quick.hash_string()).as_ref(),
+            Some(&grid_quick)
+        );
     }
 }

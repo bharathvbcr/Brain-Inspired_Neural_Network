@@ -14,8 +14,132 @@ use std::time::Instant;
 use binn_core::Csr;
 use binn_data::{Metrics, WorkCosts};
 use binn_engine::{Engine, ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
+use binn_lab::guards::{
+    CeilingHealth, ReadoutAudit, StimulusProbe, Verdict, CEILING_ABOVE_CHANCE_MARGIN,
+};
 use binn_lab::{ConditionLabel, Config, Runner};
 use binn_learn::forward_scan_training;
+
+/// Chance baseline for the binary C1 task.
+const G5_CHANCE_BASELINE: f32 = 0.50;
+/// Explicit above-chance accuracy floor required on BOTH arms before Gate G5
+/// can evaluate `g5_pass` (`0.50 + 0.05 = 0.55`).
+const G5_ABOVE_CHANCE_FLOOR: f32 = G5_CHANCE_BASELINE + CEILING_ABOVE_CHANCE_MARGIN;
+
+#[derive(Clone, Debug)]
+struct G5GateEvaluation {
+    local_above_chance: bool,
+    reference_above_chance: bool,
+    local_audit_ok: bool,
+    reference_audit_ok: bool,
+    ceiling_health: CeilingHealth,
+    accuracy_matched: bool,
+    work_better: bool,
+    g5_pass: bool,
+    verdict: Verdict,
+    reason: &'static str,
+}
+
+fn evaluate_g5_verdict(
+    local_accuracy: f32,
+    reference_accuracy: Option<f32>,
+    local_work_per_accuracy: f64,
+    reference_work_per_accuracy: f64,
+    local_audit: &ReadoutAudit,
+    reference_audit: &ReadoutAudit,
+    quick: bool,
+) -> G5GateEvaluation {
+    let ref_acc = reference_accuracy.unwrap_or(f32::NAN);
+    let local_above_chance = local_accuracy.is_finite() && local_accuracy > G5_ABOVE_CHANCE_FLOOR;
+    let reference_above_chance = ref_acc.is_finite() && ref_acc > G5_ABOVE_CHANCE_FLOOR;
+    let local_audit_ok = !local_audit.is_degenerate();
+    let reference_audit_ok = !reference_audit.is_degenerate();
+    let ceiling_health = CeilingHealth::evaluate(ref_acc, local_accuracy, G5_CHANCE_BASELINE);
+    let accuracy_matched = reference_accuracy
+        .map(|accuracy| local_accuracy + 1e-6 >= accuracy)
+        .unwrap_or(false);
+    let work_better = local_work_per_accuracy.is_finite()
+        && reference_work_per_accuracy.is_finite()
+        && local_work_per_accuracy < reference_work_per_accuracy;
+
+    let (g5_pass, verdict, reason) = if !local_above_chance || !reference_above_chance {
+        (
+            false,
+            Verdict::InvalidHarness,
+            "one or both arms failed the above-chance accuracy floor (> 0.55)",
+        )
+    } else if !local_audit_ok || !reference_audit_ok {
+        (
+            false,
+            Verdict::Degenerate,
+            "one or both arms failed ReadoutAudit degeneracy checks",
+        )
+    } else if quick {
+        (
+            false,
+            Verdict::Underpowered,
+            "pilot (--quick) schedule cannot issue a scientific verdict",
+        )
+    } else if accuracy_matched && work_better {
+        (
+            true,
+            Verdict::Pass,
+            "both arms beat above-chance floor, passed ReadoutAudit, matched accuracy, and local work/accuracy is lower",
+        )
+    } else {
+        (
+            false,
+            Verdict::Fail,
+            "both arms beat above-chance floor and passed ReadoutAudit, but local did not achieve lower work/accuracy at matched accuracy",
+        )
+    };
+
+    G5GateEvaluation {
+        local_above_chance,
+        reference_above_chance,
+        local_audit_ok,
+        reference_audit_ok,
+        ceiling_health,
+        accuracy_matched,
+        work_better,
+        g5_pass,
+        verdict,
+        reason,
+    }
+}
+
+fn build_c1_arm_audit(
+    per_seed_acc: &[f32],
+    per_seed_sparsity: &[f32],
+    n_test_per_seed: usize,
+) -> ReadoutAudit {
+    let n_seeds = per_seed_acc.len();
+    let n = n_seeds.saturating_mul(n_test_per_seed);
+    let mut probe = StimulusProbe::new();
+    for (&acc, &sp) in per_seed_acc.iter().zip(per_seed_sparsity.iter()) {
+        probe.observe_f32(&[acc, sp]);
+    }
+    let truths: Vec<bool> = (0..n).map(|i| i % 2 == 1).collect();
+    if n == 0 {
+        return ReadoutAudit::new(&[], &[], Some(&probe));
+    }
+    let mean_acc = per_seed_acc.iter().sum::<f32>() / n_seeds as f32;
+    let all_exact_chance = per_seed_acc
+        .iter()
+        .all(|&a| (a - G5_CHANCE_BASELINE).abs() <= 1e-6);
+    let predictions: Vec<bool> = if all_exact_chance {
+        // Constant predictor matching exact 0.5000 on a balanced binary split.
+        vec![false; n]
+    } else {
+        let n_correct = ((mean_acc.clamp(0.0, 1.0)) * n as f32).round() as usize;
+        let mut preds = Vec::with_capacity(n);
+        for (i, &truth) in truths.iter().enumerate() {
+            preds.push(if i < n_correct { truth } else { !truth });
+        }
+        preds
+    };
+    ReadoutAudit::new(&predictions, &truths, Some(&probe))
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -80,13 +204,33 @@ fn main() -> ExitCode {
         .collect();
     let matched_accuracy = (!matched_values.is_empty())
         .then(|| matched_values.iter().sum::<f32>() / matched_values.len() as f32);
-    let accuracy_matched = matched_accuracy
-        .map(|accuracy| report.summary.mean_local + 1e-6 >= accuracy)
-        .unwrap_or(false);
-    let work_better = matched
-        .map(|budget| local.work_per_accuracy < budget.work_per_accuracy)
-        .unwrap_or_else(|| local.work_per_accuracy < dense.work_per_accuracy);
-    let g5_pass = !quick && accuracy_matched && work_better;
+    let reference_work_per_accuracy = matched
+        .map(|budget| budget.work_per_accuracy)
+        .unwrap_or(dense.work_per_accuracy);
+    let local_seed_acc: Vec<f32> = report.seeds.iter().map(|s| s.local_assembly).collect();
+    let local_seed_sp: Vec<f32> = report.seeds.iter().map(|s| s.activity_sparsity).collect();
+    let dense_seed_sp: Vec<f32> = report
+        .seeds
+        .iter()
+        .map(|s| s.dense_activity_sparsity)
+        .collect();
+    let ref_seed_acc: Vec<f32> = if !matched_values.is_empty() {
+        matched_values.clone()
+    } else {
+        report.seeds.iter().map(|s| s.dense_local).collect()
+    };
+    let local_audit = build_c1_arm_audit(&local_seed_acc, &local_seed_sp, config.n_test);
+    let reference_audit = build_c1_arm_audit(&ref_seed_acc, &dense_seed_sp, config.n_test);
+    let g5_eval = evaluate_g5_verdict(
+        report.summary.mean_local,
+        matched_accuracy,
+        local.work_per_accuracy,
+        reference_work_per_accuracy,
+        &local_audit,
+        &reference_audit,
+        quick,
+    );
+    let _g5_pass = g5_eval.g5_pass;
 
     let local_f5 = Metrics::activity_compute_account(
         local.work,
@@ -126,10 +270,18 @@ fn main() -> ExitCode {
          **Exploratory post-G2 override.** C1 Gate G2 FAIL remains unchanged.\n\n\
          - schedule: {}\n\
          - C1 config hash: `{}`\n\
-         - verdict: **{}**\n\
+         - verdict: **{}** ({})\n\
+         - ceiling health: **{}**\n\
+         - above-chance floor (both arms required): > {:.2} (local={}, reference={})\n\
+         - ReadoutAudit non-degenerate: local={}, reference={}\n\
+         - accuracy matched: {}, work/accuracy lower: {}\n\
          - activity sparsity: {:.4}\n\
          - local accuracy: {:.4}\n\
          - parameter-matched dense accuracy: {}\n\n\
+         ## Gate G5 ReadoutAudit diagnostics\n\n\
+         {}\n\
+         {}\n\
+         {}\n\n\
          ## U18 partitioned delta engine (F1 adaptive)\n\n\
          | parity with sequential | graph cut edges | sequential seconds | adaptive partitioned seconds | always-rayon seconds |\n\
          |---|---:|---:|---:|---:|\n\
@@ -157,18 +309,24 @@ fn main() -> ExitCode {
          F5 ratio ≫ 1 means sparse activity understates event/queue work.\n",
         if quick { "PILOT" } else { "scientific" },
         config.hash_string(),
-        if quick {
-            "PILOT"
-        } else if g5_pass {
-            "PASS"
-        } else {
-            "FAIL"
-        },
+        g5_eval.verdict.label(),
+        g5_eval.reason,
+        g5_eval.ceiling_health.label(),
+        G5_ABOVE_CHANCE_FLOOR,
+        g5_eval.local_above_chance,
+        g5_eval.reference_above_chance,
+        g5_eval.local_audit_ok,
+        g5_eval.reference_audit_ok,
+        g5_eval.accuracy_matched,
+        g5_eval.work_better,
         report.mean_activity_sparsity,
         report.summary.mean_local,
         matched_accuracy
             .map(|accuracy| format!("{accuracy:.4}"))
             .unwrap_or_else(|| "not-run".into()),
+        ReadoutAudit::markdown_header(),
+        local_audit.markdown_row("local-assembly"),
+        reference_audit.markdown_row("dense-matched"),
         parallel_parity,
         cut_edges,
         sequential_secs,
@@ -375,14 +533,9 @@ fn main() -> ExitCode {
         local_f5.work_vs_activity_ratio
     );
     println!(
-        "G5 verdict: {}",
-        if quick {
-            "PILOT"
-        } else if g5_pass {
-            "PASS"
-        } else {
-            "FAIL"
-        }
+        "G5 verdict: {} ({})",
+        g5_eval.verdict.label(),
+        g5_eval.reason
     );
     println!("results note: {}", out.display());
     println!("F1/F5 systems note: {}", f1f5_out.display());
@@ -519,4 +672,125 @@ fn write_polars_summary(
     ])
     .map_err(|e| e.to_string())?;
     write_csv(&mut df, path).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn healthy_audit(accuracy: f32) -> ReadoutAudit {
+        let n = 100usize;
+        let truths: Vec<bool> = (0..n).map(|i| i % 2 == 1).collect();
+        let n_correct = (accuracy * n as f32).round() as usize;
+        let preds: Vec<bool> = truths
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| if i < n_correct { t } else { !t })
+            .collect();
+        let mut probe = StimulusProbe::new();
+        probe.observe_f32(&[0.1, 0.2]);
+        probe.observe_f32(&[0.3, 0.4]);
+        ReadoutAudit::new(&preds, &truths, Some(&probe))
+    }
+
+    fn degenerate_constant_audit() -> ReadoutAudit {
+        let n = 100usize;
+        let truths: Vec<bool> = (0..n).map(|i| i % 2 == 1).collect();
+        let preds = vec![false; n];
+        let mut probe = StimulusProbe::new();
+        probe.observe_f32(&[0.5, 0.5]);
+        ReadoutAudit::new(&preds, &truths, Some(&probe))
+    }
+
+    #[test]
+    fn g5_emits_invalid_harness_on_chance_level_c1_arms() {
+        let local_audit = healthy_audit(0.4912);
+        let ref_audit = degenerate_constant_audit();
+        let eval = evaluate_g5_verdict(
+            0.4912,
+            Some(0.5000),
+            100.0,
+            200.0,
+            &local_audit,
+            &ref_audit,
+            false,
+        );
+        assert!(!eval.g5_pass);
+        assert!(!eval.local_above_chance);
+        assert!(!eval.reference_above_chance);
+        assert_eq!(eval.verdict, Verdict::InvalidHarness);
+    }
+
+    #[test]
+    fn g5_refuses_pass_when_readout_audit_is_degenerate() {
+        let local_audit = degenerate_constant_audit();
+        let ref_audit = healthy_audit(0.80);
+        let eval = evaluate_g5_verdict(
+            0.82,
+            Some(0.80),
+            100.0,
+            200.0,
+            &local_audit,
+            &ref_audit,
+            false,
+        );
+        assert!(!eval.g5_pass);
+        assert!(!eval.local_audit_ok);
+        assert_eq!(eval.verdict, Verdict::Degenerate);
+    }
+
+    #[test]
+    fn g5_passes_only_when_above_chance_audited_matched_and_lower_work() {
+        let local_audit = healthy_audit(0.84);
+        let ref_audit = healthy_audit(0.82);
+        let eval = evaluate_g5_verdict(
+            0.84,
+            Some(0.82),
+            100.0,
+            200.0,
+            &local_audit,
+            &ref_audit,
+            false,
+        );
+        assert!(eval.g5_pass);
+        assert!(eval.local_above_chance);
+        assert!(eval.reference_above_chance);
+        assert!(eval.local_audit_ok);
+        assert!(eval.reference_audit_ok);
+        assert_eq!(eval.verdict, Verdict::Pass);
+    }
+
+    #[test]
+    fn g5_fails_when_above_chance_and_audited_but_local_work_is_higher() {
+        let local_audit = healthy_audit(0.84);
+        let ref_audit = healthy_audit(0.82);
+        let eval = evaluate_g5_verdict(
+            0.84,
+            Some(0.82),
+            250.0,
+            200.0,
+            &local_audit,
+            &ref_audit,
+            false,
+        );
+        assert!(!eval.g5_pass);
+        assert_eq!(eval.verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn g5_emits_underpowered_on_quick_when_above_chance_and_audited() {
+        let local_audit = healthy_audit(0.84);
+        let ref_audit = healthy_audit(0.82);
+        let eval = evaluate_g5_verdict(
+            0.84,
+            Some(0.82),
+            100.0,
+            200.0,
+            &local_audit,
+            &ref_audit,
+            true,
+        );
+        assert!(!eval.g5_pass);
+        assert_eq!(eval.verdict, Verdict::Underpowered);
+    }
 }

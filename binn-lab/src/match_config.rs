@@ -4,11 +4,18 @@
 //! mints a fresh `c1-match-*` hash and does **not** reopen
 //! `c1-118207fbc3eaba53`. Chance baseline for `gap_closed_matched` is 0.5.
 
+use crate::matched_grid_tuner::HyperparamGrid;
 use crate::Config;
 use binn_learn::MatchedForward;
 
 /// Protocol version for the matched-architecture confound control.
 pub const C1_MATCH_PROTOCOL_VERSION: u64 = 4;
+
+/// Protocol version for the opt-in matched-grid C1-MATCH suite.
+pub const C1_MATCH_GRID_PROTOCOL_VERSION: u64 = 31;
+
+/// Experiment name for the opt-in matched-grid C1-MATCH preset.
+pub const C1_MATCH_GRID_EXPERIMENT: &str = "c1-match-grid";
 
 /// Matched three-factor undertraining adversarial (protocol 22).
 ///
@@ -60,6 +67,9 @@ pub struct MatchConfig {
     /// named so that a number can be read without consulting the source, and
     /// so that the same arm can be run on the other graph.
     pub forward: MatchedForward,
+    /// Optional preregistered hyperparameter grid for opt-in matched-grid tuning.
+    /// `None` preserves legacy fixed-schedule presets and hashes verbatim.
+    pub grid: Option<HyperparamGrid>,
 }
 
 impl MatchConfig {
@@ -78,6 +88,7 @@ impl MatchConfig {
             scientific_n_seeds: 20,
             quick: false,
             forward: MATCHCONFIG_DEFAULT_FORWARD,
+            grid: None,
             base,
         }
     }
@@ -131,12 +142,43 @@ impl MatchConfig {
                 .starts_with(C1_MATCH_UNDERTRAIN_EXPERIMENT)
     }
 
+    /// Opt-in protocol 31: scientific matched-grid tuning with nested validation.
+    pub fn matched_grid() -> Self {
+        let mut c = Self::scientific();
+        c.base.experiment = C1_MATCH_GRID_EXPERIMENT.into();
+        c.base.master_seed = 0xC1A4_6A1D_0031;
+        c.protocol_version = C1_MATCH_GRID_PROTOCOL_VERSION;
+        c.grid = Some(HyperparamGrid::c1_matched_default());
+        c
+    }
+
+    /// Opt-in protocol 31 quick/PILOT matched-grid schedule.
+    pub fn matched_grid_quick() -> Self {
+        let mut c = Self::quick();
+        c.base.experiment = format!("{C1_MATCH_GRID_EXPERIMENT}-quick");
+        c.base.master_seed = 0xC1A4_6A1D_D331;
+        c.protocol_version = C1_MATCH_GRID_PROTOCOL_VERSION;
+        c.base.n_seeds = 3;
+        c.base.n_train = 32;
+        c.base.n_test = 16;
+        c.grid = Some(HyperparamGrid::c1_matched_quick());
+        c
+    }
+
+    /// True when this config enables opt-in matched-grid tuning.
+    #[inline]
+    pub fn is_matched_grid(&self) -> bool {
+        self.grid.is_some()
+    }
+
     pub fn known_presets() -> Vec<Self> {
         vec![
             Self::scientific(),
             Self::quick(),
             Self::undertrain_epochs(),
             Self::undertrain_epochs_quick(),
+            Self::matched_grid(),
+            Self::matched_grid_quick(),
         ]
     }
 
@@ -189,6 +231,9 @@ impl MatchConfig {
         mix(&mut h, FORWARD_HASH_TAG);
         mix(&mut h, u64::from(self.forward.is_recurrent()));
         mix(&mut h, binn_learn::MATCHED_INPUT_SCALE.to_bits() as u64);
+        if let Some(grid) = &self.grid {
+            grid.hash_into(&mut h);
+        }
         h
     }
 
@@ -310,5 +355,27 @@ mod tests {
             let hash = preset.hash_string();
             assert_eq!(MatchConfig::from_hash(&hash).as_ref(), Some(&preset));
         }
+    }
+
+    #[test]
+    fn matched_grid_preset_has_fresh_hash_and_resolves() {
+        let grid_sci = MatchConfig::matched_grid();
+        let grid_quick = MatchConfig::matched_grid_quick();
+        assert_eq!(grid_sci.protocol_version, C1_MATCH_GRID_PROTOCOL_VERSION);
+        assert!(grid_sci.is_matched_grid());
+        assert!(grid_quick.is_matched_grid());
+        assert_ne!(
+            grid_sci.hash_string(),
+            MatchConfig::scientific().hash_string()
+        );
+        assert_ne!(grid_sci.hash_string(), grid_quick.hash_string());
+        assert_eq!(
+            MatchConfig::from_hash(&grid_sci.hash_string()).as_ref(),
+            Some(&grid_sci)
+        );
+        assert_eq!(
+            MatchConfig::from_hash(&grid_quick.hash_string()).as_ref(),
+            Some(&grid_quick)
+        );
     }
 }
