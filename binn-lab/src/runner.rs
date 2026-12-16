@@ -1716,6 +1716,8 @@ fn run_spiking_condition(
                     t1: eng.time(),
                     correct: None,
                 });
+            } else {
+                eng.compact_spikes();
             }
             t_cursor = eng.time() + 20;
             if let Some(w) = mean_readout_weight_indexed(&eng.edge_w, &readout_edges) {
@@ -1807,6 +1809,8 @@ fn run_spiking_condition(
                 t1: eng.time(),
                 correct: Some(pred_ok),
             });
+        } else {
+            eng.compact_spikes();
         }
         t_cursor = eng.time() + 20;
     }
@@ -2079,6 +2083,7 @@ fn run_trial(
     mut trace: Option<&mut TraceTrialHook<'_>>,
 ) -> (bool, SparsitySample, TrialWork) {
     // True temporal input: encode every frame (no peak collapse).
+    let trial_spike_start = eng.spikes().total_len();
     let frame_stride = enc.max_delay().saturating_add(1);
     let hidden_range = area.cells.clone();
     let saved_thresholds: Option<Vec<f32>> = if hidden_range
@@ -2146,7 +2151,7 @@ fn run_trial(
         let selection_until = latest_input_at
             .checked_add(eng.max_synaptic_delay().max(1))
             .expect("selection window overflow");
-        let _ = eng.step_until(selection_until);
+        let _ = eng.step_until_slice(selection_until);
 
         let scores: Vec<(CellId, f32)> = if spike_count_wta {
             // Calibrated natural-spiking: LIF reset zeroes residual membrane of
@@ -2155,7 +2160,8 @@ fn run_trial(
             let mut counts = vec![0u32; hidden_range.len()];
             let hidden_lo = hidden_range.start;
             let hidden_hi = hidden_range.end;
-            for sp in eng.spikes().as_slice() {
+            let (trial_spikes, _) = eng.spikes().since_cursor(trial_spike_start);
+            for sp in trial_spikes {
                 if sp.t > t0
                     && sp.t <= selection_until
                     && sp.cell >= hidden_lo
@@ -2266,10 +2272,13 @@ fn run_trial(
     let readout_until = winner_at
         .checked_add(eng.max_synaptic_delay().max(1) + 4)
         .expect("readout horizon overflow");
-    let produced = eng.step_until(readout_until);
-
-    let fired_0 = produced.as_slice().iter().any(|sp| sp.cell == readout_0);
-    let fired_1 = produced.as_slice().iter().any(|sp| sp.cell == readout_1);
+    let (fired_0, fired_1) = {
+        let produced = eng.step_until_slice(readout_until);
+        (
+            produced.iter().any(|sp| sp.cell == readout_0),
+            produced.iter().any(|sp| sp.cell == readout_1),
+        )
+    };
     let charge_0 = eng.last_step_charge(readout_0);
     let charge_1 = eng.last_step_charge(readout_1);
 
@@ -2338,7 +2347,7 @@ fn run_trial(
         let until_sel = action_at
             .checked_add(delay)
             .expect("selected horizon overflow");
-        let _ = eng.step_until(until_sel);
+        let _ = eng.step_until_slice(until_sel);
         let w_before = if trace.as_ref().is_some_and(|h| h.record_elig) {
             Some(eng.edge_w.clone())
         } else {
@@ -2384,7 +2393,7 @@ fn run_trial(
             let until_tgt = target_at
                 .checked_add(delay)
                 .expect("target horizon overflow");
-            let _ = eng.step_until(until_tgt);
+            let _ = eng.step_until_slice(until_tgt);
             if reinforce_fb.is_some() || dfa_live_fb.is_some() {
                 if let Some(fb) = reinforce_fb {
                     if structured_target_teach {
@@ -2431,7 +2440,7 @@ fn run_trial(
         let until = action_at
             .checked_add(delay)
             .expect("trial horizon overflow");
-        let _ = eng.step_until(until);
+        let _ = eng.step_until_slice(until);
     }
 
     if trial_isolation {
@@ -2459,7 +2468,8 @@ fn run_trial(
         if hook.record_spikes_kwta {
             hook.recorder
                 .emit_stimulus(hook.trial, label, t0, t1, hook.phase);
-            for sp in eng.spikes().as_slice() {
+            let (trial_spikes, _) = eng.spikes().since_cursor(trial_spike_start);
+            for sp in trial_spikes {
                 if sp.t >= t0 && sp.t <= t1 {
                     hook.recorder.emit_spike(sp.t, sp.cell, hook.trial);
                 }

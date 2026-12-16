@@ -193,12 +193,8 @@ impl ThreeFactor {
 
         if self.pending_candidates.is_empty() {
             let (spike_log, conn, conn_rev, syn) = engine.spikes_and_topology_with_syn_mut();
-            let spikes = spike_log.as_slice();
-            if self.spike_cursor > spikes.len() {
-                self.spike_cursor = 0;
-            }
-            let tail = &spikes[self.spike_cursor..];
-            self.spike_cursor = spikes.len();
+            let (tail, next_cursor) = spike_log.since_cursor(self.spike_cursor);
+            self.spike_cursor = next_cursor;
             if tail.windows(2).all(|w| w[0].t <= w[1].t) {
                 for sp in tail {
                     apply_spike_stdp(
@@ -222,18 +218,12 @@ impl ThreeFactor {
             return;
         }
 
-        let spikes = engine.spikes().as_slice();
-        if self.spike_cursor > spikes.len() {
-            self.spike_cursor = 0;
-        }
+        let (tail, next_cursor) = engine.spikes().since_cursor(self.spike_cursor);
         // Copy new spike identities so we can mutably borrow synapses next.
         // Sort by time so per-synapse lazy decay sees events chronologically.
-        let mut new_spikes: Vec<(CellId, Tick)> = spikes[self.spike_cursor..]
-            .iter()
-            .map(|sp| (sp.cell, sp.t))
-            .collect();
+        let mut new_spikes: Vec<(CellId, Tick)> = tail.iter().map(|sp| (sp.cell, sp.t)).collect();
         new_spikes.sort_by_key(|&(_, t)| t);
-        self.spike_cursor = spikes.len();
+        self.spike_cursor = next_cursor;
         let (_, conn, conn_rev, syn) = engine.spikes_and_topology_with_syn_mut();
 
         // Near-miss deposits are interleaved into the same chronological stream
@@ -562,7 +552,7 @@ pub fn run_coincidence_trial(
     engine.inject(0, 0, t0);
     engine.inject(1, 0, t0 + 1);
     engine.inject(2, 0, t0 + 2);
-    engine.step_until(t0 + 5);
+    let _ = engine.step_until_slice(t0 + 5);
     learner.update(engine, m);
 }
 
@@ -1253,5 +1243,63 @@ mod tests {
         learner.apply_weights(&mut fast_nan, &nan_mod, 25);
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
+    }
+
+    #[test]
+    fn three_factor_absorb_spikes_identical_across_compaction() {
+        let make_pair = || {
+            let conn = Csr::from_adjacency(&[vec![1, 2], vec![2], vec![]]);
+            let weights = vec![0.3f32; conn.nnz()];
+            let mut eng = Engine::with_cells(3);
+            eng.set_connectivity(conn, weights);
+            let learner = ThreeFactor::new(0.2, 0.01, 25.0);
+            (eng, learner)
+        };
+
+        let (mut uncompacted, mut l_uncompacted) = make_pair();
+        let (mut compacted, mut l_compacted) = make_pair();
+
+        for trial in 0..8u64 {
+            let t0 = trial * 30 + 2;
+            for eng in [&mut uncompacted, &mut compacted] {
+                eng.force_spike(0, t0);
+                eng.force_spike(1, t0 + 3);
+                eng.force_spike(2, t0 + 6);
+                let _ = eng.step_until_slice(t0 + 12);
+            }
+            if trial % 2 == 1 {
+                let cand = [CandidateSpike {
+                    cell: 2,
+                    t: t0 + 4,
+                    scale: 0.5,
+                }];
+                l_uncompacted.queue_candidate_spikes(cand);
+                l_compacted.queue_candidate_spikes(cand);
+            }
+            let reward = if trial % 3 == 0 { -1.0 } else { 1.0 };
+            l_uncompacted.update(&mut uncompacted, Modulators::reward(reward));
+            l_compacted.update(&mut compacted, Modulators::reward(reward));
+            compacted.compact_spikes();
+
+            let u_w: Vec<u32> = uncompacted.edge_w.iter().map(|w| w.to_bits()).collect();
+            let c_w: Vec<u32> = compacted.edge_w.iter().map(|w| w.to_bits()).collect();
+            assert_eq!(c_w, u_w, "weights diverged at trial {trial}");
+
+            let u_e: Vec<u32> = uncompacted
+                .syn
+                .as_slice()
+                .iter()
+                .map(|s| s.eligibility.to_bits())
+                .collect();
+            let c_e: Vec<u32> = compacted
+                .syn
+                .as_slice()
+                .iter()
+                .map(|s| s.eligibility.to_bits())
+                .collect();
+            assert_eq!(c_e, u_e, "eligibility diverged at trial {trial}");
+        }
+        assert!(compacted.spikes().base_index() > 0);
+        assert!(compacted.spikes().is_empty());
     }
 }

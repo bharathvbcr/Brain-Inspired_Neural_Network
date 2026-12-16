@@ -762,6 +762,7 @@ pub struct SpikingSleepConsolidator {
     pub eta_wake: f32,
     pub eta_sleep: f32,
     next_episode_id: u64,
+    spike_cursor: usize,
 }
 
 impl SpikingSleepConsolidator {
@@ -773,6 +774,7 @@ impl SpikingSleepConsolidator {
             eta_wake,
             eta_sleep,
             next_episode_id: 1,
+            spike_cursor: 0,
         }
     }
 
@@ -791,7 +793,9 @@ impl SpikingSleepConsolidator {
         let ep_id = self.next_episode_id;
         self.next_episode_id = self.next_episode_id.wrapping_add(1);
 
-        let mut fired_cells: Vec<u32> = engine.spikes().as_slice().iter().map(|s| s.cell).collect();
+        let (new_spikes, next_cursor) = engine.spikes().since_cursor(self.spike_cursor);
+        self.spike_cursor = next_cursor;
+        let mut fired_cells: Vec<u32> = new_spikes.iter().map(|s| s.cell).collect();
         fired_cells.sort_unstable();
         fired_cells.dedup();
         for &cell in &fired_cells {
@@ -1116,11 +1120,10 @@ mod tests {
         let summary = learner.revoke_task(0);
         assert!(summary.episodes_revoked > 0);
         assert!(summary.synapses_modified > 0);
-        for row_col in 0..n_features {
+        for (row_col, &weight) in learner.slow_weights.iter().enumerate().take(n_features) {
             assert!(
-                learner.slow_weights[row_col].abs() < 1e-5,
-                "revoked class 0 synapse {row_col} not rolled back: {}",
-                learner.slow_weights[row_col]
+                weight.abs() < 1e-5,
+                "revoked class 0 synapse {row_col} not rolled back: {weight}"
             );
         }
         for class in 1..n_classes {
@@ -1210,6 +1213,124 @@ mod tests {
         assert_eq!(
             eng.syn.as_slice()[0].weight.to_bits(),
             eng.edge_w[0].to_bits()
+        );
+    }
+
+    #[test]
+    fn spiking_sleep_consolidator_scans_only_new_episode_spikes_across_compaction() {
+        use crate::credit::PostSynapticCredit;
+        use binn_core::Csr;
+
+        let build = || {
+            let mut eng = Engine::with_cells(5);
+            let conn =
+                Csr::from_parts(vec![0u32, 2, 4, 5, 6, 6], vec![2u32, 3, 2, 3, 4, 4]).unwrap();
+            eng.set_connectivity(conn, vec![0.10f32; 6]);
+            let tf = ThreeFactor::new(0.25, 0.0, 40.0);
+            let cons = SpikingSleepConsolidator::new(5, 0.25, 0.15);
+            (eng, tf, cons)
+        };
+
+        let (mut eng_full, mut tf_full, mut cons_full) = build();
+        let (mut eng_cmp, mut tf_cmp, mut cons_cmp) = build();
+
+        // Episode 1: only cells 0 and 2 fire.
+        for eng in [&mut eng_full, &mut eng_cmp] {
+            eng.force_spike(0, 10);
+            let _ = eng.step_until_slice(15);
+            eng.force_spike(2, 16);
+            let _ = eng.step_until_slice(20);
+        }
+        let mut c0 = PostSynapticCredit::zeros(5);
+        c0.set(2, 1.0);
+        let t0_full = cons_full.capture_wake_episode(&mut eng_full, &mut tf_full, &c0, 0);
+        let t0_cmp = cons_cmp.capture_wake_episode(&mut eng_cmp, &mut tf_cmp, &c0, 0);
+        eng_cmp.compact_spikes();
+
+        assert_eq!(t0_full.fired_cells, vec![0, 2]);
+        assert_eq!(t0_cmp.fired_cells, vec![0, 2]);
+        assert_eq!(cons_full.homeostasis.last_active_tick[0], 20);
+        assert_eq!(cons_full.homeostasis.last_active_tick[2], 20);
+
+        // Episode 2: only cells 1 and 3 fire. Cells 0 and 2 did NOT fire in episode 2,
+        // so cursor-bounded capture must scan only the new episode's spikes.
+        for (eng, tf) in [(&mut eng_full, &mut tf_full), (&mut eng_cmp, &mut tf_cmp)] {
+            tf.reset_pairing_state();
+            for syn in eng.syn.as_mut_slice() {
+                syn.eligibility = 0.0;
+            }
+            eng.force_spike(1, 40);
+            let _ = eng.step_until_slice(45);
+            eng.force_spike(3, 46);
+            let _ = eng.step_until_slice(50);
+        }
+        let mut c1 = PostSynapticCredit::zeros(5);
+        c1.set(3, 1.0);
+        let t1_full = cons_full.capture_wake_episode(&mut eng_full, &mut tf_full, &c1, 1);
+        let t1_cmp = cons_cmp.capture_wake_episode(&mut eng_cmp, &mut tf_cmp, &c1, 1);
+        eng_cmp.compact_spikes();
+
+        assert_eq!(
+            t1_full.fired_cells,
+            vec![1, 3],
+            "episode 2 must scan only new spikes via since_cursor"
+        );
+        assert_eq!(t1_cmp.fired_cells, vec![1, 3]);
+        assert_eq!(
+            cons_full.homeostasis.last_active_tick[0], 20,
+            "cell 0 did not fire in episode 2; last_active_tick must remain at episode 1"
+        );
+        assert_eq!(
+            cons_full.homeostasis.last_active_tick[2], 20,
+            "cell 2 did not fire in episode 2; last_active_tick must remain at episode 1"
+        );
+        assert_eq!(cons_full.homeostasis.last_active_tick[1], 50);
+        assert_eq!(cons_full.homeostasis.last_active_tick[3], 50);
+        assert_eq!(
+            cons_cmp
+                .homeostasis
+                .thresholds
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            cons_full
+                .homeostasis
+                .thresholds
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            eng_cmp
+                .edge_w
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            eng_full
+                .edge_w
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        );
+
+        // Sleep replay and surgical revocation match bit-for-bit across compaction.
+        let s_full = cons_full.consolidate_sleep_on_engine(&mut eng_full, &[t0_full, t1_full]);
+        let s_cmp = cons_cmp.consolidate_sleep_on_engine(&mut eng_cmp, &[t0_cmp, t1_cmp]);
+        assert_eq!(s_cmp, s_full);
+        let r_full = cons_full.revoke_task_on_engine(0, &mut eng_full);
+        let r_cmp = cons_cmp.revoke_task_on_engine(0, &mut eng_cmp);
+        assert_eq!(r_cmp.episodes_revoked, r_full.episodes_revoked);
+        assert_eq!(
+            eng_cmp
+                .edge_w
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            eng_full
+                .edge_w
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
         );
     }
 }

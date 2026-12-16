@@ -627,7 +627,7 @@ fn run_multiclass_trial(
     let selection_until = latest_input_at
         .checked_add(eng.max_synaptic_delay().max(1))
         .expect("selection window overflow");
-    let _ = eng.step_until(selection_until);
+    let _ = eng.step_until_slice(selection_until);
 
     let mut scores: Vec<(CellId, f32)> = hidden_cells
         .iter()
@@ -672,14 +672,21 @@ fn run_multiclass_trial(
     let readout_until = winner_at
         .checked_add(eng.max_synaptic_delay().max(1) + 4)
         .expect("readout horizon overflow");
-    let produced = eng.step_until(readout_until);
+    let fired: Vec<bool> = {
+        let produced = eng.step_until_slice(readout_until);
+        (0..n_classes)
+            .map(|c| {
+                let cell = readout0 + c as CellId;
+                produced.iter().any(|sp| sp.cell == cell)
+            })
+            .collect()
+    };
 
     let mut charges: Vec<f32> = (0..n_classes)
         .map(|c| eng.last_step_charge(readout0 + c as CellId))
         .collect();
     for (c, ch) in charges.iter_mut().enumerate() {
-        let cell = readout0 + c as CellId;
-        if produced.as_slice().iter().any(|sp| sp.cell == cell) {
+        if fired[c] {
             *ch += 1.0;
         }
     }
@@ -702,7 +709,7 @@ fn run_multiclass_trial(
         let until_sel = action_at
             .checked_add(delay)
             .expect("selected horizon overflow");
-        let _ = eng.step_until(until_sel);
+        let _ = eng.step_until_slice(until_sel);
         let _ = learner.update_counted(eng, Modulators::reward(reward));
         clear_eligibility(eng);
         if !correct && target != selected {
@@ -713,7 +720,7 @@ fn run_multiclass_trial(
             let until_tgt = target_at
                 .checked_add(delay)
                 .expect("target horizon overflow");
-            let _ = eng.step_until(until_tgt);
+            let _ = eng.step_until_slice(until_tgt);
             let _ = learner.update_counted(eng, Modulators::reward(1.0));
             clear_eligibility(eng);
         }
@@ -722,7 +729,7 @@ fn run_multiclass_trial(
         let until = action_at
             .checked_add(delay)
             .expect("trial horizon overflow");
-        let _ = eng.step_until(until);
+        let _ = eng.step_until_slice(until);
     }
 
     for (&cell, &theta) in hidden_cells.iter().zip(saved_thresholds.iter()) {
