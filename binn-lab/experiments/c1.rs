@@ -76,6 +76,7 @@ fn main() -> ExitCode {
     let mut matched_forward: Option<MatchedForward> = None;
     let mut matched_dfa = false;
     let mut matched_rl = false;
+    let mut matched_grid = false;
     let mut matched_mech = false;
     let mut matched_eventprop = false;
     let mut shd_cal = false;
@@ -143,6 +144,7 @@ fn main() -> ExitCode {
             }
             "--matched-dfa" | "--matched-arch-dfa" => matched_dfa = true,
             "--matched-rl" | "--matched-arch-rl" => matched_rl = true,
+            "--matched-grid" => matched_grid = true,
             "--matched-mech" | "--mech" | "--credit-mech" => matched_mech = true,
             "--eventprop" | "--matched-eventprop" | "--matched-arch-eventprop" => {
                 matched_eventprop = true
@@ -418,6 +420,10 @@ fn main() -> ExitCode {
         eprintln!("--max-lag requires --matched-arch, --matched-dfa or --matched-rl");
         return ExitCode::from(2);
     }
+    if matched_grid && !(matched_arch || matched_dfa || matched_rl) {
+        eprintln!("--matched-grid requires --matched-arch, --matched-dfa or --matched-rl");
+        return ExitCode::from(2);
+    }
 
     if matched_arch {
         return run_matched_arch(
@@ -443,6 +449,7 @@ fn main() -> ExitCode {
                 || structured_fb_finth
                 || structured_fb_cont,
             match_undertrain,
+            matched_grid,
         );
     }
     if matched_dfa {
@@ -468,6 +475,7 @@ fn main() -> ExitCode {
                 || structured_fb_soft
                 || structured_fb_finth
                 || structured_fb_cont,
+            matched_grid,
         );
     }
     if matched_rl {
@@ -493,6 +501,7 @@ fn main() -> ExitCode {
                 || structured_fb_soft
                 || structured_fb_finth
                 || structured_fb_cont,
+            matched_grid,
         );
     }
     if matched_mech {
@@ -1442,6 +1451,7 @@ fn run_matched_arch(
     max_lag: Option<usize>,
     conflicting_flag: bool,
     undertrain: bool,
+    matched_grid: bool,
 ) -> ExitCode {
     if conflicting_flag {
         eprintln!(
@@ -1465,6 +1475,12 @@ fn run_matched_arch(
                 eprintln!("  {}  ({})", p.hash_string(), p.base.experiment);
             }
             return ExitCode::from(2);
+        }
+    } else if matched_grid {
+        if quick {
+            MatchConfig::matched_grid_quick()
+        } else {
+            MatchConfig::matched_grid()
         }
     } else if undertrain {
         if quick {
@@ -1528,7 +1544,13 @@ fn run_matched_arch(
     // Any of these makes the run something other than the canonical one, so
     // the canonical record is not its output. See `resolve_report_path`.
     let config_was_moved = hash.is_some() || forward.is_some() || max_lag.is_some();
-    let default_name = if config.quick {
+    let default_name = if config.is_matched_grid() {
+        if config.quick {
+            "results/c1_match_grid_quick.md"
+        } else {
+            "results/c1_match_grid.md"
+        }
+    } else if config.quick {
         "results/c1_match_quick.md"
     } else {
         "results/c1_match.md"
@@ -1539,6 +1561,35 @@ fn run_matched_arch(
     };
 
     let mut runner = MatchRunner::new();
+    if config.is_matched_grid() {
+        let report = match runner.run_matched_grid(&config) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("C1-MATCH matched-grid failed: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let md = report.render_markdown();
+        if let Some(parent) = out_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(e) = fs::write(&out_path, &md) {
+            eprintln!("failed to write {}: {e}", out_path.display());
+            return ExitCode::from(1);
+        }
+        println!("C1-MATCH-GRID verdict: {}", report.gate_verdict.as_str());
+        let first_audit: Option<&binn_lab::guards::ReadoutAudit> =
+            report.treatment.seeds.first().map(|s| &s.readout_audit);
+        println!(
+            "means (test): local={:.4} gradient={:.4} ceiling_health={} audit_degenerate={}",
+            report.treatment.mean_test_accuracy,
+            report.reference.mean_test_accuracy,
+            report.ceiling_health.label(),
+            first_audit.map(|a| a.is_degenerate()).unwrap_or(false)
+        );
+        println!("results note: {}", out_path.display());
+        return ExitCode::SUCCESS;
+    }
     let report = runner.run(&config);
     let md = MatchRunner::render_markdown(&report, &config);
     if let Some(parent) = out_path.parent() {
@@ -1562,6 +1613,7 @@ fn run_matched_arch(
     ExitCode::SUCCESS
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_matched_dfa(
     quick: bool,
     hash: Option<&str>,
@@ -1569,6 +1621,7 @@ fn run_matched_dfa(
     forward: Option<MatchedForward>,
     max_lag: Option<usize>,
     conflicting_flag: bool,
+    matched_grid: bool,
 ) -> ExitCode {
     if conflicting_flag {
         eprintln!(
@@ -1591,6 +1644,12 @@ fn run_matched_dfa(
                 eprintln!("  {}  ({})", p.hash_string(), p.base.experiment);
             }
             return ExitCode::from(2);
+        }
+    } else if matched_grid {
+        if quick {
+            DfaMatchConfig::matched_grid_quick()
+        } else {
+            DfaMatchConfig::matched_grid()
         }
     } else if quick {
         DfaMatchConfig::quick()
@@ -1631,7 +1690,13 @@ fn run_matched_dfa(
     // Any of these makes the run something other than the canonical one, so
     // the canonical record is not its output. See `resolve_report_path`.
     let config_was_moved = hash.is_some() || forward.is_some() || max_lag.is_some();
-    let default_name = if config.quick {
+    let default_name = if config.is_matched_grid() {
+        if config.quick {
+            "results/c1_dfa_grid_quick.md"
+        } else {
+            "results/c1_dfa_grid.md"
+        }
+    } else if config.quick {
         "results/c1_dfa_quick.md"
     } else {
         "results/c1_dfa.md"
@@ -1642,6 +1707,32 @@ fn run_matched_dfa(
     };
 
     let mut runner = DfaMatchRunner::new();
+    if config.is_matched_grid() {
+        let report = match runner.run_matched_grid(&config) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("C1-DFA matched-grid failed: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let md = report.render_markdown();
+        if let Some(parent) = out_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(e) = fs::write(&out_path, &md) {
+            eprintln!("failed to write {}: {e}", out_path.display());
+            return ExitCode::from(1);
+        }
+        println!("C1-DFA-GRID verdict: {}", report.gate_verdict.as_str());
+        println!(
+            "means (test): dfa={:.4} gradient={:.4} ceiling_health={}",
+            report.treatment.mean_test_accuracy,
+            report.reference.mean_test_accuracy,
+            report.ceiling_health.label()
+        );
+        println!("results note: {}", out_path.display());
+        return ExitCode::SUCCESS;
+    }
     let report = runner.run(&config);
     let md = DfaMatchRunner::render_markdown(&report, &config);
     if let Some(parent) = out_path.parent() {
@@ -1665,6 +1756,7 @@ fn run_matched_dfa(
     ExitCode::SUCCESS
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_matched_rl(
     quick: bool,
     hash: Option<&str>,
@@ -1672,6 +1764,7 @@ fn run_matched_rl(
     forward: Option<MatchedForward>,
     max_lag: Option<usize>,
     conflicting_flag: bool,
+    matched_grid: bool,
 ) -> ExitCode {
     if conflicting_flag {
         eprintln!(
@@ -1697,6 +1790,12 @@ fn run_matched_rl(
                 eprintln!("  {}  ({})", p.hash_string(), p.base.experiment);
             }
             return ExitCode::from(2);
+        }
+    } else if matched_grid {
+        if quick {
+            RlMatchConfig::matched_grid_quick()
+        } else {
+            RlMatchConfig::matched_grid()
         }
     } else if quick {
         RlMatchConfig::quick()
@@ -1738,7 +1837,13 @@ fn run_matched_rl(
     // Any of these makes the run something other than the canonical one, so
     // the canonical record is not its output. See `resolve_report_path`.
     let config_was_moved = hash.is_some() || forward.is_some() || max_lag.is_some();
-    let default_name = if config.quick {
+    let default_name = if config.is_matched_grid() {
+        if config.quick {
+            "results/c1_rl_grid_quick.md"
+        } else {
+            "results/c1_rl_grid.md"
+        }
+    } else if config.quick {
         "results/c1_rl_quick.md"
     } else {
         "results/c1_rl.md"
@@ -1749,6 +1854,32 @@ fn run_matched_rl(
     };
 
     let mut runner = RlMatchRunner::new();
+    if config.is_matched_grid() {
+        let report = match runner.run_matched_grid(&config) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("C1-RL matched-grid failed: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let md = report.render_markdown();
+        if let Some(parent) = out_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(e) = fs::write(&out_path, &md) {
+            eprintln!("failed to write {}: {e}", out_path.display());
+            return ExitCode::from(1);
+        }
+        println!("C1-RL-GRID verdict: {}", report.gate_verdict.as_str());
+        println!(
+            "means (test): rl_reinforce_fb={:.4} gradient={:.4} ceiling_health={}",
+            report.treatment.mean_test_accuracy,
+            report.reference.mean_test_accuracy,
+            report.ceiling_health.label()
+        );
+        println!("results note: {}", out_path.display());
+        return ExitCode::SUCCESS;
+    }
     let report = runner.run(&config);
     let md = RlMatchRunner::render_markdown(&report, &config);
     if let Some(parent) = out_path.parent() {

@@ -680,6 +680,16 @@ impl Adam {
         model: &mut SharedTemporalNet,
         gradients: &SharedGradients,
     ) -> Result<StepDiagnostics, NonFiniteGradient> {
+        self.update_with_hyperparams(model, gradients, ADAM_LR, 0.0)
+    }
+
+    pub fn update_with_hyperparams(
+        &mut self,
+        model: &mut SharedTemporalNet,
+        gradients: &SharedGradients,
+        lr: f32,
+        weight_decay: f32,
+    ) -> Result<StepDiagnostics, NonFiniteGradient> {
         let (clipped, unclipped_global_norm, clipped_global_norm) = clip_gradients(gradients)?;
         self.step += 1;
         let bias1 = 1.0 - ADAM_BETA1.powi(self.step as i32);
@@ -707,7 +717,11 @@ impl Adam {
                 self.moment2[index] = ADAM_BETA2 * self.moment2[index] + (1.0 - ADAM_BETA2) * g * g;
                 let m_hat = self.moment1[index] / bias1;
                 let v_hat = self.moment2[index] / bias2;
-                let applied = -ADAM_LR * m_hat / (v_hat.sqrt() + ADAM_EPS);
+                let applied = if weight_decay > 0.0 {
+                    -lr * m_hat / (v_hat.sqrt() + ADAM_EPS) - weight_decay * *param
+                } else {
+                    -lr * m_hat / (v_hat.sqrt() + ADAM_EPS)
+                };
                 grad_sq += g * g;
                 step_sq += applied * applied;
                 *param += applied;
@@ -730,7 +744,11 @@ impl Adam {
             self.moment2[index] = ADAM_BETA2 * self.moment2[index] + (1.0 - ADAM_BETA2) * g * g;
             let m_hat = self.moment1[index] / bias1;
             let v_hat = self.moment2[index] / bias2;
-            let applied = -ADAM_LR * m_hat / (v_hat.sqrt() + ADAM_EPS);
+            let applied = if weight_decay > 0.0 {
+                -lr * m_hat / (v_hat.sqrt() + ADAM_EPS) - weight_decay * *param
+            } else {
+                -lr * m_hat / (v_hat.sqrt() + ADAM_EPS)
+            };
             grad_sq += g * g;
             step_sq += applied * applied;
             *param += applied;
@@ -783,6 +801,15 @@ fn apply_sgd_step(
     gradients: &SharedGradients,
     lr: f32,
 ) -> Result<StepDiagnostics, NonFiniteGradient> {
+    apply_sgd_step_with_decay(model, gradients, lr, 0.0)
+}
+
+fn apply_sgd_step_with_decay(
+    model: &mut SharedTemporalNet,
+    gradients: &SharedGradients,
+    lr: f32,
+    weight_decay: f32,
+) -> Result<StepDiagnostics, NonFiniteGradient> {
     let (clipped, unclipped_global_norm, clipped_global_norm) = clip_gradients(gradients)?;
     let mut layer_gradient_rms = Vec::with_capacity(model.layers.len());
     let mut layer_step_rms = Vec::with_capacity(model.layers.len());
@@ -801,7 +828,11 @@ fn apply_sgd_step(
             .chain(layer.bias.iter_mut())
             .zip(grad_w.iter().chain(grad_b.iter()))
         {
-            let applied = -lr * g;
+            let applied = if weight_decay > 0.0 {
+                -lr * g - weight_decay * *param
+            } else {
+                -lr * g
+            };
             grad_sq += g * g;
             step_sq += applied * applied;
             *param += applied;
@@ -819,7 +850,11 @@ fn apply_sgd_step(
         .chain(model.readout_bias.iter_mut())
         .zip(clipped.readout.iter().chain(clipped.readout_bias.iter()))
     {
-        let applied = -lr * g;
+        let applied = if weight_decay > 0.0 {
+            -lr * g - weight_decay * *param
+        } else {
+            -lr * g
+        };
         grad_sq += g * g;
         step_sq += applied * applied;
         *param += applied;
@@ -859,6 +894,35 @@ pub fn train_bptt(
     diagnostics
 }
 
+/// Train a BPTT Adam ceiling with explicit learning rate and weight decay.
+pub fn train_bptt_with_hyperparams(
+    model: &mut SharedTemporalNet,
+    train: &[DenseTemporalExample],
+    epochs: usize,
+    lr: f32,
+    weight_decay: f32,
+) -> Vec<StepDiagnostics> {
+    assert!(!train.is_empty(), "train_bptt_with_hyperparams needs data");
+    assert!(lr > 0.0 && lr.is_finite(), "lr must be positive and finite");
+    assert!(
+        weight_decay >= 0.0 && weight_decay.is_finite(),
+        "weight_decay must be non-negative and finite"
+    );
+    let mut optimizer = Adam::new(model);
+    let mut diagnostics = Vec::with_capacity(epochs.saturating_mul(train.len()));
+    for _ in 0..epochs {
+        for example in train {
+            let (_, gradients) = model.loss_and_gradients(example);
+            diagnostics.push(
+                optimizer
+                    .update_with_hyperparams(model, &gradients, lr, weight_decay)
+                    .expect("non-finite gradient refused"),
+            );
+        }
+    }
+    diagnostics
+}
+
 /// Immutable random feedback matrices for the matched treatment.
 /// True BPTT trained with **plain SGD at an explicit learning rate**.
 ///
@@ -880,14 +944,31 @@ pub fn train_bptt_sgd(
     epochs: usize,
     lr: f32,
 ) -> Vec<StepDiagnostics> {
+    train_bptt_sgd_with_decay(model, train, epochs, lr, 0.0)
+}
+
+/// True BPTT trained with plain SGD at explicit learning rate and weight decay.
+pub fn train_bptt_sgd_with_decay(
+    model: &mut SharedTemporalNet,
+    train: &[DenseTemporalExample],
+    epochs: usize,
+    lr: f32,
+    weight_decay: f32,
+) -> Vec<StepDiagnostics> {
     assert!(!train.is_empty(), "train_bptt_sgd needs training data");
     assert!(lr > 0.0, "learning rate must be positive");
+    assert!(
+        weight_decay >= 0.0 && weight_decay.is_finite(),
+        "weight_decay must be non-negative and finite"
+    );
     let mut diagnostics = Vec::with_capacity(epochs.saturating_mul(train.len()));
     for _ in 0..epochs {
         for example in train {
             let (_, gradients) = model.loss_and_gradients(example);
-            diagnostics
-                .push(apply_sgd_step(model, &gradients, lr).expect("non-finite gradient refused"));
+            diagnostics.push(
+                apply_sgd_step_with_decay(model, &gradients, lr, weight_decay)
+                    .expect("non-finite gradient refused"),
+            );
         }
     }
     diagnostics
@@ -949,13 +1030,31 @@ pub fn train_feedback(
     epochs: usize,
     lr: f32,
 ) -> Vec<StepDiagnostics> {
+    train_feedback_with_decay(model, feedback, train, epochs, lr, 0.0)
+}
+
+/// Train the matched random-feedback treatment with deterministic SGD and weight decay.
+pub fn train_feedback_with_decay(
+    model: &mut SharedTemporalNet,
+    feedback: &[Vec<f32>],
+    train: &[DenseTemporalExample],
+    epochs: usize,
+    lr: f32,
+    weight_decay: f32,
+) -> Vec<StepDiagnostics> {
     assert!(!train.is_empty() && lr > 0.0);
+    assert!(
+        weight_decay >= 0.0 && weight_decay.is_finite(),
+        "weight_decay must be non-negative and finite"
+    );
     let mut diagnostics = Vec::with_capacity(epochs * train.len());
     for _ in 0..epochs {
         for example in train {
             let gradients = model.feedback_gradients(example, feedback);
-            diagnostics
-                .push(apply_sgd_step(model, &gradients, lr).expect("non-finite gradient refused"));
+            diagnostics.push(
+                apply_sgd_step_with_decay(model, &gradients, lr, weight_decay)
+                    .expect("non-finite gradient refused"),
+            );
         }
     }
     diagnostics

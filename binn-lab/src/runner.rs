@@ -3166,7 +3166,9 @@ fn decide_g2_verdict(
 }
 
 /// Best-effort peak resident set size in bytes (0 if unavailable).
-fn peak_rss_bytes() -> u64 {
+/// Best-effort process peak resident set size in bytes (Linux `/proc/self/status`,
+/// macOS `getrusage`, or `0` on unsupported targets).
+pub fn peak_rss_bytes() -> u64 {
     #[cfg(target_os = "linux")]
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {

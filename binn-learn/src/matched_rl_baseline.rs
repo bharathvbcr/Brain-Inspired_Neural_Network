@@ -32,7 +32,8 @@ use crate::credit::{
     reinforce_term, CreditSignal, LearnedReinforceFeedback, LearnedRpeCritic, ReinforceFeedback,
 };
 use crate::matched_local_baseline::{
-    ForwardCache, GradientExample, GradientReferenceReport, MatchedArch, MatchedForward,
+    ForwardCache, GradientExample, GradientReferenceReport, MatchedArch, MatchedEvalDetails,
+    MatchedForward,
 };
 use crate::REFERENCE_SEQUENCE_LEN;
 use binn_core::Rng;
@@ -99,6 +100,36 @@ impl MatchedRlFlat {
         }
     }
 
+    /// Train with ±1 broadcast reward for `epochs`.
+    pub fn train_epochs(&mut self, epochs: usize, train: &[GradientExample]) {
+        assert!(!train.is_empty(), "matched RL-flat needs training data");
+        train_minibatches(
+            &mut self.arch,
+            &mut self.rng,
+            epochs,
+            train,
+            self.eta,
+            self.lambda,
+            RlHiddenRule::Flat,
+            None,
+        );
+    }
+
+    /// Detailed evaluation on `examples`.
+    pub fn evaluate_detailed(&self, examples: &[GradientExample]) -> MatchedEvalDetails {
+        self.arch.evaluate_detailed(examples)
+    }
+
+    /// Parameter count for the given forward graph.
+    pub fn parameter_count(&self, forward: MatchedForward) -> usize {
+        self.arch.parameter_count(forward)
+    }
+
+    /// Deterministic parameter fingerprint.
+    pub fn parameter_fingerprint(&self) -> u64 {
+        self.arch.parameter_fingerprint()
+    }
+
     /// Train with ±1 broadcast reward and evaluate.
     pub fn train_and_evaluate(
         &mut self,
@@ -159,6 +190,36 @@ impl MatchedRlGraded {
             lambda,
             rng: Rng::new(seed ^ 0x61AD_7012_0000_00F1),
         }
+    }
+
+    /// Train with graded broadcast reward for `epochs`.
+    pub fn train_epochs(&mut self, epochs: usize, train: &[GradientExample]) {
+        assert!(!train.is_empty(), "matched RL-graded needs training data");
+        train_minibatches(
+            &mut self.arch,
+            &mut self.rng,
+            epochs,
+            train,
+            self.eta,
+            self.lambda,
+            RlHiddenRule::Graded,
+            None,
+        );
+    }
+
+    /// Detailed evaluation on `examples`.
+    pub fn evaluate_detailed(&self, examples: &[GradientExample]) -> MatchedEvalDetails {
+        self.arch.evaluate_detailed(examples)
+    }
+
+    /// Parameter count for the given forward graph.
+    pub fn parameter_count(&self, forward: MatchedForward) -> usize {
+        self.arch.parameter_count(forward)
+    }
+
+    /// Deterministic parameter fingerprint.
+    pub fn parameter_fingerprint(&self) -> u64 {
+        self.arch.parameter_fingerprint()
     }
 
     /// Train with graded broadcast reward and evaluate.
@@ -224,6 +285,40 @@ impl MatchedRlReinforceFb {
             lambda,
             rng: Rng::new(seed ^ 0x00FB_A0C1_ED17_u64),
         }
+    }
+
+    /// Train with REINFORCE × frozen feedback matrix for `epochs`.
+    pub fn train_epochs(&mut self, epochs: usize, train: &[GradientExample]) {
+        assert!(
+            !train.is_empty(),
+            "matched RL-reinforce-fb needs training data"
+        );
+        let fb = self.feedback.clone();
+        train_minibatches(
+            &mut self.arch,
+            &mut self.rng,
+            epochs,
+            train,
+            self.eta,
+            self.lambda,
+            RlHiddenRule::ReinforceFb,
+            Some(fb.as_slice()),
+        );
+    }
+
+    /// Detailed evaluation on `examples`.
+    pub fn evaluate_detailed(&self, examples: &[GradientExample]) -> MatchedEvalDetails {
+        self.arch.evaluate_detailed(examples)
+    }
+
+    /// Parameter count for the given forward graph.
+    pub fn parameter_count(&self, forward: MatchedForward) -> usize {
+        self.arch.parameter_count(forward)
+    }
+
+    /// Deterministic parameter fingerprint.
+    pub fn parameter_fingerprint(&self) -> u64 {
+        self.arch.parameter_fingerprint()
     }
 
     /// Train with REINFORCE × frozen feedback matrix and evaluate.

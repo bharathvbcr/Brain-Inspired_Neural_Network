@@ -31,7 +31,9 @@
 use binn_core::Rng;
 use binn_engine::THETA_REST;
 
-use crate::matched_local_baseline::{ForwardCache, MatchedArch, MatchedForward};
+use crate::matched_local_baseline::{
+    ForwardCache, MatchedArch, MatchedEvalDetails, MatchedForward,
+};
 use crate::{GradientExample, GradientReferenceReport, REFERENCE_SEQUENCE_LEN};
 
 const N_IN: usize = 2;
@@ -78,6 +80,38 @@ impl MatchedBroadcastErr {
             lambda,
             rng: Rng::new(seed ^ 0xBC05_7012_0000_00F1),
         }
+    }
+
+    /// Train with broadcast graded error for `epochs`.
+    pub fn train_epochs(&mut self, epochs: usize, train: &[GradientExample]) {
+        assert!(
+            !train.is_empty(),
+            "matched broadcast-err needs training data"
+        );
+        train_minibatches(
+            &mut self.arch,
+            &mut self.rng,
+            epochs,
+            train,
+            self.eta,
+            self.lambda,
+            None,
+        );
+    }
+
+    /// Detailed evaluation on `examples`.
+    pub fn evaluate_detailed(&self, examples: &[GradientExample]) -> MatchedEvalDetails {
+        self.arch.evaluate_detailed(examples)
+    }
+
+    /// Parameter count for the given forward graph.
+    pub fn parameter_count(&self, forward: MatchedForward) -> usize {
+        self.arch.parameter_count(forward)
+    }
+
+    /// Deterministic parameter fingerprint.
+    pub fn parameter_fingerprint(&self) -> u64 {
+        self.arch.parameter_fingerprint()
     }
 
     /// Train with broadcast graded error and evaluate.
@@ -147,6 +181,36 @@ impl MatchedDfa {
             feedback,
             rng: Rng::new(seed ^ 0xDFA0_7012_0000_00F1),
         }
+    }
+
+    /// Train with DFA graded error for `epochs`.
+    pub fn train_epochs(&mut self, epochs: usize, train: &[GradientExample]) {
+        assert!(!train.is_empty(), "matched DFA needs training data");
+        let fb = self.feedback.clone();
+        train_minibatches(
+            &mut self.arch,
+            &mut self.rng,
+            epochs,
+            train,
+            self.eta,
+            self.lambda,
+            Some(fb.as_slice()),
+        );
+    }
+
+    /// Detailed evaluation on `examples`.
+    pub fn evaluate_detailed(&self, examples: &[GradientExample]) -> MatchedEvalDetails {
+        self.arch.evaluate_detailed(examples)
+    }
+
+    /// Parameter count for the given forward graph.
+    pub fn parameter_count(&self, forward: MatchedForward) -> usize {
+        self.arch.parameter_count(forward)
+    }
+
+    /// Deterministic parameter fingerprint.
+    pub fn parameter_fingerprint(&self) -> u64 {
+        self.arch.parameter_fingerprint()
     }
 
     /// Train with DFA graded error and evaluate.

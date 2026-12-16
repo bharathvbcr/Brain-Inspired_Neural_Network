@@ -9,7 +9,13 @@ use binn_learn::{
     MATCHED_LOCAL_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
+use crate::guards::ReadoutAudit;
 use crate::match_config::{MatchConfig, C1_MATCH_CHANCE_BASELINE};
+use crate::matched_grid_tuner::{
+    build_binary_readout_audit, dense_grid_work_ceiling, dense_model_work, partition_nested_split,
+    ArmBudgetContract, CandidateEval, HyperparamGrid, MatchedGridComparisonReport,
+    MatchedGridTuner, TestEval, TunedArmSummary,
+};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 
 /// Per-seed paired accuracies and gap_closed_matched.
@@ -80,6 +86,234 @@ impl MatchRunner {
             verdict: summary.verdict,
             pilot,
         }
+    }
+
+    /// Opt-in matched-grid tuning with nested train/val/test splits and strict
+    /// matched-budget enforcement (`MatchedLocal` vs `MatchedGradient`).
+    pub fn run_matched_grid(
+        &mut self,
+        config: &MatchConfig,
+    ) -> Result<MatchedGridComparisonReport, String> {
+        let grid = config
+            .grid
+            .clone()
+            .unwrap_or_else(HyperparamGrid::c1_matched_default);
+        let tuner = MatchedGridTuner::new(grid.clone())?;
+        if config.base.sequence_len != REFERENCE_SEQUENCE_LEN {
+            return Err(format!(
+                "matched-arch grid requires sequence_len={REFERENCE_SEQUENCE_LEN}"
+            ));
+        }
+        let beta = if config.base.surrogate_beta > 0.0 {
+            config.base.surrogate_beta
+        } else {
+            DEFAULT_MATCHED_BETA
+        };
+
+        let mut local_outcomes = Vec::with_capacity(config.base.n_seeds);
+        let mut grad_outcomes = Vec::with_capacity(config.base.n_seeds);
+        let mut local_params = 0usize;
+        let mut grad_params = 0usize;
+        let mut n_inner_train = 0usize;
+
+        for seed in config.seeds() {
+            let split = freeze_trials(&config.base, seed);
+            let train_pool = samples_to_gradient_examples(&split.train);
+            let test = samples_to_gradient_examples(&split.test);
+            let nested = partition_nested_split(
+                &train_pool,
+                &test,
+                grid.val_fraction,
+                seed,
+                |(_, _, y)| u32::from(*y >= 0.5),
+            )?;
+            n_inner_train = nested.train.len();
+
+            let probe_local = MatchedLocal::on(
+                config.forward,
+                config.base.n_hidden,
+                config.base.eta,
+                config.base.lambda,
+                beta,
+                seed,
+            );
+            let probe_grad = MatchedGradient::on_with_decay(
+                config.forward,
+                config.base.n_hidden,
+                config.base.bptt_lr,
+                0.0,
+                beta,
+                seed,
+            );
+            local_params = probe_local.parameter_count(config.forward);
+            grad_params = probe_grad.parameter_count(config.forward);
+
+            let local_outcome = tuner.tune_seed(
+                seed,
+                &nested,
+                |pt, tr, val| {
+                    let mut arm = MatchedLocal::on(
+                        config.forward,
+                        config.base.n_hidden,
+                        pt.lr,
+                        pt.decay,
+                        beta,
+                        seed,
+                    );
+                    arm.train_epochs(pt.epochs, tr);
+                    let eval = arm.evaluate_detailed(val);
+                    CandidateEval {
+                        val_accuracy: eval.accuracy,
+                        work: dense_model_work(
+                            pt.epochs,
+                            tr.len(),
+                            REFERENCE_SEQUENCE_LEN,
+                            config.base.n_hidden,
+                            local_params,
+                        ),
+                    }
+                },
+                |pt, tr, te| {
+                    let mut arm = MatchedLocal::on(
+                        config.forward,
+                        config.base.n_hidden,
+                        pt.lr,
+                        pt.decay,
+                        beta,
+                        seed,
+                    );
+                    arm.train_epochs(pt.epochs, tr);
+                    let eval = arm.evaluate_detailed(te);
+                    let readout_audit: ReadoutAudit = build_binary_readout_audit(
+                        &eval.predictions,
+                        &eval.truths,
+                        &eval.hidden_rates,
+                    );
+                    TestEval {
+                        test_accuracy: eval.accuracy,
+                        parameter_fingerprint: arm.parameter_fingerprint(),
+                        readout_audit,
+                        work: dense_model_work(
+                            pt.epochs,
+                            tr.len(),
+                            REFERENCE_SEQUENCE_LEN,
+                            config.base.n_hidden,
+                            local_params,
+                        ),
+                        activity_sparsity: eval.activity_sparsity,
+                    }
+                },
+            )?;
+
+            let grad_outcome = tuner.tune_seed(
+                seed,
+                &nested,
+                |pt, tr, val| {
+                    let mut arm = MatchedGradient::on_with_decay(
+                        config.forward,
+                        config.base.n_hidden,
+                        pt.lr,
+                        pt.decay,
+                        beta,
+                        seed,
+                    );
+                    arm.train_epochs(pt.epochs, tr);
+                    let eval = arm.evaluate_detailed(val);
+                    CandidateEval {
+                        val_accuracy: eval.accuracy,
+                        work: dense_model_work(
+                            pt.epochs,
+                            tr.len(),
+                            REFERENCE_SEQUENCE_LEN,
+                            config.base.n_hidden,
+                            grad_params,
+                        ),
+                    }
+                },
+                |pt, tr, te| {
+                    let mut arm = MatchedGradient::on_with_decay(
+                        config.forward,
+                        config.base.n_hidden,
+                        pt.lr,
+                        pt.decay,
+                        beta,
+                        seed,
+                    );
+                    arm.train_epochs(pt.epochs, tr);
+                    let eval = arm.evaluate_detailed(te);
+                    let readout_audit: ReadoutAudit = build_binary_readout_audit(
+                        &eval.predictions,
+                        &eval.truths,
+                        &eval.hidden_rates,
+                    );
+                    TestEval {
+                        test_accuracy: eval.accuracy,
+                        parameter_fingerprint: arm.parameter_fingerprint(),
+                        readout_audit,
+                        work: dense_model_work(
+                            pt.epochs,
+                            tr.len(),
+                            REFERENCE_SEQUENCE_LEN,
+                            config.base.n_hidden,
+                            grad_params,
+                        ),
+                        activity_sparsity: eval.activity_sparsity,
+                    }
+                },
+            )?;
+
+            local_outcomes.push(local_outcome);
+            grad_outcomes.push(grad_outcome);
+        }
+
+        let local_ceiling = dense_grid_work_ceiling(
+            &grid,
+            n_inner_train,
+            REFERENCE_SEQUENCE_LEN,
+            config.base.n_hidden,
+            local_params,
+        );
+        let grad_ceiling = dense_grid_work_ceiling(
+            &grid,
+            n_inner_train,
+            REFERENCE_SEQUENCE_LEN,
+            config.base.n_hidden,
+            grad_params,
+        );
+        let treatment = TunedArmSummary::from_outcomes(
+            ArmBudgetContract {
+                arm_name: MATCHED_LOCAL_LABEL.into(),
+                grid_cardinality: grid.cardinality(),
+                parameter_count: local_params,
+                modeled_work_ceiling: local_ceiling,
+            },
+            local_outcomes,
+        );
+        let reference = TunedArmSummary::from_outcomes(
+            ArmBudgetContract {
+                arm_name: MATCHED_GRADIENT_LABEL.into(),
+                grid_cardinality: grid.cardinality(),
+                parameter_count: grad_params,
+                modeled_work_ceiling: grad_ceiling,
+            },
+            grad_outcomes,
+        );
+        let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
+        MatchedGridComparisonReport::build(
+            "BINN matched-architecture control — matched-grid tuned (C1-MATCH-GRID)",
+            config.hash_string(),
+            config.protocol_version,
+            config.forward.label(),
+            grid,
+            config.chance_baseline,
+            config.base.g2_min_accuracy,
+            config.base.g2_min_gap_closed,
+            config.base.g2_min_reference_gap,
+            config.base.g2_confidence_z,
+            pilot,
+            treatment,
+            reference,
+        )
     }
 
     /// Render a self-contained results note.
@@ -404,5 +638,44 @@ mod tests {
     fn protocol_is_v4() {
         assert_eq!(C1_MATCH_PROTOCOL_VERSION, 4);
         assert_eq!(MatchConfig::scientific().protocol_version, 4);
+    }
+
+    #[test]
+    fn matched_grid_runner_is_deterministic_across_three_seeds() {
+        let mut config = MatchConfig::matched_grid_quick();
+        config.base.n_seeds = 3;
+        config.base.n_train = 24;
+        config.base.n_test = 12;
+        config.base.n_hidden = 8;
+        config.grid = Some(
+            crate::matched_grid_tuner::HyperparamGrid::new(
+                vec![0.02, 0.05],
+                vec![0.0],
+                vec![2],
+                0.25,
+            )
+            .unwrap(),
+        );
+        let r1 = MatchRunner::new().run_matched_grid(&config).unwrap();
+        let r2 = MatchRunner::new().run_matched_grid(&config).unwrap();
+        assert_eq!(
+            r1.treatment.combined_fingerprint,
+            r2.treatment.combined_fingerprint
+        );
+        assert_eq!(
+            r1.reference.combined_fingerprint,
+            r2.reference.combined_fingerprint
+        );
+        assert_eq!(
+            r1.treatment.mean_test_accuracy,
+            r2.treatment.mean_test_accuracy
+        );
+        assert_eq!(
+            r1.reference.mean_test_accuracy,
+            r2.reference.mean_test_accuracy
+        );
+        assert_eq!(r1.gate_verdict, r2.gate_verdict);
+        assert_eq!(r1.treatment.parameter_count, r1.reference.parameter_count);
+        assert_eq!(r1.treatment.grid_cardinality, r1.reference.grid_cardinality);
     }
 }
