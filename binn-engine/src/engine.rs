@@ -173,6 +173,9 @@ impl Engine {
     pub fn potentiate_edge(&mut self, edge: usize, delta: f32) {
         assert!(edge < self.edge_w.len(), "edge index out of range");
         assert!(delta.is_finite(), "weight delta must be finite");
+        if self.syn.is_pruned(edge) {
+            return;
+        }
         self.edge_w[edge] += delta;
         self.syn.set_weight_keeping_delay(edge, self.edge_w[edge]);
     }

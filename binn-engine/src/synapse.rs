@@ -20,6 +20,8 @@ pub struct Synapse {
     pub eligibility: f32,
     /// Tick of the last eligibility touch (for lazy decay in L5).
     pub last_elig_update: Tick,
+    /// Fast eligibility trace (decayed / STDP-updated by L5 in dual-timescale mode).
+    pub elig_fast: f32,
     /// Slow eligibility trace (decayed / STDP-updated by L5 for temporal context).
     pub elig_slow: f32,
 }
@@ -50,6 +52,7 @@ impl Synapse {
             delay,
             eligibility: 0.0,
             last_elig_update: 0,
+            elig_fast: 0.0,
             elig_slow: 0.0,
         }
     }
@@ -75,6 +78,8 @@ pub struct Synapses {
     elig_floor_tick: Tick,
     cached_max_delay: AtomicU64,
     uniform_delay: Option<Tick>,
+    pruned: Vec<u64>,
+    has_pruned: bool,
 }
 
 impl Default for Synapses {
@@ -90,6 +95,8 @@ impl Default for Synapses {
             elig_floor_tick: 0,
             cached_max_delay: AtomicU64::new(0),
             uniform_delay: None,
+            pruned: Vec::new(),
+            has_pruned: false,
         }
     }
 }
@@ -106,6 +113,8 @@ impl Clone for Synapses {
             elig_floor_tick: self.elig_floor_tick,
             cached_max_delay: AtomicU64::new(self.cached_max_delay.load(Ordering::Relaxed)),
             uniform_delay: self.uniform_delay,
+            pruned: self.pruned.clone(),
+            has_pruned: self.has_pruned,
         }
     }
 }
@@ -160,12 +169,14 @@ impl Synapses {
         if !is_clean_finite_weight(syn.weight) {
             self.weights_clean_finite = false;
         }
-        if syn.last_elig_update < self.elig_floor_tick && syn.eligibility.to_bits() == 0 {
+        let elig_dirty = syn.eligibility.to_bits() != 0
+            || syn.elig_fast.to_bits() != 0
+            || syn.elig_slow.to_bits() != 0;
+        if syn.last_elig_update < self.elig_floor_tick && !elig_dirty {
             syn.last_elig_update = self.elig_floor_tick;
         } else if syn.last_elig_update < self.elig_floor_tick {
             self.flush_elig_floor_tick();
         }
-        let elig_dirty = syn.eligibility.to_bits() != 0;
         self.elig_dirty_flag.push(u8::from(elig_dirty));
         if elig_dirty && !self.elig_all_dirty {
             self.dirty_elig_edges.push(id as u32);
@@ -247,6 +258,69 @@ impl Synapses {
         self.items[id].last_elig_update = t;
     }
 
+    /// True when at least one synapse has been structurally pruned.
+    #[inline]
+    pub fn has_pruned(&self) -> bool {
+        self.has_pruned
+    }
+
+    /// Check whether `id` is set in a packed 64-bit pruning bitmask.
+    #[inline]
+    pub fn is_pruned_in_mask(mask: &[u64], id: usize) -> bool {
+        let word = id >> 6;
+        let bit = 1u64 << (id & 63);
+        mask.get(word).is_some_and(|w| (w & bit) != 0)
+    }
+
+    /// True when synapse `id` has been structurally pruned.
+    #[inline]
+    pub fn is_pruned(&self, id: usize) -> bool {
+        if !self.has_pruned {
+            return false;
+        }
+        Self::is_pruned_in_mask(&self.pruned, id)
+    }
+
+    /// Mark synapse `id` as structurally pruned (blocks STDP, weight updates,
+    /// and potentiation) without marking all synapses dirty.
+    pub fn mark_pruned(&mut self, id: usize) {
+        assert!(id < self.items.len(), "synapse index {id} out of range");
+        let needed_words = self.items.len().div_ceil(64);
+        if self.pruned.len() < needed_words {
+            self.pruned.resize(needed_words, 0);
+        }
+        self.pruned[id >> 6] |= 1u64 << (id & 63);
+        self.has_pruned = true;
+        if id < self.elig_dirty_flag.len() {
+            self.elig_dirty_flag[id] = 0;
+        }
+    }
+
+    /// Zero weight and all eligibility traces of a pruned synapse while keeping
+    /// delay summaries, `edge_w_synced`, and sparse dirty tracking valid.
+    #[inline]
+    pub fn zero_pruned_synapse(&mut self, id: usize) {
+        let syn = &mut self.items[id];
+        syn.weight = 0.0;
+        syn.eligibility = 0.0;
+        syn.elig_fast = 0.0;
+        syn.elig_slow = 0.0;
+        if id < self.elig_dirty_flag.len() {
+            self.elig_dirty_flag[id] = 0;
+        }
+    }
+
+    /// Compact `dirty_elig_edges` to remove any pruned edge indices while
+    /// preserving `can_sparse_apply_weights()`.
+    pub fn prune_dirty_elig_edges(&mut self) {
+        if !self.has_pruned || self.dirty_elig_edges.is_empty() {
+            return;
+        }
+        let pruned = &self.pruned;
+        self.dirty_elig_edges
+            .retain(|&edge| !Self::is_pruned_in_mask(pruned, edge as usize));
+    }
+
     /// Mutably borrow the underlying storage purely for eligibility/timestamp
     /// updates when [`Self::is_all_elig_dirty`] is already true (preserves
     /// `edge_w_synced`, `weights_clean_finite`, and delay caches).
@@ -255,6 +329,15 @@ impl Synapses {
         debug_assert!(self.elig_all_dirty);
         self.flush_elig_floor_tick();
         &mut self.items
+    }
+
+    /// Split-borrow the synapse slice alongside the packed pruning bitmask for
+    /// all-dirty eligibility updates on pruned engines.
+    #[inline]
+    pub fn as_mut_slice_for_all_dirty_elig_with_pruned(&mut self) -> (&mut [Synapse], &[u64]) {
+        debug_assert!(self.elig_all_dirty);
+        self.flush_elig_floor_tick();
+        (&mut self.items, &self.pruned)
     }
 
     /// Mutably borrow one synapse purely for eligibility / timestamp updates
@@ -294,22 +377,54 @@ impl Synapses {
         let flags = self.elig_dirty_flag.as_mut_slice();
         let mut clean = self.weights_clean_finite;
         let mut write_pos = 0usize;
-        for read_pos in 0..self.dirty_elig_edges.len() {
-            let edge = self.dirty_elig_edges[read_pos];
-            let idx = edge as usize;
-            let syn = &mut items[idx];
-            if syn.last_elig_update < floor {
-                syn.last_elig_update = floor;
+        if !self.has_pruned {
+            for read_pos in 0..self.dirty_elig_edges.len() {
+                let edge = self.dirty_elig_edges[read_pos];
+                let idx = edge as usize;
+                let syn = &mut items[idx];
+                if syn.last_elig_update < floor {
+                    syn.last_elig_update = floor;
+                }
+                f(idx, syn);
+                if !is_clean_finite_weight(syn.weight) {
+                    clean = false;
+                }
+                if syn.eligibility.to_bits() == 0
+                    && syn.elig_fast.to_bits() == 0
+                    && syn.elig_slow.to_bits() == 0
+                {
+                    flags[idx] = 0;
+                } else {
+                    self.dirty_elig_edges[write_pos] = edge;
+                    write_pos += 1;
+                }
             }
-            f(idx, syn);
-            if !is_clean_finite_weight(syn.weight) {
-                clean = false;
-            }
-            if syn.eligibility.to_bits() == 0 {
-                flags[idx] = 0;
-            } else {
-                self.dirty_elig_edges[write_pos] = edge;
-                write_pos += 1;
+        } else {
+            let pruned = self.pruned.as_slice();
+            for read_pos in 0..self.dirty_elig_edges.len() {
+                let edge = self.dirty_elig_edges[read_pos];
+                let idx = edge as usize;
+                if Self::is_pruned_in_mask(pruned, idx) {
+                    flags[idx] = 0;
+                    continue;
+                }
+                let syn = &mut items[idx];
+                if syn.last_elig_update < floor {
+                    syn.last_elig_update = floor;
+                }
+                f(idx, syn);
+                if !is_clean_finite_weight(syn.weight) {
+                    clean = false;
+                }
+                if syn.eligibility.to_bits() == 0
+                    && syn.elig_fast.to_bits() == 0
+                    && syn.elig_slow.to_bits() == 0
+                {
+                    flags[idx] = 0;
+                } else {
+                    self.dirty_elig_edges[write_pos] = edge;
+                    write_pos += 1;
+                }
             }
         }
         self.dirty_elig_edges.truncate(write_pos);
@@ -328,8 +443,18 @@ impl Synapses {
         self.elig_all_dirty = true;
         self.weights_clean_finite = false;
         self.edge_w_synced = true;
-        for (idx, syn) in self.items.iter_mut().enumerate() {
-            f(idx, syn);
+        if !self.has_pruned {
+            for (idx, syn) in self.items.iter_mut().enumerate() {
+                f(idx, syn);
+            }
+        } else {
+            let pruned = self.pruned.as_slice();
+            for (idx, syn) in self.items.iter_mut().enumerate() {
+                if Self::is_pruned_in_mask(pruned, idx) {
+                    continue;
+                }
+                f(idx, syn);
+            }
         }
     }
 
@@ -366,6 +491,12 @@ impl Synapses {
                 if syn.eligibility.to_bits() != 0 {
                     syn.eligibility = 0.0;
                 }
+                if syn.elig_fast.to_bits() != 0 {
+                    syn.elig_fast = 0.0;
+                }
+                if syn.elig_slow.to_bits() != 0 {
+                    syn.elig_slow = 0.0;
+                }
                 if !is_clean_finite_weight(syn.weight) {
                     clean = false;
                 }
@@ -383,8 +514,15 @@ impl Synapses {
             for edge in self.dirty_elig_edges.drain(..) {
                 let idx = edge as usize;
                 self.elig_dirty_flag[idx] = 0;
-                if self.items[idx].eligibility.to_bits() != 0 {
-                    self.items[idx].eligibility = 0.0;
+                let syn = &mut self.items[idx];
+                if syn.eligibility.to_bits() != 0 {
+                    syn.eligibility = 0.0;
+                }
+                if syn.elig_fast.to_bits() != 0 {
+                    syn.elig_fast = 0.0;
+                }
+                if syn.elig_slow.to_bits() != 0 {
+                    syn.elig_slow = 0.0;
                 }
             }
         }
@@ -426,6 +564,7 @@ impl Synapses {
                 delay,
                 eligibility: 0.0,
                 last_elig_update: 0,
+                elig_fast: 0.0,
                 elig_slow: 0.0,
             });
         }
@@ -436,6 +575,8 @@ impl Synapses {
         self.elig_dirty_flag.resize(weights.len(), 0);
         self.elig_all_dirty = false;
         self.elig_floor_tick = 0;
+        self.pruned.clear();
+        self.has_pruned = false;
         if weights.is_empty() {
             self.cached_max_delay.store(0, Ordering::Relaxed);
             self.uniform_delay = None;
@@ -532,5 +673,74 @@ mod tests {
         s.flush_elig_floor_tick();
         assert_eq!(s.get(1).expect("syn 1").last_elig_update, 20);
         assert_eq!(s.get(3).expect("syn 3").last_elig_update, 20);
+    }
+
+    #[test]
+    fn synapse_size_stays_32_bytes() {
+        assert_eq!(std::mem::size_of::<Synapse>(), 32);
+    }
+
+    #[test]
+    fn zero_eligibilities_clears_fast_and_slow_traces() {
+        let mut s = Synapses::new();
+        s.rebuild_from_weights(&[0.2, 0.4, 0.6, 0.8], 1);
+        {
+            let syn = s.touch_elig(1);
+            syn.eligibility = 0.7;
+            syn.elig_fast = 0.9;
+            syn.elig_slow = 0.5;
+        }
+        s.zero_eligibilities();
+        let syn = s.get(1).expect("syn 1");
+        assert_eq!(syn.eligibility.to_bits(), 0);
+        assert_eq!(syn.elig_fast.to_bits(), 0);
+        assert_eq!(syn.elig_slow.to_bits(), 0);
+
+        // Also verify dense path when elig_all_dirty is true.
+        let slice = s.as_mut_slice_keeping_delays();
+        slice[2].eligibility = 0.3;
+        slice[2].elig_fast = 0.4;
+        slice[2].elig_slow = 0.2;
+        s.zero_eligibilities();
+        let syn2 = s.get(2).expect("syn 2");
+        assert_eq!(syn2.eligibility.to_bits(), 0);
+        assert_eq!(syn2.elig_fast.to_bits(), 0);
+        assert_eq!(syn2.elig_slow.to_bits(), 0);
+    }
+
+    #[test]
+    fn pruning_bitmask_tracks_state_and_preserves_sparse_apply() {
+        let mut s = Synapses::new();
+        s.rebuild_from_weights(&[0.2, 0.4, 0.6, 0.8], 1);
+        assert!(!s.has_pruned());
+        assert!(!s.is_pruned(1));
+        assert!(s.can_sparse_apply_weights());
+
+        {
+            let syn = s.touch_elig(1);
+            syn.eligibility = 0.5;
+            syn.elig_fast = 0.5;
+            syn.elig_slow = 0.5;
+        }
+        s.mark_pruned(1);
+        s.zero_pruned_synapse(1);
+        s.prune_dirty_elig_edges();
+
+        assert!(s.has_pruned());
+        assert!(s.is_pruned(1));
+        assert!(!s.is_pruned(0));
+        assert!(s.can_sparse_apply_weights());
+        assert!(!s.is_elig_dirty(1));
+
+        let syn1 = s.get(1).expect("syn 1");
+        assert_eq!(syn1.weight, 0.0);
+        assert_eq!(syn1.eligibility, 0.0);
+        assert_eq!(syn1.elig_fast, 0.0);
+        assert_eq!(syn1.elig_slow, 0.0);
+
+        // Rebuilding resets the pruning mask.
+        s.rebuild_from_weights(&[0.1, 0.2], 1);
+        assert!(!s.has_pruned());
+        assert!(!s.is_pruned(1));
     }
 }

@@ -15,8 +15,9 @@ use binn_engine::{
 };
 use binn_lab::mean;
 use binn_learn::{
-    prune, replay_schedule, ConsolidationBudget, ConsolidationMode, ExactReplayBuffer,
-    GenerativeReplay, PruningStrategy, ReplayItem, ReplaySource, SleepConsolidationLearner,
+    prune, replay_schedule, CandidateSpike, ConsolidationBudget, ConsolidationMode,
+    ExactReplayBuffer, GenerativeReplay, PostSynapticCredit, PruningStrategy, ReplayItem,
+    ReplaySource, SleepConsolidationLearner, ThreeFactor,
 };
 
 const G2_HASH: &str = "c1-118207fbc3eaba53";
@@ -282,6 +283,13 @@ fn probe_items(stream: &ClassIncrementalStream, class: u32) -> Vec<ReplayItem> {
         .collect()
 }
 
+const U22_N_FEATURES: usize = 16;
+const U22_N_CLASSES: usize = 4;
+const U22_N_CELLS: usize = U22_N_FEATURES + U22_N_CLASSES;
+const U22_TAU_E: f32 = 30.0;
+const U22_TRIAL_WINDOW: u64 = 4;
+const U22_TRIAL_STRIDE: u64 = 20;
+
 fn pruning_note(quick: bool) -> String {
     let strategies = [
         PruningStrategy::Magnitude,
@@ -289,47 +297,68 @@ fn pruning_note(quick: bool) -> String {
         PruningStrategy::Eligibility,
         PruningStrategy::Random,
     ];
+    let train_trials = if quick { 120 } else { 320 };
+    let recovery_trials = if quick { 80 } else { 240 };
+    let eval_trials = if quick { 80 } else { 200 };
     let mut rows = String::new();
     for strategy in strategies {
-        let mut engine = classification_engine(0x2200);
-        let before = classifier_accuracy(&engine, 200, 0x2201);
-        let report = prune(&mut engine, strategy, 0.5, 0x2202);
-        let after = classifier_accuracy(&engine, 200, 0x2201);
-        recover_classifier(&mut engine, if quick { 80 } else { 400 }, 0x2203);
-        let recovered = classifier_accuracy(&engine, 200, 0x2201);
-        let old_after_recovery = classifier_accuracy_classes(&engine, 200, 0x2204, &[0, 1]);
+        let (mut engine, mut learner, mut tick) = build_and_train_spiking_u22(0x2200, train_trials);
+        let (before, _) = evaluate_spiking_u22(&engine, eval_trials, 0x2201, &[0, 1, 2, 3]);
+        let report = prune(&mut engine, strategy, 0.5, 0x2202, Some(U22_TAU_E));
+        let (after, _) = evaluate_spiking_u22(&engine, eval_trials, 0x2201, &[0, 1, 2, 3]);
+        let recovery_sparsity = run_spiking_u22_training(
+            &mut engine,
+            &mut learner,
+            &mut tick,
+            recovery_trials,
+            0x2203,
+        );
+        let (recovered, eval_sparsity) =
+            evaluate_spiking_u22(&engine, eval_trials, 0x2201, &[0, 1, 2, 3]);
+        let (old_after_recovery, _) = evaluate_spiking_u22(&engine, eval_trials, 0x2204, &[0, 1]);
+        let regrown = count_pruned_regrowth(&engine);
+        assert_eq!(
+            regrown, 0,
+            "pruned synapses must not regrow during ThreeFactor recovery"
+        );
+        let firing_sparsity = 0.5 * (recovery_sparsity + eval_sparsity);
         rows.push_str(&format!(
-            "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.3} |\n",
+            "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.3} | {} | {:.4} |\n",
             strategy.as_str(),
             before,
             after,
             recovered,
             old_after_recovery,
-            report.realized_sparsity
+            report.realized_sparsity,
+            regrown,
+            firing_sparsity
         ));
     }
     format!(
         "# U22 — active forgetting / synaptic pruning\n\n\
          **Exploratory post-G2 override.** `{G2_HASH}` remains a FAIL.\n\n\
          - schedule: {}\n- matched target sparsity: 0.50\n\
-         - recovery uses local reward-modulated regrowth on the unchanged CSR topology\n\n\
-         | rule | accuracy before | after prune | after recovery | old-class retention | realized sparsity |\n\
-         |---|---:|---:|---:|---:|---:|\n{rows}\n\
+         - matched eligibility time constant `tau_e`: {:.1} ticks\n\
+         - spiking `Engine` + `ThreeFactor` protocol (ChaCha12 seeded `Rng`, GC3); structural bitmask blocks pruned-edge regrowth\n\
+         - firing sparsity logged per rule (GC7)\n\n\
+         | rule | accuracy before | after prune | after recovery | old-class retention | realized sparsity | regrown edges | firing sparsity |\n\
+         |---|---:|---:|---:|---:|---:|---:|---:|\n{rows}\n\
          Magnitude, age, eligibility, and random pruning receive the exact same \
-         edge budget. The table exposes recovery, interference on old classes, \
-         and retained active capacity; no rule is selected post hoc.\n",
-        if quick { "PILOT" } else { "scientific" }
+         edge budget on identical pre-prune spiking weights and lazy traces. \
+         Recovery updates only surviving unpruned synapses via `ThreeFactor`; \
+         no rule is selected post hoc.\n",
+        if quick { "PILOT" } else { "scientific" },
+        U22_TAU_E
     )
 }
 
-fn classification_engine(seed: u64) -> Engine {
-    let n_features = 16usize;
-    let n_classes = 4usize;
-    let n_cells = n_features + n_classes;
-    let rows: Vec<Vec<u32>> = (0..n_cells)
+fn build_spiking_u22_engine(seed: u64) -> Engine {
+    let rows: Vec<Vec<u32>> = (0..U22_N_CELLS)
         .map(|pre| {
-            if pre < n_features {
-                (n_features..n_cells).map(|post| post as u32).collect()
+            if pre < U22_N_FEATURES {
+                (U22_N_FEATURES..U22_N_CELLS)
+                    .map(|post| post as u32)
+                    .collect()
             } else {
                 Vec::new()
             }
@@ -337,79 +366,157 @@ fn classification_engine(seed: u64) -> Engine {
         .collect();
     let conn = Csr::from_adjacency(&rows);
     let mut rng = Rng::new(seed);
-    let mut weights = Vec::with_capacity(conn.nnz());
-    for feature in 0..n_features {
-        for class in 0..n_classes {
-            let relevant = feature % n_classes == class;
-            weights.push(if relevant { 0.8 } else { 0.08 } + rng.next_f32() * 0.02);
-        }
-    }
-    let mut engine = Engine::with_cells(n_cells);
+    let weights: Vec<f32> = (0..conn.nnz())
+        .map(|_| 0.16 + 0.04 * rng.next_f32())
+        .collect();
+    let mut engine = Engine::with_cells(U22_N_CELLS);
     engine.set_connectivity(conn, weights);
-    for (i, synapse) in engine.syn.as_mut_slice().iter_mut().enumerate() {
-        synapse.eligibility = engine.edge_w[i];
-        synapse.last_elig_update = i as u64;
-    }
     engine
 }
 
-fn draw_classification(rng: &mut Rng, label: usize) -> Vec<f32> {
-    (0..16)
-        .map(|feature| {
-            let prototype = if feature % 4 == label { 0.9 } else { 0.1 };
-            (0.9 * prototype + 0.1 * rng.next_f32()).clamp(0.0, 1.0)
-        })
-        .collect()
-}
-
-fn predict_engine(engine: &Engine, features: &[f32]) -> usize {
-    (0..4)
-        .max_by(|&a, &b| {
-            let score = |class: usize| {
-                (0..16)
-                    .map(|feature| engine.edge_w[feature * 4 + class] * features[feature])
-                    .sum::<f32>()
-            };
-            score(a)
-                .partial_cmp(&score(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .unwrap_or(0)
-}
-
-fn classifier_accuracy(engine: &Engine, n: usize, seed: u64) -> f32 {
-    classifier_accuracy_classes(engine, n, seed, &[0, 1, 2, 3])
-}
-
-fn classifier_accuracy_classes(engine: &Engine, n: usize, seed: u64, classes: &[usize]) -> f32 {
-    let mut rng = Rng::new(seed);
-    let correct = (0..n)
-        .filter(|i| {
-            let label = classes[*i % classes.len()];
-            predict_engine(engine, &draw_classification(&mut rng, label)) == label
-        })
-        .count();
-    correct as f32 / n as f32
-}
-
-fn recover_classifier(engine: &mut Engine, n: usize, seed: u64) {
-    let mut rng = Rng::new(seed);
-    for i in 0..n {
-        let label = i % 4;
-        let features = draw_classification(&mut rng, label);
-        let prediction = predict_engine(engine, &features);
-        for (feature, &value) in features.iter().enumerate() {
-            let reward = 0.04 * value;
-            let correct_edge = feature * 4 + label;
-            engine.edge_w[correct_edge] += reward;
-            engine.syn.get_mut(correct_edge).expect("edge").weight = engine.edge_w[correct_edge];
-            if prediction != label {
-                let wrong_edge = feature * 4 + prediction;
-                engine.edge_w[wrong_edge] -= reward;
-                engine.syn.get_mut(wrong_edge).expect("edge").weight = engine.edge_w[wrong_edge];
-            }
+fn draw_spiking_u22_inputs(rng: &mut Rng, label: usize) -> Vec<usize> {
+    let mut active = Vec::with_capacity(6);
+    for feature in 0..U22_N_FEATURES {
+        let p = if feature % U22_N_CLASSES == label {
+            0.85
+        } else {
+            0.12
+        };
+        if rng.next_f32() < p {
+            active.push(feature);
         }
     }
+    if active.is_empty() {
+        active.push(label);
+    }
+    active
+}
+
+fn run_spiking_u22_trial(
+    engine: &mut Engine,
+    active_features: &[usize],
+    t0: u64,
+) -> (usize, [u32; U22_N_CLASSES], usize) {
+    let spike_start = engine.spikes().len();
+    for &feature in active_features {
+        engine.inject_weighted(feature as u32, 0, t0, 1.5);
+    }
+    engine.step_until(t0 + U22_TRIAL_WINDOW);
+    let mut class_spikes = [0u32; U22_N_CLASSES];
+    let mut trial_spikes = 0usize;
+    for sp in &engine.spikes().as_slice()[spike_start..] {
+        trial_spikes += 1;
+        let cell = sp.cell as usize;
+        if (U22_N_FEATURES..U22_N_CELLS).contains(&cell) {
+            class_spikes[cell - U22_N_FEATURES] += 1;
+        }
+    }
+    let prediction = (0..U22_N_CLASSES)
+        .max_by(|&a, &b| {
+            class_spikes[a].cmp(&class_spikes[b]).then_with(|| {
+                let va = engine.cell((U22_N_FEATURES + a) as u32).v;
+                let vb = engine.cell((U22_N_FEATURES + b) as u32).v;
+                va.partial_cmp(&vb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.cmp(&a))
+            })
+        })
+        .unwrap_or(0);
+    (prediction, class_spikes, trial_spikes)
+}
+
+fn run_spiking_u22_training(
+    engine: &mut Engine,
+    learner: &mut ThreeFactor,
+    tick: &mut u64,
+    n_trials: usize,
+    seed: u64,
+) -> f32 {
+    let mut rng = Rng::new(seed);
+    let mut total_spikes = 0usize;
+    for i in 0..n_trials {
+        let label = i % U22_N_CLASSES;
+        let active = draw_spiking_u22_inputs(&mut rng, label);
+        let t0 = *tick;
+        let (prediction, class_spikes, trial_spikes) = run_spiking_u22_trial(engine, &active, t0);
+        total_spikes += trial_spikes;
+
+        // Provide counterfactual candidate credit for silent output cells so
+        // unpruned afferent synapses can still potentiate or recover.
+        let mut candidates = Vec::new();
+        for (c, &count) in class_spikes.iter().enumerate() {
+            if count == 0 && (c == label || c == prediction) {
+                candidates.push(CandidateSpike {
+                    cell: (U22_N_FEATURES + c) as u32,
+                    t: t0 + 1,
+                    scale: 0.5,
+                });
+            }
+        }
+        learner.queue_candidate_spikes(candidates);
+
+        let mut credit = PostSynapticCredit::zeros(U22_N_CELLS);
+        credit.set((U22_N_FEATURES + label) as u32, 1.0);
+        for (c, &count) in class_spikes.iter().enumerate() {
+            if c != label && (c == prediction || count > 0) {
+                credit.set((U22_N_FEATURES + c) as u32, -0.5);
+            }
+        }
+        learner.update_with_credit_counted(engine, &credit);
+        *tick += U22_TRIAL_STRIDE;
+    }
+    let denom = (n_trials.max(1) as u64 * U22_TRIAL_WINDOW * U22_N_CELLS as u64) as f32;
+    total_spikes as f32 / denom
+}
+
+fn build_and_train_spiking_u22(seed: u64, train_trials: usize) -> (Engine, ThreeFactor, u64) {
+    let mut engine = build_spiking_u22_engine(seed);
+    let mut learner = ThreeFactor::new(0.03, 0.008, U22_TAU_E);
+    let mut tick = 10u64;
+    let _ = run_spiking_u22_training(&mut engine, &mut learner, &mut tick, train_trials, seed ^ 1);
+    (engine, learner, tick)
+}
+
+fn evaluate_spiking_u22(
+    trained: &Engine,
+    n_trials: usize,
+    seed: u64,
+    classes: &[usize],
+) -> (f32, f32) {
+    // Evaluate on a fresh engine with identical connectivity and weights so
+    // evaluation does not disturb the training engine's clock or lazy traces.
+    let mut eval_engine = Engine::with_cells(U22_N_CELLS);
+    eval_engine.set_connectivity(trained.conn.clone(), trained.edge_w.clone());
+    let mut rng = Rng::new(seed);
+    let mut correct = 0usize;
+    let mut total_spikes = 0usize;
+    let mut tick = 10u64;
+    for i in 0..n_trials {
+        let label = classes[i % classes.len()];
+        let active = draw_spiking_u22_inputs(&mut rng, label);
+        let (prediction, _, trial_spikes) = run_spiking_u22_trial(&mut eval_engine, &active, tick);
+        if prediction == label {
+            correct += 1;
+        }
+        total_spikes += trial_spikes;
+        tick += U22_TRIAL_STRIDE;
+    }
+    let acc = correct as f32 / n_trials.max(1) as f32;
+    let denom = (n_trials.max(1) as u64 * U22_TRIAL_WINDOW * U22_N_CELLS as u64) as f32;
+    (acc, total_spikes as f32 / denom)
+}
+
+fn count_pruned_regrowth(engine: &Engine) -> usize {
+    (0..engine.syn.len())
+        .filter(|&i| {
+            engine.syn.is_pruned(i) && {
+                let syn = engine.syn.get(i).expect("aligned synapse");
+                engine.edge_w[i].to_bits() != 0
+                    || syn.weight.to_bits() != 0
+                    || syn.eligibility.to_bits() != 0
+            }
+        })
+        .count()
 }
 
 fn resting_note(quick: bool) -> String {

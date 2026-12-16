@@ -190,8 +190,9 @@ impl DualEligibility {
         } else {
             0.0
         };
-        let fast_decayed = decay(syn.eligibility, dt, self.tau_fast);
+        let fast_decayed = decay(syn.elig_fast, dt, self.tau_fast);
         let slow_decayed = decay(syn.elig_slow, dt, self.tau_slow);
+        syn.elig_fast = fast_decayed;
         syn.elig_slow = slow_decayed;
         syn.eligibility = self.alpha * fast_decayed + (1.0 - self.alpha) * slow_decayed;
         syn.last_elig_update = t;
@@ -207,8 +208,9 @@ impl DualEligibility {
     pub fn add_stdp(&self, syn: &mut Synapse, t_pre: Tick, t_post: Tick) {
         let dt = t_post as f32 - t_pre as f32;
         let stdp_val = stdp(dt);
-        syn.eligibility += stdp_val;
+        syn.elig_fast += stdp_val;
         syn.elig_slow += stdp_val;
+        syn.eligibility = self.alpha * syn.elig_fast + (1.0 - self.alpha) * syn.elig_slow;
     }
 }
 
@@ -335,7 +337,7 @@ mod tests {
     fn dual_eligibility_combines_traces() {
         let de = DualEligibility::new(10.0, 100.0, 0.5);
         let mut syn = Synapse::new(0.5, 1);
-        syn.eligibility = 1.0;
+        syn.elig_fast = 1.0;
         syn.elig_slow = 1.0;
         syn.last_elig_update = 0;
 
@@ -345,6 +347,7 @@ mod tests {
         let expected_slow = decay(1.0, 10.0, 100.0);
         let expected_combined = 0.5 * expected_fast + 0.5 * expected_slow;
 
+        assert!((syn.elig_fast - expected_fast).abs() < 1e-6);
         assert!((syn.elig_slow - expected_slow).abs() < 1e-6);
         assert!((syn.eligibility - expected_combined).abs() < 1e-6);
     }
@@ -353,14 +356,72 @@ mod tests {
     fn dual_eligibility_adds_stdp_to_both() {
         let de = DualEligibility::new(10.0, 100.0, 0.5);
         let mut syn = Synapse::new(0.5, 1);
-        syn.eligibility = 0.0;
+        syn.elig_fast = 0.0;
         syn.elig_slow = 0.0;
 
         de.add_stdp(&mut syn, 10, 15); // pre before post -> dt = 5
 
         let expected = stdp(5.0);
-        assert!((syn.eligibility - expected).abs() < 1e-6);
+        assert!((syn.elig_fast - expected).abs() < 1e-6);
         assert!((syn.elig_slow - expected).abs() < 1e-6);
+        assert!((syn.eligibility - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dual_eligibility_same_tick_decay_is_bit_idempotent() {
+        let de = DualEligibility::new(10.0, 100.0, 0.6);
+        let mut syn = Synapse::new(0.5, 1);
+        de.add_stdp(&mut syn, 10, 15);
+        syn.last_elig_update = 15;
+
+        de.decay_to(&mut syn, 25);
+        let fast_once = syn.elig_fast.to_bits();
+        let slow_once = syn.elig_slow.to_bits();
+        let blended_once = syn.eligibility.to_bits();
+
+        // Repeated calls at the same tick must be exact no-ops.
+        for _ in 0..5 {
+            de.decay_to(&mut syn, 25);
+            assert_eq!(syn.elig_fast.to_bits(), fast_once);
+            assert_eq!(syn.elig_slow.to_bits(), slow_once);
+            assert_eq!(syn.eligibility.to_bits(), blended_once);
+            assert_eq!(syn.last_elig_update, 25);
+        }
+    }
+
+    #[test]
+    fn dual_eligibility_multi_step_decay_matches_single_step() {
+        let de = DualEligibility::new(12.0, 120.0, 0.7);
+        let mut single = Synapse::new(0.5, 1);
+        let mut multi = Synapse::new(0.5, 1);
+        de.add_stdp(&mut single, 0, 4);
+        de.add_stdp(&mut multi, 0, 4);
+        single.last_elig_update = 4;
+        multi.last_elig_update = 4;
+
+        de.decay_to(&mut single, 44);
+        for &t in &[10u64, 17, 25, 33, 44] {
+            de.decay_to(&mut multi, t);
+        }
+
+        assert!(
+            (single.elig_fast - multi.elig_fast).abs() < 1e-6,
+            "fast trace drift: {} vs {}",
+            single.elig_fast,
+            multi.elig_fast
+        );
+        assert!(
+            (single.elig_slow - multi.elig_slow).abs() < 1e-6,
+            "slow trace drift: {} vs {}",
+            single.elig_slow,
+            multi.elig_slow
+        );
+        assert!(
+            (single.eligibility - multi.eligibility).abs() < 1e-6,
+            "blended trace drift: {} vs {}",
+            single.eligibility,
+            multi.eligibility
+        );
     }
 
     #[test]
