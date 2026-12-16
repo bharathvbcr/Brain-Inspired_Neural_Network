@@ -70,7 +70,7 @@ pub struct ThreeFactor {
     use_eligibility: bool,
     use_modulator: bool,
     last_update: Tick,
-    spike_cursor: usize,
+    spike_cursor: u64,
     last_spike: Vec<Option<Tick>>,
     /// Near-miss events to fold into the next absorb, then drained.
     pending_candidates: Vec<CandidateSpike>,
@@ -193,14 +193,15 @@ impl ThreeFactor {
 
         if self.pending_candidates.is_empty() {
             let (spike_log, conn, conn_rev, syn) = engine.spikes_and_topology_with_syn_mut();
-            let spikes = spike_log.as_slice();
-            if self.spike_cursor > spikes.len() {
-                self.spike_cursor = 0;
+            if self.spike_cursor > spike_log.total_count() {
+                self.spike_cursor = spike_log.base_index();
             }
-            let tail = &spikes[self.spike_cursor..];
-            self.spike_cursor = spikes.len();
-            if tail.windows(2).all(|w| w[0].t <= w[1].t) {
-                for sp in tail {
+            let (tail, next_cursor) = spike_log
+                .since_cursor(self.spike_cursor)
+                .expect("ThreeFactor spike cursor fell behind evicted SpikeLog window");
+            self.spike_cursor = next_cursor;
+            if tail.is_chronological() {
+                for sp in tail.iter() {
                     apply_spike_stdp(
                         syn,
                         conn,
@@ -222,18 +223,18 @@ impl ThreeFactor {
             return;
         }
 
-        let spikes = engine.spikes().as_slice();
-        if self.spike_cursor > spikes.len() {
-            self.spike_cursor = 0;
+        let spike_log = engine.spikes();
+        if self.spike_cursor > spike_log.total_count() {
+            self.spike_cursor = spike_log.base_index();
         }
+        let (tail, next_cursor) = spike_log
+            .since_cursor(self.spike_cursor)
+            .expect("ThreeFactor spike cursor fell behind evicted SpikeLog window");
         // Copy new spike identities so we can mutably borrow synapses next.
         // Sort by time so per-synapse lazy decay sees events chronologically.
-        let mut new_spikes: Vec<(CellId, Tick)> = spikes[self.spike_cursor..]
-            .iter()
-            .map(|sp| (sp.cell, sp.t))
-            .collect();
+        let mut new_spikes: Vec<(CellId, Tick)> = tail.iter().map(|sp| (sp.cell, sp.t)).collect();
         new_spikes.sort_by_key(|&(_, t)| t);
-        self.spike_cursor = spikes.len();
+        self.spike_cursor = next_cursor;
         let (_, conn, conn_rev, syn) = engine.spikes_and_topology_with_syn_mut();
 
         // Near-miss deposits are interleaved into the same chronological stream
@@ -562,7 +563,7 @@ pub fn run_coincidence_trial(
     engine.inject(0, 0, t0);
     engine.inject(1, 0, t0 + 1);
     engine.inject(2, 0, t0 + 2);
-    engine.step_until(t0 + 5);
+    let _ = engine.step_until_in_place(t0 + 5);
     learner.update(engine, m);
 }
 

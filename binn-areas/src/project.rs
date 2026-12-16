@@ -33,7 +33,7 @@ pub fn project(engine: &mut Engine, src: &Assembly, dst: &mut Area) -> Assembly 
     let settle_until = fire_at
         .checked_add(engine.max_synaptic_delay().max(1))
         .expect("projection settle time overflow");
-    let _ = engine.step_until(settle_until);
+    let _ = engine.step_until_in_place(settle_until);
 
     let mut scores: Vec<(CellId, f32)> = dst
         .cells

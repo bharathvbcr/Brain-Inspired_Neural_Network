@@ -17,7 +17,7 @@ use std::io;
 use std::path::Path;
 
 use binn_core::Tick;
-use binn_engine::Engine;
+use binn_engine::{Engine, Spike};
 
 /// Format tag for forward compatibility of the viewer.
 pub const REPLAY_FORMAT: &str = "binn-replay-v1";
@@ -89,17 +89,43 @@ impl ReplayExport {
         trials: Vec<ReplayTrial>,
         eng: &Engine,
     ) -> Self {
+        Self::from_engine_with_archive(
+            experiment,
+            config_hash,
+            seed,
+            condition,
+            k_wta,
+            groups,
+            trials,
+            &[],
+            eng,
+        )
+    }
+
+    /// Snapshot topology, final weights, and the full spike history reconstructed
+    /// from `archived` (evicted spikes drained via a [`binn_engine::SpikeArchiveSink`])
+    /// followed by the remaining spikes retained in `eng.spikes()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_engine_with_archive(
+        experiment: impl Into<String>,
+        config_hash: impl Into<String>,
+        seed: u64,
+        condition: impl Into<String>,
+        k_wta: usize,
+        groups: Vec<ReplayGroup>,
+        trials: Vec<ReplayTrial>,
+        archived: &[Spike],
+        eng: &Engine,
+    ) -> Self {
         let mut edges = Vec::with_capacity(eng.conn.nnz());
         for (i, (pre, post)) in eng.conn.edges().enumerate() {
             let w = eng.edge_w.get(i).copied().unwrap_or(0.0);
             let d = eng.syn.get(i).map(|s| s.delay).unwrap_or(1);
             edges.push((pre, post, w, d));
         }
-        let spikes = eng
-            .spikes()
-            .iter()
-            .map(|sp| (sp.t, sp.cell))
-            .collect::<Vec<_>>();
+        let mut spikes = Vec::with_capacity(archived.len() + eng.spikes().len());
+        spikes.extend(archived.iter().map(|sp| (sp.t, sp.cell)));
+        spikes.extend(eng.spikes().iter().map(|sp| (sp.t, sp.cell)));
         Self {
             experiment: experiment.into(),
             config_hash: config_hash.into(),
@@ -280,5 +306,71 @@ mod tests {
         let back = fs::read_to_string(&path).expect("readback");
         assert_eq!(back, e.render_json());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_archival_sink_replay_matches_unbounded_json_bit_for_bit() {
+        use std::sync::{Arc, Mutex};
+
+        use binn_engine::SpikeRetentionPolicy;
+
+        let conn = Csr::from_adjacency(&[vec![2], vec![2], vec![3], vec![]]);
+        let weights = vec![0.5, 0.25, 1.0];
+
+        let mut unbounded =
+            Engine::with_cells(4).with_spike_retention(SpikeRetentionPolicy::Unbounded);
+        unbounded.set_connectivity(conn.clone(), weights.clone());
+
+        let archive = Arc::new(Mutex::new(Vec::<Spike>::new()));
+        let mut bounded =
+            Engine::with_cells(4).with_spike_retention(SpikeRetentionPolicy::Bounded(2));
+        bounded.set_connectivity(conn, weights);
+        bounded.set_spike_archive_sink(Box::new(Arc::clone(&archive)));
+
+        for round in 0..5u64 {
+            let t = round * 10 + 1;
+            unbounded.force_spike(0, t);
+            bounded.force_spike(0, t);
+            let _ = unbounded.step_until_in_place(t + 5);
+            let _ = bounded.step_until_in_place(t + 5);
+        }
+        assert!(bounded.spikes().base_index() > 0);
+        assert!(bounded.spikes().len() <= 2);
+
+        let groups = vec![ReplayGroup {
+            name: "all".into(),
+            start: 0,
+            end: 4,
+        }];
+        let trials = vec![ReplayTrial {
+            phase: "test",
+            label: 1,
+            t0: 0,
+            t1: 50,
+            correct: Some(true),
+        }];
+        let exp_unbounded = ReplayExport::from_engine(
+            "c1",
+            "c1-deadbeef",
+            7,
+            "local-assembly",
+            1,
+            groups.clone(),
+            trials.clone(),
+            &unbounded,
+        );
+        let archived = archive.lock().unwrap();
+        let exp_bounded = ReplayExport::from_engine_with_archive(
+            "c1",
+            "c1-deadbeef",
+            7,
+            "local-assembly",
+            1,
+            groups,
+            trials,
+            &archived,
+            &bounded,
+        );
+        assert_eq!(exp_bounded.render_json(), exp_unbounded.render_json());
     }
 }

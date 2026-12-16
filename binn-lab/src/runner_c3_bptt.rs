@@ -306,7 +306,7 @@ impl C3BpttGraph {
             }
             self.engine.force_spike(source, at);
             let score_at = at + self.engine.max_synaptic_delay().max(1);
-            let _ = self.engine.step_until(score_at);
+            let _ = self.engine.step_until_in_place(score_at);
             let scores: Vec<(CellId, f32)> = outputs
                 .iter()
                 .map(|&output| {
@@ -323,7 +323,7 @@ impl C3BpttGraph {
             }
             let winner_at = score_at + 1;
             self.engine.force_spike(winner, winner_at);
-            let _ = self.engine.step_until(winner_at + 1);
+            let _ = self.engine.step_until_in_place(winner_at + 1);
             layers.push(LayerTrace {
                 layer,
                 operation,
@@ -388,7 +388,7 @@ impl C3BpttGraph {
             self.engine.force_spike(target_output, correction_at + 1);
             correction_at += 3;
         }
-        let _ = self.engine.step_until(correction_at);
+        let _ = self.engine.step_until_in_place(correction_at);
         0
     }
 

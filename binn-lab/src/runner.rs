@@ -18,7 +18,7 @@ use binn_data::{
     CoincidenceTask, Encoder, LatencyEncoder, Metrics, Sample, TemporalOrderExample, WorkCosts,
     WorkCounters, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
-use binn_engine::{CellId, Engine, K};
+use binn_engine::{CellId, Engine, Spike, SpikeRetentionPolicy, DEFAULT_RING_CAPACITY, K};
 use binn_learn::{
     margin_weight, reinforce_term, BpttBaseline, CandidateSpike, DenseTemporalExample,
     EpropReference, FixedRandomFeedback, GradientExample, LearnedReinforceFeedback, Modulators,
@@ -44,6 +44,7 @@ use crate::plots::Plots;
 use crate::replay::{replay_out_path, ReplayExport, ReplayGroup, ReplayTrial};
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Test/diagnostic counter: increments whenever [`project`] is invoked on the C1 path.
 pub static C1_PROJECT_INVOKE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -1463,7 +1464,8 @@ fn run_spiking_condition(
     let wall = Instant::now();
     let rss0 = peak_rss_bytes();
 
-    let mut eng = Engine::with_cells(n_cells);
+    let mut eng = Engine::with_cells(n_cells)
+        .with_spike_retention(SpikeRetentionPolicy::Bounded(DEFAULT_RING_CAPACITY));
     let (conn, base_init_w) = if assembly {
         build_sparse_assembly(config, seed, n_in, n_hidden, readout_0, readout_1)
     } else {
@@ -1564,7 +1566,17 @@ fn run_spiking_condition(
 
     // Opt-in replay capture (viz only): read-only over engine state, no
     // effect on config hashes, accuracies, budgets, or the GC7 log.
+    // When enabled, attach an archival drain sink before stepping so evicted
+    // spikes stream directly into the replay buffer without keeping an
+    // unbounded live SpikeLog.
     let replay_out = if assembly { replay_out_path() } else { None };
+    let replay_archive = if replay_out.is_some() {
+        let buf = Arc::new(Mutex::new(Vec::<Spike>::new()));
+        eng.set_spike_archive_sink(Box::new(Arc::clone(&buf)));
+        Some(buf)
+    } else {
+        None
+    };
     let mut replay_trials: Vec<ReplayTrial> = Vec::new();
 
     // Opt-in JSONL trace (viz only): local-assembly, one seed.
@@ -1794,7 +1806,7 @@ fn run_spiking_condition(
             empty_winner_trials += 1;
         }
         if trial_i == 0 {
-            for sp in eng.spikes().as_slice().iter().rev().take(64) {
+            for sp in eng.spikes().iter().rev().take(64) {
                 raster_t.push(sp.t as f64);
                 raster_cell.push(sp.cell as f64);
             }
@@ -1872,7 +1884,11 @@ fn run_spiking_condition(
                 end: readout_1 + 1,
             },
         ];
-        let export = ReplayExport::from_engine(
+        let archived = replay_archive
+            .as_ref()
+            .map(|buf| buf.lock().expect("replay archive mutex poisoned").clone())
+            .unwrap_or_default();
+        let export = ReplayExport::from_engine_with_archive(
             "c1",
             config.hash_string(),
             seed,
@@ -1880,6 +1896,7 @@ fn run_spiking_condition(
             config.k_wta,
             groups,
             replay_trials,
+            &archived,
             &eng,
         );
         match export.write(&path) {
@@ -2078,6 +2095,7 @@ fn run_trial(
     counterfactual: Option<CounterfactualCredit>,
     mut trace: Option<&mut TraceTrialHook<'_>>,
 ) -> (bool, SparsitySample, TrialWork) {
+    let trial_spike_cursor = eng.spikes().total_count();
     // True temporal input: encode every frame (no peak collapse).
     let frame_stride = enc.max_delay().saturating_add(1);
     let hidden_range = area.cells.clone();
@@ -2146,7 +2164,7 @@ fn run_trial(
         let selection_until = latest_input_at
             .checked_add(eng.max_synaptic_delay().max(1))
             .expect("selection window overflow");
-        let _ = eng.step_until(selection_until);
+        let selection_span = eng.step_until_in_place(selection_until);
 
         let scores: Vec<(CellId, f32)> = if spike_count_wta {
             // Calibrated natural-spiking: LIF reset zeroes residual membrane of
@@ -2155,7 +2173,7 @@ fn run_trial(
             let mut counts = vec![0u32; hidden_range.len()];
             let hidden_lo = hidden_range.start;
             let hidden_hi = hidden_range.end;
-            for sp in eng.spikes().as_slice() {
+            for sp in selection_span.iter() {
                 if sp.t > t0
                     && sp.t <= selection_until
                     && sp.cell >= hidden_lo
@@ -2266,10 +2284,10 @@ fn run_trial(
     let readout_until = winner_at
         .checked_add(eng.max_synaptic_delay().max(1) + 4)
         .expect("readout horizon overflow");
-    let produced = eng.step_until(readout_until);
+    let produced = eng.step_until_in_place(readout_until);
 
-    let fired_0 = produced.as_slice().iter().any(|sp| sp.cell == readout_0);
-    let fired_1 = produced.as_slice().iter().any(|sp| sp.cell == readout_1);
+    let fired_0 = produced.iter().any(|sp| sp.cell == readout_0);
+    let fired_1 = produced.iter().any(|sp| sp.cell == readout_1);
     let charge_0 = eng.last_step_charge(readout_0);
     let charge_1 = eng.last_step_charge(readout_1);
 
@@ -2338,7 +2356,7 @@ fn run_trial(
         let until_sel = action_at
             .checked_add(delay)
             .expect("selected horizon overflow");
-        let _ = eng.step_until(until_sel);
+        let _ = eng.step_until_in_place(until_sel);
         let w_before = if trace.as_ref().is_some_and(|h| h.record_elig) {
             Some(eng.edge_w.clone())
         } else {
@@ -2384,7 +2402,7 @@ fn run_trial(
             let until_tgt = target_at
                 .checked_add(delay)
                 .expect("target horizon overflow");
-            let _ = eng.step_until(until_tgt);
+            let _ = eng.step_until_in_place(until_tgt);
             if reinforce_fb.is_some() || dfa_live_fb.is_some() {
                 if let Some(fb) = reinforce_fb {
                     if structured_target_teach {
@@ -2431,7 +2449,7 @@ fn run_trial(
         let until = action_at
             .checked_add(delay)
             .expect("trial horizon overflow");
-        let _ = eng.step_until(until);
+        let _ = eng.step_until_in_place(until);
     }
 
     if trial_isolation {
@@ -2459,7 +2477,11 @@ fn run_trial(
         if hook.record_spikes_kwta {
             hook.recorder
                 .emit_stimulus(hook.trial, label, t0, t1, hook.phase);
-            for sp in eng.spikes().as_slice() {
+            let (trial_spikes, _) = eng
+                .spikes()
+                .since_cursor(trial_spike_cursor)
+                .expect("trace hook spike cursor fell behind evicted SpikeLog window");
+            for sp in trial_spikes.iter() {
                 if sp.t >= t0 && sp.t <= t1 {
                     hook.recorder.emit_spike(sp.t, sp.cell, hook.trial);
                 }
@@ -3819,7 +3841,7 @@ mod tests {
         eng.force_spike(pre, 1);
         let produced = eng.step_until(eng.max_synaptic_delay().max(1) + 6);
         assert!(
-            produced.as_slice().iter().any(|sp| sp.cell == readout_0),
+            produced.iter().any(|sp| sp.cell == readout_0),
             "one connected hidden winner must make the readout spike"
         );
     }
@@ -4351,12 +4373,10 @@ mod tests {
         let nat_produced = eng_nat.step_until(until);
 
         let mute_hidden = mute_produced
-            .as_slice()
             .iter()
             .filter(|sp| sp.cell >= hidden_start && sp.cell < hidden_end)
             .count();
         let nat_hidden = nat_produced
-            .as_slice()
             .iter()
             .filter(|sp| sp.cell >= hidden_start && sp.cell < hidden_end)
             .count();
