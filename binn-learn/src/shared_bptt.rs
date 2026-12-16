@@ -750,6 +750,141 @@ impl Adam {
     }
 }
 
+/// Deterministic per-synapse local adaptive normalizer.
+///
+/// Each synapse maintains its own local first and second moment buffers with
+/// bias correction matching [`Adam`], eliminating cross-layer gradient-scale
+/// collapse without global second-order coordination. Non-finite gradients are
+/// refused via `clip_gradients` before mutating moment state or parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalAdaptive {
+    moment1: Vec<f32>,
+    moment2: Vec<f32>,
+    step: u64,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+}
+
+impl LocalAdaptive {
+    pub fn new(model: &SharedTemporalNet) -> Self {
+        Self::with_hyperparams(model, ADAM_LR, ADAM_BETA1, ADAM_BETA2, ADAM_EPS)
+    }
+
+    pub fn with_hyperparams(
+        model: &SharedTemporalNet,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+    ) -> Self {
+        assert!(lr.is_finite() && lr > 0.0, "learning rate must be positive");
+        assert!(
+            beta1.is_finite() && (0.0..1.0).contains(&beta1),
+            "beta1 must be in [0, 1)"
+        );
+        assert!(
+            beta2.is_finite() && (0.0..1.0).contains(&beta2),
+            "beta2 must be in [0, 1)"
+        );
+        assert!(eps.is_finite() && eps > 0.0, "eps must be positive");
+        let n = model.parameter_count();
+        Self {
+            moment1: vec![0.0; n],
+            moment2: vec![0.0; n],
+            step: 0,
+            lr,
+            beta1,
+            beta2,
+            eps,
+        }
+    }
+
+    pub fn step(&self) -> u64 {
+        self.step
+    }
+
+    pub fn update(
+        &mut self,
+        model: &mut SharedTemporalNet,
+        gradients: &SharedGradients,
+    ) -> Result<StepDiagnostics, NonFiniteGradient> {
+        assert_eq!(
+            self.moment1.len(),
+            model.parameter_count(),
+            "LocalAdaptive state does not match model parameter count"
+        );
+        let (clipped, unclipped_global_norm, clipped_global_norm) = clip_gradients(gradients)?;
+        self.step += 1;
+        let bias1 = 1.0 - self.beta1.powi(self.step as i32);
+        let bias2 = 1.0 - self.beta2.powi(self.step as i32);
+
+        let mut layer_gradient_rms = Vec::with_capacity(model.layers.len());
+        let mut layer_step_rms = Vec::with_capacity(model.layers.len());
+        let mut index = 0usize;
+        for ((layer, grad_w), grad_b) in model
+            .layers
+            .iter_mut()
+            .zip(&clipped.layer_weights)
+            .zip(&clipped.layer_bias)
+        {
+            let length = layer.weights.len() + layer.bias.len();
+            let mut grad_sq = 0.0f32;
+            let mut step_sq = 0.0f32;
+            for (param, &g) in layer
+                .weights
+                .iter_mut()
+                .chain(layer.bias.iter_mut())
+                .zip(grad_w.iter().chain(grad_b.iter()))
+            {
+                self.moment1[index] = self.beta1 * self.moment1[index] + (1.0 - self.beta1) * g;
+                self.moment2[index] = self.beta2 * self.moment2[index] + (1.0 - self.beta2) * g * g;
+                let m_hat = self.moment1[index] / bias1;
+                let v_hat = self.moment2[index] / bias2;
+                let applied = -self.lr * m_hat / (v_hat.sqrt() + self.eps);
+                grad_sq += g * g;
+                step_sq += applied * applied;
+                *param += applied;
+                index += 1;
+            }
+            layer_gradient_rms.push(rms_from_sq_sum(grad_sq, length));
+            layer_step_rms.push(rms_from_sq_sum(step_sq, length));
+        }
+
+        let readout_length = model.readout.len() + model.readout_bias.len();
+        let mut grad_sq = 0.0f32;
+        let mut step_sq = 0.0f32;
+        for (param, &g) in model
+            .readout
+            .iter_mut()
+            .chain(model.readout_bias.iter_mut())
+            .zip(clipped.readout.iter().chain(clipped.readout_bias.iter()))
+        {
+            self.moment1[index] = self.beta1 * self.moment1[index] + (1.0 - self.beta1) * g;
+            self.moment2[index] = self.beta2 * self.moment2[index] + (1.0 - self.beta2) * g * g;
+            let m_hat = self.moment1[index] / bias1;
+            let v_hat = self.moment2[index] / bias2;
+            let applied = -self.lr * m_hat / (v_hat.sqrt() + self.eps);
+            grad_sq += g * g;
+            step_sq += applied * applied;
+            *param += applied;
+            index += 1;
+        }
+        let readout_gradient_rms = rms_from_sq_sum(grad_sq, readout_length);
+        let readout_step_rms = rms_from_sq_sum(step_sq, readout_length);
+
+        Ok(StepDiagnostics {
+            unclipped_global_norm,
+            clipped_global_norm,
+            layer_gradient_rms,
+            layer_step_rms,
+            readout_gradient_rms,
+            readout_step_rms,
+        })
+    }
+}
+
 fn clip_gradients(
     gradients: &SharedGradients,
 ) -> Result<(SharedGradients, f32, f32), NonFiniteGradient> {
@@ -845,7 +980,19 @@ pub fn train_bptt(
 ) -> Vec<StepDiagnostics> {
     assert!(!train.is_empty());
     let mut optimizer = Adam::new(model);
-    let mut diagnostics = Vec::new();
+    train_bptt_with_optimizer(model, &mut optimizer, train, epochs)
+}
+
+/// Train a BPTT ceiling while persisting an existing [`Adam`] optimizer across
+/// checkpoint intervals so adaptive moments never reset mid-run.
+pub fn train_bptt_with_optimizer(
+    model: &mut SharedTemporalNet,
+    optimizer: &mut Adam,
+    train: &[DenseTemporalExample],
+    epochs: usize,
+) -> Vec<StepDiagnostics> {
+    assert!(!train.is_empty());
+    let mut diagnostics = Vec::with_capacity(epochs.saturating_mul(train.len()));
     for _ in 0..epochs {
         for example in train {
             let (_, gradients) = model.loss_and_gradients(example);
@@ -941,6 +1088,22 @@ pub fn random_feedback(model: &SharedTemporalNet, seed: u64) -> Vec<Vec<f32>> {
         .collect()
 }
 
+/// Immutable random feedback matrices initialized at Glorot readout scale
+/// `sqrt(2.0 / (layer.width + model.n_classes))` using ChaCha12 [`Rng`].
+pub fn random_feedback_glorot(model: &SharedTemporalNet, seed: u64) -> Vec<Vec<f32>> {
+    let mut rng = Rng::new(seed ^ 0xFEE0_BAC0_0000_0002);
+    model
+        .layers
+        .iter()
+        .map(|layer| {
+            let scale = (2.0 / (layer.width + model.n_classes) as f32).sqrt();
+            (0..layer.width * model.n_classes)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * scale)
+                .collect()
+        })
+        .collect()
+}
+
 /// Train the matched random-feedback treatment with deterministic SGD.
 pub fn train_feedback(
     model: &mut SharedTemporalNet,
@@ -956,6 +1119,86 @@ pub fn train_feedback(
             let gradients = model.feedback_gradients(example, feedback);
             diagnostics
                 .push(apply_sgd_step(model, &gradients, lr).expect("non-finite gradient refused"));
+        }
+    }
+    diagnostics
+}
+
+/// Train the matched immutable-feedback treatment with per-synapse
+/// [`LocalAdaptive`] normalization.
+pub fn train_feedback_adaptive(
+    model: &mut SharedTemporalNet,
+    feedback: &[Vec<f32>],
+    train: &[DenseTemporalExample],
+    epochs: usize,
+) -> Vec<StepDiagnostics> {
+    assert!(!train.is_empty(), "train_feedback_adaptive needs data");
+    let mut optimizer = LocalAdaptive::new(model);
+    train_feedback_adaptive_with_optimizer(model, feedback, &mut optimizer, train, epochs)
+}
+
+/// Train the matched immutable-feedback treatment while persisting an existing
+/// [`LocalAdaptive`] optimizer across checkpoint intervals.
+pub fn train_feedback_adaptive_with_optimizer(
+    model: &mut SharedTemporalNet,
+    feedback: &[Vec<f32>],
+    optimizer: &mut LocalAdaptive,
+    train: &[DenseTemporalExample],
+    epochs: usize,
+) -> Vec<StepDiagnostics> {
+    assert!(
+        !train.is_empty(),
+        "train_feedback_adaptive_with_optimizer needs data"
+    );
+    let mut diagnostics = Vec::with_capacity(epochs.saturating_mul(train.len()));
+    for _ in 0..epochs {
+        for example in train {
+            let gradients = model.feedback_gradients(example, feedback);
+            diagnostics.push(
+                optimizer
+                    .update(model, &gradients)
+                    .expect("non-finite gradient refused"),
+            );
+        }
+    }
+    diagnostics
+}
+
+/// Train the matched immutable-feedback treatment with [`Adam`], pairing
+/// directly with [`train_bptt`] at identical hyperparameters.
+pub fn train_feedback_adam(
+    model: &mut SharedTemporalNet,
+    feedback: &[Vec<f32>],
+    train: &[DenseTemporalExample],
+    epochs: usize,
+) -> Vec<StepDiagnostics> {
+    assert!(!train.is_empty(), "train_feedback_adam needs data");
+    let mut optimizer = Adam::new(model);
+    train_feedback_adam_with_optimizer(model, feedback, &mut optimizer, train, epochs)
+}
+
+/// Train the matched immutable-feedback treatment with a persisted [`Adam`]
+/// optimizer across checkpoint intervals.
+pub fn train_feedback_adam_with_optimizer(
+    model: &mut SharedTemporalNet,
+    feedback: &[Vec<f32>],
+    optimizer: &mut Adam,
+    train: &[DenseTemporalExample],
+    epochs: usize,
+) -> Vec<StepDiagnostics> {
+    assert!(
+        !train.is_empty(),
+        "train_feedback_adam_with_optimizer needs data"
+    );
+    let mut diagnostics = Vec::with_capacity(epochs.saturating_mul(train.len()));
+    for _ in 0..epochs {
+        for example in train {
+            let gradients = model.feedback_gradients(example, feedback);
+            diagnostics.push(
+                optimizer
+                    .update(model, &gradients)
+                    .expect("non-finite gradient refused"),
+            );
         }
     }
     diagnostics
@@ -1627,5 +1870,230 @@ mod tests {
             sgd_opt.parameter_fingerprint(),
             sgd_ref.parameter_fingerprint()
         );
+    }
+
+    #[test]
+    fn random_feedback_glorot_matches_readout_init_scale() {
+        let model = SharedTemporalNet::new(8, 10, 4, &[64], 0.9, 1.0, 5.0, 42);
+        let feedback = random_feedback_glorot(&model, 42);
+        assert_eq!(feedback.len(), 1);
+        assert_eq!(feedback[0].len(), 64 * 4);
+
+        let feedback_rms = rms_from_sq_sum(
+            feedback[0].iter().map(|v| v * v).sum::<f32>(),
+            feedback[0].len(),
+        );
+        let readout_rms = rms_from_sq_sum(
+            model.readout.iter().map(|v| v * v).sum::<f32>(),
+            model.readout.len(),
+        );
+        let rel_diff = (feedback_rms - readout_rms).abs() / readout_rms;
+        assert!(
+            rel_diff < 0.10,
+            "Glorot feedback RMS {feedback_rms:.6} differs from readout RMS {readout_rms:.6} \
+             by {:.2}% (> 10%)",
+            rel_diff * 100.0
+        );
+
+        // Confirm deterministic ChaCha12 replay and distinctness from legacy random_feedback.
+        assert_eq!(feedback, random_feedback_glorot(&model, 42));
+        let legacy = random_feedback(&model, 42);
+        let legacy_rms = rms_from_sq_sum(
+            legacy[0].iter().map(|v| v * v).sum::<f32>(),
+            legacy[0].len(),
+        );
+        assert!(
+            feedback_rms > legacy_rms * 5.0,
+            "Glorot feedback RMS {feedback_rms:.6} should be ~6.86x legacy RMS {legacy_rms:.6}"
+        );
+    }
+
+    #[test]
+    fn local_adaptive_matches_flat_reference_bits() {
+        let mut m_opt = SharedTemporalNet::new(3, 4, 3, &[5, 4], 0.8, 0.5, 2.0, 83);
+        let mut m_ref = m_opt.clone();
+        let feedback = random_feedback_glorot(&m_opt, 83);
+        let mut opt = LocalAdaptive::new(&m_opt);
+        let mut m1_ref = vec![0.0f32; m_ref.parameter_count()];
+        let mut m2_ref = vec![0.0f32; m_ref.parameter_count()];
+        let mut step_ref = 0u64;
+
+        for label in [0u32, 1, 2, 1, 0] {
+            let ex = example(label);
+            let grads = m_opt.feedback_gradients(&ex, &feedback);
+            let d_opt = opt.update(&mut m_opt, &grads).unwrap();
+
+            let (clipped, unclipped, clipped_norm) = clip_gradients(&grads).unwrap();
+            let flat = clipped.flat();
+            step_ref += 1;
+            let bias1 = 1.0 - ADAM_BETA1.powi(step_ref as i32);
+            let bias2 = 1.0 - ADAM_BETA2.powi(step_ref as i32);
+            let mut applied = vec![0.0f32; flat.len()];
+            for idx in 0..flat.len() {
+                m1_ref[idx] = ADAM_BETA1 * m1_ref[idx] + (1.0 - ADAM_BETA1) * flat[idx];
+                m2_ref[idx] = ADAM_BETA2 * m2_ref[idx] + (1.0 - ADAM_BETA2) * flat[idx] * flat[idx];
+                let m_hat = m1_ref[idx] / bias1;
+                let v_hat = m2_ref[idx] / bias2;
+                applied[idx] = -ADAM_LR * m_hat / (v_hat.sqrt() + ADAM_EPS);
+            }
+            let vals = m_ref.parameter_values();
+            for (idx, (&v, &delta)) in vals.iter().zip(&applied).enumerate() {
+                m_ref.set_parameter(idx, v + delta);
+            }
+
+            let mut cursor = 0usize;
+            let mut ref_layer_grad_rms = Vec::with_capacity(m_ref.layers.len());
+            let mut ref_layer_step_rms = Vec::with_capacity(m_ref.layers.len());
+            for layer in &m_ref.layers {
+                let len = layer.weights.len() + layer.bias.len();
+                let mut g_sq = 0.0f32;
+                let mut s_sq = 0.0f32;
+                for idx in cursor..cursor + len {
+                    g_sq += flat[idx] * flat[idx];
+                    s_sq += applied[idx] * applied[idx];
+                }
+                ref_layer_grad_rms.push(rms_from_sq_sum(g_sq, len));
+                ref_layer_step_rms.push(rms_from_sq_sum(s_sq, len));
+                cursor += len;
+            }
+            let readout_len = m_ref.readout.len() + m_ref.readout_bias.len();
+            let mut rg_sq = 0.0f32;
+            let mut rs_sq = 0.0f32;
+            for idx in cursor..cursor + readout_len {
+                rg_sq += flat[idx] * flat[idx];
+                rs_sq += applied[idx] * applied[idx];
+            }
+            let ref_readout_grad_rms = rms_from_sq_sum(rg_sq, readout_len);
+            let ref_readout_step_rms = rms_from_sq_sum(rs_sq, readout_len);
+
+            assert_eq!(d_opt.unclipped_global_norm.to_bits(), unclipped.to_bits());
+            assert_eq!(d_opt.clipped_global_norm.to_bits(), clipped_norm.to_bits());
+            assert_eq!(
+                d_opt
+                    .layer_gradient_rms
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                ref_layer_grad_rms
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                d_opt
+                    .layer_step_rms
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                ref_layer_step_rms
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                d_opt.readout_gradient_rms.to_bits(),
+                ref_readout_grad_rms.to_bits()
+            );
+            assert_eq!(
+                d_opt.readout_step_rms.to_bits(),
+                ref_readout_step_rms.to_bits()
+            );
+            assert_eq!(m_opt.parameter_fingerprint(), m_ref.parameter_fingerprint());
+            assert_eq!(
+                m_opt
+                    .parameter_values()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                m_ref
+                    .parameter_values()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_gradients_do_not_enter_local_adaptive() {
+        for poison in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut model = SharedTemporalNet::new(3, 4, 3, &[4], 0.8, 0.5, 2.0, 19);
+            let feedback = random_feedback_glorot(&model, 19);
+            let mut opt = LocalAdaptive::new(&model);
+            // Take one valid step first so moment buffers are non-zero.
+            let init_grads = model.feedback_gradients(&example(0), &feedback);
+            opt.update(&mut model, &init_grads)
+                .expect("initial finite step");
+
+            let start_fp = model.parameter_fingerprint();
+            let start_opt = opt.clone();
+            let mut poisoned = model.feedback_gradients(&example(1), &feedback);
+            poisoned.layer_weights[0][0] = poison;
+
+            let refused = opt.update(&mut model, &poisoned);
+            assert_eq!(
+                refused,
+                Err(NonFiniteGradient),
+                "{poison} gradient was accepted: {refused:?}"
+            );
+            assert_eq!(
+                model.parameter_fingerprint(),
+                start_fp,
+                "{poison} gradient moved parameters"
+            );
+            assert_eq!(opt, start_opt, "{poison} gradient mutated moment buffers");
+
+            let finite = model.feedback_gradients(&example(2), &feedback);
+            let next = opt
+                .update(&mut model, &finite)
+                .expect("finite gradient after refusal must succeed");
+            assert!(next.readout_step_rms.is_finite() && next.readout_step_rms > 0.0);
+            assert!(next
+                .layer_step_rms
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.0));
+        }
+    }
+
+    #[test]
+    fn checkpointed_adaptive_training_matches_continuous_bits() {
+        let train: Vec<DenseTemporalExample> = (0..3).map(example).collect();
+        let initial = SharedTemporalNet::new(3, 4, 3, &[6], 0.8, 0.5, 2.0, 29);
+        let feedback = random_feedback_glorot(&initial, 29);
+
+        let mut continuous = initial.clone();
+        let diag_cont = train_feedback_adaptive(&mut continuous, &feedback, &train, 4);
+
+        let mut checkpointed = initial.clone();
+        let mut opt = LocalAdaptive::new(&checkpointed);
+        let mut diag_ckpt = train_feedback_adaptive_with_optimizer(
+            &mut checkpointed,
+            &feedback,
+            &mut opt,
+            &train,
+            2,
+        );
+        diag_ckpt.extend(train_feedback_adaptive_with_optimizer(
+            &mut checkpointed,
+            &feedback,
+            &mut opt,
+            &train,
+            2,
+        ));
+
+        assert_eq!(
+            continuous.parameter_fingerprint(),
+            checkpointed.parameter_fingerprint()
+        );
+        assert_eq!(diag_cont, diag_ckpt);
+        assert_eq!(opt.step(), (4 * train.len()) as u64);
+
+        let mut adam_cont = initial.clone();
+        let adam_diag_cont = train_feedback_adam(&mut adam_cont, &feedback, &train, 4);
+        assert_eq!(
+            adam_cont.parameter_fingerprint(),
+            continuous.parameter_fingerprint()
+        );
+        assert_eq!(adam_diag_cont, diag_cont);
     }
 }

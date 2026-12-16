@@ -86,7 +86,6 @@ const KNOWN_UNAUDITED: &[&str] = &[
     "experiments/shd_input_control.rs",
     "experiments/shd_instrument.rs",
     "experiments/synthetic_arm_smoke.rs",
-    "experiments/shortcut_accessibility_contrast.rs",
     "experiments/temporal_eligibility_diagnostic.rs",
     "src/runner.rs",
     "src/runner_c2.rs",
