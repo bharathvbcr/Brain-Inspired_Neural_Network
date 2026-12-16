@@ -4,8 +4,9 @@ use binn_core::Csr;
 use binn_engine::Engine;
 use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
-    shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
+    rewire_pruned_delays, shd_matched_forward_arm_tau,
+    shd_matched_loss_only_and_gradient_arm_tau_with_workspace, AttentionConfig, AttentionParams,
+    DelayRewireConfig, Learner, LocalDelayStats, MatchedArm, MatchedShdSample, Modulators,
     ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
     ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
 };
@@ -62,6 +63,29 @@ fn plasticity_update(c: &mut Criterion) {
         });
     });
     group.finish();
+
+    // Budgeted structural delay rewiring pass on 1024 cells / ~64k synapses.
+    let mut rewire_engine = build_sparse_engine(1024, 64);
+    let rewire_nnz = rewire_engine.conn.nnz();
+    let mut delay_stats = LocalDelayStats::new(1024, rewire_nnz, 16);
+    for k in 0..32u32 {
+        rewire_engine.force_spike(k * 31, 1 + (k as u64 % 6));
+    }
+    let _ = rewire_engine.step_until(20);
+    delay_stats.observe_spikes(&rewire_engine, 1.0);
+    let rewire_cfg = DelayRewireConfig::new(0.10, 16, 0.05);
+    let mut rewire_seed = 1u64;
+    let mut rewire_group = c.benchmark_group("structural_delay_rewiring");
+    rewire_group.throughput(Throughput::Elements(rewire_nnz as u64));
+    rewire_group.bench_function("n1024_nnz64k_10pct_rewire", |b| {
+        b.iter(|| {
+            rewire_seed = rewire_seed.wrapping_add(1);
+            let rep =
+                rewire_pruned_delays(&mut rewire_engine, &delay_stats, &rewire_cfg, rewire_seed);
+            black_box(rep.rewired);
+        });
+    });
+    rewire_group.finish();
 
     // Wave 4 SHD training & eval mega-kernels (sparse 700-channel & 140-channel rasters).
     let (t_steps, n_in_700, hidden, n_classes) = (100usize, 700usize, 128usize, 20usize);

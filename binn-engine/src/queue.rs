@@ -275,6 +275,7 @@ impl TimingWheel {
     /// # Panics
     ///
     /// Panics if `at < self.now()` (even when `events` is empty).
+    #[inline]
     pub fn insert_batch_at(&mut self, at: Tick, events: impl IntoIterator<Item = Event>) {
         let delta = at.checked_sub(self.now).unwrap_or_else(|| {
             panic!(
@@ -286,20 +287,13 @@ impl TimingWheel {
         let shift = (level as u32) * SLOT_BITS;
         let slot = ((at >> shift) as usize) & (SLOTS - 1);
         let idx = Self::bucket_idx(level, slot);
-        let iter = events.into_iter();
-        let (lower, _) = iter.size_hint();
-        let was_empty = self.levels[idx].is_empty();
-        if lower > 0 {
-            self.levels[idx].reserve(lower);
-        }
-        let mut added = 0usize;
-        for event in iter {
-            self.levels[idx].push_back(Entry { at, event });
-            added += 1;
-        }
+        let bucket = &mut self.levels[idx];
+        let before = bucket.len();
+        bucket.extend(events.into_iter().map(|event| Entry { at, event }));
+        let added = bucket.len() - before;
         // Mutation site 1b of 4 for the occupancy and slot_min invariants.
         if added > 0 {
-            if was_empty {
+            if before == 0 {
                 self.mark_occupied(level, slot);
                 self.slot_min[level][slot] = at;
             } else if at < self.slot_min[level][slot] {
