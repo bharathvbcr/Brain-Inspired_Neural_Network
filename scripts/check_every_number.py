@@ -39,7 +39,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
-from cell_validity import validity_problems  # noqa: E402
+from campaign_plan_loader import discover_corpus_plans, validate_cell  # noqa: E402
+from cell_validity import validity_problems  # noqa: E402,F401
 
 #: Campaign directories whose cells are the evidence for the documents below.
 CORPORA = [
@@ -706,6 +707,7 @@ ELSEWHERE = [
 def load() -> dict[str, dict[int, tuple[float, bool]]]:
     """`{configuration: {seed: (accuracy, passes the validity gate)}}`."""
     groups: dict[str, dict[int, tuple[float, bool]]] = {}
+    plans = discover_corpus_plans(*CORPORA)
     for root in CORPORA:
         for path in sorted(root.glob("*.json")):
             match = re.match(r"(.+)__s(\d+)\.json$", path.name)
@@ -717,8 +719,9 @@ def load() -> dict[str, dict[int, tuple[float, bool]]]:
                 continue
             if not isinstance(cell, dict) or "accuracy" not in cell:
                 continue
+            problems, _ = validate_cell(cell, path.stem, plans, legacy_no_plan=True)
             groups.setdefault(match.group(1), {})[int(match.group(2))] = (
-                cell["accuracy"], not validity_problems(cell),
+                cell["accuracy"], not problems,
             )
     return groups
 

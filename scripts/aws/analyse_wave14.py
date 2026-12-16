@@ -102,9 +102,9 @@ def collect(plan: list[dict], results: Path, failures: Path | None) -> dict:
 
     for seed in SEEDS:
         stem = f"{REUSED_STEM}__s{seed}"
-        # No plan entry: wave 13's spec is the authority for these, and passing
-        # a wave-14 spec would make the gate compare the wrong `temporal`.
-        outcome = outcome_for(results / f"{stem}.json", None, failures, stem)
+        # Pass REUSED_EXPECTED as the bound spec for the reused wave-13 arm
+        # rather than omitting spec.
+        outcome = outcome_for(results / f"{stem}.json", REUSED_EXPECTED, failures, stem)
         if outcome["state"] == "completed":
             cell = outcome["cell"]
             wrong = {

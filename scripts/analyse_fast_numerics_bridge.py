@@ -163,7 +163,8 @@ def validate(rec: dict, name: str, role: str) -> tuple[str, str, int]:
     acc = rec.get("accuracy")
     if not isinstance(acc, float) or not math.isfinite(acc) or not 0.0 <= acc <= 1.0:
         raise Invalid(f"{name}: accuracy {acc!r} is not a finite float in [0, 1]")
-    problems = validity_problems(rec)
+    spec = {"arm": arm, "temporal": condition}
+    problems = validity_problems(rec, spec)
     if problems:
         raise Invalid(f"{name}: cell_validity: {'; '.join(problems)}")
     numerics = rec.get("numerics", "exact")

@@ -74,7 +74,6 @@ const KNOWN_UNAUDITED: &[&str] = &[
     "experiments/multi_channel_neuromod.rs",
     "experiments/shd_depth_scaling.rs",
     "experiments/temporal_deep_campaign.rs",
-    "experiments/temporal_optimizer_control.rs",
     "experiments/track_b_rescue.rs",
     "experiments/transfer_falsifier.rs",
     "experiments/c3.rs",

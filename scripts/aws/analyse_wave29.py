@@ -32,7 +32,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
-from cell_validity import validity_problems  # noqa: E402
+from campaign_plan_loader import discover_corpus_plans, validate_cell  # noqa: E402
+from cell_validity import validity_problems  # noqa: E402,F401
 
 THIS_WAVES = {"w29asy"}
 
@@ -83,6 +84,7 @@ def index(results):
     offwidth = collections.Counter()
     borrowed = collections.Counter()
     collisions = []
+    plans = discover_corpus_plans(Path(results))
     for path in sorted(Path(results).glob("*.json")):
         wave = path.name.split("__", 1)[0]
         if wave not in THIS_WAVES:
@@ -116,7 +118,7 @@ def index(results):
             continue
         key = (wave, arm, depth, cell.get("attn_readout") or "default",
                cell.get("temporal_condition") or "intact")
-        if validity_problems(cell):
+        if validate_cell(cell, path.stem, plans, legacy_no_plan=True)[0]:
             voided[key] += 1
             continue
         # Never `setdefault`. A collision resolved by sort order is a wrong

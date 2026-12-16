@@ -559,7 +559,7 @@ fn main() -> ExitCode {
     // argument, and a typo in a flag cannot be mistaken for the gate refusing.
     let outcome = match command_kind(command) {
         Err(error) => Err(error),
-        Ok(kind) => authorize_campaign(kind).and_then(|()| {
+        Ok(kind) => authorize_campaign(kind).and_then(|_auth| {
             let options = parse_options(&argv[1..])?;
             match command {
                 "run" => run(&options),

@@ -36,7 +36,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from cell_validity import validity_problems  # noqa: E402
+from campaign_plan_loader import discover_corpus_plans, validate_cell  # noqa: E402
+from cell_validity import validity_problems  # noqa: E402,F401
 
 ARCHIVE_V2 = ROOT / "results/shd_attention_campaign_v2"
 
@@ -76,6 +77,7 @@ def index(root):
     root = Path(root)
     if not root.is_dir():
         return out, voided
+    plans = discover_corpus_plans(root)
     for path in sorted(root.glob("*.json")):
         seed = SEED.search(path.name)
         if not seed:
@@ -112,7 +114,7 @@ def index(root):
         else:
             continue
         key = (cell["epochs"], arm, depth)
-        if validity_problems(cell):
+        if validate_cell(cell, path.stem, plans, legacy_no_plan=True)[0]:
             voided[key] += 1
             continue
         out[key].setdefault(int(seed.group(1)),

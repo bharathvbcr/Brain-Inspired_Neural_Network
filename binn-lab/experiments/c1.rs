@@ -1953,6 +1953,13 @@ fn run_shd_cal(
         );
         return ExitCode::from(2);
     }
+    let auth = match binn_lab::authorize_campaign(binn_lab::CampaignKind::LocalLearning) {
+        Ok(auth) => auth,
+        Err(error) => {
+            eprintln!("c1: {error}");
+            return ExitCode::from(3);
+        }
+    };
     if shd_smoke && !shd_full && hash.is_none() {
         eprintln!("--smoke requires --shd-full (protocol-29 path-proof subset)");
         return ExitCode::from(2);
@@ -2040,7 +2047,7 @@ fn run_shd_cal(
 
     let wall_start = std::time::Instant::now();
     let mut runner = ShdCalRunner::new();
-    let report = match runner.run(&config) {
+    let report = match runner.run(&config, &auth) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("SHD calibration failed: {e}");

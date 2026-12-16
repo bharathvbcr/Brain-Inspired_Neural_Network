@@ -80,15 +80,16 @@ def acc_present(root: Path, stem: str, seeds=None) -> dict[int, float]:
     the paper, not from the validity rule.
     """
     sys.path.insert(0, str(ROOT / "scripts"))
-    from cell_validity import validity_problems
+    from campaign_plan_loader import discover_corpus_plans, load_validated_cell
 
+    plans = discover_corpus_plans(root)
     out = {}
     for seed in (SEEDS if seeds is None else seeds):
         path = root / f"{stem}__s{seed}.json"
         if not path.is_file():
             continue
-        cell = json.loads(path.read_text())
-        if validity_problems(cell):
+        cell, problems, _ = load_validated_cell(path, plans, legacy_no_plan=True)
+        if cell is None or problems:
             continue
         out[seed] = cell["accuracy"]
     return out
@@ -605,9 +606,10 @@ def main() -> int:
 
     def w21_index():
         sys.path.insert(0, str(ROOT / "scripts"))
-        from cell_validity import validity_problems
+        from campaign_plan_loader import discover_corpus_plans, validate_cell
         seed_re = re.compile(r"__s(\d+)\.json$")
         depth_re = re.compile(r"__(d\d+l\d+)")
+        plans = discover_corpus_plans(V2, V1)
         out = {}
         for root in (V2, V1):
             if not root.is_dir():
@@ -636,7 +638,7 @@ def main() -> int:
                         continue
                 else:
                     continue
-                if validity_problems(cell):
+                if validate_cell(cell, path.stem, plans, legacy_no_plan=True)[0]:
                     continue
                 key = (cell.get("hidden"), cell.get("contract"),
                        cell.get("geometry"), arm,

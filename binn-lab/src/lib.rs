@@ -49,6 +49,7 @@ pub mod runner_shd_cal;
 pub mod shd_cal_config;
 pub mod shd_dense;
 pub mod shd_sweep_runner;
+pub mod temporal_sweep_runner;
 pub mod timestamp;
 pub mod transfer_harness;
 
@@ -106,7 +107,8 @@ pub use guards::{
     StimulusProbe, Verdict, CONSTANT_PREDICTOR_EPS, MIN_EVAL_SAMPLES, Z_95,
 };
 pub use instrument_status::{
-    authorize_campaign, CampaignKind, InstrumentState, SHD_INSTRUMENT_STATE,
+    authorize_campaign, load_authorized_shd_split, load_authorized_shd_split_capped,
+    AuthorizedCampaign, CampaignKind, InstrumentState, SHD_INSTRUMENT_STATE,
 };
 pub use logging::{
     json_escape, trace_export_seed, trace_out_path, write_report, EmitError, RunLog,
@@ -202,6 +204,11 @@ pub use shd_dense::{
     load_shd_dense_examples, majority_class_rate, shd_sample_to_example,
 };
 pub use shd_sweep_runner::{ShdSweepReport, ShdSweepResult};
+pub use temporal_sweep_runner::{
+    checkpoint_epoch_schedule, run_temporal_sweep_cell, seed_ci_95, select_best_by_validation,
+    SelectedTemporalCell, TemporalBudget, TemporalSweepArm, TemporalSweepCell,
+    TemporalSweepCellConfig, TemporalThreeWaySplit,
+};
 pub use transfer_harness::{
     MicroTrace, Selection, ThresholdReset, Timing, TraceMode, TransferEval, TransferModel,
     TransferPole, MICRO_TOLERANCE, TRACE_TAU_E, TRANSFER_HASH_PREFIX, TRANSFER_K,

@@ -5,8 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use binn_data::{default_shd_dir, load_fixture, load_shd_split_capped, SHD_CHANCE};
-use binn_lab::{mean_or_nan, shd_sample_to_example};
+use binn_data::{default_shd_dir, load_fixture, SHD_CHANCE};
+use binn_lab::{
+    authorize_campaign, load_authorized_shd_split_capped, mean_or_nan, shd_sample_to_example,
+    AuthorizedCampaign, CampaignKind,
+};
 use binn_learn::{
     hierarchical_bootstrap, shuffle_labels, InputRateClassifier, InputRateConfig,
     PairedPredictions, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdExample, ShdSuperSpikeCeiling,
@@ -132,10 +135,11 @@ fn run() -> Result<(), String> {
     if quick && extend {
         return Err("--quick and --extend are mutually exclusive".into());
     }
+    let auth = authorize_campaign(CampaignKind::LocalLearning)?;
     fs::create_dir_all(&out_dir).map_err(|error| error.to_string())?;
     let mut decisions = Vec::new();
     for comparison in comparisons {
-        decisions.push(run_comparison(comparison, quick, extend, &out_dir)?);
+        decisions.push(run_comparison(comparison, quick, extend, &out_dir, &auth)?);
     }
     if !quick && decisions.len() == 2 && decisions.iter().all(|(_, equivalent)| *equivalent) {
         fs::write(
@@ -156,6 +160,7 @@ fn run_comparison(
     quick: bool,
     extend: bool,
     out_dir: &Path,
+    auth: &AuthorizedCampaign,
 ) -> Result<(Comparison, bool), String> {
     let (n_seeds, n_train, n_test, epochs, hidden, fixture_allowed) = if quick {
         (1, 24, 8, 1, 16, true)
@@ -176,7 +181,8 @@ fn run_comparison(
     let split = if quick {
         load_fixture()?
     } else {
-        load_shd_split_capped(
+        load_authorized_shd_split_capped(
+            auth,
             &default_shd_dir(),
             Some(comparison.n_train()),
             Some(comparison.n_test()),

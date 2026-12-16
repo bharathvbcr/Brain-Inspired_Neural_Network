@@ -12,6 +12,11 @@ for n in 1 2 3 4 5 6 7; do
   fi
 done
 
+echo "=== SHD_GATE ==="
+if ! bash "$ROOT/check_shd_gate.sh"; then
+  fail=1
+fi
+
 if [[ "$fail" -ne 0 ]]; then
   echo "One or more GC checks failed."
   exit 1

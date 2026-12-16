@@ -837,6 +837,51 @@ fn apply_sgd_step(
     })
 }
 
+/// Persistent-state BPTT-Adam trainer that keeps one [`Adam`] optimizer across
+/// checkpointed training calls so moment estimates and step counts never reset.
+#[derive(Clone, Debug)]
+pub struct CheckpointedBpttTrainer {
+    optimizer: Adam,
+}
+
+impl CheckpointedBpttTrainer {
+    pub fn new(model: &SharedTemporalNet) -> Self {
+        Self {
+            optimizer: Adam::new(model),
+        }
+    }
+
+    /// Total optimizer steps applied so far.
+    pub fn step(&self) -> u64 {
+        self.optimizer.step
+    }
+
+    /// Advance `model` by `epochs` epochs on `train`, preserving [`Adam`] state.
+    pub fn train_epochs(
+        &mut self,
+        model: &mut SharedTemporalNet,
+        train: &[DenseTemporalExample],
+        epochs: usize,
+    ) -> Vec<StepDiagnostics> {
+        assert!(
+            !train.is_empty(),
+            "CheckpointedBpttTrainer needs training data"
+        );
+        let mut diagnostics = Vec::with_capacity(epochs.saturating_mul(train.len()));
+        for _ in 0..epochs {
+            for example in train {
+                let (_, gradients) = model.loss_and_gradients(example);
+                diagnostics.push(
+                    self.optimizer
+                        .update(model, &gradients)
+                        .expect("non-finite gradient refused"),
+                );
+            }
+        }
+        diagnostics
+    }
+}
+
 /// Train a BPTT ceiling for a fixed number of epochs.
 pub fn train_bptt(
     model: &mut SharedTemporalNet,
@@ -844,19 +889,8 @@ pub fn train_bptt(
     epochs: usize,
 ) -> Vec<StepDiagnostics> {
     assert!(!train.is_empty());
-    let mut optimizer = Adam::new(model);
-    let mut diagnostics = Vec::new();
-    for _ in 0..epochs {
-        for example in train {
-            let (_, gradients) = model.loss_and_gradients(example);
-            diagnostics.push(
-                optimizer
-                    .update(model, &gradients)
-                    .expect("non-finite gradient refused"),
-            );
-        }
-    }
-    diagnostics
+    let mut trainer = CheckpointedBpttTrainer::new(model);
+    trainer.train_epochs(model, train, epochs)
 }
 
 /// Immutable random feedback matrices for the matched treatment.
@@ -1626,6 +1660,72 @@ mod tests {
         assert_eq!(
             sgd_opt.parameter_fingerprint(),
             sgd_ref.parameter_fingerprint()
+        );
+    }
+
+    #[test]
+    fn checkpointed_bptt_trainer_is_bit_identical_to_single_shot_train_bptt() {
+        let train = vec![
+            DenseTemporalExample {
+                frames: vec![1.0, 0.0, 0.5, 0.0, 0.2, 0.8, 0.1, 0.3, 0.0, 0.9, 0.4, 0.0],
+                timesteps: 4,
+                n_in: 3,
+                label: 0,
+            },
+            DenseTemporalExample {
+                frames: vec![0.0, 1.0, 0.2, 0.9, 0.0, 0.1, 0.7, 0.0, 0.6, 0.2, 0.0, 0.8],
+                timesteps: 4,
+                n_in: 3,
+                label: 1,
+            },
+        ];
+        let mut single = SharedTemporalNet::new(3, 4, 2, &[6], 0.85, 0.5, 2.0, 77);
+        let mut chunked = single.clone();
+        let mut reset_adam = single.clone();
+
+        let single_diag = train_bptt(&mut single, &train, 6);
+
+        let mut trainer = CheckpointedBpttTrainer::new(&chunked);
+        let mut chunked_diag = Vec::new();
+        for _ in 0..3 {
+            chunked_diag.extend(trainer.train_epochs(&mut chunked, &train, 2));
+        }
+        assert_eq!(trainer.step(), 12);
+
+        for _ in 0..3 {
+            let _ = train_bptt(&mut reset_adam, &train, 2);
+        }
+
+        assert_eq!(
+            single.parameter_fingerprint(),
+            chunked.parameter_fingerprint()
+        );
+        assert_eq!(
+            single
+                .parameter_values()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            chunked
+                .parameter_values()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            single_diag
+                .iter()
+                .map(|d| d.readout_step_rms.to_bits())
+                .collect::<Vec<_>>(),
+            chunked_diag
+                .iter()
+                .map(|d| d.readout_step_rms.to_bits())
+                .collect::<Vec<_>>(),
+        );
+        assert_ne!(
+            single.parameter_fingerprint(),
+            reset_adam.parameter_fingerprint(),
+            "resetting Adam between checkpoints must diverge from persistent Adam"
         );
     }
 }

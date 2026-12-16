@@ -6,13 +6,15 @@
 
 #![allow(clippy::if_same_then_else)]
 
-use binn_data::{default_shd_dir, load_fixture, load_shd_split_capped, ShdSample, SHD_CHANCE};
+use binn_data::{default_shd_dir, load_fixture, ShdSample, SHD_CHANCE};
 use binn_learn::{
     ModulatorScale, ShdBroadcastPm1, ShdDfa, ShdEpropCeiling, ShdExample, ShdRlReinforceFb,
     ShdSuperSpikeCeiling, ShdTrainConfig, MODULATOR_PARITY_TOLERANCE, SHD_BROADCAST_PM1_LABEL,
     SHD_DFA_LABEL, SHD_EPROP_CEILING_LABEL, SHD_RL_REINFORCE_FB_LABEL,
     SHD_SUPERSPIKE_CEILING_LABEL,
 };
+
+use crate::instrument_status::{load_authorized_shd_split_capped, AuthorizedCampaign};
 
 use crate::shd_cal_config::{
     ShdCalConfig, C1_SHD_FULL_PROTOCOL_VERSION, C1_SHD_FULL_SCIENTIFIC_HASH,
@@ -75,7 +77,11 @@ impl ShdCalRunner {
         Self
     }
 
-    pub fn run(&mut self, config: &ShdCalConfig) -> Result<ShdCalReport, String> {
+    pub fn run(
+        &mut self,
+        config: &ShdCalConfig,
+        auth: &AuthorizedCampaign,
+    ) -> Result<ShdCalReport, String> {
         let split = if config.use_fixture {
             load_fixture()?
         } else {
@@ -89,11 +95,13 @@ impl ShdCalRunner {
             } else {
                 None
             };
-            load_shd_split_capped(&default_shd_dir(), max_train, max_test).map_err(|e| {
-                format!(
-                    "{e} (hint: use --shd-cal --quick for the CI fixture, or convert official SHD)"
-                )
-            })?
+            load_authorized_shd_split_capped(auth, &default_shd_dir(), max_train, max_test).map_err(
+                |e| {
+                    format!(
+                        "{e} (hint: use --shd-cal --quick for the CI fixture, or convert official SHD)"
+                    )
+                },
+            )?
         };
 
         let mut train: Vec<ShdExample> = split.train.iter().map(to_example).collect();

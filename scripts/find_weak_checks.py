@@ -18,6 +18,7 @@ correct (robustness and smoke tests). Read the list, do not obey it.
 from __future__ import annotations
 
 import argparse
+import ast
 import pathlib
 import re
 import sys
@@ -104,6 +105,18 @@ CALIBRATION_CASE = "calibration_no_strong_assertion"
 LENGTH_CALIBRATION = "calibration_length_only"
 TAUTOLOGY_CALIBRATION = "calibration_tautological_eq"
 EMPTY_LOOP_CALIBRATION = "calibration_loop_over_possibly_empty"
+UNBACKED_VALIDITY_CALIBRATION = "calibration_unbacked_validity_call"
+
+PYTHON_CALIBRATION_FIXTURE = """
+def calibration_unbacked_validity_call(cell):
+    return validity_problems(cell)
+"""
+
+UNBACKED_VALIDITY_SKIP_FILES = {
+    "cell_validity.py",
+    "campaign_plan_loader.py",
+    "find_weak_checks.py",
+}
 
 #: A `for` head whose iterable is a range between integer literals or
 #: SCREAMING_CASE constants. Those run a known number of times, so an assertion
@@ -224,7 +237,57 @@ SKIPPED_PREFIXES = ("paper/build/",)
 DEFAULT_BASELINE = pathlib.Path(__file__).resolve().parent / "weak_checks_baseline.txt"
 
 
-def finding_keys(rows, tautologies, empty_loops) -> set[str]:
+def unbacked_validity_calls_in_source(source: str, rel_path: str) -> list[tuple[str, str, str]]:
+    """Find calls to `validity_problems(...)` that omit a plan `spec`.
+
+    Calling `validity_problems(cell)` without `spec` (or with `spec=None`)
+    skips every plan-agreement check. Only explicit `legacy_no_plan=True`
+    opt-in for archived pre-plan corpora or a non-None `spec` argument
+    satisfies this check.
+    """
+    try:
+        tree = ast.parse(source, filename=rel_path)
+    except SyntaxError:
+        return []
+
+    findings: list[tuple[str, str, str]] = []
+
+    def is_none_literal(node: ast.AST) -> bool:
+        return isinstance(node, ast.Constant) and node.value is None
+
+    def is_true_literal(node: ast.AST) -> bool:
+        return isinstance(node, ast.Constant) and node.value is True
+
+    def visit(node: ast.AST, scope: str) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = node.name
+        elif isinstance(node, ast.Call):
+            callee = node.func
+            is_vp = (
+                (isinstance(callee, ast.Name) and callee.id == "validity_problems")
+                or (isinstance(callee, ast.Attribute) and callee.attr == "validity_problems")
+            )
+            if is_vp:
+                has_pos_spec = len(node.args) >= 2 and not is_none_literal(node.args[1])
+                has_kw_spec = any(
+                    kw.arg == "spec" and not is_none_literal(kw.value)
+                    for kw in node.keywords
+                )
+                has_legacy_opt_in = any(
+                    kw.arg == "legacy_no_plan" and is_true_literal(kw.value)
+                    for kw in node.keywords
+                )
+                if not (has_pos_spec or has_kw_spec or has_legacy_opt_in):
+                    call_text = ast.unparse(node) if hasattr(ast, "unparse") else "validity_problems(...)"
+                    findings.append((rel_path, scope, call_text))
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope)
+
+    visit(tree, "<module>")
+    return findings
+
+
+def finding_keys(rows, tautologies, empty_loops, unbacked_validity=()) -> set[str]:
     """Stable identities for findings: kind, file and test name -- never a line
     number, so moving a test does not invalidate its entry. A tautology also
     carries its assertion text, so a second one added to an already-baselined
@@ -233,6 +296,8 @@ def finding_keys(rows, tautologies, empty_loops) -> set[str]:
     keys |= {f"empty-loop\t{path}::{name}" for path, name, _ in empty_loops}
     keys |= {f"tautology\t{path}::{name}\t{' '.join(assertion.split())}"
              for path, name, assertion in tautologies}
+    keys |= {f"unbacked-validity\t{path}::{name}\t{' '.join(call_text.split())}"
+             for path, name, call_text in unbacked_validity}
     return keys
 
 
@@ -272,9 +337,10 @@ def main() -> int:
             return False
         return bool(STRONG.search(assertion))
 
-    rows, tautologies, empty_loops = [], [], []
+    rows, tautologies, empty_loops, unbacked_validity = [], [], [], []
     seen = {CALIBRATION_CASE: False, LENGTH_CALIBRATION: False,
-            TAUTOLOGY_CALIBRATION: False, EMPTY_LOOP_CALIBRATION: False}
+            TAUTOLOGY_CALIBRATION: False, EMPTY_LOOP_CALIBRATION: False,
+            UNBACKED_VALIDITY_CALIBRATION: False}
 
     def sources():
         """The fixture first, then the tree. The fixture is not a real path, so
@@ -307,10 +373,33 @@ def main() -> int:
                 if name in seen:
                     seen[name] = True
 
+    # Python AST check: production scripts must not call `validity_problems`
+    # without a plan `spec` (unless explicitly opting in with `legacy_no_plan=True`).
+    def python_sources():
+        yield CALIBRATION_FIXTURE_PATH, PYTHON_CALIBRATION_FIXTURE
+        root = pathlib.Path(args.root)
+        for path in sorted(root.rglob("*.py")):
+            rel = path.relative_to(root)
+            if (set(rel.parts) & SKIPPED_DIRS
+                    or rel.as_posix().startswith(SKIPPED_PREFIXES)):
+                continue
+            if path.name in UNBACKED_VALIDITY_SKIP_FILES:
+                continue
+            if path.name.startswith("test_") or path.name.endswith("_test.py"):
+                continue
+            yield rel.as_posix(), path.read_text(errors="replace")
+
+    for path, text in python_sources():
+        for finding in unbacked_validity_calls_in_source(text, path):
+            unbacked_validity.append(finding)
+            if finding[1] in seen:
+                seen[finding[1]] = True
+
     # The fixture is calibration, not a finding.
     rows = [r for r in rows if r[0] != CALIBRATION_FIXTURE_PATH]
     tautologies = [t for t in tautologies if t[0] != CALIBRATION_FIXTURE_PATH]
     empty_loops = [e for e in empty_loops if e[0] != CALIBRATION_FIXTURE_PATH]
+    unbacked_validity = [u for u in unbacked_validity if u[0] != CALIBRATION_FIXTURE_PATH]
 
     missed = [case for case, found in seen.items() if not found]
     if missed:
@@ -328,7 +417,7 @@ def main() -> int:
         return 2
 
     print(f"calibration ok ({len(seen)} detectors, each found its own instance)")
-    current = finding_keys(rows, tautologies, empty_loops)
+    current = finding_keys(rows, tautologies, empty_loops, unbacked_validity)
 
     if args.write_baseline:
         args.baseline.write_text(BASELINE_HEADER + "".join(
@@ -381,6 +470,12 @@ def main() -> int:
         print("\nAn empty collection makes every one of those assertions disappear "
               "and the\ntest still prints `ok`. One assertion on a length, a count "
               "or an emptiness\nanywhere in the body is enough to discharge it.")
+    if unbacked_validity:
+        print(f"\n{len(unbacked_validity)} production call(s) to validity_problems() "
+              f"without a plan spec:\n")
+        for path, name, call_text in unbacked_validity:
+            print(f"  {path}::{name}")
+            print(f"      {call_text}")
     print("\nNot all of these are defects - robustness and smoke tests belong here.")
     print("The question for each is: would this pass if the thing under test did nothing?")
     return 0

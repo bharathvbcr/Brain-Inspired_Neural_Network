@@ -18,6 +18,8 @@
 //! expectations become wrong by design; the test reads the constant and skips
 //! rather than pinning the project to the uncalibrated state.
 
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::process::{Command, Output};
 
 use binn_lab::{CampaignKind, InstrumentState, SHD_INSTRUMENT_STATE};
@@ -25,6 +27,9 @@ use binn_lab::{CampaignKind, InstrumentState, SHD_INSTRUMENT_STATE};
 /// The binaries whose entry point requests a campaign the gate refuses while
 /// the instrument is uncalibrated, with the arguments needed to reach it.
 const BLOCKED: &[(&str, CampaignKind, &[&str])] = &[
+    ("c1", CampaignKind::LocalLearning, &["--shd-cal"]),
+    ("c1", CampaignKind::LocalLearning, &["--shd-full"]),
+    ("shd-input-control", CampaignKind::LocalLearning, &[]),
     ("shd-depth-scaling", CampaignKind::LocalLearning, &["run"]),
     ("shd-frozen-attention", CampaignKind::LocalLearning, &[]),
     ("shd-arch-ablation", CampaignKind::LocalLearning, &[]),
@@ -42,6 +47,34 @@ const BLOCKED: &[(&str, CampaignKind, &[&str])] = &[
     ),
     ("transfer-falsifier", CampaignKind::Transfer, &[]),
     ("temporal-optimizer-control", CampaignKind::Optimizer, &[]),
+];
+
+/// Every other `[[bin]]` target in `binn-lab/Cargo.toml`, classified explicitly
+/// so a newly added SHD binary cannot bypass the gate by omission.
+const NON_BLOCKED: &[(&str, &str)] = &[
+    ("c2", "non-SHD synthetic experiment"),
+    ("c3", "non-SHD synthetic experiment"),
+    ("r1", "non-SHD synthetic experiment"),
+    ("r2", "non-SHD synthetic experiment"),
+    ("efficiency", "non-SHD synthetic experiment"),
+    ("extensions", "non-SHD synthetic experiment"),
+    ("credit-assignment", "non-SHD synthetic experiment"),
+    ("c3-production", "non-SHD synthetic experiment"),
+    ("track-b-rescue", "non-SHD synthetic experiment"),
+    ("live-transfer-rescue", "non-SHD synthetic experiment"),
+    ("continual-learning", "non-SHD synthetic experiment"),
+    ("deep-snn-scaling", "non-SHD synthetic experiment"),
+    ("ei-inhibition-sweep", "non-SHD synthetic experiment"),
+    ("a6-ceiling-health", "non-SHD synthetic experiment"),
+    ("multi-channel-neuromod", "non-SHD synthetic experiment"),
+    ("c1-enhanced", "non-SHD synthetic experiment"),
+    ("multi-area-scaling", "non-SHD synthetic experiment"),
+    ("paper-figures", "plotting-only binary (plots feature)"),
+    (
+        "shd-instrument",
+        "calibration, parity, and harness-validation instrument",
+    ),
+    ("credit-depth-scaling", "non-SHD synthetic experiment"),
 ];
 
 fn spawn(name: &str, args: &[&str]) -> Output {
@@ -110,4 +143,50 @@ fn an_unknown_command_is_not_reported_as_a_gate_refusal() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("unknown command"), "stderr was:\n{stderr}");
     assert!(!stderr.contains("UNCALIBRATED"), "stderr was:\n{stderr}");
+}
+
+#[test]
+fn every_bin_target_in_cargo_toml_is_classified() {
+    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display()));
+    let mut manifest_bins = BTreeSet::new();
+    let mut in_bin_section = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_bin_section = trimmed == "[[bin]]";
+            continue;
+        }
+        if in_bin_section {
+            if let Some(rest) = trimmed.strip_prefix("name") {
+                let rest = rest.trim_start();
+                if let Some(rest) = rest.strip_prefix('=') {
+                    let name = rest.trim().trim_matches('"');
+                    if !name.is_empty() {
+                        manifest_bins.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        manifest_bins.len() > 20,
+        "expected >20 [[bin]] targets in binn-lab/Cargo.toml, found {}",
+        manifest_bins.len()
+    );
+
+    let blocked: BTreeSet<String> = BLOCKED.iter().map(|(n, _, _)| (*n).to_string()).collect();
+    let non_blocked: BTreeSet<String> = NON_BLOCKED.iter().map(|(n, _)| (*n).to_string()).collect();
+    let overlap: Vec<_> = blocked.intersection(&non_blocked).cloned().collect();
+    assert!(
+        overlap.is_empty(),
+        "binaries listed in both BLOCKED and NON_BLOCKED: {overlap:?}"
+    );
+
+    let classified: BTreeSet<String> = blocked.union(&non_blocked).cloned().collect();
+    assert_eq!(
+        manifest_bins, classified,
+        "mismatch between binn-lab/Cargo.toml [[bin]] targets and campaign_gate_refuse tables"
+    );
 }

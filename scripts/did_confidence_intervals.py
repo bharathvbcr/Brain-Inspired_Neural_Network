@@ -101,7 +101,8 @@ W24 = _module("analyse_wave24", "scripts/aws/analyse_wave24.py")
 W25 = _module("analyse_wave25", "scripts/aws/analyse_wave25.py")
 W27 = _module("analyse_wave27", "scripts/aws/analyse_wave27.py")
 
-from cell_validity import validity_problems  # noqa: E402  (path set by W8)
+from campaign_plan_loader import discover_corpus_plans, validate_cell  # noqa: E402
+from cell_validity import validity_problems  # noqa: E402,F401  (path set by W8)
 
 ANCHOR = W21.ANCHOR
 W21_POINTS = ({(h, *ANCHOR) for h in W21.LADDER} | set(W21.H21_4_POINTS))
@@ -258,12 +259,17 @@ def _quiet():
 
 def _w1_arms():
     arms = {}
+    plans = discover_corpus_plans(V1)
     # analyse_wave8 resolves its manifest relative to the repository root.
     with _quiet(), contextlib.chdir(ROOT):
         for key, stem in W1_STEMS.items():
             cells = W8.load(str(V1), stem)
-            arms[key] = {int(c.get("seed") or W8.SEEDS[i]): c["accuracy"]
-                         for i, c in enumerate(cells) if not validity_problems(c)}
+            arms[key] = {}
+            for i, c in enumerate(cells):
+                seed = int(c.get("seed") or W8.SEEDS[i])
+                cid = f"{stem}__s{seed}"
+                if not validate_cell(c, cid, plans, legacy_no_plan=True)[0]:
+                    arms[key][seed] = c["accuracy"]
     return arms
 
 
