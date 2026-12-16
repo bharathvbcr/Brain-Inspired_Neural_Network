@@ -17,15 +17,18 @@ use binn_core::{Csr, Rng, Tick};
 use binn_data::{draw_example, true_transition, CreditDepthExample};
 use binn_engine::{Cell, CellId, Engine, K};
 use binn_hybrid_learn::fnv1a64;
-use binn_learn::{Eligibility, PostSynapticCredit, ThreeFactor};
+use binn_learn::{CreditSignal, PostSynapticCredit, SurrogateEligibility};
 
 use crate::benchmark::seeds;
+use crate::teacher::FeedbackAlignmentProjector;
 
-pub const PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION: u32 = 3;
-const PRODUCTION_DIAGNOSTIC_SEED_MASTER: u64 = 0x4842_5052_4f44_0001;
+pub const PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION: u32 = 4;
+const PRODUCTION_DIAGNOSTIC_SEED_MASTER: u64 = 0x4842_5052_4f44_0004;
 const TEST_SEED_XOR: u64 = 0x5052_4f44_5445_5354;
 const MECHANISM_SEED_XOR: u64 = 0x5052_4f44_4d45_4348;
 const GRAPH_SEED_XOR: u64 = 0x5052_4f44_4752_4150;
+const FEEDBACK_SEED_XOR: u64 = 0x5052_4f44_4642_414c;
+const DEFAULT_SURROGATE_BETA: f32 = 0.5;
 const CONFIDENCE_Z: f32 = 1.96;
 const ACCURACY_FLOOR: f32 = 0.65;
 const N_STATES: usize = 4;
@@ -44,6 +47,7 @@ pub struct ProductionDiagnosticConfig {
     pub mechanism_examples: usize,
     pub init_weight: f32,
     pub eligibility_tau: f32,
+    pub surrogate_beta: f32,
 }
 
 impl ProductionDiagnosticConfig {
@@ -57,6 +61,7 @@ impl ProductionDiagnosticConfig {
             mechanism_examples: 16,
             init_weight: 0.0,
             eligibility_tau: 40.0,
+            surrogate_beta: DEFAULT_SURROGATE_BETA,
         }
     }
 
@@ -70,6 +75,7 @@ impl ProductionDiagnosticConfig {
             mechanism_examples: 128,
             init_weight: 0.0,
             eligibility_tau: 40.0,
+            surrogate_beta: DEFAULT_SURROGATE_BETA,
         }
     }
 
@@ -90,6 +96,7 @@ impl ProductionDiagnosticConfig {
         }
         bytes.extend_from_slice(&self.init_weight.to_bits().to_le_bytes());
         bytes.extend_from_slice(&self.eligibility_tau.to_bits().to_le_bytes());
+        bytes.extend_from_slice(&self.surrogate_beta.to_bits().to_le_bytes());
         for &budget in &self.budgets {
             bytes.extend_from_slice(&(budget as u64).to_le_bytes());
         }
@@ -117,21 +124,24 @@ pub enum ProductionDiagnosticArm {
     ExistingPostSynaptic,
     OraclePostSynaptic,
     DirectTerminal,
+    LocalAuxiliary,
     PrivilegedIntermediate,
     ShuffledLabel,
 }
 
 impl ProductionDiagnosticArm {
-    pub const MAIN: [Self; 3] = [
+    pub const MAIN: [Self; 4] = [
         Self::ExistingPostSynaptic,
         Self::OraclePostSynaptic,
         Self::DirectTerminal,
+        Self::LocalAuxiliary,
     ];
     pub const CONTROLS: [Self; 2] = [Self::PrivilegedIntermediate, Self::ShuffledLabel];
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ExistingPostSynaptic,
         Self::OraclePostSynaptic,
         Self::DirectTerminal,
+        Self::LocalAuxiliary,
         Self::PrivilegedIntermediate,
         Self::ShuffledLabel,
     ];
@@ -141,6 +151,7 @@ impl ProductionDiagnosticArm {
             Self::ExistingPostSynaptic => "production-existing-post-synaptic",
             Self::OraclePostSynaptic => "production-least-squares-post-synaptic",
             Self::DirectTerminal => "production-direct-terminal",
+            Self::LocalAuxiliary => "production-local-auxiliary",
             Self::PrivilegedIntermediate => "production-privileged-intermediate-target",
             Self::ShuffledLabel => "production-shuffled-label",
         }
@@ -155,6 +166,7 @@ pub struct ProductionSweepRow {
     pub learning_rate: f32,
     pub arm: ProductionDiagnosticArm,
     pub accuracy: f32,
+    pub activity_sparsity: f32,
     pub test_weights_unchanged: bool,
 }
 
@@ -178,6 +190,10 @@ pub struct ProductionMechanismRow {
     pub surrogate_rotated_loss_drop: f32,
     pub event_direct_loss_drop: f32,
     pub event_rotated_loss_drop: f32,
+    pub local_aux_event_loss_drop: f32,
+    pub local_aux_rotated_loss_drop: f32,
+    pub feedback_alignment_cosine: f32,
+    pub activity_sparsity: f32,
     pub existing_cosine: f32,
     pub oracle_cosine: f32,
     pub existing_mse: f32,
@@ -339,8 +355,8 @@ impl ProductionDiagnosticReport {
         }
         output.push_str(
             "\n## Mechanistic diagnostics at initialization\n\n\
-             | depth | gradient norm | surrogate direct drop | surrogate rotated drop | event direct drop | event rotated drop | existing cosine | oracle cosine | existing MSE | oracle MSE | existing sign | oracle sign | eligibility support | target energy eligible |\n\
-             |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+             | depth | gradient norm | surrogate direct drop | surrogate rotated drop | event direct drop | event rotated drop | local aux event drop | local aux rotated drop | feedback alignment cosine | activity sparsity | existing cosine | oracle cosine | existing MSE | oracle MSE | existing sign | oracle sign | surrogate eligibility coverage | target energy eligible |\n\
+             |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
         );
         for depth in MIN_DEPTH..=MAX_DEPTH {
             let rows = self
@@ -349,13 +365,17 @@ impl ProductionDiagnosticReport {
                 .filter(|row| row.depth == depth)
                 .collect::<Vec<_>>();
             output.push_str(&format!(
-                "| {} | {:.6} | {:.6} | {:.6} | {:.6} | {:.6} | {:.4} | {:.4} | {:.8} | {:.8} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
+                "| {} | {:.6} | {:.6} | {:.6} | {:.6} | {:.6} | {:.6} | {:.6} | {:.4} | {:.4} | {:.4} | {:.4} | {:.8} | {:.8} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
                 depth,
                 mean_refs(&rows, |row| row.gradient_norm),
                 mean_refs(&rows, |row| row.surrogate_direct_loss_drop),
                 mean_refs(&rows, |row| row.surrogate_rotated_loss_drop),
                 mean_refs(&rows, |row| row.event_direct_loss_drop),
                 mean_refs(&rows, |row| row.event_rotated_loss_drop),
+                mean_refs(&rows, |row| row.local_aux_event_loss_drop),
+                mean_refs(&rows, |row| row.local_aux_rotated_loss_drop),
+                mean_refs(&rows, |row| row.feedback_alignment_cosine),
+                mean_refs(&rows, |row| row.activity_sparsity),
                 mean_refs(&rows, |row| row.existing_cosine),
                 mean_refs(&rows, |row| row.oracle_cosine),
                 mean_refs(&rows, |row| row.existing_mse),
@@ -382,11 +402,11 @@ impl ProductionDiagnosticReport {
 
     pub fn render_sweep_csv(&self) -> String {
         let mut output =
-            "protocol,seed,depth,budget,learning_rate,arm,accuracy,test_weights_unchanged\n"
+            "protocol,seed,depth,budget,learning_rate,arm,accuracy,activity_sparsity,test_weights_unchanged\n"
                 .to_string();
         for row in &self.rows {
             output.push_str(&format!(
-                "{},{:016x},{},{},{:.8},{},{:.8},{}\n",
+                "{},{:016x},{},{},{:.8},{},{:.8},{:.8},{}\n",
                 self.protocol_hash,
                 row.seed,
                 row.depth,
@@ -394,6 +414,7 @@ impl ProductionDiagnosticReport {
                 row.learning_rate,
                 row.arm.as_str(),
                 row.accuracy,
+                row.activity_sparsity,
                 row.test_weights_unchanged,
             ));
         }
@@ -401,10 +422,10 @@ impl ProductionDiagnosticReport {
     }
 
     pub fn render_mechanism_csv(&self) -> String {
-        let mut output = "protocol,seed,depth,gradient_norm,surrogate_direct_loss_drop,surrogate_rotated_loss_drop,event_direct_loss_drop,event_rotated_loss_drop,existing_cosine,oracle_cosine,existing_mse,oracle_mse,existing_sign_agreement,oracle_sign_agreement,eligibility_nonzero_fraction,target_energy_on_eligible_edges\n".to_string();
+        let mut output = "protocol,seed,depth,gradient_norm,surrogate_direct_loss_drop,surrogate_rotated_loss_drop,event_direct_loss_drop,event_rotated_loss_drop,local_aux_event_loss_drop,local_aux_rotated_loss_drop,feedback_alignment_cosine,activity_sparsity,existing_cosine,oracle_cosine,existing_mse,oracle_mse,existing_sign_agreement,oracle_sign_agreement,eligibility_nonzero_fraction,target_energy_on_eligible_edges\n".to_string();
         for row in &self.mechanisms {
             output.push_str(&format!(
-                "{},{:016x},{},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9}\n",
+                "{},{:016x},{},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9},{:.9}\n",
                 self.protocol_hash,
                 row.seed,
                 row.depth,
@@ -413,6 +434,10 @@ impl ProductionDiagnosticReport {
                 row.surrogate_rotated_loss_drop,
                 row.event_direct_loss_drop,
                 row.event_rotated_loss_drop,
+                row.local_aux_event_loss_drop,
+                row.local_aux_rotated_loss_drop,
+                row.feedback_alignment_cosine,
+                row.activity_sparsity,
                 row.existing_cosine,
                 row.oracle_cosine,
                 row.existing_mse,
@@ -588,11 +613,15 @@ fn run_cell(
         graph.train(example, arm, learning_rate);
     }
     let before_test = fingerprint_weights(&graph.engine.edge_w);
-    let correct = split
-        .test
-        .iter()
-        .filter(|example| graph.predict(example) == example.target)
-        .count();
+    let mut correct = 0usize;
+    let mut sparsity_sum = 0.0f32;
+    for example in &split.test {
+        let (prediction, sparsity) = graph.predict_with_sparsity(example);
+        if prediction == example.target {
+            correct += 1;
+        }
+        sparsity_sum += sparsity;
+    }
     let after_test = fingerprint_weights(&graph.engine.edge_w);
     ProductionSweepRow {
         seed,
@@ -601,16 +630,18 @@ fn run_cell(
         learning_rate,
         arm,
         accuracy: correct as f32 / split.test.len().max(1) as f32,
+        activity_sparsity: sparsity_sum / split.test.len().max(1) as f32,
         test_weights_unchanged: before_test == after_test,
     }
 }
 
 struct ProductionGraph {
     engine: Engine,
-    learner: ThreeFactor,
+    feedback_projector: FeedbackAlignmentProjector,
     depth: usize,
     t_cursor: Tick,
     eligibility_tau: f32,
+    surrogate_beta: f32,
 }
 
 impl ProductionGraph {
@@ -633,10 +664,15 @@ impl ProductionGraph {
         engine.set_connectivity(conn, weights);
         Self {
             engine,
-            learner: ThreeFactor::new(1.0, 0.0, config.eligibility_tau),
+            feedback_projector: FeedbackAlignmentProjector::new(
+                N_STATES,
+                MAX_DEPTH,
+                seed ^ FEEDBACK_SEED_XOR,
+            ),
             depth,
             t_cursor: 1,
             eligibility_tau: config.eligibility_tau,
+            surrogate_beta: config.surrogate_beta,
         }
     }
 
@@ -660,7 +696,6 @@ impl ProductionGraph {
     fn forward(&mut self, example: &CreditDepthExample) -> EventTrace {
         assert_eq!(example.operations.len(), self.depth);
         clear_eligibility(&mut self.engine);
-        self.learner.reset_pairing_state();
         let saved_cells = self.engine.cells().to_vec();
         let mut state = example.start;
         let mut layers = Vec::with_capacity(self.depth);
@@ -692,7 +727,15 @@ impl ProductionGraph {
                 .collect::<Vec<_>>();
             let winner = k_wta(&scored, 1)[0];
             let predicted_next = winner as usize - N_STATES * N_OPERATIONS;
+            let winner_score = scores[predicted_next];
             let true_next = true_transition(state, operation, N_STATES);
+            let surrogate = SurrogateEligibility::new(self.eligibility_tau, self.surrogate_beta);
+            for (post, &v_post) in scores.iter().enumerate() {
+                let edge = self.edge(state, operation, post);
+                let syn = &mut self.engine.syn.as_mut_slice_keeping_delays()[edge];
+                surrogate.decay_to(syn, score_at);
+                surrogate.add_stdp(syn, at, score_at, v_post, winner_score);
+            }
             for &output in &outputs {
                 self.engine.cell_mut(output).v = 0.0;
             }
@@ -702,6 +745,7 @@ impl ProductionGraph {
             layers.push(EventLayerTrace {
                 source,
                 scores,
+                winner_score,
                 predicted_next,
                 true_next,
             });
@@ -709,17 +753,19 @@ impl ProductionGraph {
             self.restore_cells(&saved_cells);
             at = winner_at + 3;
         }
+        // Two spikes per step (1 forced source + 1 k-WTA winner) out of total cells.
+        let activity_sparsity = 2.0 / self.engine.num_cells().max(1) as f32;
         EventTrace {
             prediction: state,
             layers,
             saved_cells,
+            activity_sparsity,
         }
     }
 
     fn capture_production_eligibility(&mut self) -> Vec<f32> {
-        self.learner.observe_spikes(&mut self.engine);
         let now = self.engine.time();
-        Eligibility::new(self.eligibility_tau)
+        SurrogateEligibility::new(self.eligibility_tau, self.surrogate_beta)
             .decay_all_to(self.engine.syn.as_mut_slice_keeping_delays(), now);
         self.engine
             .syn
@@ -727,6 +773,60 @@ impl ProductionGraph {
             .iter()
             .map(|synapse| synapse.eligibility)
             .collect()
+    }
+
+    /// Terminal-only local auxiliary credit teacher (direct feedback alignment).
+    ///
+    /// Projects the terminal softmax error `(y - p)` onto each composition step
+    /// using fixed ChaCha12-seeded feedback matrices combined with the step's
+    /// hard-forward pre-reset membrane scores. Never accesses `layer.true_next`.
+    fn local_auxiliary_teacher(
+        &self,
+        trace: &EventTrace,
+        terminal_label: usize,
+        learning_rate: f32,
+    ) -> SoftTeacherTargets {
+        assert!(terminal_label < N_STATES);
+        let final_scores = &trace.layers.last().expect("depth >= 1").scores;
+        let terminal_probabilities = softmax(final_scores);
+        let loss = -terminal_probabilities[terminal_label].max(1e-12).ln();
+        let terminal_error = terminal_probabilities
+            .iter()
+            .enumerate()
+            .map(|(index, probability)| f32::from(index == terminal_label) - probability)
+            .collect::<Vec<_>>();
+        let mut edge_deltas = vec![0.0f32; self.engine.edge_w.len()];
+        let mut post_credits = vec![0.0f32; self.engine.num_cells()];
+        let depth = trace.layers.len();
+        for (step, layer) in trace.layers.iter().enumerate() {
+            let projected = self
+                .feedback_projector
+                .project(step, depth, &terminal_error);
+            let is_terminal = step + 1 == depth;
+            let step_decay = 0.7f32.powi((depth - 1 - step) as i32);
+            for (post, (&v_post, &proj)) in layer.scores.iter().zip(&projected).enumerate() {
+                let prox = if is_terminal {
+                    1.0
+                } else {
+                    let dist = (v_post - layer.winner_score).abs();
+                    if dist == 0.0 {
+                        1.0
+                    } else {
+                        1.0 / (1.0 + self.surrogate_beta * dist).powi(2)
+                    }
+                };
+                let credit = learning_rate * step_decay * proj * prox;
+                post_credits[self.output(post) as usize] += credit;
+                let edge = edge_index(&self.engine.conn, layer.source, self.output(post))
+                    .expect("active production edge");
+                edge_deltas[edge] += credit;
+            }
+        }
+        SoftTeacherTargets {
+            loss,
+            edge_deltas,
+            post_credits,
+        }
     }
 
     fn terminal_teacher(
@@ -804,10 +904,20 @@ impl ProductionGraph {
 
     fn apply_post_credit(&mut self, values: &[f32]) {
         let signal = PostSynapticCredit::from_values(values.to_vec());
-        let _ = self
-            .learner
-            .update_with_credit_counted(&mut self.engine, &signal);
-        self.clamp_weights();
+        let now = self.engine.time();
+        SurrogateEligibility::new(self.eligibility_tau, self.surrogate_beta)
+            .decay_all_to(self.engine.syn.as_mut_slice_keeping_delays(), now);
+        for edge in 0..self.engine.edge_w.len() {
+            let elig = self.engine.syn.as_slice()[edge].eligibility;
+            if elig.abs() <= 1e-8 {
+                continue;
+            }
+            let post = self.engine.conn.col[edge];
+            let delta = elig * signal.for_post(post);
+            let weight = (self.engine.edge_w[edge] + delta).clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT);
+            self.engine.edge_w[edge] = weight;
+            self.engine.syn.set_weight_keeping_delay(edge, weight);
+        }
     }
 
     fn apply_deltas(&mut self, deltas: &[f32]) {
@@ -822,17 +932,9 @@ impl ProductionGraph {
         }
     }
 
-    fn clamp_weights(&mut self) {
-        for (edge, weight) in self.engine.edge_w.iter_mut().enumerate() {
-            *weight = weight.clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT);
-            self.engine.syn.set_weight_keeping_delay(edge, *weight);
-        }
-    }
-
     fn finish_trial(&mut self, trace: &EventTrace) {
         self.restore_cells(&trace.saved_cells);
         clear_eligibility(&mut self.engine);
-        self.learner.reset_pairing_state();
         self.engine.close_inhibited_cycle();
         self.t_cursor = self.engine.time() + 5;
     }
@@ -884,8 +986,13 @@ impl ProductionGraph {
                     | ProductionDiagnosticArm::ShuffledLabel => {
                         self.apply_deltas(&targets.edge_deltas);
                     }
-                    ProductionDiagnosticArm::PrivilegedIntermediate => unreachable!(),
+                    ProductionDiagnosticArm::LocalAuxiliary
+                    | ProductionDiagnosticArm::PrivilegedIntermediate => unreachable!(),
                 }
+            }
+            ProductionDiagnosticArm::LocalAuxiliary => {
+                let targets = self.local_auxiliary_teacher(&trace, example.target, learning_rate);
+                self.apply_deltas(&targets.edge_deltas);
             }
             ProductionDiagnosticArm::PrivilegedIntermediate => {
                 let deltas = self.privileged_deltas(&trace, learning_rate);
@@ -895,12 +1002,13 @@ impl ProductionGraph {
         self.finish_trial(&trace);
     }
 
-    fn predict(&mut self, example: &CreditDepthExample) -> usize {
+    fn predict_with_sparsity(&mut self, example: &CreditDepthExample) -> (usize, f32) {
         let trace = self.forward(example);
         let prediction = trace.prediction;
+        let sparsity = trace.activity_sparsity;
         let _ = self.capture_production_eligibility();
         self.finish_trial(&trace);
-        prediction
+        (prediction, sparsity)
     }
 
     fn event_loss(trace: &EventTrace, label: usize) -> f32 {
@@ -913,6 +1021,7 @@ impl ProductionGraph {
 struct EventLayerTrace {
     source: CellId,
     scores: Vec<f32>,
+    winner_score: f32,
     predicted_next: usize,
     true_next: usize,
 }
@@ -922,6 +1031,7 @@ struct EventTrace {
     prediction: usize,
     layers: Vec<EventLayerTrace>,
     saved_cells: Vec<Cell>,
+    activity_sparsity: f32,
 }
 
 #[derive(Clone)]
@@ -1032,6 +1142,8 @@ fn run_mechanisms(
                 let event_loss_before = ProductionGraph::event_loss(&trace, example.target);
                 let eligibility = direct.capture_production_eligibility();
                 let targets = direct.terminal_teacher(&example, example.target, 0.001);
+                let local_aux_targets =
+                    direct.local_auxiliary_teacher(&trace, example.target, 0.001);
                 let factorization =
                     production_factorization(&targets, &eligibility, &direct.engine.conn.col);
                 values.gradient_norm.push(
@@ -1043,6 +1155,10 @@ fn run_mechanisms(
                         .sqrt()
                         / 0.001,
                 );
+                values
+                    .feedback_alignment_cosine
+                    .push(cosine(&local_aux_targets.edge_deltas, &targets.edge_deltas));
+                values.activity_sparsity.push(trace.activity_sparsity);
                 values.existing_cosine.push(factorization.existing_cosine);
                 values.oracle_cosine.push(factorization.oracle_cosine);
                 values.existing_mse.push(factorization.existing_mse);
@@ -1094,6 +1210,44 @@ fn run_mechanisms(
                 values
                     .event_rotated_drop
                     .push(rotated_event_before - rotated_event_after);
+
+                let mut local_aux = ProductionGraph::new(config, graph_seed, depth);
+                let local_aux_trace = local_aux.forward(&example);
+                let local_aux_before =
+                    ProductionGraph::event_loss(&local_aux_trace, example.target);
+                let _ = local_aux.capture_production_eligibility();
+                let local_aux_step =
+                    local_aux.local_auxiliary_teacher(&local_aux_trace, example.target, 0.001);
+                local_aux.apply_deltas(&local_aux_step.edge_deltas);
+                local_aux.finish_trial(&local_aux_trace);
+                let local_aux_after_trace = local_aux.forward(&example);
+                let local_aux_after =
+                    ProductionGraph::event_loss(&local_aux_after_trace, example.target);
+                let _ = local_aux.capture_production_eligibility();
+                local_aux.finish_trial(&local_aux_after_trace);
+                values
+                    .local_aux_event_drop
+                    .push(local_aux_before - local_aux_after);
+
+                let mut local_aux_rot = ProductionGraph::new(config, graph_seed, depth);
+                let local_aux_rot_trace = local_aux_rot.forward(&example);
+                let local_aux_rot_before =
+                    ProductionGraph::event_loss(&local_aux_rot_trace, example.target);
+                let _ = local_aux_rot.capture_production_eligibility();
+                let mut local_aux_rot_deltas = local_aux_rot
+                    .local_auxiliary_teacher(&local_aux_rot_trace, example.target, 0.001)
+                    .edge_deltas;
+                rotate_nonzero_blocks(&mut local_aux_rot_deltas);
+                local_aux_rot.apply_deltas(&local_aux_rot_deltas);
+                local_aux_rot.finish_trial(&local_aux_rot_trace);
+                let local_aux_rot_after_trace = local_aux_rot.forward(&example);
+                let local_aux_rot_after =
+                    ProductionGraph::event_loss(&local_aux_rot_after_trace, example.target);
+                let _ = local_aux_rot.capture_production_eligibility();
+                local_aux_rot.finish_trial(&local_aux_rot_after_trace);
+                values
+                    .local_aux_rotated_drop
+                    .push(local_aux_rot_before - local_aux_rot_after);
             }
             rows.push(values.finish(seed, depth));
         }
@@ -1108,6 +1262,10 @@ struct MechanismAccumulator {
     surrogate_rotated_drop: Vec<f32>,
     event_direct_drop: Vec<f32>,
     event_rotated_drop: Vec<f32>,
+    local_aux_event_drop: Vec<f32>,
+    local_aux_rotated_drop: Vec<f32>,
+    feedback_alignment_cosine: Vec<f32>,
+    activity_sparsity: Vec<f32>,
     existing_cosine: Vec<f32>,
     oracle_cosine: Vec<f32>,
     existing_mse: Vec<f32>,
@@ -1128,6 +1286,10 @@ impl MechanismAccumulator {
             surrogate_rotated_loss_drop: mean(&self.surrogate_rotated_drop),
             event_direct_loss_drop: mean(&self.event_direct_drop),
             event_rotated_loss_drop: mean(&self.event_rotated_drop),
+            local_aux_event_loss_drop: mean(&self.local_aux_event_drop),
+            local_aux_rotated_loss_drop: mean(&self.local_aux_rotated_drop),
+            feedback_alignment_cosine: mean(&self.feedback_alignment_cosine),
+            activity_sparsity: mean(&self.activity_sparsity),
             existing_cosine: mean(&self.existing_cosine),
             oracle_cosine: mean(&self.oracle_cosine),
             existing_mse: mean(&self.existing_mse),
@@ -1368,12 +1530,17 @@ mod tests {
         let frozen_v3_pilot = seeds(0x4842_5049_4c4f_5402, 3);
         let frozen_v3_held_out = seeds(0x4842_4652_4553_4802, 20);
         let smooth_diagnostic = seeds(0x4842_4449_4147_0001, 20);
+        let frozen_v3_production = seeds(0x4842_5052_4f44_0001, 20);
         assert!(production.iter().all(|seed| {
             !frozen_v3_development.contains(seed)
                 && !frozen_v3_pilot.contains(seed)
                 && !frozen_v3_held_out.contains(seed)
                 && !smooth_diagnostic.contains(seed)
+                && !frozen_v3_production.contains(seed)
         }));
+        assert!(config
+            .hash_string()
+            .starts_with("binn-hybrid-production-diagnostic-v4-"));
     }
 
     #[test]
@@ -1414,18 +1581,104 @@ mod tests {
         let mut graph = ProductionGraph::new(&config, seed, 4);
         let trace = graph.forward(&example);
         let eligibility = graph.capture_production_eligibility();
-        assert!(eligibility.iter().any(|value| value.abs() > 1e-6));
-        assert!(
-            eligibility
-                .iter()
-                .filter(|value| value.abs() > 1e-6)
-                .count()
-                < eligibility.len() / 2
-        );
+        let nonzero = eligibility
+            .iter()
+            .filter(|value| value.abs() > 1e-6)
+            .count();
+        assert!(nonzero >= N_STATES);
+        assert!(nonzero <= eligibility.len() / 2);
+        assert!(eligibility.iter().all(|value| value.is_finite()));
         for (captured, synapse) in eligibility.iter().zip(graph.engine.syn.as_slice()) {
             assert_eq!(captured.to_bits(), synapse.eligibility.to_bits());
         }
         graph.finish_trial(&trace);
+    }
+
+    #[test]
+    fn surrogate_eligibility_covers_near_miss_cells_and_matches_pure_stdp_at_infinite_beta() {
+        let config = tiny_config();
+        let seed = config.diagnostic_seeds()[0];
+        let example = FrozenSplit::new(seed, 1, 1, 1).train.remove(0);
+
+        let mut surrogate_graph = ProductionGraph::new(&config, seed, 1);
+        let trace = surrogate_graph.forward(&example);
+        let surrogate_elig = surrogate_graph.capture_production_eligibility();
+        let targets = surrogate_graph.terminal_teacher(&example, example.target, 0.01);
+        let surrogate_fact =
+            production_factorization(&targets, &surrogate_elig, &surrogate_graph.engine.conn.col);
+
+        let mut inf_config = config.clone();
+        inf_config.surrogate_beta = f32::INFINITY;
+        let mut pure_graph = ProductionGraph::new(&inf_config, seed, 1);
+        let pure_trace = pure_graph.forward(&example);
+        let pure_elig = pure_graph.capture_production_eligibility();
+        let pure_fact = production_factorization(&targets, &pure_elig, &pure_graph.engine.conn.col);
+
+        // Surrogate eligibility covers all N_STATES outgoing edges of the active source
+        // (including near-miss losers), whereas infinite beta covers only the single winner.
+        let surrogate_nonzero = surrogate_elig.iter().filter(|v| v.abs() > 1e-8).count();
+        let pure_nonzero = pure_elig.iter().filter(|v| v.abs() > 1e-8).count();
+        assert_eq!(surrogate_nonzero, N_STATES);
+        assert_eq!(pure_nonzero, 1);
+        assert!(
+            surrogate_fact.target_energy_on_eligible_edges
+                > pure_fact.target_energy_on_eligible_edges,
+            "surrogate eligible energy {} should exceed pure STDP {}",
+            surrogate_fact.target_energy_on_eligible_edges,
+            pure_fact.target_energy_on_eligible_edges
+        );
+
+        // Winner edge eligibility matches pure STDP bit-for-bit even at finite beta.
+        let winner_edge = surrogate_graph.edge(
+            example.start,
+            example.operations[0],
+            trace.layers[0].predicted_next,
+        );
+        assert_eq!(
+            surrogate_elig[winner_edge].to_bits(),
+            pure_elig[winner_edge].to_bits()
+        );
+        surrogate_graph.finish_trial(&trace);
+        pure_graph.finish_trial(&pure_trace);
+    }
+
+    #[test]
+    fn local_auxiliary_teacher_reduces_hard_event_loss_vs_rotated_on_depths_1_through_6() {
+        let mut config = tiny_config();
+        config.mechanism_examples = 16;
+        let mechanisms = run_mechanisms(&config, &config.diagnostic_seeds());
+        for depth in 1..=6 {
+            let depth_rows = mechanisms
+                .iter()
+                .filter(|row| row.depth == depth)
+                .collect::<Vec<_>>();
+            assert!(!depth_rows.is_empty());
+            let local_aux_drop = mean_refs(&depth_rows, |row| row.local_aux_event_loss_drop);
+            let rotated_drop = mean_refs(&depth_rows, |row| row.local_aux_rotated_loss_drop);
+            assert!(
+                local_aux_drop > 0.0,
+                "depth={depth}: expected positive local auxiliary hard-event loss drop, got {local_aux_drop}"
+            );
+            assert!(
+                local_aux_drop > rotated_drop,
+                "depth={depth}: local auxiliary drop {local_aux_drop} must exceed rotated control {rotated_drop}"
+            );
+        }
+    }
+
+    #[test]
+    fn report_emits_gc7_sparsity_coverage_and_feedback_alignment() {
+        let config = tiny_config();
+        let report = run_production_diagnostics(&config);
+        let md = report.render_markdown();
+        assert!(md.contains("activity sparsity"));
+        assert!(md.contains("surrogate eligibility coverage"));
+        assert!(md.contains("feedback alignment cosine"));
+        assert!(md.contains("production-local-auxiliary"));
+        let mech_csv = report.render_mechanism_csv();
+        assert!(mech_csv.contains("activity_sparsity"));
+        assert!(mech_csv.contains("feedback_alignment_cosine"));
+        assert!(mech_csv.contains("eligibility_nonzero_fraction"));
     }
 
     #[test]

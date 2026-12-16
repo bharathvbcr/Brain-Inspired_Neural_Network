@@ -1,6 +1,9 @@
+use binn_core::Rng;
 use binn_hybrid_learn::fnv1a64;
 
-pub const HYBRID_PROTOCOL_VERSION: u32 = 3;
+pub const HYBRID_PROTOCOL_VERSION: u32 = 4;
+/// Disjoint development seed master for preregistered protocol v4.
+pub const HYBRID_V4_DEV_SEED_MASTER: u64 = 0x4842_4445_5600_0004;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HybridProtocol {
@@ -47,9 +50,20 @@ impl HybridProtocol {
         }
     }
 
+    /// Deterministic v4 development seed schedule generated from ChaCha12,
+    /// disjoint from all frozen v3 development, pilot, held-out, and diagnostic
+    /// seed families.
+    pub fn development_seed_schedule(&self) -> Vec<u64> {
+        let mut rng = Rng::new(HYBRID_V4_DEV_SEED_MASTER);
+        (0..self.development_seeds)
+            .map(|_| rng.next_u64().max(1))
+            .collect()
+    }
+
     pub fn hash(&self) -> u64 {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&HYBRID_PROTOCOL_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&HYBRID_V4_DEV_SEED_MASTER.to_le_bytes());
         bytes.push(u8::from(self.quick));
         for value in [
             self.development_seeds,
@@ -84,6 +98,7 @@ impl HybridProtocol {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::benchmark::seeds;
 
     #[test]
     fn protocol_hash_changes_with_semantics() {
@@ -91,5 +106,24 @@ mod tests {
         let mut b = a.clone();
         b.train_examples += 1;
         assert_ne!(a.hash(), b.hash());
+        assert!(a.hash_string().starts_with("binn-hybrid-h0-v4-"));
+    }
+
+    #[test]
+    fn v4_development_seeds_are_disjoint_from_frozen_v3_families() {
+        let v4_dev = HybridProtocol::scientific().development_seed_schedule();
+        assert_eq!(v4_dev.len(), 5);
+        let frozen_v3_dev = seeds(0x4842_4445_5600_0001, 5);
+        let frozen_v3_pilot = seeds(0x4842_5049_4c4f_5402, 3);
+        let frozen_v3_held_out = seeds(0x4842_4652_4553_4802, 20);
+        let smooth_diag = seeds(0x4842_4449_4147_0001, 20);
+        let prod_v3 = seeds(0x4842_5052_4f44_0001, 20);
+        assert!(v4_dev.iter().all(|seed| {
+            !frozen_v3_dev.contains(seed)
+                && !frozen_v3_pilot.contains(seed)
+                && !frozen_v3_held_out.contains(seed)
+                && !smooth_diag.contains(seed)
+                && !prod_v3.contains(seed)
+        }));
     }
 }

@@ -349,12 +349,14 @@ impl C3CompositionModel {
     ) -> Vec<CreditFeatures> {
         let mut pre_trace = [[0.0f32; C3_STATES]; C3_OPERATIONS];
         let mut post_trace = [[0.0f32; C3_STATES]; C3_OPERATIONS];
+        let mut post_margin = [[0.0f32; C3_STATES]; C3_OPERATIONS];
         let mut eligibility = [[[0.0f32; C3_STATES]; C3_STATES]; C3_OPERATIONS];
         let mut counts = [0usize; C3_OPERATIONS];
         for (step, &operation) in trace.operations.iter().enumerate() {
             counts[operation] += 1;
             let previous = trace.states[step];
             let next = trace.states[step + 1];
+            let step_margins = crate::teacher::winner_margins(&next);
             for pre in 0..C3_STATES {
                 pre_trace[operation][pre] += previous[pre];
                 for post in 0..C3_STATES {
@@ -363,6 +365,7 @@ impl C3CompositionModel {
             }
             for post in 0..C3_STATES {
                 post_trace[operation][post] += next[post];
+                post_margin[operation][post] += step_margins[post];
             }
         }
         let mut features = Vec::with_capacity(self.engine.edge_w.len());
@@ -384,6 +387,7 @@ impl C3CompositionModel {
                         post_threshold: 0.0,
                         pre_activity: pre_value.abs(),
                         post_activity: post_value.abs(),
+                        post_winner_margin: post_margin[operation][post] / divisor,
                         structural_id: ((operation as u32) << 16)
                             ^ ((pre as u32) << 8)
                             ^ post as u32,

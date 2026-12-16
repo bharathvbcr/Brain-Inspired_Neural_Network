@@ -3,14 +3,20 @@
 //! This crate deliberately has no dependency on `binn-hybrid-lab`. Teacher
 //! construction and distillation belong to the training-only lab crate.
 
+#![deny(unsafe_code)]
+
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
 use binn_engine::Engine;
 
-pub const FEATURE_SCHEMA_VERSION: u32 = 1;
-pub const CREDIT_FEATURE_COUNT: usize = 12;
+pub const FEATURE_SCHEMA_VERSION: u32 = 2;
+pub const CREDIT_FEATURE_COUNT: usize = 13;
 const ARTIFACT_FORMAT: &str = "binn-hybrid-credit-head-v1";
+const REWARD_BASELINE_ALPHA: f32 = 0.05;
+const MIN_OUTPUT_SCALE_RATIO: f32 = 0.25;
+const MAX_OUTPUT_SCALE_RATIO: f32 = 4.0;
+const RESIDUAL_BIAS_LIMIT: f32 = 0.25;
 
 /// Credit resolution selected by the H0 feasibility gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +62,7 @@ pub struct CreditFeatures {
     pub post_threshold: f32,
     pub pre_activity: f32,
     pub post_activity: f32,
+    pub post_winner_margin: f32,
     pub structural_id: u32,
     pub broadcast_reward: Option<f32>,
 }
@@ -73,6 +80,7 @@ impl CreditFeatures {
             self.post_threshold,
             self.pre_activity,
             self.post_activity,
+            self.post_winner_margin,
             normalize_structural_id(self.structural_id),
             self.broadcast_reward.unwrap_or(0.0),
         ]
@@ -227,6 +235,12 @@ impl CreditHeadArtifact {
             }
         }
         let feature_schema_version = parse_u32(&fields, "feature_schema_version")?;
+        if feature_schema_version != FEATURE_SCHEMA_VERSION {
+            return Err(ArtifactError::SchemaMismatch {
+                expected: FEATURE_SCHEMA_VERSION,
+                actual: feature_schema_version,
+            });
+        }
         let topology_signature = parse_hex_u64(&fields, "topology_signature")?;
         let granularity = required(&fields, "granularity")?.parse()?;
         let teacher_protocol_hash = parse_hex_u64(&fields, "teacher_protocol_hash")?;
@@ -297,6 +311,9 @@ impl std::error::Error for ArtifactError {}
 #[derive(Clone, Debug)]
 pub struct HybridLearner {
     artifact: CreditHeadArtifact,
+    initial_output_scale: f32,
+    reward_baseline: f32,
+    residual_bias: f32,
 }
 
 impl HybridLearner {
@@ -311,11 +328,25 @@ impl HybridLearner {
                 actual: topology_signature,
             });
         }
-        Ok(Self { artifact })
+        let initial_output_scale = artifact.output_scale;
+        Ok(Self {
+            artifact,
+            initial_output_scale,
+            reward_baseline: 0.0,
+            residual_bias: 0.0,
+        })
     }
 
     pub fn artifact(&self) -> &CreditHeadArtifact {
         &self.artifact
+    }
+
+    pub fn reward_baseline(&self) -> f32 {
+        self.reward_baseline
+    }
+
+    pub fn residual_bias(&self) -> f32 {
+        self.residual_bias
     }
 
     pub fn predict_delta(&self, features: CreditFeatures) -> Result<f32, ArtifactError> {
@@ -327,9 +358,10 @@ impl HybridLearner {
             .coefficients
             .into_iter()
             .zip(features.values())
-            .fold(self.artifact.bias, |sum, (coefficient, value)| {
-                sum + coefficient * value
-            });
+            .fold(
+                self.artifact.bias + self.residual_bias,
+                |sum, (coefficient, value)| sum + coefficient * value,
+            );
         Ok(activation.tanh() * self.artifact.output_scale)
     }
 
@@ -354,7 +386,9 @@ impl HybridLearner {
 
     /// Reward-only online adaptation of the frozen head.
     ///
-    /// No label or teacher target is accepted by this interface.
+    /// Tracks an exponential moving reward baseline and adjusts only the
+    /// bounded `output_scale` and `residual_bias`, preserving distilled
+    /// per-synapse `coefficients`. No label or teacher target is accepted.
     pub fn adapt_from_reward(
         &mut self,
         features: CreditFeatures,
@@ -365,12 +399,21 @@ impl HybridLearner {
             return Err(ArtifactError::NonFinite);
         }
         let prediction = self.predict_delta(features)?;
-        let target = reward * features.eligibility;
-        let error = (target - prediction).clamp(-1.0, 1.0);
-        for (coefficient, value) in self.artifact.coefficients.iter_mut().zip(features.values()) {
-            *coefficient += eta * error * value;
-        }
-        self.artifact.bias += eta * error;
+        let rpe = (reward - self.reward_baseline).clamp(-2.0, 2.0);
+        self.reward_baseline += REWARD_BASELINE_ALPHA * (reward - self.reward_baseline);
+        let signal = (rpe * features.eligibility).clamp(-1.0, 1.0);
+        let scale_min = (self.initial_output_scale * MIN_OUTPUT_SCALE_RATIO).max(1e-6);
+        let scale_max = self.initial_output_scale * MAX_OUTPUT_SCALE_RATIO;
+        let direction = if prediction == 0.0 {
+            1.0
+        } else {
+            prediction.signum()
+        };
+        let scale_factor = (1.0 + eta * signal * direction).clamp(0.5, 1.5);
+        self.artifact.output_scale =
+            (self.artifact.output_scale * scale_factor).clamp(scale_min, scale_max);
+        self.residual_bias =
+            (self.residual_bias + eta * signal).clamp(-RESIDUAL_BIAS_LIMIT, RESIDUAL_BIAS_LIMIT);
         self.artifact.checksum = self.artifact.computed_checksum();
         Ok(())
     }
@@ -535,6 +578,91 @@ mod tests {
         );
         assert_eq!(topology_signature(&a), topology_signature(&same_edges));
         assert_ne!(topology_signature(&a), topology_signature(&changed_edges));
+    }
+
+    #[test]
+    fn v1_artifact_is_rejected_with_schema_mismatch() {
+        let v1_coefficients = [0.1f32; 12]
+            .iter()
+            .map(|value| format!("{:08x}", value.to_bits()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let body = format!(
+            "format={ARTIFACT_FORMAT}\n\
+             feature_schema_version=1\n\
+             topology_signature=0000000000000007\n\
+             granularity=per-synapse\n\
+             teacher_protocol_hash=000000000000000b\n\
+             training_seed_hash=000000000000000d\n\
+             coefficients={v1_coefficients}\n\
+             bias=be800000\n\
+             output_scale=3f000000\n"
+        );
+        let checksum = fnv1a64(body.as_bytes());
+        let encoded_v1 = format!("{body}checksum={checksum:016x}\n");
+        assert_eq!(
+            CreditHeadArtifact::decode(&encoded_v1),
+            Err(ArtifactError::SchemaMismatch {
+                expected: FEATURE_SCHEMA_VERSION,
+                actual: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn adapt_from_reward_preserves_distilled_coefficients_over_1000_steps() {
+        let distilled = [
+            0.42, -0.31, 0.85, -0.17, 0.23, -0.54, 0.11, -0.09, 0.64, -0.28, 0.77, -0.15, 0.36,
+        ];
+        let initial = CreditHeadArtifact::new(
+            7,
+            CreditGranularity::PerSynapse,
+            11,
+            13,
+            distilled,
+            -0.1,
+            0.5,
+        )
+        .expect("artifact");
+        let mut learner = HybridLearner::load(initial, 7).expect("load");
+        for step in 0..1_000u32 {
+            let reward = if step % 3 == 0 { 1.0 } else { -0.4 };
+            let features = CreditFeatures {
+                pre_trace: 0.5,
+                post_trace: -0.25,
+                eligibility: 0.8,
+                weight: 0.1,
+                post_winner_margin: if step % 2 == 0 { 0.2 } else { -0.05 },
+                broadcast_reward: Some(reward),
+                ..CreditFeatures::default()
+            };
+            learner
+                .adapt_from_reward(features, reward, 0.05)
+                .expect("adapt");
+        }
+        let after = learner.artifact();
+        after.verify().expect("valid checksum after adaptation");
+        assert_eq!(after.coefficients, distilled);
+        // Verify sign agreement and cosine similarity are exact 1.0.
+        let dot = distilled
+            .iter()
+            .zip(after.coefficients.iter())
+            .map(|(a, b)| a * b)
+            .sum::<f32>();
+        let norm_a = distilled.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let norm_b = after.coefficients.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let cosine = dot / (norm_a * norm_b);
+        assert!((cosine - 1.0).abs() < 1e-6, "cosine={cosine}");
+        assert!(distilled
+            .iter()
+            .zip(after.coefficients.iter())
+            .all(|(a, b)| a.signum() == b.signum()));
+        // Verify bounded gain, bounded residual bias, and EMA reward baseline.
+        assert!(after.output_scale >= 0.5 * MIN_OUTPUT_SCALE_RATIO);
+        assert!(after.output_scale <= 0.5 * MAX_OUTPUT_SCALE_RATIO);
+        assert!(learner.residual_bias().abs() <= RESIDUAL_BIAS_LIMIT);
+        assert!(learner.reward_baseline().is_finite());
+        assert!(learner.reward_baseline() > -0.4 && learner.reward_baseline() < 1.0);
     }
 
     mod binn_core_for_test {
