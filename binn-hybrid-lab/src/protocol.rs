@@ -1,6 +1,6 @@
 use binn_hybrid_learn::fnv1a64;
 
-pub const HYBRID_PROTOCOL_VERSION: u32 = 3;
+pub const HYBRID_PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HybridProtocol {

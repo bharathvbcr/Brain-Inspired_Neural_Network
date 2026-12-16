@@ -8,6 +8,9 @@ use binn_hybrid_learn::{
 };
 
 use crate::distill::{distill_linear_head, DistillationConfig, DistillationExample};
+use crate::experiment_core::{
+    apply_clamped_deltas, c3_transition, contiguous_d_star, mean, summarize_sample,
+};
 use crate::factorization::{factorization_audit, FactorizationAudit};
 use crate::protocol::HybridProtocol;
 use crate::teacher::{
@@ -406,10 +409,8 @@ impl C3CompositionModel {
     }
 
     pub(crate) fn apply_deltas(&mut self, deltas: &[f32]) {
-        assert_eq!(deltas.len(), self.engine.edge_w.len());
-        for (edge, &delta) in deltas.iter().enumerate() {
-            let updated = (self.engine.edge_w[edge] + delta).clamp(-2.0, 2.0);
-            self.engine.edge_w[edge] = updated;
+        apply_clamped_deltas(&mut self.engine.edge_w, deltas, None);
+        for (edge, &updated) in self.engine.edge_w.iter().enumerate() {
             self.engine.syn.set_weight_keeping_delay(edge, updated);
         }
     }
@@ -826,7 +827,7 @@ fn evaluate_c3(
         depth: Some(depth),
         arms: accuracies
             .into_iter()
-            .map(|(arm, values)| summarize(arm, &values, protocol.confidence_z))
+            .map(|(arm, values)| summarize(arm, &values))
             .collect(),
         mean_existing_cosine: 0.0,
         mean_oracle_cosine: 0.0,
@@ -893,7 +894,7 @@ where
     }
     let arms = accuracies
         .into_iter()
-        .map(|(arm, values)| summarize(arm, &values, protocol.confidence_z))
+        .map(|(arm, values)| summarize(arm, &values))
         .collect();
     BenchmarkSummary {
         name: name.to_string(),
@@ -1052,42 +1053,14 @@ fn edge_posts(model: &SparseTerminalModel) -> Vec<usize> {
     posts
 }
 
-fn summarize(arm: UpperBoundArm, values: &[f32], z: f32) -> ArmSummary {
-    let mean_accuracy = mean(values);
-    let variance = variance(values, mean_accuracy);
-    let lower_95 = if values.len() > 1 {
-        mean_accuracy - z * (variance / values.len() as f32).sqrt()
-    } else {
-        mean_accuracy
-    };
+fn summarize(arm: UpperBoundArm, values: &[f32]) -> ArmSummary {
+    let summary = summarize_sample(values);
     ArmSummary {
         arm,
-        mean_accuracy,
-        variance,
-        lower_95,
+        mean_accuracy: summary.mean,
+        variance: summary.variance,
+        lower_95: summary.lower_95,
     }
-}
-
-fn mean(values: &[f32]) -> f32 {
-    if values.is_empty() {
-        0.0
-    } else {
-        values.iter().sum::<f32>() / values.len() as f32
-    }
-}
-
-fn variance(values: &[f32], mean: f32) -> f32 {
-    if values.len() < 2 {
-        return 0.0;
-    }
-    values
-        .iter()
-        .map(|value| {
-            let delta = value - mean;
-            delta * delta
-        })
-        .sum::<f32>()
-        / (values.len() - 1) as f32
 }
 
 fn d_star(
@@ -1095,12 +1068,13 @@ fn d_star(
     arm: UpperBoundArm,
     accuracy_floor: f32,
 ) -> Option<usize> {
-    benchmarks
-        .iter()
-        .filter_map(|benchmark| benchmark.depth.map(|depth| (depth, benchmark)))
-        .filter(|(_, benchmark)| benchmark.arm(arm).lower_95 >= accuracy_floor)
-        .map(|(depth, _)| depth)
-        .max()
+    let min_depth = benchmarks.iter().filter_map(|b| b.depth).min()?;
+    let max_depth = benchmarks.iter().filter_map(|b| b.depth).max()?;
+    contiguous_d_star(min_depth, max_depth, |depth| {
+        benchmarks.iter().any(|benchmark| {
+            benchmark.depth == Some(depth) && benchmark.arm(arm).lower_95 >= accuracy_floor
+        })
+    })
 }
 
 fn c1_examples(seed: u64, n: usize) -> Vec<Example> {
@@ -1128,11 +1102,7 @@ pub(crate) fn c3_examples(seed: u64, depth: usize, n: usize) -> Vec<C3Example> {
             for _ in 0..depth {
                 let operation = rng.index(2);
                 operations.push(operation);
-                state = if operation == 0 {
-                    (state + 1) % C3_STATES
-                } else {
-                    [1, 3, 0, 2][state]
-                };
+                state = c3_transition(state, operation, C3_STATES);
             }
             C3Example {
                 initial_state,

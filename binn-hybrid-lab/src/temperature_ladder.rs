@@ -17,13 +17,15 @@ use std::collections::BTreeMap;
 use binn_hybrid_learn::fnv1a64;
 
 use crate::benchmark::{c3_examples, seeds, C3CompositionModel, C3Example};
+use crate::experiment_core::{
+    c3_transition, contiguous_d_star, mean, permute_labels, summarize_sample,
+};
 
-pub const TEMPERATURE_LADDER_PROTOCOL_VERSION: u32 = 1;
+pub const TEMPERATURE_LADDER_PROTOCOL_VERSION: u32 = 2;
 const LADDER_SEED_MASTER: u64 = 0x4842_5445_4d50_0001;
 const TEST_SEED_XOR: u64 = 0x5445_4d50_5445_5354;
 const MECHANISM_SEED_XOR: u64 = 0x5445_4d50_4d45_4348;
 const ACCURACY_FLOOR: f32 = 0.65;
-const CONFIDENCE_Z: f32 = 1.96;
 const C3_STATES: usize = 4;
 const MIN_DEPTH: usize = 1;
 const MAX_DEPTH: usize = 8;
@@ -506,16 +508,14 @@ pub fn run_temperature_ladder(config: &TemperatureLadderConfig) -> TemperatureLa
     let mut best_d_star = Vec::new();
     for temperature in config.temperatures.iter().copied() {
         for arm in LadderArm::ALL {
-            let depth = (MIN_DEPTH..=MAX_DEPTH)
-                .filter(|&depth| {
-                    summaries.iter().any(|summary| {
-                        summary.temperature == temperature
-                            && summary.arm == arm
-                            && summary.depth == depth
-                            && summary.lower_95 >= ACCURACY_FLOOR
-                    })
+            let depth = contiguous_d_star(MIN_DEPTH, MAX_DEPTH, |depth| {
+                summaries.iter().any(|summary| {
+                    summary.temperature == temperature
+                        && summary.arm == arm
+                        && summary.depth == depth
+                        && summary.lower_95 >= ACCURACY_FLOOR
                 })
-                .max();
+            });
             best_d_star.push((temperature, arm, depth));
         }
     }
@@ -567,8 +567,18 @@ fn run_trained_ladder_cell(
     let train = c3_examples(seed, depth, budget);
     let test = c3_examples(seed ^ TEST_SEED_XOR, depth, config.test_examples);
     let mut model = C3CompositionModel::new(seed);
-    for example in &train {
-        train_example(&mut model, example, arm, learning_rate);
+    let shuffled_labels = if arm == LadderArm::ShuffledLabel {
+        let labels: Vec<usize> = train.iter().map(|example| example.label).collect();
+        Some(permute_labels(
+            &labels,
+            seed ^ (depth as u64).wrapping_mul(0x9e37_79b9),
+        ))
+    } else {
+        None
+    };
+    for (index, example) in train.iter().enumerate() {
+        let override_label = shuffled_labels.as_ref().map(|labels| labels[index]);
+        train_example(&mut model, example, arm, learning_rate, override_label);
     }
     let before_test = weight_fingerprint(&model);
     let mut rows = Vec::with_capacity(config.temperatures.len());
@@ -594,6 +604,7 @@ fn train_example(
     example: &C3Example,
     arm: LadderArm,
     learning_rate: f32,
+    override_label: Option<usize>,
 ) {
     match arm {
         LadderArm::PrivilegedIntermediate => {
@@ -601,11 +612,7 @@ fn train_example(
         }
         LadderArm::DirectTerminal | LadderArm::ShuffledLabel => {
             let trace = model.forward(example);
-            let label = if arm == LadderArm::ShuffledLabel {
-                (example.label + 1) % C3_STATES
-            } else {
-                example.label
-            };
+            let label = override_label.unwrap_or(example.label);
             let targets = model.teacher_targets(&trace, label, learning_rate, None);
             model.apply_deltas(&targets.edge_deltas);
         }
@@ -620,7 +627,7 @@ fn apply_privileged_intermediate(
     let mut state = example.initial_state;
     let mut deltas = vec![0.0f32; model.engine.edge_w.len()];
     for &operation in &example.operations {
-        let next = true_transition(state, operation);
+        let next = c3_transition(state, operation, C3_STATES);
         let local = C3Example {
             initial_state: state,
             operations: vec![operation],
@@ -634,14 +641,6 @@ fn apply_privileged_intermediate(
         state = next;
     }
     model.apply_deltas(&deltas);
-}
-
-fn true_transition(state: usize, operation: usize) -> usize {
-    if operation == 0 {
-        (state + 1) % C3_STATES
-    } else {
-        [1, 3, 0, 2][state]
-    }
 }
 
 fn tempered_accuracy(
@@ -813,10 +812,7 @@ fn summarize_rows(rows: &[LadderSweepRow]) -> Vec<LadderSweepSummary> {
         .into_iter()
         .map(
             |((depth, budget, rate_bits, temperature_key, arm), values)| {
-                let mean_accuracy = mean(&values);
-                let variance = variance(&values, mean_accuracy);
-                let lower_95 =
-                    mean_accuracy - CONFIDENCE_Z * (variance / values.len() as f32).sqrt();
+                let stats = summarize_sample(&values);
                 let temperature = match temperature_key.0 {
                     0 => WinnerTemperature::Soft,
                     2 => WinnerTemperature::Hard,
@@ -828,9 +824,9 @@ fn summarize_rows(rows: &[LadderSweepRow]) -> Vec<LadderSweepSummary> {
                     learning_rate: f32::from_bits(rate_bits),
                     temperature,
                     arm,
-                    mean_accuracy,
-                    variance,
-                    lower_95,
+                    mean_accuracy: stats.mean,
+                    variance: stats.variance,
+                    lower_95: stats.lower_95,
                 }
             },
         )
@@ -868,25 +864,6 @@ fn one_hot(index: usize) -> [f32; C3_STATES] {
     let mut state = [0.0f32; C3_STATES];
     state[index] = 1.0;
     state
-}
-
-fn mean(values: &[f32]) -> f32 {
-    if values.is_empty() {
-        0.0
-    } else {
-        values.iter().sum::<f32>() / values.len() as f32
-    }
-}
-
-fn variance(values: &[f32], values_mean: f32) -> f32 {
-    if values.len() < 2 {
-        return 0.0;
-    }
-    values
-        .iter()
-        .map(|value| (value - values_mean).powi(2))
-        .sum::<f32>()
-        / (values.len() - 1) as f32
 }
 
 fn mean_refs<F>(rows: &[&LadderMechanismRow], value: F) -> f32
@@ -1004,5 +981,31 @@ mod tests {
         assert_eq!(first.rows.len(), expected_rows);
         assert_eq!(first.render_sweep_csv(), second.render_sweep_csv());
         assert_eq!(first.render_mechanism_csv(), second.render_mechanism_csv());
+    }
+
+    #[test]
+    fn shuffled_label_depth1_accuracy_is_near_chance() {
+        let config = TemperatureLadderConfig {
+            temperatures: vec![WinnerTemperature::Soft],
+            test_examples: 256,
+            ..tiny_config()
+        };
+        let ladder_seeds = seeds(LADDER_SEED_MASTER, 20);
+        let accuracies: Vec<f32> = ladder_seeds
+            .iter()
+            .flat_map(|&seed| {
+                run_trained_ladder_cell(&config, seed, 1, 3_000, 0.070, LadderArm::ShuffledLabel)
+            })
+            .map(|row| row.accuracy)
+            .collect();
+        let mean_acc = mean(&accuracies);
+        assert!(
+            (mean_acc - 0.25).abs() < 0.10,
+            "expected depth-1 shuffled-label mean accuracy near 0.25, got {mean_acc:.4}"
+        );
+        assert!(
+            mean_acc > 0.10,
+            "shuffled-label accuracy must not collapse to 0.0000"
+        );
     }
 }
