@@ -25,12 +25,13 @@ use binn_learn::{
 use crate::delay_plasticity_config::{
     DelayDataset, DelayPlasticityConfig, DELAY_PLASTICITY_EXPERIMENT,
 };
+use crate::guards::{ReadoutAudit, StimulusProbe};
 use crate::logging::{RunLog, StructuredLogger};
 use crate::runner::{mean, mean_var, std_error, temporal_order_to_dense_examples};
 use crate::shd_dense::{contract_alpha, load_shd_dense_examples};
 
 /// One arm's per-seed outcome.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct DelayArmSeedResult {
     pub seed: u64,
     pub arm: &'static str,
@@ -41,6 +42,7 @@ pub struct DelayArmSeedResult {
     pub mean_final_delay: f32,
     pub max_final_delay: Tick,
     pub param_count: usize,
+    pub readout_audit: ReadoutAudit,
 }
 
 /// Multi-seed summary statistics for one arm.
@@ -638,6 +640,9 @@ fn run_spiking_arm(
     eng.reset_work();
     let mut test_correct = 0usize;
     let mut total_det_spikes = 0u64;
+    let mut probe = StimulusProbe::new();
+    let mut preds_c0 = Vec::with_capacity(test.len());
+    let mut truths_c0 = Vec::with_capacity(test.len());
     for ex in test {
         let (counts, det_spikes) = run_trial(
             &mut eng,
@@ -647,11 +652,16 @@ fn run_spiking_arm(
             config.cells_per_class,
             horizon,
         );
-        if predict_from_counts(&counts) == ex.label {
+        probe.observe_indices(&counts);
+        let pred = predict_from_counts(&counts);
+        preds_c0.push(pred == 0);
+        truths_c0.push(ex.label == 0);
+        if pred == ex.label {
             test_correct += 1;
         }
         total_det_spikes += det_spikes as u64;
     }
+    let readout_audit = ReadoutAudit::new(&preds_c0, &truths_c0, Some(&probe));
     let work = eng.work();
     let test_accuracy = test_correct as f32 / test.len().max(1) as f32;
     let denom = (test.len() * n_detectors * timesteps).max(1) as f32;
@@ -684,6 +694,7 @@ fn run_spiking_arm(
         mean_final_delay,
         max_final_delay,
         param_count,
+        readout_audit,
     }
 }
 
@@ -709,12 +720,19 @@ fn run_gradient_arm(
     let test_accuracy = model.accuracy(test);
 
     let mut mean_rate_sum = 0.0f32;
+    let mut probe = StimulusProbe::new();
+    let mut preds_c0 = Vec::with_capacity(test.len());
+    let mut truths_c0 = Vec::with_capacity(test.len());
     for ex in test {
         let fwd = model.forward(ex);
+        probe.observe_f32(&fwd.logits);
+        preds_c0.push(fwd.prediction == 0);
+        truths_c0.push(ex.label == 0);
         if !fwd.final_rates.is_empty() {
             mean_rate_sum += fwd.final_rates.iter().sum::<f32>() / fwd.final_rates.len() as f32;
         }
     }
+    let readout_audit = ReadoutAudit::new(&preds_c0, &truths_c0, Some(&probe));
     let activity_sparsity = (mean_rate_sum / test.len().max(1) as f32).clamp(0.0, 1.0);
     let param_count = hidden * n_in + hidden + n_classes * hidden + n_classes;
     let eval_steps = (test.len() * timesteps * hidden) as u64;
@@ -733,6 +751,7 @@ fn run_gradient_arm(
         mean_final_delay: 1.0,
         max_final_delay: 1,
         param_count,
+        readout_audit,
     }
 }
 
