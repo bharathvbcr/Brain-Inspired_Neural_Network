@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "suite_name": "binn-cross-domain-benchmark-suite",
+  "protocol_version": 1,
+  "sota_registry_path": "benchmarks/sota_registry.json",
+  "domains": [
+    {
+      "id": "temporal_credit",
+      "title": "Temporal Credit Assignment (C1 & Matched-Arch)",
+      "runner_kind": "temporal_credit",
+      "campaign_kind": "parity",
+      "scientific_seeds": [101, 102, 103, 104, 105],
+      "quick_seeds": [101, 102],
+      "param_budget": 100000,
+      "matched_baseline": "matched-gradient-bptt",
+      "kill_gate_floor": 0.65,
+      "sota_ref_id": "temporal_credit_superspike_bptt"
+    },
+    {
+      "id": "shd",
+      "title": "Spiking Heidelberg Digits (SHD Calibration & Gate Audit)",
+      "runner_kind": "shd",
+      "campaign_kind": "calibration",
+      "scientific_seeds": [201, 202, 203, 204, 205],
+      "quick_seeds": [201, 202],
+      "param_budget": 150000,
+      "matched_baseline": "shd-eprop-ceiling",
+      "kill_gate_floor": 0.25,
+      "sota_ref_id": "shd_no_delay_cramer"
+    },
+    {
+      "id": "continual_learning",
+      "title": "Class-Incremental Continual Learning",
+      "runner_kind": "continual_learning",
+      "campaign_kind": "parity",
+      "scientific_seeds": [301, 302, 303],
+      "quick_seeds": [301, 302],
+      "param_budget": 100000,
+      "matched_baseline": "bptt-no-replay",
+      "kill_gate_floor": 0.55,
+      "sota_ref_id": "continual_learning_replay_sota"
+    },
+    {
+      "id": "efficiency",
+      "title": "Event-Driven Throughput & F1/F5 Activity-Compute Efficiency",
+      "runner_kind": "efficiency",
+      "campaign_kind": "harness-validation",
+      "scientific_seeds": [401, 402, 403],
+      "quick_seeds": [401, 402],
+      "param_budget": 100000,
+      "matched_baseline": "dense-local",
+      "kill_gate_floor": 0.55,
+      "sota_ref_id": "efficiency_event_driven_f5"
+    },
+    {
+      "id": "neuromorphic_vision",
+      "title": "Neuromorphic Vision (N-MNIST / DVS128 Gesture Parity)",
+      "runner_kind": "neuromorphic_vision",
+      "campaign_kind": "harness-validation",
+      "scientific_seeds": [501, 502, 503],
+      "quick_seeds": [501, 502],
+      "param_budget": 120000,
+      "matched_baseline": "matched-gradient-vision-proxy",
+      "kill_gate_floor": 0.60,
+      "sota_ref_id": "neuromorphic_vision_nmnist_plif"
+    },
+    {
+      "id": "nonstationary_drift",
+      "title": "Non-Stationary Distribution Drift & Compositional Depth",
+      "runner_kind": "nonstationary_drift",
+      "campaign_kind": "parity",
+      "scientific_seeds": [601, 602, 603],
+      "quick_seeds": [601, 602],
+      "param_budget": 100000,
+      "matched_baseline": "matched-gradient-drift",
+      "kill_gate_floor": 0.55,
+      "sota_ref_id": "nonstationary_drift_adaptation"
+    }
+  ]
+}
