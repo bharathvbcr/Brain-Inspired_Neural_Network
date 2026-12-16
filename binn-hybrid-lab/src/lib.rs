@@ -5,6 +5,7 @@
 pub mod benchmark;
 pub mod diagnostics;
 pub mod distill;
+pub mod experiment_core;
 pub mod factorization;
 pub mod production_diagnostics;
 pub mod protocol;

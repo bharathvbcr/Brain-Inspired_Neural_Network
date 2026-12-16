@@ -8,13 +8,15 @@ use std::collections::BTreeMap;
 use binn_hybrid_learn::fnv1a64;
 
 use crate::benchmark::{c3_accuracy, c3_examples, seeds, C3CompositionModel, C3Example};
+use crate::experiment_core::{
+    c3_transition, contiguous_d_star, mean, permute_labels, summarize_sample,
+};
 use crate::factorization::factorization_audit;
 
-pub const DIAGNOSTIC_PROTOCOL_VERSION: u32 = 3;
+pub const DIAGNOSTIC_PROTOCOL_VERSION: u32 = 4;
 const DIAGNOSTIC_SEED_MASTER: u64 = 0x4842_4449_4147_0001;
 const TEST_SEED_XOR: u64 = 0x5445_5354_4449_4147;
 const C3_ACCURACY_FLOOR: f32 = 0.65;
-const CONFIDENCE_Z: f32 = 1.96;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DiagnosticConfig {
@@ -371,14 +373,8 @@ impl DiagnosticReport {
                     .map(|control_value| treatment_value - control_value)
             })
             .collect::<Vec<_>>();
-        let mean_difference = mean(&differences);
-        let variance_difference = variance(&differences, mean_difference);
-        let lower_95 = if differences.len() > 1 {
-            mean_difference - CONFIDENCE_Z * (variance_difference / differences.len() as f32).sqrt()
-        } else {
-            mean_difference
-        };
-        (mean_difference, lower_95)
+        let summary = summarize_sample(&differences);
+        (summary.mean, summary.lower_95)
     }
 }
 
@@ -442,14 +438,12 @@ pub fn run_diagnostics(config: &DiagnosticConfig) -> DiagnosticReport {
     ]
     .into_iter()
     .map(|arm| {
-        let depth = (1..=8)
-            .filter(|&depth| {
-                summaries
-                    .iter()
-                    .filter(|summary| summary.depth == depth && summary.arm == arm)
-                    .any(|summary| summary.lower_95 >= C3_ACCURACY_FLOOR)
-            })
-            .max();
+        let depth = contiguous_d_star(1, 8, |depth| {
+            summaries
+                .iter()
+                .filter(|summary| summary.depth == depth && summary.arm == arm)
+                .any(|summary| summary.lower_95 >= C3_ACCURACY_FLOOR)
+        });
         (arm, depth)
     })
     .collect();
@@ -477,7 +471,16 @@ fn run_cell(
     let mut model = C3CompositionModel::new(seed);
     let train = c3_examples(seed, depth, budget);
     let test = c3_examples(seed ^ TEST_SEED_XOR, depth, test_count);
-    for example in &train {
+    let shuffled_labels = if arm == DiagnosticArm::ShuffledLabel {
+        let labels: Vec<usize> = train.iter().map(|example| example.label).collect();
+        Some(permute_labels(
+            &labels,
+            seed ^ (depth as u64).wrapping_mul(0x9e37_79b9),
+        ))
+    } else {
+        None
+    };
+    for (index, example) in train.iter().enumerate() {
         match arm {
             DiagnosticArm::PrivilegedIntermediate => {
                 apply_privileged_intermediate(&mut model, example, learning_rate);
@@ -487,11 +490,10 @@ fn run_cell(
             | DiagnosticArm::DirectTerminal
             | DiagnosticArm::ShuffledLabel => {
                 let trace = model.forward(example);
-                let label = if arm == DiagnosticArm::ShuffledLabel {
-                    (example.label + 1) % 4
-                } else {
-                    example.label
-                };
+                let label = shuffled_labels
+                    .as_ref()
+                    .map(|labels| labels[index])
+                    .unwrap_or(example.label);
                 let targets = model.teacher_targets(&trace, label, learning_rate, None);
                 let audit = factorization_audit(&targets, &model.edge_posts());
                 let deltas = match arm {
@@ -528,7 +530,7 @@ fn apply_privileged_intermediate(
     let mut state = example.initial_state;
     let mut deltas = vec![0.0f32; model.engine.edge_w.len()];
     for &operation in &example.operations {
-        let next = true_transition(state, operation);
+        let next = c3_transition(state, operation, 4);
         let local = C3Example {
             initial_state: state,
             operations: vec![operation],
@@ -542,14 +544,6 @@ fn apply_privileged_intermediate(
         state = next;
     }
     model.apply_deltas(&deltas);
-}
-
-fn true_transition(state: usize, operation: usize) -> usize {
-    if operation == 0 {
-        (state + 1) % 4
-    } else {
-        [1, 3, 0, 2][state]
-    }
 }
 
 fn run_mechanisms(config: &DiagnosticConfig, diagnostic_seeds: &[u64]) -> Vec<MechanismRow> {
@@ -643,42 +637,18 @@ fn summarize_rows(rows: &[SweepRow]) -> Vec<SweepSummary> {
     groups
         .into_iter()
         .map(|((depth, budget, rate_bits, arm), values)| {
-            let mean_accuracy = mean(&values);
-            let variance = variance(&values, mean_accuracy);
-            let lower_95 = mean_accuracy - CONFIDENCE_Z * (variance / values.len() as f32).sqrt();
+            let stats = summarize_sample(&values);
             SweepSummary {
                 depth,
                 budget,
                 learning_rate: f32::from_bits(rate_bits),
                 arm,
-                mean_accuracy,
-                variance,
-                lower_95,
+                mean_accuracy: stats.mean,
+                variance: stats.variance,
+                lower_95: stats.lower_95,
             }
         })
         .collect()
-}
-
-fn mean(values: &[f32]) -> f32 {
-    if values.is_empty() {
-        0.0
-    } else {
-        values.iter().sum::<f32>() / values.len() as f32
-    }
-}
-
-fn variance(values: &[f32], mean: f32) -> f32 {
-    if values.len() < 2 {
-        return 0.0;
-    }
-    values
-        .iter()
-        .map(|value| {
-            let delta = value - mean;
-            delta * delta
-        })
-        .sum::<f32>()
-        / (values.len() - 1) as f32
 }
 
 fn mean_refs<F>(rows: &[&MechanismRow], value: F) -> f32
@@ -769,5 +739,25 @@ mod tests {
         }));
         assert_eq!(first.render_sweep_csv(), second.render_sweep_csv());
         assert_eq!(first.render_mechanism_csv(), second.render_mechanism_csv());
+    }
+
+    #[test]
+    fn shuffled_label_depth1_accuracy_is_near_chance() {
+        let diag_seeds = seeds(DIAGNOSTIC_SEED_MASTER, 8);
+        let accuracies: Vec<f32> = diag_seeds
+            .iter()
+            .map(|&seed| {
+                run_cell(seed, 1, 3_000, 0.070, 256, DiagnosticArm::ShuffledLabel).accuracy
+            })
+            .collect();
+        let mean_acc = mean(&accuracies);
+        assert!(
+            (mean_acc - 0.25).abs() < 0.08,
+            "expected depth-1 shuffled-label mean accuracy near 0.25, got {mean_acc:.4}"
+        );
+        assert!(
+            mean_acc > 0.10,
+            "shuffled-label accuracy must not collapse to 0.0000"
+        );
     }
 }

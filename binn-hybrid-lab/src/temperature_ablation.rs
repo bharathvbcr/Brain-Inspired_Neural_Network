@@ -2,7 +2,7 @@
 //!
 //! Extends the one-task soft→hard ladder with ablations across **depth
 //! schedules**, **state/area width**, and **connectivity patterns**. Fresh hash
-//! family (`binn-hybrid-winner-temp-ablate-v1-*`). Does **not** reopen frozen
+//! family (`binn-hybrid-winner-temp-ablate-v2-*`). Does **not** reopen frozen
 //! H0 (`HYBRID_NO_GO`) or authorize H1–H3 / G2 rescue.
 
 #![allow(clippy::needless_borrow, clippy::needless_range_loop)]
@@ -12,14 +12,17 @@ use std::collections::BTreeMap;
 use binn_hybrid_learn::fnv1a64;
 
 use crate::benchmark::seeds;
+use crate::experiment_core::{
+    apply_clamped_deltas, c3_transition, contiguous_d_star, permute_labels,
+    render_control_arms_markdown, summarize_sample, ControlArmRow,
+};
 use crate::teacher::LocalRng;
 use crate::temperature_ladder::{LadderArm, WinnerTemperature};
 
-pub const TEMPERATURE_ABLATION_PROTOCOL_VERSION: u32 = 1;
+pub const TEMPERATURE_ABLATION_PROTOCOL_VERSION: u32 = 2;
 const ABLATE_SEED_MASTER: u64 = 0x4842_4142_4c41_0001;
 const TEST_SEED_XOR: u64 = 0x4142_4c41_5445_5354;
 const ACCURACY_FLOOR: f32 = 0.65;
-const CONFIDENCE_Z: f32 = 1.96;
 const N_OPERATIONS: usize = 2;
 
 /// Connectivity pattern over the residual transition operator.
@@ -365,6 +368,37 @@ impl TemperatureAblationReport {
                 ));
             }
         }
+        let mut control_rows = Vec::new();
+        for variant in &self.config.variants {
+            for temperature in &self.config.temperatures {
+                for arm in LadderArm::CONTROLS {
+                    let d_star = self.d_star_for(variant.name, *temperature, arm);
+                    let min_depth_best = self.best_summary_for_arm(
+                        variant.name,
+                        *temperature,
+                        arm,
+                        variant.min_depth,
+                    );
+                    let overall_best =
+                        self.best_overall_summary_for_arm(variant.name, *temperature, arm);
+                    control_rows.push(ControlArmRow {
+                        group: variant.name.to_string(),
+                        temperature: temperature.as_str(),
+                        arm: arm.as_str().to_string(),
+                        min_depth: variant.min_depth,
+                        d_star,
+                        min_depth_mean: min_depth_best.map(|s| s.mean_accuracy),
+                        min_depth_lower_95: min_depth_best.map(|s| s.lower_95),
+                        best_mean: overall_best.map(|s| s.mean_accuracy),
+                        best_lower_95: overall_best.map(|s| s.lower_95),
+                    });
+                }
+            }
+        }
+        output.push_str(&render_control_arms_markdown(
+            "Control arms (privileged-intermediate & shuffled-label)",
+            &control_rows,
+        ));
         output.push_str(
             "\n## Limits\n\n\
              - Development seeds only; disjoint from frozen H0 / diagnostic families.\n\
@@ -407,17 +441,15 @@ impl TemperatureAblationReport {
         arm: LadderArm,
     ) -> Option<usize> {
         let v = self.config.variants.iter().find(|x| x.name == variant)?;
-        (v.min_depth..=v.max_depth)
-            .filter(|&depth| {
-                self.summaries.iter().any(|s| {
-                    s.variant == variant
-                        && s.temperature == temperature
-                        && s.arm == arm
-                        && s.depth == depth
-                        && s.lower_95 >= ACCURACY_FLOOR
-                })
+        contiguous_d_star(v.min_depth, v.max_depth, |depth| {
+            self.summaries.iter().any(|s| {
+                s.variant == variant
+                    && s.temperature == temperature
+                    && s.arm == arm
+                    && s.depth == depth
+                    && s.lower_95 >= ACCURACY_FLOOR
             })
-            .max()
+        })
     }
 
     fn best_summary(
@@ -426,19 +458,37 @@ impl TemperatureAblationReport {
         temperature: WinnerTemperature,
         depth: usize,
     ) -> Option<&AblationSweepSummary> {
+        self.best_summary_for_arm(variant, temperature, LadderArm::DirectTerminal, depth)
+    }
+
+    fn best_summary_for_arm(
+        &self,
+        variant: &str,
+        temperature: WinnerTemperature,
+        arm: LadderArm,
+        depth: usize,
+    ) -> Option<&AblationSweepSummary> {
         self.summaries
             .iter()
             .filter(|s| {
                 s.variant == variant
                     && s.temperature == temperature
-                    && s.arm == LadderArm::DirectTerminal
+                    && s.arm == arm
                     && s.depth == depth
             })
-            .max_by(|a, b| {
-                a.lower_95
-                    .partial_cmp(&b.lower_95)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .max_by(|a, b| a.lower_95.total_cmp(&b.lower_95))
+    }
+
+    fn best_overall_summary_for_arm(
+        &self,
+        variant: &str,
+        temperature: WinnerTemperature,
+        arm: LadderArm,
+    ) -> Option<&AblationSweepSummary> {
+        self.summaries
+            .iter()
+            .filter(|s| s.variant == variant && s.temperature == temperature && s.arm == arm)
+            .max_by(|a, b| a.lower_95.total_cmp(&b.lower_95))
     }
 }
 
@@ -470,40 +520,34 @@ pub fn run_temperature_ablation(config: &TemperatureAblationConfig) -> Temperatu
         assert!(variant.n_states >= 2);
         assert!(variant.min_depth >= 1);
         assert!(variant.max_depth >= variant.min_depth);
-        for depth in variant.min_depth..=variant.max_depth {
-            for &budget in &config.budgets {
-                for &learning_rate in &config.learning_rates {
-                    for &seed in &ladder_seeds {
-                        for arm in LadderArm::MAIN {
-                            rows.extend(run_cell(
-                                config,
-                                variant,
-                                seed,
-                                depth,
-                                budget,
-                                learning_rate,
-                                arm,
-                            ));
-                        }
+        for &budget in &config.budgets {
+            for &learning_rate in &config.learning_rates {
+                for &seed in &ladder_seeds {
+                    for arm in LadderArm::MAIN {
+                        rows.extend(run_schedule_cell(
+                            config,
+                            variant,
+                            seed,
+                            budget,
+                            learning_rate,
+                            arm,
+                        ));
                     }
                 }
             }
         }
         let max_budget = *config.budgets.iter().max().expect("budget");
-        for depth in variant.min_depth..=variant.max_depth {
-            for &learning_rate in &config.learning_rates {
-                for &seed in &ladder_seeds {
-                    for arm in LadderArm::CONTROLS {
-                        rows.extend(run_cell(
-                            config,
-                            variant,
-                            seed,
-                            depth,
-                            max_budget,
-                            learning_rate,
-                            arm,
-                        ));
-                    }
+        for &learning_rate in &config.learning_rates {
+            for &seed in &ladder_seeds {
+                for arm in LadderArm::CONTROLS {
+                    rows.extend(run_schedule_cell(
+                        config,
+                        variant,
+                        seed,
+                        max_budget,
+                        learning_rate,
+                        arm,
+                    ));
                 }
             }
         }
@@ -549,59 +593,94 @@ fn d_star(
     variant: &AblationVariant,
     temperature: WinnerTemperature,
 ) -> Option<usize> {
-    (variant.min_depth..=variant.max_depth)
-        .filter(|&depth| {
-            summaries.iter().any(|s| {
-                s.variant == variant.name
-                    && s.temperature == temperature
-                    && s.arm == LadderArm::DirectTerminal
-                    && s.depth == depth
-                    && s.lower_95 >= ACCURACY_FLOOR
-            })
+    contiguous_d_star(variant.min_depth, variant.max_depth, |depth| {
+        summaries.iter().any(|s| {
+            s.variant == variant.name
+                && s.temperature == temperature
+                && s.arm == LadderArm::DirectTerminal
+                && s.depth == depth
+                && s.lower_95 >= ACCURACY_FLOOR
         })
-        .max()
+    })
 }
 
-fn run_cell(
+/// Train a single residual model jointly across the variant's configured depth
+/// window `variant.min_depth..=variant.max_depth` (interleaving depths so all
+/// depths in the window shape the shared transition weights) and evaluate that
+/// trained model across every depth in the window and every ladder temperature.
+fn train_schedule_model(
+    variant: &AblationVariant,
+    seed: u64,
+    budget: usize,
+    learning_rate: f32,
+    arm: LadderArm,
+) -> ResidualModel {
+    let per_depth: Vec<Vec<AblationExample>> = (variant.min_depth..=variant.max_depth)
+        .map(|depth| make_examples(seed, variant.n_states, depth, budget))
+        .collect();
+    let n_depths = per_depth.len();
+    let mut schedule = Vec::with_capacity(budget * n_depths);
+    for step in 0..budget {
+        for depth_examples in &per_depth {
+            schedule.push(depth_examples[step].clone());
+        }
+    }
+    let shuffled_labels = if arm == LadderArm::ShuffledLabel {
+        let labels: Vec<usize> = schedule.iter().map(|ex| ex.label).collect();
+        let shuffle_seed = seed
+            ^ (variant.n_states as u64).wrapping_mul(0x9e37_79b9)
+            ^ ((variant.min_depth as u64) << 16)
+            ^ ((variant.max_depth as u64) << 24);
+        Some(permute_labels(&labels, shuffle_seed))
+    } else {
+        None
+    };
+    let mut model = ResidualModel::new(seed, variant.n_states, variant.connectivity);
+    for (index, example) in schedule.iter().enumerate() {
+        let override_label = shuffled_labels.as_ref().map(|labels| labels[index]);
+        train_example(&mut model, example, arm, learning_rate, override_label);
+    }
+    model
+}
+
+fn run_schedule_cell(
     config: &TemperatureAblationConfig,
     variant: &AblationVariant,
     seed: u64,
-    depth: usize,
     budget: usize,
     learning_rate: f32,
     arm: LadderArm,
 ) -> Vec<AblationSweepRow> {
-    let train = make_examples(seed, variant.n_states, depth, budget);
-    let test = make_examples(
-        seed ^ TEST_SEED_XOR,
-        variant.n_states,
-        depth,
-        config.test_examples,
-    );
-    let mut model = ResidualModel::new(seed, variant.n_states, variant.connectivity);
+    let model = train_schedule_model(variant, seed, budget, learning_rate, arm);
     let measured_nnz = model.measured_nnz();
-    for example in &train {
-        train_example(&mut model, example, arm, learning_rate);
-    }
     let before = weight_fingerprint(&model);
-    let mut rows = Vec::with_capacity(config.temperatures.len());
-    for &temperature in &config.temperatures {
-        let accuracy = tempered_accuracy(&model, &test, temperature);
-        let after = weight_fingerprint(&model);
-        rows.push(AblationSweepRow {
-            variant: variant.name.to_string(),
-            n_states: variant.n_states,
-            connectivity: variant.connectivity.as_str(),
-            seed,
+    let n_depths = variant.max_depth - variant.min_depth + 1;
+    let mut rows = Vec::with_capacity(n_depths * config.temperatures.len());
+    for depth in variant.min_depth..=variant.max_depth {
+        let test = make_examples(
+            seed ^ TEST_SEED_XOR,
+            variant.n_states,
             depth,
-            budget,
-            learning_rate,
-            temperature,
-            arm,
-            accuracy,
-            measured_nnz,
-            test_weights_unchanged: before == after,
-        });
+            config.test_examples,
+        );
+        for &temperature in &config.temperatures {
+            let accuracy = tempered_accuracy(&model, &test, temperature);
+            let after = weight_fingerprint(&model);
+            rows.push(AblationSweepRow {
+                variant: variant.name.to_string(),
+                n_states: variant.n_states,
+                connectivity: variant.connectivity.as_str(),
+                seed,
+                depth,
+                budget,
+                learning_rate,
+                temperature,
+                arm,
+                accuracy,
+                measured_nnz,
+                test_weights_unchanged: before == after,
+            });
+        }
     }
     rows
 }
@@ -672,11 +751,7 @@ impl ResidualModel {
     }
 
     fn apply_deltas(&mut self, deltas: &[f32]) {
-        for (i, (w, d)) in self.weights.iter_mut().zip(deltas).enumerate() {
-            if self.active[i] {
-                *w += d;
-            }
-        }
+        apply_clamped_deltas(&mut self.weights, deltas, Some(&self.active));
     }
 
     fn forward_soft(&self, example: &AblationExample) -> (Vec<Vec<f32>>, usize) {
@@ -756,7 +831,7 @@ fn make_examples(seed: u64, n_states: usize, depth: usize, count: usize) -> Vec<
             for _ in 0..depth {
                 let op = rng.index(N_OPERATIONS);
                 operations.push(op);
-                state = true_transition(state, op, n_states);
+                state = c3_transition(state, op, n_states);
             }
             AblationExample {
                 initial_state,
@@ -767,27 +842,19 @@ fn make_examples(seed: u64, n_states: usize, depth: usize, count: usize) -> Vec<
         .collect()
 }
 
-fn true_transition(state: usize, operation: usize, n_states: usize) -> usize {
-    if operation == 0 {
-        (state + 1) % n_states
-    } else {
-        // Fixed involution-style scramble, width-agnostic.
-        (state * 3 + 1) % n_states
-    }
-}
-
 fn train_example(
     model: &mut ResidualModel,
     example: &AblationExample,
     arm: LadderArm,
     learning_rate: f32,
+    override_label: Option<usize>,
 ) {
     match arm {
         LadderArm::PrivilegedIntermediate => {
             let mut state = example.initial_state;
             let mut deltas = vec![0.0f32; model.weights.len()];
             for &operation in &example.operations {
-                let next = true_transition(state, operation, model.n_states);
+                let next = c3_transition(state, operation, model.n_states);
                 let local = AblationExample {
                     initial_state: state,
                     operations: vec![operation],
@@ -805,11 +872,7 @@ fn train_example(
         }
         LadderArm::DirectTerminal | LadderArm::ShuffledLabel => {
             let (states, _) = model.forward_soft(example);
-            let label = if arm == LadderArm::ShuffledLabel {
-                (example.label + 1) % model.n_states
-            } else {
-                example.label
-            };
+            let label = override_label.unwrap_or(example.label);
             let (_, deltas) =
                 model.teacher_deltas(&states, &example.operations, label, learning_rate);
             model.apply_deltas(&deltas);
@@ -915,22 +978,7 @@ fn summarize_rows(rows: &[AblationSweepRow]) -> Vec<AblationSweepSummary> {
     }
     let mut summaries = Vec::new();
     for ((variant, depth, budget, lr_bits, temp_key, arm), accuracies) in groups {
-        let n = accuracies.len() as f32;
-        let mean = accuracies.iter().sum::<f32>() / n;
-        let variance = if accuracies.len() > 1 {
-            accuracies
-                .iter()
-                .map(|a| {
-                    let d = a - mean;
-                    d * d
-                })
-                .sum::<f32>()
-                / (n - 1.0)
-        } else {
-            0.0
-        };
-        let se = (variance / n.max(1.0)).sqrt();
-        let lower_95 = mean - CONFIDENCE_Z * se;
+        let stats = summarize_sample(&accuracies);
         let temperature = match temp_key.0 {
             0 => WinnerTemperature::Soft,
             2 => WinnerTemperature::Hard,
@@ -943,9 +991,9 @@ fn summarize_rows(rows: &[AblationSweepRow]) -> Vec<AblationSweepSummary> {
             learning_rate: f32::from_bits(lr_bits),
             temperature,
             arm,
-            mean_accuracy: mean,
-            variance,
-            lower_95,
+            mean_accuracy: stats.mean,
+            variance: stats.variance,
+            lower_95: stats.lower_95,
         });
     }
     summaries
@@ -966,7 +1014,7 @@ mod tests {
         assert_ne!(a.hash_string(), c.hash_string());
         assert!(a
             .hash_string()
-            .starts_with("binn-hybrid-winner-temp-ablate-v1-"));
+            .starts_with("binn-hybrid-winner-temp-ablate-v2-"));
     }
 
     #[test]
@@ -1078,5 +1126,164 @@ mod tests {
         assert!(ablate
             .iter()
             .all(|s| !ladder.contains(s) && !h0_dev.contains(s)));
+    }
+
+    #[test]
+    fn residual_model_clamps_active_weights_and_preserves_inactive() {
+        let mut model = ResidualModel::new(11, 4, ConnectivityPattern::SparseBernoulli { p: 0.5 });
+        let huge_pos = vec![10.0f32; model.weights.len()];
+        model.apply_deltas(&huge_pos);
+        for (&w, &is_active) in model.weights.iter().zip(&model.active) {
+            if is_active {
+                assert!(
+                    (-2.0..=2.0).contains(&w),
+                    "active weight out of [-2, 2]: {w}"
+                );
+                assert_eq!(w, 2.0);
+            } else {
+                assert_eq!(w, 0.0, "inactive weight must remain 0.0");
+            }
+        }
+        let huge_neg = vec![-10.0f32; model.weights.len()];
+        model.apply_deltas(&huge_neg);
+        for (&w, &is_active) in model.weights.iter().zip(&model.active) {
+            if is_active {
+                assert_eq!(w, -2.0);
+            } else {
+                assert_eq!(w, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn shuffled_label_depth1_accuracy_is_near_chance_for_4_and_8_states() {
+        let test_seeds = seeds(ABLATE_SEED_MASTER, 20);
+        for (n_states, expected, budget, tol) in [
+            (4usize, 0.25f32, 3_000usize, 0.10f32),
+            (8usize, 0.125f32, 6_000usize, 0.06f32),
+        ] {
+            let variant = AblationVariant {
+                name: "shuffled-check",
+                n_states,
+                min_depth: 1,
+                max_depth: 1,
+                connectivity: ConnectivityPattern::Dense,
+            };
+            let config = TemperatureAblationConfig {
+                temperatures: vec![WinnerTemperature::Soft],
+                test_examples: 256,
+                variants: vec![variant.clone()],
+                ..TemperatureAblationConfig::quick()
+            };
+            let accs: Vec<f32> = test_seeds
+                .iter()
+                .flat_map(|&seed| {
+                    run_schedule_cell(
+                        &config,
+                        &variant,
+                        seed,
+                        budget,
+                        0.070,
+                        LadderArm::ShuffledLabel,
+                    )
+                })
+                .map(|row| row.accuracy)
+                .collect();
+            let mean_acc = crate::experiment_core::mean(&accs);
+            assert!(
+                (mean_acc - expected).abs() < tol,
+                "n_states={n_states}: expected depth-1 shuffled accuracy near {expected}, got {mean_acc:.4}"
+            );
+            assert!(
+                mean_acc > expected * 0.4,
+                "n_states={n_states}: shuffled accuracy collapsed toward 0.0000 ({mean_acc:.4})"
+            );
+        }
+    }
+
+    #[test]
+    fn depth_schedule_variants_differ_from_single_depth_training() {
+        let suite = AblationVariant::suite();
+        let shallow = suite
+            .iter()
+            .find(|v| v.name == "shallow-dense-d1-3-s4")
+            .expect("shallow variant");
+        let deep = suite
+            .iter()
+            .find(|v| v.name == "deep-dense-d5-8-s4")
+            .expect("deep variant");
+
+        let single_d1 = AblationVariant {
+            name: "single-d1",
+            n_states: 4,
+            min_depth: 1,
+            max_depth: 1,
+            connectivity: ConnectivityPattern::Dense,
+        };
+        let single_d5 = AblationVariant {
+            name: "single-d5",
+            n_states: 4,
+            min_depth: 5,
+            max_depth: 5,
+            connectivity: ConnectivityPattern::Dense,
+        };
+
+        let seed = seeds(ABLATE_SEED_MASTER, 1)[0];
+        let shallow_model =
+            train_schedule_model(shallow, seed, 80, 0.035, LadderArm::DirectTerminal);
+        let single_d1_model =
+            train_schedule_model(&single_d1, seed, 80, 0.035, LadderArm::DirectTerminal);
+        assert_ne!(
+            weight_fingerprint(&shallow_model),
+            weight_fingerprint(&single_d1_model),
+            "shallow multi-depth schedule must produce distinct weights from single-depth d=1"
+        );
+
+        let deep_model = train_schedule_model(deep, seed, 80, 0.035, LadderArm::DirectTerminal);
+        let single_d5_model =
+            train_schedule_model(&single_d5, seed, 80, 0.035, LadderArm::DirectTerminal);
+        assert_ne!(
+            weight_fingerprint(&deep_model),
+            weight_fingerprint(&single_d5_model),
+            "deep multi-depth schedule must produce distinct weights from single-depth d=5"
+        );
+
+        let test_d1 = make_examples(seed ^ TEST_SEED_XOR, 4, 1, 256);
+        let test_d5 = make_examples(seed ^ TEST_SEED_XOR, 4, 5, 256);
+        let shallow_acc =
+            tempered_accuracy(&shallow_model, &test_d1, WinnerTemperature::Finite(2.0));
+        let single_d1_acc =
+            tempered_accuracy(&single_d1_model, &test_d1, WinnerTemperature::Finite(2.0));
+        let deep_acc = tempered_accuracy(&deep_model, &test_d5, WinnerTemperature::Soft);
+        let single_d5_acc = tempered_accuracy(&single_d5_model, &test_d5, WinnerTemperature::Soft);
+        assert!(
+            (shallow_acc - single_d1_acc).abs() > 0.0 || (deep_acc - single_d5_acc).abs() > 0.0,
+            "multi-depth schedules must produce distinct accuracies from single-depth runs"
+        );
+    }
+
+    #[test]
+    fn markdown_report_renders_control_arm_tables() {
+        let config = TemperatureAblationConfig {
+            n_seeds: 2,
+            budgets: vec![16],
+            learning_rates: vec![0.035],
+            temperatures: vec![WinnerTemperature::Soft, WinnerTemperature::Finite(2.0)],
+            test_examples: 16,
+            mechanism_examples: 2,
+            variants: vec![AblationVariant {
+                name: "tiny-d1-2",
+                n_states: 4,
+                min_depth: 1,
+                max_depth: 2,
+                connectivity: ConnectivityPattern::Dense,
+            }],
+            ..TemperatureAblationConfig::quick()
+        };
+        let report = run_temperature_ablation(&config);
+        let md = report.render_markdown();
+        assert!(md.contains("Control arms"));
+        assert!(md.contains("privileged-intermediate-target"));
+        assert!(md.contains("shuffled-label"));
     }
 }

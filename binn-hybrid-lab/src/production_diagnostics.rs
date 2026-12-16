@@ -14,25 +14,28 @@ use std::collections::BTreeMap;
 
 use binn_areas::k_wta;
 use binn_core::{Csr, Rng, Tick};
-use binn_data::{draw_example, true_transition, CreditDepthExample};
+use binn_data::CreditDepthExample;
 use binn_engine::{Cell, CellId, Engine, K};
 use binn_hybrid_learn::fnv1a64;
 use binn_learn::{Eligibility, PostSynapticCredit, ThreeFactor};
 
 use crate::benchmark::seeds;
+use crate::experiment_core::{
+    apply_clamped_deltas, c3_compose, c3_transition, contiguous_d_star, mean, permute_labels,
+    summarize_sample, WEIGHT_CLAMP_LIMIT,
+};
 
-pub const PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION: u32 = 3;
+pub const PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION: u32 = 4;
 const PRODUCTION_DIAGNOSTIC_SEED_MASTER: u64 = 0x4842_5052_4f44_0001;
 const TEST_SEED_XOR: u64 = 0x5052_4f44_5445_5354;
 const MECHANISM_SEED_XOR: u64 = 0x5052_4f44_4d45_4348;
 const GRAPH_SEED_XOR: u64 = 0x5052_4f44_4752_4150;
-const CONFIDENCE_Z: f32 = 1.96;
 const ACCURACY_FLOOR: f32 = 0.65;
 const N_STATES: usize = 4;
 const N_OPERATIONS: usize = 2;
 const MIN_DEPTH: usize = 1;
 const MAX_DEPTH: usize = 8;
-const WEIGHT_LIMIT: f32 = 2.0;
+const WEIGHT_LIMIT: f32 = WEIGHT_CLAMP_LIMIT;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProductionDiagnosticConfig {
@@ -528,14 +531,12 @@ pub fn run_production_diagnostics(
     let best_d_star = ProductionDiagnosticArm::ALL
         .into_iter()
         .map(|arm| {
-            let depth = (MIN_DEPTH..=MAX_DEPTH)
-                .filter(|&depth| {
-                    summaries
-                        .iter()
-                        .filter(|summary| summary.depth == depth && summary.arm == arm)
-                        .any(|summary| summary.lower_95 >= ACCURACY_FLOOR)
-                })
-                .max();
+            let depth = contiguous_d_star(MIN_DEPTH, MAX_DEPTH, |depth| {
+                summaries
+                    .iter()
+                    .filter(|summary| summary.depth == depth && summary.arm == arm)
+                    .any(|summary| summary.lower_95 >= ACCURACY_FLOOR)
+            });
             (arm, depth)
         })
         .collect();
@@ -559,16 +560,29 @@ struct FrozenSplit {
     test: Vec<CreditDepthExample>,
 }
 
+fn draw_c3_example(rng: &mut Rng, depth: usize, n_states: usize) -> CreditDepthExample {
+    let start = rng.next_u64() as usize % n_states;
+    let operations = (0..depth)
+        .map(|_| rng.next_u64() as usize % N_OPERATIONS)
+        .collect::<Vec<_>>();
+    let target = c3_compose(start, &operations, n_states);
+    CreditDepthExample {
+        start,
+        operations,
+        target,
+    }
+}
+
 impl FrozenSplit {
     fn new(seed: u64, depth: usize, train_count: usize, test_count: usize) -> Self {
         let mut train_rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0xd1b5_4a32_d192_ed03));
         let mut test_rng =
             Rng::new(seed ^ TEST_SEED_XOR ^ (depth as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
         let train = (0..train_count)
-            .map(|_| draw_example(&mut train_rng, depth, N_STATES))
+            .map(|_| draw_c3_example(&mut train_rng, depth, N_STATES))
             .collect();
         let test = (0..test_count)
-            .map(|_| draw_example(&mut test_rng, depth, N_STATES))
+            .map(|_| draw_c3_example(&mut test_rng, depth, N_STATES))
             .collect();
         Self { train, test }
     }
@@ -584,8 +598,18 @@ fn run_cell(
     arm: ProductionDiagnosticArm,
 ) -> ProductionSweepRow {
     let mut graph = ProductionGraph::new(config, seed, depth);
-    for example in &split.train {
-        graph.train(example, arm, learning_rate);
+    let shuffled_labels = if arm == ProductionDiagnosticArm::ShuffledLabel {
+        let labels: Vec<usize> = split.train.iter().map(|example| example.target).collect();
+        Some(permute_labels(
+            &labels,
+            seed ^ (depth as u64).wrapping_mul(0x9e37_79b9),
+        ))
+    } else {
+        None
+    };
+    for (index, example) in split.train.iter().enumerate() {
+        let override_label = shuffled_labels.as_ref().map(|labels| labels[index]);
+        graph.train(example, arm, learning_rate, override_label);
     }
     let before_test = fingerprint_weights(&graph.engine.edge_w);
     let correct = split
@@ -692,7 +716,7 @@ impl ProductionGraph {
                 .collect::<Vec<_>>();
             let winner = k_wta(&scored, 1)[0];
             let predicted_next = winner as usize - N_STATES * N_OPERATIONS;
-            let true_next = true_transition(state, operation, N_STATES);
+            let true_next = c3_transition(state, operation, N_STATES);
             for &output in &outputs {
                 self.engine.cell_mut(output).v = 0.0;
             }
@@ -811,13 +835,8 @@ impl ProductionGraph {
     }
 
     fn apply_deltas(&mut self, deltas: &[f32]) {
-        assert_eq!(deltas.len(), self.engine.edge_w.len());
-        for (edge, &delta) in deltas.iter().enumerate() {
-            if delta == 0.0 {
-                continue;
-            }
-            let weight = (self.engine.edge_w[edge] + delta).clamp(-WEIGHT_LIMIT, WEIGHT_LIMIT);
-            self.engine.edge_w[edge] = weight;
+        apply_clamped_deltas(&mut self.engine.edge_w, deltas, None);
+        for (edge, &weight) in self.engine.edge_w.iter().enumerate() {
             self.engine.syn.set_weight_keeping_delay(edge, weight);
         }
     }
@@ -857,6 +876,7 @@ impl ProductionGraph {
         example: &CreditDepthExample,
         arm: ProductionDiagnosticArm,
         learning_rate: f32,
+        override_label: Option<usize>,
     ) {
         let trace = self.forward(example);
         let eligibility = self.capture_production_eligibility();
@@ -865,11 +885,7 @@ impl ProductionGraph {
             | ProductionDiagnosticArm::OraclePostSynaptic
             | ProductionDiagnosticArm::DirectTerminal
             | ProductionDiagnosticArm::ShuffledLabel => {
-                let label = if arm == ProductionDiagnosticArm::ShuffledLabel {
-                    (example.target + 1) % N_STATES
-                } else {
-                    example.target
-                };
+                let label = override_label.unwrap_or(example.target);
                 let targets = self.terminal_teacher(example, label, learning_rate);
                 let factorization =
                     production_factorization(&targets, &eligibility, &self.engine.conn.col);
@@ -1024,7 +1040,7 @@ fn run_mechanisms(
             );
             let mut values = MechanismAccumulator::default();
             for index in 0..config.mechanism_examples {
-                let example = draw_example(&mut rng, depth, N_STATES);
+                let example = draw_c3_example(&mut rng, depth, N_STATES);
                 let graph_seed =
                     seed ^ MECHANISM_SEED_XOR ^ (index as u64).wrapping_mul(0x9e37_79b9);
                 let mut direct = ProductionGraph::new(config, graph_seed, depth);
@@ -1211,17 +1227,15 @@ fn summarize_rows(rows: &[ProductionSweepRow]) -> Vec<ProductionSweepSummary> {
     groups
         .into_iter()
         .map(|((depth, budget, rate_bits, arm), values)| {
-            let mean_accuracy = mean(&values);
-            let variance = variance(&values, mean_accuracy);
-            let lower_95 = mean_accuracy - CONFIDENCE_Z * (variance / values.len() as f32).sqrt();
+            let stats = summarize_sample(&values);
             ProductionSweepSummary {
                 depth,
                 budget,
                 learning_rate: f32::from_bits(rate_bits),
                 arm,
-                mean_accuracy,
-                variance,
-                lower_95,
+                mean_accuracy: stats.mean,
+                variance: stats.variance,
+                lower_95: stats.lower_95,
             }
         })
         .collect()
@@ -1232,14 +1246,8 @@ fn paired_lower_95(treatment: &BTreeMap<u64, f32>, control: &BTreeMap<u64, f32>)
         .iter()
         .filter_map(|(seed, value)| control.get(seed).map(|other| value - other))
         .collect::<Vec<_>>();
-    let difference_mean = mean(&differences);
-    let difference_variance = variance(&differences, difference_mean);
-    let lower_95 = if differences.len() > 1 {
-        difference_mean - CONFIDENCE_Z * (difference_variance / differences.len() as f32).sqrt()
-    } else {
-        difference_mean
-    };
-    (difference_mean, lower_95)
+    let stats = summarize_sample(&differences);
+    (stats.mean, stats.lower_95)
 }
 
 fn edge_index(conn: &Csr, pre: CellId, post: CellId) -> Option<usize> {
@@ -1302,25 +1310,6 @@ fn mse(left: &[f32], right: &[f32]) -> f32 {
         .map(|(a, b)| (a - b).powi(2))
         .sum::<f32>()
         / left.len().max(1) as f32
-}
-
-fn mean(values: &[f32]) -> f32 {
-    if values.is_empty() {
-        0.0
-    } else {
-        values.iter().sum::<f32>() / values.len() as f32
-    }
-}
-
-fn variance(values: &[f32], values_mean: f32) -> f32 {
-    if values.len() < 2 {
-        return 0.0;
-    }
-    values
-        .iter()
-        .map(|value| (value - values_mean).powi(2))
-        .sum::<f32>()
-        / (values.len() - 1) as f32
 }
 
 fn mean_refs<F>(rows: &[&ProductionMechanismRow], value: F) -> f32
@@ -1389,7 +1378,7 @@ mod tests {
         let mut example = FrozenSplit::new(seed, 1, 1, 1).train.remove(0);
         example.start = 2;
         example.operations[0] = 1;
-        example.target = true_transition(example.start, 1, N_STATES);
+        example.target = c3_transition(example.start, 1, N_STATES);
         let mut graph = ProductionGraph::new(&config, seed, 1);
         let trace = graph.forward(&example);
         let layer = &trace.layers[0];
@@ -1542,5 +1531,36 @@ mod tests {
         assert!(first.production_forward_contract_passed);
         assert_eq!(first.render_sweep_csv(), second.render_sweep_csv());
         assert_eq!(first.render_mechanism_csv(), second.render_mechanism_csv());
+    }
+
+    #[test]
+    fn shuffled_label_depth1_accuracy_is_near_chance() {
+        let config = tiny_config();
+        let prod_seeds = seeds(PRODUCTION_DIAGNOSTIC_SEED_MASTER, 6);
+        let accuracies: Vec<f32> = prod_seeds
+            .iter()
+            .map(|&seed| {
+                let split = FrozenSplit::new(seed, 1, 2_000, 128);
+                run_cell(
+                    &config,
+                    seed,
+                    1,
+                    2_000,
+                    0.070,
+                    &split,
+                    ProductionDiagnosticArm::ShuffledLabel,
+                )
+                .accuracy
+            })
+            .collect();
+        let mean_acc = mean(&accuracies);
+        assert!(
+            (mean_acc - 0.25).abs() < 0.09,
+            "expected depth-1 shuffled-label mean accuracy near 0.25, got {mean_acc:.4}"
+        );
+        assert!(
+            mean_acc > 0.10,
+            "shuffled-label accuracy must not collapse to 0.0000"
+        );
     }
 }
