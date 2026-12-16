@@ -64,6 +64,12 @@ pub struct MatchedEventProp {
     lr: f32,
 }
 
+impl crate::ParameterCount for MatchedEventProp {
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
+}
+
 impl MatchedEventProp {
     /// New EventProp arm on the **recurrent** matched graph (same as SuperSpike
     /// matched-arch ceiling).

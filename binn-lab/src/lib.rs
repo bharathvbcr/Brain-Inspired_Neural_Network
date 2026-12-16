@@ -60,6 +60,7 @@ pub use config::{
     n_for_80_percent_power, Config, C1_DEFAULT_HASH_PREFIX, C1_DFA_LIVE_EXPERIMENT_PREFIX,
     C1_DFA_LIVE_PROTOCOL_VERSION, C1_ELIG_RFB_EXPERIMENT_PREFIX, C1_ELIG_RFB_PROTOCOL_VERSION,
     C1_ELIG_RFB_TAU_E, C1_ISOLATION_EXPERIMENT_PREFIX, C1_ISOLATION_PROTOCOL_VERSION,
+    C1_PARITY_MATCHED_EXPERIMENT_PREFIX, C1_PARITY_MATCHED_PROTOCOL_VERSION,
     C1_PROJECT_EXPERIMENT_PREFIX, C1_PROJECT_PROTOCOL_VERSION, C1_PROTOCOL_VERSION,
     C1_REINFORCE_FB_EXPERIMENT_PREFIX, C1_REINFORCE_FB_PROTOCOL_VERSION,
     C1_RFB_EPOCH_EXPERIMENT_PREFIX, C1_RFB_EPOCH_LOCAL_EPOCHS_QUICK,
@@ -102,7 +103,8 @@ pub use eventprop_match_config::{
     C1_EVENTPROP_HASH_PREFIX, C1_EVENTPROP_PROTOCOL_VERSION,
 };
 pub use guards::{
-    gap_closed_clamped, gap_closed_exceeds_ceiling, wilson_interval, Degeneracy, ReadoutAudit,
+    gap_closed_clamped, gap_closed_exceeds_ceiling, peak_rss_bytes, wilson_interval, ArmBudget,
+    Degeneracy, ParityGuard, ParityPolicy, ParityReport, ParityViolation, ReadoutAudit,
     StimulusProbe, Verdict, CONSTANT_PREDICTOR_EPS, MIN_EVAL_SAMPLES, Z_95,
 };
 pub use instrument_status::{

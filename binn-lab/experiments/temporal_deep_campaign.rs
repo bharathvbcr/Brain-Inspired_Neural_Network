@@ -4,18 +4,21 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use binn_data::{
-    time_shuffle, TemporalDifficulty, TemporalOrderSplit, TEMPORAL_DIFFICULTIES,
+    time_shuffle, TemporalDifficulty, TemporalOrderSplit, WorkCounters, TEMPORAL_DIFFICULTIES,
     TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
-use binn_lab::guards::CeilingHealth;
+use binn_lab::guards::{
+    peak_rss_bytes, ArmBudget, CeilingHealth, ParityGuard, ParityPolicy, ParityReport,
+};
 use binn_lab::{
     mean_or_nan, temporal_order_to_dense_examples, temporal_order_to_shd_examples, write_report,
 };
 use binn_learn::{
     random_feedback, train_bptt, train_feedback, train_learned_feedback, InputRateClassifier,
-    InputRateConfig, SharedTemporalNet,
+    InputRateConfig, ParameterCount, SharedTemporalNet,
 };
 
 const CALIBRATION_PROTOCOL: u64 = 144;
@@ -245,6 +248,9 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
     let width = if quick { 16 } else { 128 };
     let mut rows = String::new();
     let mut any_inversion = false;
+    let mut any_parity_violation = false;
+    let mut arm_budgets: Vec<ArmBudget> = Vec::new();
+    let mut last_parity: Option<ParityReport> = None;
     for depth in 1..=4 {
         let mut treatment_acc = Vec::new();
         let mut ceiling_acc = Vec::new();
@@ -267,10 +273,58 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
             let mut treatment = initial.clone();
             let mut ceiling = initial.clone();
             let mut feedback = random_feedback(&initial, seed);
+            let t_treat = Instant::now();
             train_learned_feedback(&mut treatment, &mut feedback, &train, epochs, 0.005, 0.01);
+            let treat_secs = t_treat.elapsed().as_secs_f64();
+            let t_ceil = Instant::now();
             train_bptt(&mut ceiling, &train, epochs);
+            let ceil_secs = t_ceil.elapsed().as_secs_f64();
             treatment_acc.push(treatment.accuracy(&test));
             ceiling_acc.push(ceiling.accuracy(&test));
+            if seed_index == 0 {
+                let n_params = ParameterCount::n_params(&treatment);
+                let aux_params: usize = feedback.iter().map(Vec::len).sum();
+                let updates = (epochs * train.len()) as u64;
+                let treat_budget = ArmBudget {
+                    arm_label: format!("learned-feedback (d={depth})"),
+                    n_params,
+                    aux_params,
+                    train_epochs: epochs,
+                    optimizer_label: "sgd".to_string(),
+                    work: WorkCounters {
+                        source_spikes: 0,
+                        synaptic_deliveries: updates.saturating_mul(n_params as u64),
+                        cell_updates: updates
+                            .saturating_mul((width * depth * TEMPORAL_ORDER_T) as u64),
+                        plasticity_updates: updates,
+                    },
+                    wall_secs: treat_secs,
+                    peak_rss_bytes: peak_rss_bytes(),
+                };
+                let ceil_params = ParameterCount::n_params(&ceiling);
+                let ceil_budget = ArmBudget {
+                    arm_label: format!("bptt-ceiling (d={depth})"),
+                    n_params: ceil_params,
+                    aux_params: 0,
+                    train_epochs: epochs,
+                    optimizer_label: "adam".to_string(),
+                    work: WorkCounters {
+                        source_spikes: 0,
+                        synaptic_deliveries: updates.saturating_mul(ceil_params as u64),
+                        cell_updates: updates
+                            .saturating_mul((width * depth * TEMPORAL_ORDER_T) as u64),
+                        plasticity_updates: updates,
+                    },
+                    wall_secs: ceil_secs,
+                    peak_rss_bytes: peak_rss_bytes(),
+                };
+                let parity =
+                    ParityGuard::evaluate(&treat_budget, &ceil_budget, ParityPolicy::default());
+                any_parity_violation |= !parity.is_valid();
+                last_parity = Some(parity);
+                arm_budgets.push(treat_budget);
+                arm_budgets.push(ceil_budget);
+            }
         }
         let treatment = mean_or_nan(&treatment_acc);
         let ceiling = mean_or_nan(&ceiling_acc);
@@ -286,11 +340,15 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
     }
     let verdict = if quick {
         "PILOT"
-    } else if any_inversion {
+    } else if any_inversion || any_parity_violation {
         "INVALID_HARNESS"
     } else {
         "PASS (mechanical schedule complete; scientific interpretation remains exploratory)"
     };
+    let parity_section = last_parity
+        .as_ref()
+        .map(|p| p.render_markdown(&arm_budgets))
+        .unwrap_or_default();
     let report = format!(
         "# Shared-forward temporal depth experiment\n\n\
          **Protocol:** v{DEPTH_PROTOCOL}  \n\
@@ -298,7 +356,8 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
          **Verdict:** **{verdict}**\n\n\
          | Depth | Widths | Learned feedback | True BPTT | Ceiling health |\n\
          |---:|---|---:|---:|---|\n\
-         {rows}",
+         {rows}\n\
+         {parity_section}",
         if quick {
             "QUICK / non-citable"
         } else {

@@ -92,6 +92,12 @@ struct Grads {
     dby: f32,
 }
 
+impl crate::ParameterCount for SurrogateLifReference {
+    fn n_params(&self) -> usize {
+        self.win.len() + self.wrec.len() + self.wout.len() + 1
+    }
+}
+
 impl SurrogateLifReference {
     /// Fresh reference with small deterministic weights from `seed`.
     ///

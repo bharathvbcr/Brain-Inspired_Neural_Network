@@ -191,6 +191,17 @@ pub struct ArmWeights {
     pub attn: Option<AttentionParams>,
 }
 
+impl crate::ParameterCount for ArmWeights {
+    fn n_params(&self) -> usize {
+        self.base.n_params()
+            + self.w_rec.len()
+            + self
+                .attn
+                .as_ref()
+                .map_or(0, crate::ParameterCount::n_params)
+    }
+}
+
 impl ArmWeights {
     pub fn new(base: MatchedWeights, arm: MatchedArm, w_rec: Vec<f32>) -> Result<Self, String> {
         if arm.attention {

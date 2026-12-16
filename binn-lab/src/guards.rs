@@ -660,6 +660,383 @@ pub fn gap_closed_exceeds_ceiling(local: f32, dense: f32, reference: f32) -> boo
     denom > 0.0 && (local - dense) / denom > 1.0
 }
 
+/// Best-effort peak resident set size in bytes (0 if unavailable).
+pub fn peak_rss_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    let kb: u64 = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+        0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // `ps` reports RSS in KiB on Darwin.
+        use std::process::Command;
+        let pid = std::process::id().to_string();
+        if let Ok(out) = Command::new("ps").args(["-o", "rss=", "-p", &pid]).output() {
+            if let Ok(s) = String::from_utf8(out.stdout) {
+                let kb: u64 = s.trim().parse().unwrap_or(0);
+                return kb.saturating_mul(1024);
+            }
+        }
+        0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        0
+    }
+}
+
+/// Disclosed parameter, schedule, optimizer, and compute budget for one benchmark arm.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArmBudget {
+    /// Human-readable arm identifier.
+    pub arm_label: String,
+    /// Trainable forward/recurrent/readout parameter count.
+    pub n_params: usize,
+    /// Auxiliary parameters outside the forward path (e.g., feedback matrices, critics).
+    pub aux_params: usize,
+    /// Training epochs over the training split.
+    pub train_epochs: usize,
+    /// Optimizer class (e.g., `"three_factor"`, `"sgd"`, `"adam"`).
+    pub optimizer_label: String,
+    /// Disclosed work counters (`source_spikes`, `synaptic_deliveries`, `cell_updates`, `plasticity_updates`).
+    pub work: binn_data::WorkCounters,
+    /// Elapsed wall-clock seconds for this arm.
+    pub wall_secs: f64,
+    /// Peak resident set size in bytes.
+    pub peak_rss_bytes: u64,
+}
+
+impl ArmBudget {
+    /// Markdown table header matching [`ArmBudget::markdown_row`].
+    pub const fn markdown_header() -> &'static str {
+        "| Arm | n_params | aux_params | train_epochs | optimizer | source_spikes | synaptic_deliveries | cell_updates | plasticity_updates | wall_secs | peak_rss_bytes |\n\
+         |---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|"
+    }
+
+    /// Markdown table row for this arm's disclosed budget.
+    pub fn markdown_row(&self) -> String {
+        format!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.4} | {} |",
+            self.arm_label,
+            self.n_params,
+            self.aux_params,
+            self.train_epochs,
+            self.optimizer_label,
+            self.work.source_spikes,
+            self.work.synaptic_deliveries,
+            self.work.cell_updates,
+            self.work.plasticity_updates,
+            self.wall_secs,
+            self.peak_rss_bytes,
+        )
+    }
+
+    /// Total parameter count including auxiliary matrices (`n_params + aux_params`).
+    #[inline]
+    pub const fn total_params(&self) -> usize {
+        self.n_params.saturating_add(self.aux_params)
+    }
+}
+
+/// Tolerance policy enforced by [`ParityGuard::evaluate`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParityPolicy {
+    /// Maximum allowed ratio `max(p_a, p_b) / min(p_a, p_b)` for `n_params`.
+    pub max_param_ratio: f64,
+    /// Maximum allowed ratio `max(e_a, e_b) / min(e_a, e_b)` for `train_epochs`.
+    pub max_epoch_ratio: f64,
+    /// Whether compared arms must use the same optimizer class.
+    pub require_same_optimizer: bool,
+    /// Whether `aux_params` are included when checking parameter-count parity.
+    pub include_aux_in_param_ratio: bool,
+}
+
+impl Default for ParityPolicy {
+    fn default() -> Self {
+        Self {
+            max_param_ratio: 1.05,
+            max_epoch_ratio: 1.0,
+            require_same_optimizer: true,
+            include_aux_in_param_ratio: false,
+        }
+    }
+}
+
+impl ParityPolicy {
+    /// Strict exact parity: 1.0 parameter ratio, 1.0 epoch ratio, identical optimizer.
+    pub const fn strict() -> Self {
+        Self {
+            max_param_ratio: 1.0,
+            max_epoch_ratio: 1.0,
+            require_same_optimizer: true,
+            include_aux_in_param_ratio: false,
+        }
+    }
+
+    /// Parity policy allowing up to `max_param_ratio` parameter mismatch while
+    /// enforcing exact epoch parity and matching optimizer class.
+    pub const fn with_param_tolerance(max_param_ratio: f64) -> Self {
+        Self {
+            max_param_ratio,
+            max_epoch_ratio: 1.0,
+            require_same_optimizer: true,
+            include_aux_in_param_ratio: false,
+        }
+    }
+
+    /// Parity policy that permits different optimizer classes (e.g., local three-factor
+    /// plasticity vs SGD gradient reference) while still enforcing parameter and epoch parity.
+    pub const fn cross_rule_default() -> Self {
+        Self {
+            max_param_ratio: 1.05,
+            max_epoch_ratio: 1.0,
+            require_same_optimizer: false,
+            include_aux_in_param_ratio: false,
+        }
+    }
+}
+
+/// Specific parity violation detected by [`ParityGuard::evaluate`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParityViolation {
+    ParameterRatioExceeded {
+        treatment_params: usize,
+        reference_params: usize,
+        ratio: f64,
+        max_allowed: f64,
+    },
+    EpochRatioExceeded {
+        treatment_epochs: usize,
+        reference_epochs: usize,
+        ratio: f64,
+        max_allowed: f64,
+    },
+    OptimizerMismatch {
+        treatment_optimizer: String,
+        reference_optimizer: String,
+    },
+}
+
+impl fmt::Display for ParityViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParityViolation::ParameterRatioExceeded {
+                treatment_params,
+                reference_params,
+                ratio,
+                max_allowed,
+            } => write!(
+                f,
+                "parameter mismatch: treatment={treatment_params}, reference={reference_params}, \
+                 ratio={ratio:.4}x > max {max_allowed:.4}x"
+            ),
+            ParityViolation::EpochRatioExceeded {
+                treatment_epochs,
+                reference_epochs,
+                ratio,
+                max_allowed,
+            } => write!(
+                f,
+                "epoch mismatch: treatment={treatment_epochs}, reference={reference_epochs}, \
+                 ratio={ratio:.4}x > max {max_allowed:.4}x"
+            ),
+            ParityViolation::OptimizerMismatch {
+                treatment_optimizer,
+                reference_optimizer,
+            } => write!(
+                f,
+                "optimizer mismatch: treatment=`{treatment_optimizer}` vs reference=`{reference_optimizer}`"
+            ),
+        }
+    }
+}
+
+/// Output of [`ParityGuard::evaluate`], suitable for report storage and markdown rendering.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParityReport {
+    pub treatment_arm: String,
+    pub reference_arm: String,
+    pub param_ratio: f64,
+    pub total_param_ratio: f64,
+    pub epoch_ratio: f64,
+    pub optimizer_matched: bool,
+    pub policy: ParityPolicy,
+    pub violations: Vec<ParityViolation>,
+}
+
+impl ParityReport {
+    /// True when no parity policy constraint was violated.
+    pub fn is_valid(&self) -> bool {
+        self.violations.is_empty()
+    }
+
+    /// Compact human-readable status label for markdown reports.
+    pub fn status_label(&self) -> &'static str {
+        if self.is_valid() {
+            "OK"
+        } else {
+            "VIOLATED (INVALID_HARNESS)"
+        }
+    }
+
+    /// Render a standardized `## Budget and parity disclosure` markdown section
+    /// containing every arm's [`ArmBudget`] row and this [`ParityGuard`] summary.
+    pub fn render_markdown(&self, arms: &[ArmBudget]) -> String {
+        let mut md = String::new();
+        md.push_str("## Budget and parity disclosure\n\n");
+        md.push_str(ArmBudget::markdown_header());
+        md.push('\n');
+        for arm in arms {
+            md.push_str(&arm.markdown_row());
+            md.push('\n');
+        }
+        md.push('\n');
+        md.push_str(&format!(
+            "- **ParityGuard status:** **{}** (`{}` vs `{}`)\n\
+             - **Parameter ratio (trainable):** {:.4}x (max {:.4}x); **total incl. aux:** {:.4}x\n\
+             - **Epoch ratio:** {:.4}x (max {:.4}x)\n\
+             - **Optimizer match:** {} (required: {})\n",
+            self.status_label(),
+            self.treatment_arm,
+            self.reference_arm,
+            self.param_ratio,
+            self.policy.max_param_ratio,
+            self.total_param_ratio,
+            self.epoch_ratio,
+            self.policy.max_epoch_ratio,
+            self.optimizer_matched,
+            self.policy.require_same_optimizer,
+        ));
+        if !self.violations.is_empty() {
+            md.push_str("- **Parity violations:**\n");
+            for v in &self.violations {
+                md.push_str(&format!("  - {v}\n"));
+            }
+        }
+        md.push('\n');
+        md
+    }
+}
+
+/// Canonical owner for benchmark budget and compute parity checks.
+///
+/// Every local-versus-reference runner and experiment binary evaluates its compared
+/// arms through [`ParityGuard::evaluate`]. When a scientific run violates
+/// [`ParityPolicy`], the verdict is downgraded to `INVALID_HARNESS`.
+pub struct ParityGuard;
+
+fn symmetric_ratio(a: usize, b: usize) -> f64 {
+    if a == b {
+        1.0
+    } else if a == 0 || b == 0 {
+        f64::INFINITY
+    } else {
+        (a.max(b) as f64) / (a.min(b) as f64)
+    }
+}
+
+impl ParityGuard {
+    /// Evaluate parameter ratio, epoch ratio, and optimizer parity between two arms.
+    pub fn evaluate(
+        treatment: &ArmBudget,
+        reference: &ArmBudget,
+        policy: ParityPolicy,
+    ) -> ParityReport {
+        let param_ratio = symmetric_ratio(treatment.n_params, reference.n_params);
+        let total_param_ratio = symmetric_ratio(treatment.total_params(), reference.total_params());
+        let epoch_ratio = symmetric_ratio(treatment.train_epochs, reference.train_epochs);
+        let optimizer_matched = treatment
+            .optimizer_label
+            .trim()
+            .eq_ignore_ascii_case(reference.optimizer_label.trim());
+
+        let mut violations = Vec::new();
+        let (checked_t_params, checked_r_params, checked_ratio) =
+            if policy.include_aux_in_param_ratio {
+                (
+                    treatment.total_params(),
+                    reference.total_params(),
+                    total_param_ratio,
+                )
+            } else {
+                (treatment.n_params, reference.n_params, param_ratio)
+            };
+        // Negated comparison so NaN policy bounds fail safely instead of passing.
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
+        if !(checked_ratio <= policy.max_param_ratio) {
+            violations.push(ParityViolation::ParameterRatioExceeded {
+                treatment_params: checked_t_params,
+                reference_params: checked_r_params,
+                ratio: checked_ratio,
+                max_allowed: policy.max_param_ratio,
+            });
+        }
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
+        if !(epoch_ratio <= policy.max_epoch_ratio) {
+            violations.push(ParityViolation::EpochRatioExceeded {
+                treatment_epochs: treatment.train_epochs,
+                reference_epochs: reference.train_epochs,
+                ratio: epoch_ratio,
+                max_allowed: policy.max_epoch_ratio,
+            });
+        }
+        if policy.require_same_optimizer && !optimizer_matched {
+            violations.push(ParityViolation::OptimizerMismatch {
+                treatment_optimizer: treatment.optimizer_label.clone(),
+                reference_optimizer: reference.optimizer_label.clone(),
+            });
+        }
+
+        ParityReport {
+            treatment_arm: treatment.arm_label.clone(),
+            reference_arm: reference.arm_label.clone(),
+            param_ratio,
+            total_param_ratio,
+            epoch_ratio,
+            optimizer_matched,
+            policy,
+            violations,
+        }
+    }
+
+    /// Downgrade a scientific [`GateG2Verdict`] to `InvalidHarness` if `report`
+    /// recorded any parity violation. Pilot runs remain `Pilot` while still
+    /// reporting all parity violations in the markdown report.
+    pub fn enforce_g2_verdict(
+        report: &ParityReport,
+        verdict: crate::runner::GateG2Verdict,
+        scientific: bool,
+    ) -> crate::runner::GateG2Verdict {
+        if scientific && !report.is_valid() {
+            crate::runner::GateG2Verdict::InvalidHarness
+        } else {
+            verdict
+        }
+    }
+
+    /// Downgrade a scientific [`Verdict`] to `InvalidHarness` if `report`
+    /// recorded any parity violation.
+    pub fn enforce_verdict(report: &ParityReport, verdict: Verdict, scientific: bool) -> Verdict {
+        if scientific && !report.is_valid() && verdict != Verdict::Degenerate {
+            Verdict::InvalidHarness
+        } else {
+            verdict
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -875,5 +1252,87 @@ mod tests {
         p.observe_indices(&[4, 5]);
         assert_eq!(p.n_observed(), 3);
         assert_eq!(p.n_distinct_states(), 2);
+    }
+
+    fn sample_arm(
+        label: &str,
+        n_params: usize,
+        aux_params: usize,
+        train_epochs: usize,
+        optimizer_label: &str,
+    ) -> ArmBudget {
+        ArmBudget {
+            arm_label: label.to_string(),
+            n_params,
+            aux_params,
+            train_epochs,
+            optimizer_label: optimizer_label.to_string(),
+            work: binn_data::WorkCounters::default(),
+            wall_secs: 0.1,
+            peak_rss_bytes: 1024,
+        }
+    }
+
+    #[test]
+    fn parity_guard_accepts_matched_arms() {
+        let treatment = sample_arm("local", 1000, 0, 20, "sgd");
+        let reference = sample_arm("gradient", 1020, 0, 20, "sgd");
+        let report = ParityGuard::evaluate(&treatment, &reference, ParityPolicy::default());
+        assert!(report.is_valid(), "{report:?}");
+        assert!((report.param_ratio - 1.02).abs() < 1e-6);
+        assert!((report.epoch_ratio - 1.0).abs() < 1e-6);
+        assert!(report.optimizer_matched);
+        assert_eq!(
+            ParityGuard::enforce_g2_verdict(&report, crate::runner::GateG2Verdict::Pass, true),
+            crate::runner::GateG2Verdict::Pass
+        );
+    }
+
+    #[test]
+    fn parity_guard_rejects_80_to_1_epoch_mismatch_and_downgrades_verdict() {
+        let treatment = sample_arm("local_assembly", 5000, 0, 1, "three_factor");
+        let reference = sample_arm("gradient_reference", 5000, 0, 80, "sgd");
+        let report =
+            ParityGuard::evaluate(&treatment, &reference, ParityPolicy::cross_rule_default());
+        assert!(!report.is_valid());
+        assert!((report.epoch_ratio - 80.0).abs() < 1e-6);
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| matches!(v, ParityViolation::EpochRatioExceeded { ratio, .. } if (*ratio - 80.0).abs() < 1e-6)));
+        assert_eq!(
+            ParityGuard::enforce_g2_verdict(&report, crate::runner::GateG2Verdict::Pass, true),
+            crate::runner::GateG2Verdict::InvalidHarness
+        );
+        assert_eq!(
+            ParityGuard::enforce_verdict(&report, Verdict::Pass, true),
+            Verdict::InvalidHarness
+        );
+    }
+
+    #[test]
+    fn parity_guard_rejects_unmatched_parameters_and_optimizer_mismatch() {
+        let treatment = sample_arm("learned_fb", 2048, 256, 40, "sgd");
+        let reference = sample_arm("bptt", 16769, 0, 40, "adam");
+        let report = ParityGuard::evaluate(&treatment, &reference, ParityPolicy::default());
+        assert!(!report.is_valid());
+        assert!(report.param_ratio > 8.0);
+        assert!(!report.optimizer_matched);
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| matches!(v, ParityViolation::ParameterRatioExceeded { .. })));
+        assert!(report
+            .violations
+            .iter()
+            .any(|v| matches!(v, ParityViolation::OptimizerMismatch { .. })));
+        assert_eq!(
+            ParityGuard::enforce_g2_verdict(&report, crate::runner::GateG2Verdict::Fail, true),
+            crate::runner::GateG2Verdict::InvalidHarness
+        );
+        let md = report.render_markdown(&[treatment, reference]);
+        assert!(md.contains("## Budget and parity disclosure"));
+        assert!(md.contains("ParityGuard status"));
+        assert!(md.contains("VIOLATED (INVALID_HARNESS)"));
     }
 }

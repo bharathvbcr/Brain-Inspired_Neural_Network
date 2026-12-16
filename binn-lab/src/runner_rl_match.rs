@@ -9,12 +9,16 @@
 //! Does not reopen protocol-v2, mutate `c1-dfa-*`, remassage spiking DFA, or
 //! retune failed v11 `rl_graded` knobs.
 
+use std::time::Instant;
+
+use binn_data::WorkCounters;
 use binn_learn::{
-    MatchedGradient, MatchedRlFlat, MatchedRlGraded, MatchedRlReinforceFb, DEFAULT_MATCHED_BETA,
-    MATCHED_GRADIENT_LABEL, MATCHED_RL_FLAT_LABEL, MATCHED_RL_GRADED_LABEL,
+    MatchedGradient, MatchedRlFlat, MatchedRlGraded, MatchedRlReinforceFb, ParameterCount,
+    DEFAULT_MATCHED_BETA, MATCHED_GRADIENT_LABEL, MATCHED_RL_FLAT_LABEL, MATCHED_RL_GRADED_LABEL,
     MATCHED_RL_REINFORCE_FB_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
+use crate::guards::{peak_rss_bytes, ArmBudget, ParityGuard, ParityPolicy, ParityReport};
 use crate::rl_match_config::{RlMatchConfig, C1_RL_CHANCE_BASELINE, C1_RL_PRIMARY_ARM};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
@@ -49,6 +53,8 @@ pub struct RlMatchReport {
     pub gap_closed_rl_lower_95: f32,
     pub verdict: GateG2Verdict,
     pub pilot: bool,
+    pub arm_budgets: Vec<ArmBudget>,
+    pub parity_report: ParityReport,
 }
 
 #[derive(Default)]
@@ -77,12 +83,23 @@ impl RlMatchRunner {
         );
 
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
-        for seed in config.seeds() {
-            seeds.push(run_seed(config, seed));
+        let mut arm_budgets = Vec::new();
+        for (idx, seed) in config.seeds().into_iter().enumerate() {
+            let (seed_res, budgets) = run_seed(config, seed);
+            if idx == 0 {
+                arm_budgets = budgets;
+            }
+            seeds.push(seed_res);
         }
 
         let summary = summarize(config, &seeds);
         let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
+        let parity_report = ParityGuard::evaluate(
+            &arm_budgets[0],
+            &arm_budgets[3],
+            ParityPolicy::cross_rule_default(),
+        );
+        let verdict = ParityGuard::enforce_g2_verdict(&parity_report, summary.verdict, !pilot);
         RlMatchReport {
             config_hash: config.hash_string(),
             protocol_version: config.protocol_version,
@@ -98,8 +115,10 @@ impl RlMatchRunner {
             mean_gap_closed_rl: summary.mean_gap,
             variance_gap_closed_rl: summary.var_gap,
             gap_closed_rl_lower_95: summary.gap_lcb,
-            verdict: summary.verdict,
+            verdict,
             pilot,
+            arm_budgets,
+            parity_report,
         }
     }
 
@@ -214,8 +233,10 @@ impl RlMatchRunner {
             ));
         }
 
+        md.push('\n');
+        md.push_str(&report.parity_report.render_markdown(&report.arm_budgets));
         md.push_str(
-            "\n## Gate (unchanged thresholds)\n\n\
+            "## Gate (unchanged thresholds)\n\n\
              Primary arm = `rl_reinforce_fb`. `gap_closed_rl = (matched_rl_reinforce_fb − 0.5) / \
              (matched_gradient − 0.5)`, clamped to [0,1]; seeds with \
              `(matched_gradient − 0.5) < g2_min_reference_gap` contribute \
@@ -260,7 +281,7 @@ struct SummaryParts {
     verdict: GateG2Verdict,
 }
 
-fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
+fn run_seed(config: &RlMatchConfig, seed: u64) -> (RlMatchSeedResult, Vec<ArmBudget>) {
     let split = freeze_trials(&config.base, seed);
     let train = samples_to_gradient_examples(&split.train);
     let test = samples_to_gradient_examples(&split.test);
@@ -271,6 +292,8 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
     };
     let epochs = config.base.bptt_epochs;
 
+    let wall_g = Instant::now();
+    let rss_g0 = peak_rss_bytes();
     let mut gradient = MatchedGradient::on(
         config.forward,
         config.base.n_hidden,
@@ -279,7 +302,26 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
         seed,
     );
     let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
+    let grad_n = gradient.n_params();
+    let grad_budget = ArmBudget {
+        arm_label: MATCHED_GRADIENT_LABEL.to_string(),
+        n_params: grad_n,
+        aux_params: gradient.aux_params(),
+        train_epochs: epochs,
+        optimizer_label: "sgd_bptt".to_string(),
+        work: WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (epochs * train.len() * config.base.sequence_len) as u64,
+            cell_updates: (epochs * train.len() * config.base.n_hidden * config.base.sequence_len)
+                as u64,
+            plasticity_updates: (epochs * train.len() * grad_n) as u64,
+        },
+        wall_secs: wall_g.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes().max(rss_g0),
+    };
 
+    let wall_gr = Instant::now();
+    let rss_gr0 = peak_rss_bytes();
     let mut graded = MatchedRlGraded::on(
         config.forward,
         config.base.n_hidden,
@@ -289,7 +331,26 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
         seed,
     );
     let graded_report = graded.train_and_evaluate(epochs, &train, &test);
+    let graded_n = graded.n_params();
+    let graded_budget = ArmBudget {
+        arm_label: MATCHED_RL_GRADED_LABEL.to_string(),
+        n_params: graded_n,
+        aux_params: graded.aux_params(),
+        train_epochs: epochs,
+        optimizer_label: "rl_graded_three_factor".to_string(),
+        work: WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (epochs * train.len() * config.base.sequence_len) as u64,
+            cell_updates: (epochs * train.len() * config.base.n_hidden * config.base.sequence_len)
+                as u64,
+            plasticity_updates: (epochs * train.len() * graded_n) as u64,
+        },
+        wall_secs: wall_gr.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes().max(rss_gr0),
+    };
 
+    let wall_fb = Instant::now();
+    let rss_fb0 = peak_rss_bytes();
     let mut fb = MatchedRlReinforceFb::on(
         config.forward,
         config.base.n_hidden,
@@ -299,7 +360,26 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
         seed,
     );
     let fb_report = fb.train_and_evaluate(epochs, &train, &test);
+    let fb_n = fb.n_params();
+    let fb_budget = ArmBudget {
+        arm_label: MATCHED_RL_REINFORCE_FB_LABEL.to_string(),
+        n_params: fb_n,
+        aux_params: fb.aux_params(),
+        train_epochs: epochs,
+        optimizer_label: "rl_reinforce_fb_three_factor".to_string(),
+        work: WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (epochs * train.len() * config.base.sequence_len) as u64,
+            cell_updates: (epochs * train.len() * config.base.n_hidden * config.base.sequence_len)
+                as u64,
+            plasticity_updates: (epochs * train.len() * fb_n) as u64,
+        },
+        wall_secs: wall_fb.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes().max(rss_fb0),
+    };
 
+    let wall_fl = Instant::now();
+    let rss_fl0 = peak_rss_bytes();
     let mut flat = MatchedRlFlat::on(
         config.forward,
         config.base.n_hidden,
@@ -309,6 +389,23 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
         seed,
     );
     let flat_report = flat.train_and_evaluate(epochs, &train, &test);
+    let flat_n = flat.n_params();
+    let flat_budget = ArmBudget {
+        arm_label: MATCHED_RL_FLAT_LABEL.to_string(),
+        n_params: flat_n,
+        aux_params: flat.aux_params(),
+        train_epochs: epochs,
+        optimizer_label: "rl_flat_three_factor".to_string(),
+        work: WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (epochs * train.len() * config.base.sequence_len) as u64,
+            cell_updates: (epochs * train.len() * config.base.n_hidden * config.base.sequence_len)
+                as u64,
+            plasticity_updates: (epochs * train.len() * flat_n) as u64,
+        },
+        wall_secs: wall_fl.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes().max(rss_fl0),
+    };
 
     // Primary gap uses reinforce_fb (v12), not graded (v11).
     let gap = gap_closed_matched(
@@ -317,14 +414,17 @@ fn run_seed(config: &RlMatchConfig, seed: u64) -> RlMatchSeedResult {
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
-    RlMatchSeedResult {
-        seed,
-        matched_rl_graded: graded_report.accuracy,
-        matched_rl_reinforce_fb: fb_report.accuracy,
-        matched_rl_flat: flat_report.accuracy,
-        matched_gradient: grad_report.accuracy,
-        gap_closed_rl: gap,
-    }
+    (
+        RlMatchSeedResult {
+            seed,
+            matched_rl_graded: graded_report.accuracy,
+            matched_rl_reinforce_fb: fb_report.accuracy,
+            matched_rl_flat: flat_report.accuracy,
+            matched_gradient: grad_report.accuracy,
+            gap_closed_rl: gap,
+        },
+        vec![fb_budget, graded_budget, flat_budget, grad_budget],
+    )
 }
 
 fn summarize(config: &RlMatchConfig, seeds: &[RlMatchSeedResult]) -> SummaryParts {

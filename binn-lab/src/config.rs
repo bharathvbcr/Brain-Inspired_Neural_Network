@@ -160,6 +160,11 @@ pub const C1_K_ANNEAL_PROTOCOL_VERSION: u64 = 28;
 /// rung rather than a separate arm. Fresh hash; does **not** remassage v15.
 pub const C1_COUNTERFACTUAL_PROTOCOL_VERSION: u64 = 29;
 
+/// Parity-matched C1 protocol (protocol 30): passes `Some(local.n_params)` and
+/// matched epochs to gradient and eligibility references so `ParityGuard` passes.
+/// Does **not** alter legacy `Config::c1_default()` hash `c1-118207fbc3eaba53`.
+pub const C1_PARITY_MATCHED_PROTOCOL_VERSION: u64 = 30;
+
 /// Anchor `λ_c` for protocol 29: a loser *at* the boundary is credited with the
 /// full eligibility a real spike would have written. Values above 1 would credit
 /// a cell that lost more than one that won, which the arm does not test.
@@ -228,6 +233,9 @@ pub const C1_STRUCTURED_FB_FINTH_EXPERIMENT_PREFIX: &str = "c1-sfb-finth";
 
 /// Experiment-name prefix that marks continuous structured B (v24).
 pub const C1_STRUCTURED_FB_CONT_EXPERIMENT_PREFIX: &str = "c1-sfb-cont";
+
+/// Experiment-name prefix that marks the parity-matched C1 preset (v30).
+pub const C1_PARITY_MATCHED_EXPERIMENT_PREFIX: &str = "c1-parity-matched";
 
 /// Experiment-name prefix that marks online learned B_i transfer (v25).
 pub const C1_RFB_LEARNED_EXPERIMENT_PREFIX: &str = "c1-rfb-learned";
@@ -806,6 +814,33 @@ impl Config {
         c
     }
 
+    /// Protocol 30: parity-matched C1 preset (scientific).
+    ///
+    /// Passes `Some(local.n_params)` and matched epochs (`bptt_epochs == local_train_epochs()`)
+    /// to both `GradientReference` and `EligibilityReference` so `ParityGuard` passes
+    /// without altering legacy `Config::c1_default()` (`c1-118207fbc3eaba53`).
+    pub fn c1_parity_matched() -> Self {
+        let mut c = Self::c1_default();
+        c.experiment = C1_PARITY_MATCHED_EXPERIMENT_PREFIX.into();
+        c.master_seed = 0xC130_0000_0001;
+        c.bptt_epochs = 20;
+        c.matched_budget_repeat = true;
+        c
+    }
+
+    /// Quick/PILOT for protocol 30 (parity-matched C1).
+    pub fn c1_parity_matched_quick() -> Self {
+        let mut c = Self::c1_parity_matched();
+        c.quick = true;
+        c.n_seeds = 5;
+        c.n_train = 24;
+        c.n_test = 16;
+        c.bptt_epochs = 4;
+        c.n_hidden = 64;
+        c.k_wta = 1;
+        c
+    }
+
     /// One rung of the protocol-29 `λ_c` ladder.
     ///
     /// Every rung is a distinct hash, because `cf_lambda` is mixed under this
@@ -1060,13 +1095,23 @@ impl Config {
         self.is_structured_fb_teach_protocol()
     }
 
+    /// True when this config is the parity-matched C1 protocol (protocol 30).
+    #[inline]
+    pub fn is_parity_matched_protocol(&self) -> bool {
+        self.experiment
+            .starts_with(C1_PARITY_MATCHED_EXPERIMENT_PREFIX)
+    }
+
     /// Local-assembly / dense-local train epochs over the frozen split.
     ///
-    /// Protocols 14 and 16 use a disclosed multi-epoch loop; all other C1
-    /// families stay single-pass (`1`). Not a Config field — keeps v2 hashes frozen.
+    /// Protocols 14 and 16 use a disclosed multi-epoch loop; protocol 30 matches
+    /// `bptt_epochs` exactly; all other C1 families stay single-pass (`1`).
+    /// Not a Config field — keeps v2 hashes frozen.
     #[inline]
     pub fn local_train_epochs(&self) -> usize {
-        if self.is_reinforce_fb_epoch_protocol() || self.is_structured_fb_epoch_protocol() {
+        if self.is_parity_matched_protocol() {
+            self.bptt_epochs
+        } else if self.is_reinforce_fb_epoch_protocol() || self.is_structured_fb_epoch_protocol() {
             if self.quick {
                 C1_RFB_EPOCH_LOCAL_EPOCHS_QUICK
             } else {
@@ -1080,7 +1125,9 @@ impl Config {
     /// Protocol version mixed into [`Self::hash`].
     #[inline]
     pub fn protocol_version(&self) -> u64 {
-        if self.is_k_anneal_protocol() {
+        if self.is_parity_matched_protocol() {
+            C1_PARITY_MATCHED_PROTOCOL_VERSION
+        } else if self.is_k_anneal_protocol() {
             C1_K_ANNEAL_PROTOCOL_VERSION
         } else if self.is_reinforce_fb_learned_protocol() {
             C1_RFB_LEARNED_PROTOCOL_VERSION
@@ -1186,15 +1233,18 @@ impl Config {
             // the one run that could not be reproduced from its own note.
             Self::c1_counterfactual().with_cf_lambda(0.0),
             Self::c1_counterfactual_quick().with_cf_lambda(0.0),
+            Self::c1_parity_matched(),
+            Self::c1_parity_matched_quick(),
         ]
     }
 
     /// Reproduce a run from a previously printed hex hash of a known preset.
     pub fn from_hash(hash: &str) -> Option<Self> {
-        let h = hash
-            .trim()
-            .trim_start_matches("0x")
-            .trim_start_matches(C1_DEFAULT_HASH_PREFIX)
+        let stripped = hash.trim().trim_start_matches("0x");
+        let h = stripped
+            .strip_prefix(C1_PARITY_MATCHED_EXPERIMENT_PREFIX)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .unwrap_or_else(|| stripped.trim_start_matches(C1_DEFAULT_HASH_PREFIX))
             .to_lowercase();
         for preset in Self::known_presets() {
             if h == format!("{:016x}", preset.hash()) {
@@ -1283,6 +1333,12 @@ impl Config {
             format!("c1-micro-{:016x}", self.hash())
         } else if self.experiment.starts_with("c1-mac-probe") {
             format!("c1-mac-probe-{:016x}", self.hash())
+        } else if self.is_parity_matched_protocol() {
+            format!(
+                "{}-{:016x}",
+                C1_PARITY_MATCHED_EXPERIMENT_PREFIX,
+                self.hash()
+            )
         } else {
             format!("{}{:016x}", C1_DEFAULT_HASH_PREFIX, self.hash())
         }

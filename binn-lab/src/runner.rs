@@ -22,20 +22,22 @@ use binn_engine::{CellId, Engine, K};
 use binn_learn::{
     margin_weight, reinforce_term, BpttBaseline, CandidateSpike, DenseTemporalExample,
     EpropReference, FixedRandomFeedback, GradientExample, LearnedReinforceFeedback, Modulators,
-    ReinforceFeedback, ShdExample, SurrogateLifReference, ThreeFactor, REFERENCE_SEQUENCE_LEN,
+    ParameterCount, ReinforceFeedback, ShdExample, SurrogateLifReference, ThreeFactor,
+    REFERENCE_SEQUENCE_LEN,
 };
 
 use crate::config::{
     Config, CounterfactualCredit, C1_COUNTERFACTUAL_PROTOCOL_VERSION, C1_DFA_LIVE_PROTOCOL_VERSION,
     C1_ELIG_RFB_PROTOCOL_VERSION, C1_ELIG_RFB_TAU_E, C1_ISOLATION_PROTOCOL_VERSION,
-    C1_PROJECT_PROTOCOL_VERSION, C1_PROTOCOL_VERSION, C1_REINFORCE_FB_PROTOCOL_VERSION,
-    C1_RFB_EPOCH_PROTOCOL_VERSION, C1_SENSITIVITY_PROTOCOL_VERSION, C1_SFB_SOFT_TEMPERATURE,
-    C1_SPIKE_PROTOCOL_VERSION, C1_SPIKE_S_PROTOCOL_VERSION,
-    C1_STRUCTURED_FB_CAPACITY_PROTOCOL_VERSION, C1_STRUCTURED_FB_CONT_PROTOCOL_VERSION,
-    C1_STRUCTURED_FB_EPOCH_PROTOCOL_VERSION, C1_STRUCTURED_FB_FINTH_PROTOCOL_VERSION,
-    C1_STRUCTURED_FB_PROTOCOL_VERSION, C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION,
-    C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION,
+    C1_PARITY_MATCHED_PROTOCOL_VERSION, C1_PROJECT_PROTOCOL_VERSION, C1_PROTOCOL_VERSION,
+    C1_REINFORCE_FB_PROTOCOL_VERSION, C1_RFB_EPOCH_PROTOCOL_VERSION,
+    C1_SENSITIVITY_PROTOCOL_VERSION, C1_SFB_SOFT_TEMPERATURE, C1_SPIKE_PROTOCOL_VERSION,
+    C1_SPIKE_S_PROTOCOL_VERSION, C1_STRUCTURED_FB_CAPACITY_PROTOCOL_VERSION,
+    C1_STRUCTURED_FB_CONT_PROTOCOL_VERSION, C1_STRUCTURED_FB_EPOCH_PROTOCOL_VERSION,
+    C1_STRUCTURED_FB_FINTH_PROTOCOL_VERSION, C1_STRUCTURED_FB_PROTOCOL_VERSION,
+    C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION, C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION,
 };
+use crate::guards::{ArmBudget, ParityGuard, ParityPolicy, ParityReport};
 use crate::logging::{
     trace_export_seed, trace_out_path, RunLog, StructuredLogger, TraceArea, TraceEligEdge,
     TraceProjection, TraceRecorder, TraceScore, TraceWeightEdge,
@@ -219,6 +221,8 @@ pub struct C1Report {
     /// nothing — that case is `Some` with `deposited == 0`.
     pub counterfactual: Option<CounterfactualDiagnostics>,
     pub budgets: Vec<(ConditionLabel, BudgetDisclosure)>,
+    pub arm_budgets: Vec<ArmBudget>,
+    pub parity_report: Option<ParityReport>,
     pub emitted: Vec<RunRecord>,
     pub plot_notes: Vec<String>,
 }
@@ -363,19 +367,24 @@ impl Runner {
             } else {
                 None
             };
+            let ref_match_nnz = if config.is_parity_matched_protocol() {
+                Some(local.n_params)
+            } else {
+                None
+            };
             let grad = run_condition_prefer_isolated(
                 config,
                 seed,
                 ConditionLabel::GradientReference,
                 &split,
-                None,
+                ref_match_nnz,
             );
             let eprop = run_condition_prefer_isolated(
                 config,
                 seed,
                 ConditionLabel::EligibilityReference,
                 &split,
-                None,
+                ref_match_nnz,
             );
             positive_control_acc.push(run_positive_control(config, seed));
 
@@ -465,13 +474,33 @@ impl Runner {
         let (positive_control_mean, _) = mean_var(&positive_control_acc);
         let sparsities: Vec<f32> = seeds_out.iter().map(|s| s.activity_sparsity).collect();
         let (mean_activity_sparsity, _) = mean_var(&sparsities);
-        let verdict = decide_g2_verdict(
+        let base_verdict = decide_g2_verdict(
             config,
             &summary,
             positive_control_mean,
             mean_activity_sparsity,
             required_n,
         );
+        let arm_budgets = build_c1_arm_budgets(config, &budget_acc);
+        let local_arm = arm_budgets
+            .iter()
+            .find(|a| a.arm_label == ConditionLabel::LocalAssembly.as_str());
+        let grad_arm = arm_budgets
+            .iter()
+            .find(|a| a.arm_label == ConditionLabel::GradientReference.as_str());
+        let parity_report = match (local_arm, grad_arm) {
+            (Some(local), Some(grad)) => Some(ParityGuard::evaluate(
+                local,
+                grad,
+                ParityPolicy::cross_rule_default(),
+            )),
+            _ => None,
+        };
+        let scientific = !config.quick && config.n_seeds >= required_n;
+        let verdict = match &parity_report {
+            Some(pr) => ParityGuard::enforce_g2_verdict(pr, base_verdict, scientific),
+            None => base_verdict,
+        };
 
         C1Report {
             config_hash,
@@ -483,6 +512,8 @@ impl Runner {
             required_scientific_n_seeds: required_n,
             counterfactual: cf_totals,
             budgets: budget_acc,
+            arm_budgets,
+            parity_report,
             emitted,
             plot_notes,
         }
@@ -497,7 +528,12 @@ impl Runner {
             "**Scientific protocol version:** `{}`\n\n",
             config.protocol_version()
         ));
-        if config.is_counterfactual_protocol() {
+        if config.is_parity_matched_protocol() {
+            md.push_str(&format!(
+                "**Parity-matched protocol:** `{C1_PARITY_MATCHED_PROTOCOL_VERSION}` — passes `Some(local.n_params)` and matched epochs (`{}` epochs) to gradient and eligibility references so `ParityGuard` passes; does **not** reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n",
+                config.local_train_epochs()
+            ));
+        } else if config.is_counterfactual_protocol() {
             md.push_str(
                 "**claim_axis:** Novel-CS\n\
                  **object_under_test:** Counterfactual eligibility on near-miss losers under hard k-WTA\n\
@@ -884,6 +920,9 @@ impl Runner {
             ));
         }
         md.push('\n');
+        if let Some(ref parity) = report.parity_report {
+            md.push_str(&parity.render_markdown(&report.arm_budgets));
+        }
         md.push_str("## Plots\n\n");
         for note in &report.plot_notes {
             md.push_str(&format!("- {note}\n"));
@@ -971,8 +1010,10 @@ fn run_labeled_condition(
         ConditionLabel::LocalAssembly => run_local_assembly(config, seed, split),
         ConditionLabel::DenseLocal => run_dense_local(config, seed, split, None),
         ConditionLabel::DenseMatched => run_dense_local(config, seed, split, match_nnz),
-        ConditionLabel::GradientReference => run_gradient_reference(config, seed, split),
-        ConditionLabel::EligibilityReference => run_eligibility_reference(config, seed, split),
+        ConditionLabel::GradientReference => run_gradient_reference(config, seed, split, match_nnz),
+        ConditionLabel::EligibilityReference => {
+            run_eligibility_reference(config, seed, split, match_nnz)
+        }
     }
 }
 
@@ -1189,7 +1230,12 @@ pub fn samples_to_gradient_examples(trials: &[(Vec<Sample>, u32)]) -> Vec<Gradie
         .collect()
 }
 
-fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> CondOutcome {
+fn run_gradient_reference(
+    config: &Config,
+    seed: u64,
+    split: &FrozenSplit,
+    match_nnz: Option<usize>,
+) -> CondOutcome {
     assert_eq!(
         config.sequence_len, REFERENCE_SEQUENCE_LEN,
         "C1 gradient reference currently requires sequence_len={REFERENCE_SEQUENCE_LEN}"
@@ -1198,31 +1244,29 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
     let test = samples_to_gradient_examples(&split.test);
     let wall = Instant::now();
     let rss0 = peak_rss_bytes();
-    let report = if config.use_surrogate_lif_reference {
-        let mut r = SurrogateLifReference::new(
-            config.n_hidden,
-            config.bptt_lr,
-            config.surrogate_beta,
-            seed,
-        );
-        r.train_and_evaluate(config.bptt_epochs, &train, &test)
+    let (report, n_params, effective_hidden) = if config.use_surrogate_lif_reference {
+        let hidden = match match_nnz {
+            Some(target) => {
+                // Solve h^2 + 3*h + 1 ≈ target so n_params matches local.n_params.
+                let disc = 9.0 + 4.0 * target.saturating_sub(1) as f64;
+                (((-3.0 + disc.sqrt()) / 2.0).round() as usize).max(1)
+            }
+            None => config.n_hidden,
+        };
+        let mut r = SurrogateLifReference::new(hidden, config.bptt_lr, config.surrogate_beta, seed);
+        let rep = r.train_and_evaluate(config.bptt_epochs, &train, &test);
+        (rep, ParameterCount::n_params(&r), hidden)
     } else {
         let mut r = BpttBaseline::new(config.bptt_lr, seed);
-        r.train_and_evaluate(config.bptt_epochs, &train, &test)
+        let rep = r.train_and_evaluate(config.bptt_epochs, &train, &test);
+        (rep, ParameterCount::n_params(&r), 4)
     };
     let wall_secs = wall.elapsed().as_secs_f64();
     let peak_rss = peak_rss_bytes().max(rss0);
-    let n_params = if config.use_surrogate_lif_reference {
-        // win + wrec + wout + bias
-        config.n_hidden * 2 + config.n_hidden * config.n_hidden + config.n_hidden + 1
-    } else {
-        // tanh RNN: hard-coded H=4 in BpttBaseline
-        4 * 2 + 4 * 4 + 4 + 1
-    };
     let work = WorkCounters {
         source_spikes: 0,
         synaptic_deliveries: (config.bptt_epochs * train.len() * config.sequence_len) as u64,
-        cell_updates: (config.bptt_epochs * train.len() * config.n_hidden * config.sequence_len)
+        cell_updates: (config.bptt_epochs * train.len() * effective_hidden * config.sequence_len)
             as u64,
         plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
     };
@@ -1234,7 +1278,7 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
         activity_sparsity: 1.0,
         n_params,
         budget: BudgetDisclosure {
-            n_cells: config.n_hidden + 2,
+            n_cells: effective_hidden + 2,
             n_params,
             work,
             wall_secs,
@@ -1249,7 +1293,12 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
     }
 }
 
-fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) -> CondOutcome {
+fn run_eligibility_reference(
+    config: &Config,
+    seed: u64,
+    split: &FrozenSplit,
+    match_nnz: Option<usize>,
+) -> CondOutcome {
     assert_eq!(
         config.sequence_len, REFERENCE_SEQUENCE_LEN,
         "C1 eligibility reference currently requires sequence_len={REFERENCE_SEQUENCE_LEN}"
@@ -1258,8 +1307,12 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
     let test = samples_to_gradient_examples(&split.test);
     let wall = Instant::now();
     let rss0 = peak_rss_bytes();
+    let hidden = match match_nnz {
+        Some(target) => (target.saturating_sub(1) / 3).max(1),
+        None => config.n_hidden,
+    };
     let mut r = EpropReference::new(
-        config.n_hidden,
+        hidden,
         config.bptt_lr,
         config.surrogate_beta,
         seed ^ 0xE700_4EF1,
@@ -1267,12 +1320,11 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
     let report = r.train_and_evaluate(config.bptt_epochs, &train, &test);
     let wall_secs = wall.elapsed().as_secs_f64();
     let peak_rss = peak_rss_bytes().max(rss0);
-    let n_params = config.n_hidden * 2 + config.n_hidden + 1;
+    let n_params = ParameterCount::n_params(&r);
     let work = WorkCounters {
         source_spikes: 0,
         synaptic_deliveries: (config.bptt_epochs * train.len() * config.sequence_len) as u64,
-        cell_updates: (config.bptt_epochs * train.len() * config.n_hidden * config.sequence_len)
-            as u64,
+        cell_updates: (config.bptt_epochs * train.len() * hidden * config.sequence_len) as u64,
         plasticity_updates: (config.bptt_epochs * train.len() * n_params) as u64,
     };
     let wpa = Metrics::work_per_accuracy(work, WorkCosts::unit(), report.accuracy.max(1e-6) as f64);
@@ -1284,7 +1336,7 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
         activity_sparsity: 1.0,
         n_params,
         budget: BudgetDisclosure {
-            n_cells: config.n_hidden + 2,
+            n_cells: hidden + 2,
             n_params,
             work,
             wall_secs,
@@ -3165,41 +3217,59 @@ fn decide_g2_verdict(
     gate_g2(summary, config.g2_min_gap_closed, config.g2_min_accuracy)
 }
 
+fn build_c1_arm_budgets(
+    config: &Config,
+    budgets: &[(ConditionLabel, BudgetDisclosure)],
+) -> Vec<ArmBudget> {
+    let mut seen = [false; 5];
+    let mut out = Vec::new();
+    for (cond, b) in budgets {
+        let idx = match cond {
+            ConditionLabel::LocalAssembly => 0,
+            ConditionLabel::DenseLocal => 1,
+            ConditionLabel::DenseMatched => 2,
+            ConditionLabel::GradientReference => 3,
+            ConditionLabel::EligibilityReference => 4,
+        };
+        if seen[idx] {
+            continue;
+        }
+        seen[idx] = true;
+        let (train_epochs, optimizer_label, aux_params) = match cond {
+            ConditionLabel::LocalAssembly
+            | ConditionLabel::DenseLocal
+            | ConditionLabel::DenseMatched => {
+                let aux = if config.is_reinforce_fb_protocol()
+                    || config.is_structured_fb_protocol()
+                    || config.is_dfa_live_protocol()
+                    || config.is_reinforce_fb_learned_protocol()
+                {
+                    config.n_hidden
+                } else {
+                    0
+                };
+                (config.local_train_epochs(), "three_factor", aux)
+            }
+            ConditionLabel::GradientReference => (config.bptt_epochs, "sgd_bptt", 0),
+            ConditionLabel::EligibilityReference => (config.bptt_epochs, "sgd_eprop", 0),
+        };
+        out.push(ArmBudget {
+            arm_label: cond.as_str().to_string(),
+            n_params: b.n_params,
+            aux_params,
+            train_epochs,
+            optimizer_label: optimizer_label.to_string(),
+            work: b.work,
+            wall_secs: b.wall_secs,
+            peak_rss_bytes: b.peak_rss_bytes,
+        });
+    }
+    out
+}
+
 /// Best-effort peak resident set size in bytes (0 if unavailable).
 fn peak_rss_bytes() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmHWM:") {
-                    let kb: u64 = rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
-                    return kb.saturating_mul(1024);
-                }
-            }
-        }
-        0
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // `ps` reports RSS in KiB on Darwin.
-        use std::process::Command;
-        let pid = std::process::id().to_string();
-        if let Ok(out) = Command::new("ps").args(["-o", "rss=", "-p", &pid]).output() {
-            if let Ok(s) = String::from_utf8(out.stdout) {
-                let kb: u64 = s.trim().parse().unwrap_or(0);
-                return kb.saturating_mul(1024);
-            }
-        }
-        0
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        0
-    }
+    crate::guards::peak_rss_bytes()
 }
 
 #[cfg(test)]
@@ -4207,6 +4277,8 @@ mod tests {
             mean_activity_sparsity: 0.2,
             required_scientific_n_seeds: 20,
             budgets: Vec::new(),
+            arm_budgets: Vec::new(),
+            parity_report: None,
             emitted: Vec::new(),
             plot_notes: Vec::new(),
         };
@@ -4302,6 +4374,8 @@ mod tests {
             mean_activity_sparsity: 0.015,
             required_scientific_n_seeds: 20,
             budgets: Vec::new(),
+            arm_budgets: Vec::new(),
+            parity_report: None,
             emitted: Vec::new(),
             plot_notes: Vec::new(),
         };
@@ -4401,6 +4475,8 @@ mod tests {
             mean_activity_sparsity: 0.015,
             required_scientific_n_seeds: 20,
             budgets: Vec::new(),
+            arm_budgets: Vec::new(),
+            parity_report: None,
             emitted: Vec::new(),
             plot_notes: Vec::new(),
         };
@@ -4443,6 +4519,8 @@ mod tests {
             mean_activity_sparsity: 0.015,
             required_scientific_n_seeds: 20,
             budgets: Vec::new(),
+            arm_budgets: Vec::new(),
+            parity_report: None,
             emitted: Vec::new(),
             plot_notes: Vec::new(),
         };
@@ -4494,6 +4572,8 @@ mod tests {
             mean_activity_sparsity: 0.015,
             required_scientific_n_seeds: 20,
             budgets: Vec::new(),
+            arm_budgets: Vec::new(),
+            parity_report: None,
             emitted: Vec::new(),
             plot_notes: Vec::new(),
         };
@@ -4535,6 +4615,8 @@ mod tests {
             mean_activity_sparsity: 0.015,
             required_scientific_n_seeds: 20,
             budgets: Vec::new(),
+            arm_budgets: Vec::new(),
+            parity_report: None,
             emitted: Vec::new(),
             plot_notes: Vec::new(),
         };
@@ -4625,6 +4707,8 @@ mod tests {
                 mean_activity_sparsity: 0.015,
                 required_scientific_n_seeds: 20,
                 budgets: Vec::new(),
+                arm_budgets: Vec::new(),
+                parity_report: None,
                 emitted: Vec::new(),
                 plot_notes: Vec::new(),
             };
@@ -4712,5 +4796,65 @@ mod tests {
         assert!((soft_readout_policy(0.0, 0.0) - 0.5).abs() < 1e-6);
         assert!(soft_readout_policy(0.0, 5.0) > 0.9);
         assert!(soft_readout_policy(5.0, 0.0) < 0.1);
+    }
+
+    #[test]
+    fn c1_default_hash_is_unchanged() {
+        assert_eq!(Config::c1_default().hash_string(), "c1-118207fbc3eaba53");
+        assert!(!Config::c1_default().is_parity_matched_protocol());
+    }
+
+    #[test]
+    fn c1_parity_matched_quick_passes_parity_guard_and_renders_budget_table() {
+        let mut cfg = Config::c1_parity_matched_quick();
+        cfg.n_seeds = 5;
+        cfg.n_train = 8;
+        cfg.n_test = 4;
+        cfg.bptt_epochs = 2;
+        assert!(cfg.is_parity_matched_protocol());
+        assert_eq!(cfg.local_train_epochs(), cfg.bptt_epochs);
+        assert!(cfg
+            .hash_string()
+            .starts_with(crate::config::C1_PARITY_MATCHED_EXPERIMENT_PREFIX));
+
+        let mut runner = Runner::new();
+        let report = runner.run_c1(&cfg);
+        let parity = report
+            .parity_report
+            .as_ref()
+            .expect("C1 report must include ParityReport");
+        assert!(
+            parity.is_valid(),
+            "c1_parity_matched should pass ParityGuard, got violations: {:?}",
+            parity.violations
+        );
+        assert!((parity.epoch_ratio - 1.0).abs() < 1e-9);
+        assert!(parity.param_ratio <= 1.05);
+        assert_eq!(report.arm_budgets.len(), 5);
+        let md = Runner::render_results_markdown(&report, &cfg);
+        assert!(md.contains("## Budget and parity disclosure"));
+        assert!(md.contains("local-assembly"));
+    }
+
+    #[test]
+    fn c1_legacy_quick_flags_parity_violation() {
+        let mut cfg = Config::c1_quick();
+        cfg.n_seeds = 5;
+        cfg.n_train = 8;
+        cfg.n_test = 4;
+        cfg.n_hidden = 16;
+        cfg.k_wta = 2;
+        cfg.bptt_epochs = 4;
+        let mut runner = Runner::new();
+        let report = runner.run_c1(&cfg);
+        let parity = report
+            .parity_report
+            .as_ref()
+            .expect("C1 report must include ParityReport");
+        assert!(
+            !parity.is_valid(),
+            "legacy c1_quick (1 vs 4 epochs) must be flagged by ParityGuard"
+        );
+        assert!(parity.epoch_ratio >= 4.0 - 1e-9);
     }
 }

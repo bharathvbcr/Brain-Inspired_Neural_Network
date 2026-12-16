@@ -55,6 +55,12 @@ pub struct MatchedBroadcastErr {
     rng: Rng,
 }
 
+impl crate::ParameterCount for MatchedBroadcastErr {
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
+}
+
 impl MatchedBroadcastErr {
     /// New broadcast graded-error arm sized to `hidden`.
     pub fn new(hidden: usize, eta: f32, lambda: f32, beta: f32, seed: u64) -> Self {
@@ -119,6 +125,16 @@ pub struct MatchedDfa {
     /// Frozen per-hidden feedback in [-1, 1] (NumPy DFA preview).
     feedback: Vec<f32>,
     rng: Rng,
+}
+
+impl crate::ParameterCount for MatchedDfa {
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
+
+    fn aux_params(&self) -> usize {
+        self.feedback.len()
+    }
 }
 
 impl MatchedDfa {

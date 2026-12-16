@@ -74,6 +74,12 @@ pub struct MatchedRlFlat {
     rng: Rng,
 }
 
+impl crate::ParameterCount for MatchedRlFlat {
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
+}
+
 impl MatchedRlFlat {
     /// New flat-reward arm sized to `hidden`.
     pub fn new(hidden: usize, eta: f32, lambda: f32, beta: f32, seed: u64) -> Self {
@@ -134,6 +140,12 @@ pub struct MatchedRlGraded {
     eta: f32,
     lambda: f32,
     rng: Rng,
+}
+
+impl crate::ParameterCount for MatchedRlGraded {
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
 }
 
 impl MatchedRlGraded {
@@ -197,6 +209,16 @@ pub struct MatchedRlReinforceFb {
     eta: f32,
     lambda: f32,
     rng: Rng,
+}
+
+impl crate::ParameterCount for MatchedRlReinforceFb {
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
+
+    fn aux_params(&self) -> usize {
+        self.feedback.len()
+    }
 }
 
 impl MatchedRlReinforceFb {
@@ -273,6 +295,16 @@ pub struct MatchedRlRpe {
     rng: Rng,
 }
 
+impl crate::ParameterCount for MatchedRlRpe {
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
+
+    fn aux_params(&self) -> usize {
+        self.critic.weights.len() + 1
+    }
+}
+
 impl MatchedRlRpe {
     pub fn new(hidden: usize, eta: f32, lambda: f32, eta_v: f32, beta: f32, seed: u64) -> Self {
         Self {
@@ -318,6 +350,16 @@ pub struct MatchedRlLearnedFb {
     eta: f32,
     lambda: f32,
     rng: Rng,
+}
+
+impl crate::ParameterCount for MatchedRlLearnedFb {
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
+
+    fn aux_params(&self) -> usize {
+        self.feedback.weights().len()
+    }
 }
 
 impl MatchedRlLearnedFb {
@@ -405,6 +447,16 @@ pub struct MatchedRlDeepLearnedFb {
     pub b1: LearnedReinforceFeedback,
     pub b2: LearnedReinforceFeedback,
     pub rng: Rng,
+}
+
+impl crate::ParameterCount for MatchedRlDeepLearnedFb {
+    fn n_params(&self) -> usize {
+        self.w_in.len() + self.w_h1_h2.len() + self.w_out.len()
+    }
+
+    fn aux_params(&self) -> usize {
+        self.b1.weights().len() + self.b2.weights().len()
+    }
 }
 
 impl MatchedRlDeepLearnedFb {
@@ -617,6 +669,16 @@ pub struct MatchedRl3LayerLearnedFb {
     pub b2: LearnedReinforceFeedback,
     pub b3: LearnedReinforceFeedback,
     pub rng: Rng,
+}
+
+impl crate::ParameterCount for MatchedRl3LayerLearnedFb {
+    fn n_params(&self) -> usize {
+        self.w_in.len() + self.w_h1_h2.len() + self.w_h2_h3.len() + self.w_out.len()
+    }
+
+    fn aux_params(&self) -> usize {
+        self.b1.weights().len() + self.b2.weights().len() + self.b3.weights().len()
+    }
 }
 
 impl MatchedRl3LayerLearnedFb {
@@ -885,6 +947,23 @@ pub struct MatchedRl4LayerLearnedFb {
     pub b3: LearnedReinforceFeedback,
     pub b4: LearnedReinforceFeedback,
     pub rng: Rng,
+}
+
+impl crate::ParameterCount for MatchedRl4LayerLearnedFb {
+    fn n_params(&self) -> usize {
+        self.w_in.len()
+            + self.w_h1_h2.len()
+            + self.w_h2_h3.len()
+            + self.w_h3_h4.len()
+            + self.w_out.len()
+    }
+
+    fn aux_params(&self) -> usize {
+        self.b1.weights().len()
+            + self.b2.weights().len()
+            + self.b3.weights().len()
+            + self.b4.weights().len()
+    }
 }
 
 impl MatchedRl4LayerLearnedFb {

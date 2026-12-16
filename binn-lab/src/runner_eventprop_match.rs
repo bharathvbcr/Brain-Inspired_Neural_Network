@@ -6,12 +6,16 @@
 //!
 //! Does not reopen protocol-v2 or mutate `c1-match-*` / `c1-dfa-*` / `c1-rl-*`.
 
+use std::time::Instant;
+
+use binn_data::WorkCounters;
 use binn_learn::{
-    MatchedEventProp, MatchedGradient, DEFAULT_MATCHED_BETA, MATCHED_EVENTPROP_LABEL,
-    MATCHED_GRADIENT_LABEL, REFERENCE_SEQUENCE_LEN,
+    MatchedEventProp, MatchedGradient, ParameterCount, DEFAULT_MATCHED_BETA,
+    MATCHED_EVENTPROP_LABEL, MATCHED_GRADIENT_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
 use crate::eventprop_match_config::{EventPropMatchConfig, C1_EVENTPROP_CHANCE_BASELINE};
+use crate::guards::{peak_rss_bytes, ArmBudget, ParityGuard, ParityPolicy, ParityReport};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
 
@@ -39,6 +43,8 @@ pub struct EventPropMatchReport {
     pub gap_closed_eventprop_lower_95: f32,
     pub verdict: GateG2Verdict,
     pub pilot: bool,
+    pub arm_budgets: Vec<ArmBudget>,
+    pub parity_report: ParityReport,
 }
 
 #[derive(Default)]
@@ -63,12 +69,23 @@ impl EventPropMatchRunner {
         );
 
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
-        for seed in config.seeds() {
-            seeds.push(run_seed(config, seed));
+        let mut arm_budgets = Vec::new();
+        for (idx, seed) in config.seeds().into_iter().enumerate() {
+            let (seed_res, budgets) = run_seed(config, seed);
+            if idx == 0 {
+                arm_budgets = budgets;
+            }
+            seeds.push(seed_res);
         }
 
         let summary = summarize(config, &seeds);
         let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
+        let parity_report = ParityGuard::evaluate(
+            &arm_budgets[0],
+            &arm_budgets[1],
+            ParityPolicy::cross_rule_default(),
+        );
+        let verdict = ParityGuard::enforce_g2_verdict(&parity_report, summary.verdict, !pilot);
         EventPropMatchReport {
             config_hash: config.hash_string(),
             protocol_version: config.protocol_version,
@@ -80,8 +97,10 @@ impl EventPropMatchRunner {
             mean_gap_closed_eventprop: summary.mean_gap,
             variance_gap_closed_eventprop: summary.var_gap,
             gap_closed_eventprop_lower_95: summary.gap_lcb,
-            verdict: summary.verdict,
+            verdict,
             pilot,
+            arm_budgets,
+            parity_report,
         }
     }
 
@@ -180,8 +199,10 @@ impl EventPropMatchRunner {
             ));
         }
 
+        md.push('\n');
+        md.push_str(&report.parity_report.render_markdown(&report.arm_budgets));
         md.push_str(
-            "\n## Gate (unchanged thresholds)\n\n\
+            "## Gate (unchanged thresholds)\n\n\
              Primary arm = EventProp. `gap_closed_eventprop = (matched_eventprop − 0.5) / \
              (matched_gradient − 0.5)`, clamped to [0,1]; seeds with \
              `(matched_gradient − 0.5) < g2_min_reference_gap` contribute \
@@ -231,7 +252,10 @@ struct SummaryParts {
     verdict: GateG2Verdict,
 }
 
-fn run_seed(config: &EventPropMatchConfig, seed: u64) -> EventPropMatchSeedResult {
+fn run_seed(
+    config: &EventPropMatchConfig,
+    seed: u64,
+) -> (EventPropMatchSeedResult, Vec<ArmBudget>) {
     let split = freeze_trials(&config.base, seed);
     let train = samples_to_gradient_examples(&split.train);
     let test = samples_to_gradient_examples(&split.test);
@@ -242,6 +266,8 @@ fn run_seed(config: &EventPropMatchConfig, seed: u64) -> EventPropMatchSeedResul
     };
     let epochs = config.base.bptt_epochs;
 
+    let wall_g = Instant::now();
+    let rss_g0 = peak_rss_bytes();
     let mut gradient = MatchedGradient::on(
         config.forward,
         config.base.n_hidden,
@@ -250,7 +276,26 @@ fn run_seed(config: &EventPropMatchConfig, seed: u64) -> EventPropMatchSeedResul
         seed,
     );
     let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
+    let grad_n = gradient.n_params();
+    let grad_budget = ArmBudget {
+        arm_label: MATCHED_GRADIENT_LABEL.to_string(),
+        n_params: grad_n,
+        aux_params: gradient.aux_params(),
+        train_epochs: epochs,
+        optimizer_label: "sgd_bptt".to_string(),
+        work: WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (epochs * train.len() * config.base.sequence_len) as u64,
+            cell_updates: (epochs * train.len() * config.base.n_hidden * config.base.sequence_len)
+                as u64,
+            plasticity_updates: (epochs * train.len() * grad_n) as u64,
+        },
+        wall_secs: wall_g.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes().max(rss_g0),
+    };
 
+    let wall_e = Instant::now();
+    let rss_e0 = peak_rss_bytes();
     let mut eventprop = MatchedEventProp::on(
         config.forward,
         config.base.n_hidden,
@@ -259,6 +304,23 @@ fn run_seed(config: &EventPropMatchConfig, seed: u64) -> EventPropMatchSeedResul
         seed,
     );
     let ep_report = eventprop.train_and_evaluate(epochs, &train, &test);
+    let ep_n = eventprop.n_params();
+    let ep_budget = ArmBudget {
+        arm_label: MATCHED_EVENTPROP_LABEL.to_string(),
+        n_params: ep_n,
+        aux_params: eventprop.aux_params(),
+        train_epochs: epochs,
+        optimizer_label: "sgd_eventprop".to_string(),
+        work: WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (epochs * train.len() * config.base.sequence_len) as u64,
+            cell_updates: (epochs * train.len() * config.base.n_hidden * config.base.sequence_len)
+                as u64,
+            plasticity_updates: (epochs * train.len() * ep_n) as u64,
+        },
+        wall_secs: wall_e.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes().max(rss_e0),
+    };
 
     let gap = gap_closed_matched(
         ep_report.accuracy,
@@ -266,12 +328,15 @@ fn run_seed(config: &EventPropMatchConfig, seed: u64) -> EventPropMatchSeedResul
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
-    EventPropMatchSeedResult {
-        seed,
-        matched_eventprop: ep_report.accuracy,
-        matched_gradient: grad_report.accuracy,
-        gap_closed_eventprop: gap,
-    }
+    (
+        EventPropMatchSeedResult {
+            seed,
+            matched_eventprop: ep_report.accuracy,
+            matched_gradient: grad_report.accuracy,
+            gap_closed_eventprop: gap,
+        },
+        vec![ep_budget, grad_budget],
+    )
 }
 
 fn summarize(config: &EventPropMatchConfig, seeds: &[EventPropMatchSeedResult]) -> SummaryParts {

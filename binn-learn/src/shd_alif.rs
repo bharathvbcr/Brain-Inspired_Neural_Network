@@ -202,6 +202,19 @@ pub struct ShdAlifArch {
     feature_len: usize,
 }
 
+impl crate::ParameterCount for ShdAlifArch {
+    fn n_params(&self) -> usize {
+        self.win.len()
+            + self.wrec.len()
+            + self.wout.len()
+            + self.bout.len()
+            + self
+                .attn
+                .as_ref()
+                .map_or(0, crate::ParameterCount::n_params)
+    }
+}
+
 /// Per-example forward products needed by every update rule.
 #[cfg(test)]
 struct AlifForward {
@@ -822,6 +835,19 @@ pub struct ShdAlifArm {
     last_activity: f32,
     rng: Rng,
     workspace: AlifWorkspace,
+}
+
+impl crate::ParameterCount for ShdAlifArm {
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
+
+    fn aux_params(&self) -> usize {
+        match self.rule {
+            ShdAlifRule::Dfa => self.feedback.len(),
+            _ => 0,
+        }
+    }
 }
 
 impl ShdAlifArm {
