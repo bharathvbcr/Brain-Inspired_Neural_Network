@@ -8,15 +8,17 @@ use binn_hybrid_lab::{
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let quick = args.iter().any(|argument| argument == "--quick");
+    let v4 = args.iter().any(|argument| argument == "--v4");
     let out_dir = args
         .windows(2)
         .find(|pair| pair[0] == "--out-dir")
         .map(|pair| PathBuf::from(&pair[1]))
         .unwrap_or_else(|| PathBuf::from("hybrid-results/production-diagnostics"));
-    let config = if quick {
-        ProductionDiagnosticConfig::quick()
-    } else {
-        ProductionDiagnosticConfig::full()
+    let config = match (v4, quick) {
+        (true, true) => ProductionDiagnosticConfig::v4_quick(),
+        (true, false) => ProductionDiagnosticConfig::v4_full(),
+        (false, true) => ProductionDiagnosticConfig::quick(),
+        (false, false) => ProductionDiagnosticConfig::full(),
     };
     let report = run_production_diagnostics(&config);
     if let Err(error) = write_report(&out_dir, &report) {

@@ -6,15 +6,17 @@ use binn_hybrid_lab::{run_feasibility, HybridProtocol};
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let quick = args.iter().any(|argument| argument == "--quick");
+    let v4 = args.iter().any(|argument| argument == "--v4");
     let out_dir = args
         .windows(2)
         .find(|pair| pair[0] == "--out-dir")
         .map(|pair| PathBuf::from(&pair[1]))
         .unwrap_or_else(|| PathBuf::from("hybrid-results"));
-    let protocol = if quick {
-        HybridProtocol::quick()
-    } else {
-        HybridProtocol::scientific()
+    let protocol = match (v4, quick) {
+        (true, true) => HybridProtocol::v4_quick(),
+        (true, false) => HybridProtocol::v4_scientific(),
+        (false, true) => HybridProtocol::quick(),
+        (false, false) => HybridProtocol::scientific(),
     };
     let report = run_feasibility(&protocol);
     if let Err(error) = write_report(&out_dir, &report, &protocol) {

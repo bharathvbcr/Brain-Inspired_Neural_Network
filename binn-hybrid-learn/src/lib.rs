@@ -3,14 +3,18 @@
 //! This crate deliberately has no dependency on `binn-hybrid-lab`. Teacher
 //! construction and distillation belong to the training-only lab crate.
 
+#![deny(unsafe_code)]
+
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
 use binn_engine::Engine;
 
-pub const FEATURE_SCHEMA_VERSION: u32 = 1;
-pub const CREDIT_FEATURE_COUNT: usize = 12;
-const ARTIFACT_FORMAT: &str = "binn-hybrid-credit-head-v1";
+pub const FEATURE_SCHEMA_VERSION: u32 = 2;
+pub const CREDIT_FEATURE_COUNT: usize = 15;
+const ARTIFACT_FORMAT: &str = "binn-hybrid-credit-head-v2";
+const DEFAULT_ANCHOR_STRENGTH: f32 = 0.25;
+const MAX_ADAPT_STEP: f32 = 0.05;
 
 /// Credit resolution selected by the H0 feasibility gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,10 +62,13 @@ pub struct CreditFeatures {
     pub post_activity: f32,
     pub structural_id: u32,
     pub broadcast_reward: Option<f32>,
+    /// Membrane margin between the k-WTA winner and this postsynaptic cell (0.0 for winners).
+    pub candidate_margin: f32,
 }
 
 impl CreditFeatures {
     pub fn values(self) -> [f32; CREDIT_FEATURE_COUNT] {
+        let reward = self.broadcast_reward.unwrap_or(0.0);
         [
             self.pre_trace,
             self.post_trace,
@@ -74,7 +81,10 @@ impl CreditFeatures {
             self.pre_activity,
             self.post_activity,
             normalize_structural_id(self.structural_id),
-            self.broadcast_reward.unwrap_or(0.0),
+            reward,
+            self.candidate_margin,
+            self.eligibility * reward,
+            self.candidate_margin * reward,
         ]
     }
 
@@ -98,6 +108,8 @@ pub struct CreditHeadArtifact {
     pub training_seed_hash: u64,
     pub coefficients: [f32; CREDIT_FEATURE_COUNT],
     pub bias: f32,
+    pub anchor_coefficients: [f32; CREDIT_FEATURE_COUNT],
+    pub anchor_bias: f32,
     pub output_scale: f32,
     pub checksum: u64,
 }
@@ -127,6 +139,8 @@ impl CreditHeadArtifact {
             training_seed_hash,
             coefficients,
             bias,
+            anchor_coefficients: coefficients,
+            anchor_bias: bias,
             output_scale,
             checksum: 0,
         };
@@ -143,6 +157,8 @@ impl CreditHeadArtifact {
         }
         if !self.coefficients.into_iter().all(f32::is_finite)
             || !self.bias.is_finite()
+            || !self.anchor_coefficients.into_iter().all(f32::is_finite)
+            || !self.anchor_bias.is_finite()
             || !self.output_scale.is_finite()
             || self.output_scale <= 0.0
         {
@@ -169,6 +185,12 @@ impl CreditHeadArtifact {
             .map(|value| format!("{:08x}", value.to_bits()))
             .collect::<Vec<_>>()
             .join(",");
+        let anchor_coefficients = self
+            .anchor_coefficients
+            .iter()
+            .map(|value| format!("{:08x}", value.to_bits()))
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
             "format={ARTIFACT_FORMAT}\n\
              feature_schema_version={}\n\
@@ -178,6 +200,8 @@ impl CreditHeadArtifact {
              training_seed_hash={:016x}\n\
              coefficients={coefficients}\n\
              bias={:08x}\n\
+             anchor_coefficients={anchor_coefficients}\n\
+             anchor_bias={:08x}\n\
              output_scale={:08x}\n",
             self.feature_schema_version,
             self.topology_signature,
@@ -185,6 +209,7 @@ impl CreditHeadArtifact {
             self.teacher_protocol_hash,
             self.training_seed_hash,
             self.bias.to_bits(),
+            self.anchor_bias.to_bits(),
             self.output_scale.to_bits(),
         )
     }
@@ -220,6 +245,8 @@ impl CreditHeadArtifact {
                     | "training_seed_hash"
                     | "coefficients"
                     | "bias"
+                    | "anchor_coefficients"
+                    | "anchor_bias"
                     | "output_scale"
                     | "checksum"
             ) {
@@ -231,16 +258,13 @@ impl CreditHeadArtifact {
         let granularity = required(&fields, "granularity")?.parse()?;
         let teacher_protocol_hash = parse_hex_u64(&fields, "teacher_protocol_hash")?;
         let training_seed_hash = parse_hex_u64(&fields, "training_seed_hash")?;
-        let raw_coefficients = required(&fields, "coefficients")?;
-        let coefficient_words = raw_coefficients.split(',').collect::<Vec<_>>();
-        if coefficient_words.len() != CREDIT_FEATURE_COUNT {
-            return Err(ArtifactError::InvalidField("coefficients"));
-        }
-        let mut coefficients = [0.0; CREDIT_FEATURE_COUNT];
-        for (slot, word) in coefficients.iter_mut().zip(coefficient_words) {
-            *slot = f32::from_bits(parse_hex_u32_value(word, "coefficients")?);
-        }
+        let coefficients = parse_coefficient_array(&fields, "coefficients")?;
         let bias = f32::from_bits(parse_hex_u32_value(required(&fields, "bias")?, "bias")?);
+        let anchor_coefficients = parse_coefficient_array(&fields, "anchor_coefficients")?;
+        let anchor_bias = f32::from_bits(parse_hex_u32_value(
+            required(&fields, "anchor_bias")?,
+            "anchor_bias",
+        )?);
         let output_scale = f32::from_bits(parse_hex_u32_value(
             required(&fields, "output_scale")?,
             "output_scale",
@@ -254,6 +278,8 @@ impl CreditHeadArtifact {
             training_seed_hash,
             coefficients,
             bias,
+            anchor_coefficients,
+            anchor_bias,
             output_scale,
             checksum,
         };
@@ -352,7 +378,8 @@ impl HybridLearner {
         Ok(delta)
     }
 
-    /// Reward-only online adaptation of the frozen head.
+    /// Reward-only online adaptation of the frozen head, anchored to the
+    /// distilled parameters via an elastic penalty and bounded step size.
     ///
     /// No label or teacher target is accepted by this interface.
     pub fn adapt_from_reward(
@@ -361,16 +388,62 @@ impl HybridLearner {
         reward: f32,
         eta: f32,
     ) -> Result<(), ArtifactError> {
-        if !reward.is_finite() || !eta.is_finite() || eta < 0.0 || !features.all_finite() {
+        self.adapt_from_reward_with_anchor(
+            features,
+            reward,
+            eta,
+            DEFAULT_ANCHOR_STRENGTH,
+            MAX_ADAPT_STEP,
+        )
+    }
+
+    /// Reward-only online adaptation with explicit elastic anchor strength and
+    /// per-parameter step bound.
+    pub fn adapt_from_reward_with_anchor(
+        &mut self,
+        features: CreditFeatures,
+        reward: f32,
+        eta: f32,
+        anchor_strength: f32,
+        max_step: f32,
+    ) -> Result<(), ArtifactError> {
+        if !reward.is_finite()
+            || !eta.is_finite()
+            || eta < 0.0
+            || !anchor_strength.is_finite()
+            || anchor_strength < 0.0
+            || !max_step.is_finite()
+            || max_step < 0.0
+            || !features.all_finite()
+        {
             return Err(ArtifactError::NonFinite);
         }
-        let prediction = self.predict_delta(features)?;
-        let target = reward * features.eligibility;
-        let error = (target - prediction).clamp(-1.0, 1.0);
-        for (coefficient, value) in self.artifact.coefficients.iter_mut().zip(features.values()) {
-            *coefficient += eta * error * value;
+        let values = features.values();
+        let activation = self
+            .artifact
+            .coefficients
+            .into_iter()
+            .zip(values)
+            .fold(self.artifact.bias, |sum, (coefficient, value)| {
+                sum + coefficient * value
+            });
+        let tanh_a = activation.tanh();
+        let deriv = 1.0 - tanh_a * tanh_a;
+        let reward_signal = reward.clamp(-1.0, 1.0) * tanh_a * deriv;
+        for ((coefficient, &anchor), value) in self
+            .artifact
+            .coefficients
+            .iter_mut()
+            .zip(&self.artifact.anchor_coefficients)
+            .zip(values)
+        {
+            let elastic = -anchor_strength * (*coefficient - anchor);
+            let step = (eta * (reward_signal * value + elastic)).clamp(-max_step, max_step);
+            *coefficient += step;
         }
-        self.artifact.bias += eta * error;
+        let bias_elastic = -anchor_strength * (self.artifact.bias - self.artifact.anchor_bias);
+        let bias_step = (eta * (reward_signal + bias_elastic)).clamp(-max_step, max_step);
+        self.artifact.bias += bias_step;
         self.artifact.checksum = self.artifact.computed_checksum();
         Ok(())
     }
@@ -425,6 +498,22 @@ fn parse_hex_u64(
 
 fn parse_hex_u32_value(value: &str, field: &'static str) -> Result<u32, ArtifactError> {
     u32::from_str_radix(value, 16).map_err(|_| ArtifactError::InvalidField(field))
+}
+
+fn parse_coefficient_array(
+    fields: &std::collections::BTreeMap<&str, &str>,
+    field: &'static str,
+) -> Result<[f32; CREDIT_FEATURE_COUNT], ArtifactError> {
+    let raw = required(fields, field)?;
+    let words = raw.split(',').collect::<Vec<_>>();
+    if words.len() != CREDIT_FEATURE_COUNT {
+        return Err(ArtifactError::InvalidField(field));
+    }
+    let mut values = [0.0; CREDIT_FEATURE_COUNT];
+    for (slot, word) in values.iter_mut().zip(words) {
+        *slot = f32::from_bits(parse_hex_u32_value(word, field)?);
+    }
+    Ok(values)
 }
 
 #[cfg(test)]
@@ -535,6 +624,114 @@ mod tests {
         );
         assert_eq!(topology_signature(&a), topology_signature(&same_edges));
         assert_ne!(topology_signature(&a), topology_signature(&changed_edges));
+    }
+
+    #[test]
+    fn adapt_from_reward_preserves_distilled_anchor_under_zero_and_positive_reward() {
+        let mut distilled = [0.0f32; CREDIT_FEATURE_COUNT];
+        distilled[0] = 0.65; // pre_trace
+        distilled[2] = -0.35; // eligibility (deliberately negative to catch regression to reward*elig)
+        distilled[5] = 0.45; // post_membrane
+        distilled[12] = -0.50; // candidate_margin
+        let original = CreditHeadArtifact::new(
+            7,
+            CreditGranularity::PerSynapse,
+            11,
+            13,
+            distilled,
+            0.15,
+            0.25,
+        )
+        .expect("artifact");
+        let features = CreditFeatures {
+            pre_trace: 0.9,
+            eligibility: 1.0,
+            post_membrane: 0.8,
+            candidate_margin: 0.2,
+            broadcast_reward: Some(1.0),
+            ..CreditFeatures::default()
+        };
+
+        // Zero reward must leave anchored distilled parameters bit-identical.
+        let mut zero_learner = HybridLearner::load(original.clone(), 7).expect("load");
+        for _ in 0..50 {
+            zero_learner
+                .adapt_from_reward(features, 0.0, 0.05)
+                .expect("adapt zero");
+        }
+        assert_eq!(zero_learner.artifact().coefficients, original.coefficients);
+        assert_eq!(zero_learner.artifact().bias, original.bias);
+        assert!(zero_learner.artifact().verify().is_ok());
+
+        // Positive reward must keep coefficients anchored and NOT collapse to reward*eligibility.
+        let mut pos_learner = HybridLearner::load(original.clone(), 7).expect("load");
+        let initial_pred = pos_learner.predict_delta(features).expect("pred");
+        for _ in 0..100 {
+            pos_learner
+                .adapt_from_reward(features, 1.0, 0.05)
+                .expect("adapt positive");
+        }
+        let adapted = pos_learner.artifact();
+        assert_eq!(adapted.anchor_coefficients, original.coefficients);
+        assert_eq!(adapted.anchor_bias, original.bias);
+        assert!(adapted.verify().is_ok());
+        let round_trip = CreditHeadArtifact::decode(&adapted.encode().expect("encode"))
+            .expect("decode round trip");
+        assert_eq!(&round_trip, adapted);
+        // Distilled non-eligibility structure stays intact and close to anchor.
+        assert!(adapted.coefficients[0] > 0.5);
+        assert!(adapted.coefficients[5] > 0.35);
+        assert!(adapted.coefficients[12] < -0.35);
+        let max_drift = adapted
+            .coefficients
+            .iter()
+            .zip(&original.coefficients)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_drift < 1.5,
+            "coefficients drifted too far from distilled anchor: {max_drift}"
+        );
+        let final_pred = pos_learner.predict_delta(features).expect("final pred");
+        assert_eq!(initial_pred.signum(), final_pred.signum());
+    }
+
+    #[test]
+    fn gc3_same_seed_identical_student_adaptation_fingerprint() {
+        let run = |seed: u64| -> u64 {
+            let mut rng = binn_core::Rng::new(seed);
+            let mut coeffs = [0.0f32; CREDIT_FEATURE_COUNT];
+            for c in &mut coeffs {
+                *c = rng.next_f32() * 2.0 - 1.0;
+            }
+            let art = CreditHeadArtifact::new(
+                42,
+                CreditGranularity::PerSynapse,
+                99,
+                seed,
+                coeffs,
+                0.1,
+                0.2,
+            )
+            .expect("artifact");
+            let mut learner = HybridLearner::load(art, 42).expect("load");
+            for _ in 0..32 {
+                let reward = if rng.next_f32() >= 0.5 { 1.0 } else { -1.0 };
+                let f = CreditFeatures {
+                    pre_trace: rng.next_f32(),
+                    post_trace: rng.next_f32(),
+                    eligibility: rng.next_f32(),
+                    weight: rng.next_f32() - 0.5,
+                    candidate_margin: rng.next_f32(),
+                    broadcast_reward: Some(reward),
+                    ..CreditFeatures::default()
+                };
+                learner.adapt_from_reward(f, reward, 0.02).expect("adapt");
+            }
+            learner.artifact().checksum
+        };
+        assert_eq!(run(0x5eed_c0de), run(0x5eed_c0de));
+        assert_ne!(run(0x5eed_c0de), run(0x5eed_c0df));
     }
 
     mod binn_core_for_test {
