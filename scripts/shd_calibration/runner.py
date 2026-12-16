@@ -28,6 +28,7 @@ from .data import (
     write_fixture_cache,
     write_json_atomic,
 )
+from .arms import parity_payload_arm, train_cell_arm
 from .model import parity_payload, train_cell
 from .provenance import (
     Exposure,
@@ -64,6 +65,7 @@ SOURCE_PATHS = (
     Path("binn-lab/src/instrument_status.rs"),
     Path("binn-lab/experiments/shd_instrument.rs"),
     Path("scripts/run_shd_instrument.py"),
+    Path("scripts/shd_calibration/arms.py"),
     Path("scripts/shd_calibration/data.py"),
     Path("scripts/shd_calibration/model.py"),
     Path("scripts/shd_calibration/provenance.py"),
@@ -74,6 +76,9 @@ SOURCE_PATHS = (
 )
 
 
+MATRIX_CELLS = 438
+
+
 @dataclass(frozen=True)
 class Cell:
     contract: str
@@ -82,13 +87,22 @@ class Cell:
     epochs: int
     seed: int
     backend: str
+    arm: str = "ff+fixed"
+    attn_dim: int | None = None
+    attn_layers: int | None = None
 
     @property
     def id(self) -> str:
-        return (
+        base = (
             f"{self.backend}__{self.contract}__{self.geometry}"
             f"__h{self.hidden}__e{self.epochs}__s{self.seed}"
         )
+        if self.arm == "ff+fixed":
+            return base
+        suffix = f"__{self.arm.replace('+', '-')}"
+        if self.attn_dim is not None and self.attn_layers is not None:
+            suffix += f"__d{self.attn_dim}l{self.attn_layers}"
+        return base + suffix
 
     @property
     def n_inputs(self) -> int:
@@ -115,7 +129,22 @@ def all_cells() -> list[Cell]:
             ("python", "rust"),
         )
     ]
-    if len(cells) != 432:
+    cells.extend(
+        Cell(
+            contract="published-2ms",
+            geometry="adjacent-sum-5",
+            hidden=128,
+            epochs=400,
+            seed=seed,
+            backend=backend,
+            arm="ff+fixed+attn",
+            attn_dim=32,
+            attn_layers=4,
+        )
+        for seed in SEEDS
+        for backend in ("python", "rust")
+    )
+    if len(cells) != MATRIX_CELLS:
         raise AssertionError(f"matrix cardinality changed: {len(cells)}")
     return cells
 
@@ -255,7 +284,7 @@ def core_manifest() -> dict[str, object]:
             "weight_decay": 1e-5,
         },
         "seeds": list(SEEDS),
-        "matrix_cells": 432,
+        "matrix_cells": MATRIX_CELLS,
         "reference": {
             "repository": "https://github.com/Thvnvtos/SNN-delays",
             "commit": REFERENCE_COMMIT,
@@ -482,7 +511,7 @@ def prepare() -> None:
         "mechanical_status": "MATERIALIZED",
         "harness_status": "PENDING_PREREQUISITES",
         "scientific_status": "UNCALIBRATED",
-        "cells_total": 432,
+        "cells_total": MATRIX_CELLS,
         "cells": [{"id": cell.id, **asdict(cell), "status": "PENDING"} for cell in all_cells()],
         "references": [
             {"mode": mode, "seed": seed, "status": "PENDING"}
@@ -540,6 +569,32 @@ def relative_error(expected: np.ndarray, observed: np.ndarray) -> float:
     return float(numerator / denominator)
 
 
+def _compare_parity_payloads(
+    python: dict[str, object], rust: dict[str, object]
+) -> dict[str, object]:
+    forward_keys = ("membrane", "spikes", "rates", "logits")
+    gradient_keys = ("grad_w_in", "grad_w_out", "grad_b_out")
+    update_keys = ("updated_w_in", "updated_w_out", "updated_b_out")
+    forward_error = max(
+        relative_error(np.asarray(python[key]), np.asarray(rust[key])) for key in forward_keys
+    )
+    gradient_error = max(
+        relative_error(np.asarray(python[key]), np.asarray(rust[key])) for key in gradient_keys
+    )
+    update_error = max(
+        relative_error(np.asarray(python[key]), np.asarray(rust[key])) for key in update_keys
+    )
+    return {
+        "frame_hash_match": python["frame_hash"] == rust["frame_hash"],
+        "forward_error": forward_error,
+        "gradient_error": gradient_error,
+        "update_error": update_error,
+        "forward_parity": forward_error <= 1e-6,
+        "gradient_parity": gradient_error <= 1e-4,
+        "update_parity": update_error <= 1e-5,
+    }
+
+
 def model_parity() -> dict[str, object]:
     fixture_path = RESULT_ROOT / "fixtures" / "events.events"
     weights_path = RESULT_ROOT / "fixtures" / "parity-weights.bin"
@@ -592,26 +647,82 @@ def model_parity() -> dict[str, object]:
         ]
     )
     rust = json.loads(rust_path.read_text())
-    forward_keys = ("membrane", "spikes", "rates", "logits")
-    gradient_keys = ("grad_w_in", "grad_w_out", "grad_b_out")
-    update_keys = ("updated_w_in", "updated_w_out", "updated_b_out")
-    forward_error = max(
-        relative_error(np.asarray(python[key]), np.asarray(rust[key])) for key in forward_keys
+    base_report = _compare_parity_payloads(python, rust)
+
+    # Attention arm parity (`ff+fixed+attn`, SHDWGT3, d32/L4).
+    attn_weights_path = RESULT_ROOT / "fixtures" / "parity-attn-weights.bin"
+    attn_orders_path = RESULT_ROOT / "fixtures" / "parity-attn-orders.bin"
+    run_checked(
+        [
+            str(RUST_BINARY),
+            "init",
+            "--n-inputs",
+            "700",
+            "--hidden",
+            "4",
+            "--classes",
+            "20",
+            "--seed",
+            "91",
+            "--epochs",
+            "1",
+            "--n-train",
+            "20",
+            "--arm",
+            "ff+fixed+attn",
+            "--attn-dim",
+            "32",
+            "--attn-layers",
+            "4",
+            "--weights",
+            str(attn_weights_path),
+            "--orders",
+            str(attn_orders_path),
+        ]
     )
+    python_attn = parity_payload_arm(attn_weights_path, sample)
+    rust_attn_path = RESULT_ROOT / "fixtures" / "rust-parity-ff-fixed-attn.json"
+    run_checked(
+        [
+            str(RUST_BINARY),
+            "parity",
+            "--events",
+            str(fixture_path),
+            "--index",
+            "3",
+            "--contract",
+            "published-10ms",
+            "--geometry",
+            "channels-700",
+            "--arm",
+            "ff+fixed+attn",
+            "--weights",
+            str(attn_weights_path),
+            "--out",
+            str(rust_attn_path),
+        ]
+    )
+    rust_attn = json.loads(rust_attn_path.read_text())
+    attn_report = _compare_parity_payloads(python_attn, rust_attn)
+
+    forward_error = max(float(base_report["forward_error"]), float(attn_report["forward_error"]))
     gradient_error = max(
-        relative_error(np.asarray(python[key]), np.asarray(rust[key])) for key in gradient_keys
+        float(base_report["gradient_error"]), float(attn_report["gradient_error"])
     )
-    update_error = max(
-        relative_error(np.asarray(python[key]), np.asarray(rust[key])) for key in update_keys
-    )
+    update_error = max(float(base_report["update_error"]), float(attn_report["update_error"]))
     return {
-        "frame_hash_match": python["frame_hash"] == rust["frame_hash"],
+        "frame_hash_match": bool(base_report["frame_hash_match"])
+        and bool(attn_report["frame_hash_match"]),
         "forward_error": forward_error,
         "gradient_error": gradient_error,
         "update_error": update_error,
         "forward_parity": forward_error <= 1e-6,
         "gradient_parity": gradient_error <= 1e-4,
         "update_parity": update_error <= 1e-5,
+        "arms": {
+            "ff+fixed": base_report,
+            "ff+fixed+attn": attn_report,
+        },
     }
 
 
@@ -1116,31 +1227,42 @@ def recover_references(source_root: Path = PRIOR_RESULT_ROOT) -> None:
 
 def initialization(cell: Cell) -> tuple[Path, Path]:
     directory = RESULT_ROOT / "initialization"
-    weights = directory / f"n{cell.n_inputs}-h{cell.hidden}-s{cell.seed}.weights"
-    orders = directory / f"n8156-e100-s{cell.seed}.orders"
+    stem = f"n{cell.n_inputs}-h{cell.hidden}-s{cell.seed}"
+    if cell.arm != "ff+fixed":
+        stem += f"-{cell.arm.replace('+', '-')}"
+    if cell.attn_dim is not None and cell.attn_layers is not None:
+        stem += f"-d{cell.attn_dim}l{cell.attn_layers}"
+    weights = directory / f"{stem}.weights"
+    order_epochs = max(100, cell.epochs)
+    orders = directory / f"n8156-e{order_epochs}-s{cell.seed}.orders"
     if not weights.is_file() or not orders.is_file():
-        run_checked(
-            [
-                str(RUST_BINARY),
-                "init",
-                "--n-inputs",
-                str(cell.n_inputs),
-                "--hidden",
-                str(cell.hidden),
-                "--classes",
-                "20",
-                "--seed",
-                str(cell.seed),
-                "--epochs",
-                "100",
-                "--n-train",
-                "8156",
-                "--weights",
-                str(weights),
-                "--orders",
-                str(orders),
-            ]
-        )
+        command = [
+            str(RUST_BINARY),
+            "init",
+            "--n-inputs",
+            str(cell.n_inputs),
+            "--hidden",
+            str(cell.hidden),
+            "--classes",
+            "20",
+            "--seed",
+            str(cell.seed),
+            "--epochs",
+            str(order_epochs),
+            "--n-train",
+            "8156",
+            "--weights",
+            str(weights),
+            "--orders",
+            str(orders),
+        ]
+        if cell.arm != "ff+fixed":
+            command += ["--arm", cell.arm]
+        if cell.attn_dim is not None:
+            command += ["--attn-dim", str(cell.attn_dim)]
+        if cell.attn_layers is not None:
+            command += ["--attn-layers", str(cell.attn_layers)]
+        run_checked(command)
     return weights, orders
 
 
@@ -1185,7 +1307,8 @@ def run_cell(cell: Cell, max_train: int | None = None, max_test: int | None = No
     try:
         contract = contract_from_id(cell.contract)
         if cell.backend == "python":
-            train_cell(
+            trainer = train_cell if cell.arm == "ff+fixed" else train_cell_arm
+            trainer(
                 EVENT_ROOT / "train.events",
                 EVENT_ROOT / "test.events",
                 contract,
@@ -1218,6 +1341,8 @@ def run_cell(cell: Cell, max_train: int | None = None, max_test: int | None = No
                 "--out",
                 str(result),
             ]
+            if cell.arm != "ff+fixed":
+                command += ["--arm", cell.arm]
             if max_train is not None:
                 command += ["--max-train", str(max_train)]
             if max_test is not None:
@@ -1254,12 +1379,18 @@ def write_ledger() -> None:
     complete = sum(row.get("mechanical_status") == "COMPLETE" for row in rows)
     failed = sum(row.get("mechanical_status") == "FAILED" for row in rows)
     gates = load_gates()
+    verdict = matrix_verdict(rows)
+    scientific_status = (
+        "CALIBRATED"
+        if verdict == "CALIBRATED"
+        else ("UNCALIBRATED" if complete < MATRIX_CELLS else verdict)
+    )
     payload = {
         "schema": SCHEMA_VERSION,
-        "mechanical_status": "COMPLETE" if complete == 432 else "IN_PROGRESS",
+        "mechanical_status": "COMPLETE" if complete == MATRIX_CELLS else "IN_PROGRESS",
         "harness_status": "VALID" if gates.get("matrix_authorized") else "PENDING_PREREQUISITES",
-        "scientific_status": "UNCALIBRATED" if complete < 432 else matrix_verdict(rows),
-        "cells_total": 432,
+        "scientific_status": scientific_status,
+        "cells_total": MATRIX_CELLS,
         "cells_complete": complete,
         "cells_failed": failed,
         "gates": gates,
@@ -1271,7 +1402,15 @@ def write_ledger() -> None:
 def matrix_verdict(rows: list[dict[str, object]]) -> str:
     groups: dict[tuple[object, ...], dict[str, list[dict[str, object]]]] = {}
     for row in rows:
-        key = (row["contract"], row["geometry"], row["hidden"], row["epochs"])
+        key = (
+            row["contract"],
+            row["geometry"],
+            row["hidden"],
+            row["epochs"],
+            row.get("arm", "ff+fixed"),
+            row.get("attn_dim"),
+            row.get("attn_layers"),
+        )
         groups.setdefault(key, {"python": [], "rust": []})[str(row["backend"])].append(row)
     for backends in groups.values():
         if any(len(backends[name]) != 3 for name in ("python", "rust")):

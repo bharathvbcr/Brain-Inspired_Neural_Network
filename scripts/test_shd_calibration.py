@@ -33,8 +33,12 @@ from scripts.shd_calibration.reference import (
     verify_clean_source,
 )
 from scripts.shd_calibration.runner import (
+    MATRIX_CELLS,
     ROOT,
+    RUST_BINARY,
+    SEEDS,
     all_cells,
+    matrix_verdict,
     reference_fingerprint_matches,
     reference_source_fingerprint,
     relevant_source_fingerprint,
@@ -74,10 +78,22 @@ class DataContractTests(unittest.TestCase):
 
 
 class ProtocolTests(unittest.TestCase):
-    def test_matrix_has_exactly_432_unique_cells(self) -> None:
+    def test_matrix_has_exactly_438_unique_cells(self) -> None:
         cells = all_cells()
-        self.assertEqual(len(cells), 432)
-        self.assertEqual(len({cell.id for cell in cells}), 432)
+        self.assertEqual(len(cells), MATRIX_CELLS)
+        self.assertEqual(len(cells), 438)
+        self.assertEqual(len({cell.id for cell in cells}), 438)
+        attn_cells = [cell for cell in cells if cell.arm == "ff+fixed+attn"]
+        self.assertEqual(len(attn_cells), 6)
+        self.assertEqual({cell.seed for cell in attn_cells}, set(SEEDS))
+        self.assertEqual({cell.backend for cell in attn_cells}, {"python", "rust"})
+        for cell in attn_cells:
+            self.assertEqual(cell.contract, "published-2ms")
+            self.assertEqual(cell.geometry, "adjacent-sum-5")
+            self.assertEqual(cell.hidden, 128)
+            self.assertEqual(cell.epochs, 400)
+            self.assertEqual((cell.attn_dim, cell.attn_layers), (32, 4))
+            self.assertTrue(cell.id.endswith("__ff-fixed-attn__d32l4"))
 
     def test_clean_reference_has_one_post_training_test_read(self) -> None:
         verify_clean_source(ROOT / "scripts/shd_calibration/reference_clean_main.py")
@@ -559,6 +575,265 @@ class ReferenceKernelInvariantTests(unittest.TestCase):
         self.assertEqual(
             observed[10], 25, f"the shipped kernel width moved: {observed}"
         )
+
+
+class AttentionMirrorTests(unittest.TestCase):
+    def test_arms_selftest_passes(self) -> None:
+        from scripts.shd_calibration import arms
+
+        self.assertTrue(arms.selftest(verbose=False))
+
+    def test_shdwgt3_roundtrip_and_shdwgt4_rejected(self) -> None:
+        from scripts.shd_calibration import arms
+        from scripts.shd_calibration.model import Weights
+
+        rng = np.random.default_rng(123)
+        base = Weights(
+            rng.standard_normal((8, 12)).astype(np.float32),
+            rng.standard_normal((20, 8)).astype(np.float32),
+            rng.standard_normal(20).astype(np.float32),
+        )
+        attn = arms._make_test_attention(rng, hidden=8, n_classes=20, d_model=32, layers=4)
+        arm = arms.Arm.from_label("ff+fixed+attn")
+        weights = arms.ArmWeights(base=base, attn=attn)
+        with tempfile.TemporaryDirectory() as td:
+            v3_path = Path(td) / "attn.weights"
+            arms.save_arm_weights(v3_path, weights, arm)
+            loaded, loaded_arm = arms.load_arm_weights(v3_path)
+            self.assertEqual(loaded_arm, arm)
+            self.assertTrue(np.array_equal(loaded.base.w_in, weights.base.w_in))
+            self.assertIsNotNone(loaded.attn)
+            assert loaded.attn is not None
+            self.assertEqual((loaded.attn.d_model, loaded.attn.layers), (32, 4))
+            for expected, observed in zip(attn.arrays(), loaded.attn.arrays(), strict=True):
+                self.assertTrue(np.array_equal(expected, observed))
+
+            v4_path = Path(td) / "v4.weights"
+            v4_path.write_bytes(arms.WEIGHT_MAGIC_V4 + b"\x00" * 64)
+            with self.assertRaisesRegex(ValueError, "SHDWGT4"):
+                arms.load_arm_weights(v4_path)
+
+    def test_ff_fixed_attn_nonzero_wo_parity_against_rust(self) -> None:
+        import subprocess
+        from scripts.shd_calibration import arms
+        from scripts.shd_calibration.runner import _compare_parity_payloads
+
+        if not RUST_BINARY.is_file():
+            self.skipTest(f"release binary not built: {RUST_BINARY}")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fixture_path = td_path / "events.events"
+            write_fixture_cache(fixture_path)
+            weights_path = td_path / "nonzero-wo.weights"
+            orders_path = td_path / "orders.bin"
+            rust_out = td_path / "rust-parity.json"
+            subprocess.run(
+                [
+                    str(RUST_BINARY),
+                    "init",
+                    "--n-inputs",
+                    "700",
+                    "--hidden",
+                    "4",
+                    "--classes",
+                    "20",
+                    "--seed",
+                    "91",
+                    "--epochs",
+                    "1",
+                    "--n-train",
+                    "20",
+                    "--arm",
+                    "ff+fixed+attn",
+                    "--attn-dim",
+                    "32",
+                    "--attn-layers",
+                    "4",
+                    "--weights",
+                    str(weights_path),
+                    "--orders",
+                    str(orders_path),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            # Populate non-zero W_o so all 4 attention blocks' Q/K/V/O paths are active.
+            weights, arm = arms.load_arm_weights(weights_path)
+            assert weights.attn is not None
+            rng = np.random.default_rng(77)
+            for block in weights.attn.blocks:
+                block.w_o[:] = (rng.standard_normal(block.w_o.shape) * 0.15).astype(np.float32)
+            arms.save_arm_weights(weights_path, weights, arm)
+
+            sample = frame_events(
+                read_event_cache(fixture_path)[3],
+                Contract("published", 10),
+                "channels-700",
+            )
+            python_payload = arms.parity_payload_arm(weights_path, sample)
+            subprocess.run(
+                [
+                    str(RUST_BINARY),
+                    "parity",
+                    "--events",
+                    str(fixture_path),
+                    "--index",
+                    "3",
+                    "--contract",
+                    "published-10ms",
+                    "--geometry",
+                    "channels-700",
+                    "--arm",
+                    "ff+fixed+attn",
+                    "--weights",
+                    str(weights_path),
+                    "--out",
+                    str(rust_out),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            rust_payload = json.loads(rust_out.read_text())
+            report = _compare_parity_payloads(python_payload, rust_payload)
+            self.assertTrue(report["frame_hash_match"])
+            self.assertTrue(report["forward_parity"], f"forward parity failed: {report}")
+            self.assertTrue(report["gradient_parity"], f"gradient parity failed: {report}")
+            self.assertTrue(report["update_parity"], f"update parity failed: {report}")
+
+    def test_train_cell_arm_matches_rust_on_fixture(self) -> None:
+        import subprocess
+        from scripts.shd_calibration import arms
+
+        if not RUST_BINARY.is_file():
+            self.skipTest(f"release binary not built: {RUST_BINARY}")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fixture_path = td_path / "events.events"
+            write_fixture_cache(fixture_path)
+            weights_path = td_path / "init.weights"
+            orders_path = td_path / "init.orders"
+            py_out = td_path / "py.json"
+            rs_out = td_path / "rs.json"
+            subprocess.run(
+                [
+                    str(RUST_BINARY),
+                    "init",
+                    "--n-inputs",
+                    "140",
+                    "--hidden",
+                    "8",
+                    "--classes",
+                    "20",
+                    "--seed",
+                    "5170001",
+                    "--epochs",
+                    "2",
+                    "--n-train",
+                    "20",
+                    "--arm",
+                    "ff+fixed+attn",
+                    "--attn-dim",
+                    "8",
+                    "--attn-layers",
+                    "2",
+                    "--weights",
+                    str(weights_path),
+                    "--orders",
+                    str(orders_path),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            py_payload = arms.train_cell_arm(
+                fixture_path,
+                fixture_path,
+                Contract("published", 10),
+                "adjacent-sum-5",
+                weights_path,
+                orders_path,
+                epochs=2,
+                output=py_out,
+            )
+            subprocess.run(
+                [
+                    str(RUST_BINARY),
+                    "train-cell",
+                    "--train-events",
+                    str(fixture_path),
+                    "--test-events",
+                    str(fixture_path),
+                    "--contract",
+                    "published-10ms",
+                    "--geometry",
+                    "adjacent-sum-5",
+                    "--arm",
+                    "ff+fixed+attn",
+                    "--weights",
+                    str(weights_path),
+                    "--orders",
+                    str(orders_path),
+                    "--epochs",
+                    "2",
+                    "--out",
+                    str(rs_out),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            rs_payload = json.loads(rs_out.read_text())
+            self.assertEqual(py_payload["accuracy"], rs_payload["accuracy"])
+            self.assertAlmostEqual(
+                float(py_payload["mean_loss"]), float(rs_payload["mean_loss"]), places=5
+            )
+            self.assertAlmostEqual(
+                float(py_payload["mean_gradient_norm"]),
+                float(rs_payload["mean_gradient_norm"]),
+                places=4,
+            )
+            self.assertAlmostEqual(
+                float(py_payload["mean_update_rms"]),
+                float(rs_payload["mean_update_rms"]),
+                places=5,
+            )
+
+    def test_matrix_verdict_calibrated_on_amended_attention_cells(self) -> None:
+        def make_rows(py_accs: tuple[float, float, float], rs_accs: tuple[float, float, float], status: str = "CELL_PASS"):
+            rows: list[dict[str, object]] = []
+            for seed, py_acc, rs_acc in zip(SEEDS, py_accs, rs_accs, strict=True):
+                for backend, acc in (("python", py_acc), ("rust", rs_acc)):
+                    rows.append(
+                        {
+                            "contract": "published-2ms",
+                            "geometry": "adjacent-sum-5",
+                            "hidden": 128,
+                            "epochs": 400,
+                            "seed": seed,
+                            "backend": backend,
+                            "arm": "ff+fixed+attn",
+                            "attn_dim": 32,
+                            "attn_layers": 4,
+                            "result": {
+                                "accuracy": acc,
+                                "scientific_status": status,
+                            },
+                        }
+                    )
+            return rows
+
+        passing = make_rows((0.831, 0.828, 0.835), (0.832, 0.829, 0.834))
+        self.assertEqual(matrix_verdict(passing), "CALIBRATED")
+
+        gap_too_wide = make_rows((0.801, 0.828, 0.835), (0.860, 0.829, 0.834))
+        self.assertEqual(matrix_verdict(gap_too_wide), "FAIL")
+
+        cell_failed = make_rows((0.831, 0.828, 0.835), (0.832, 0.829, 0.834), status="CELL_FAIL")
+        self.assertEqual(matrix_verdict(cell_failed), "FAIL")
 
 
 if __name__ == "__main__":
