@@ -67,6 +67,23 @@ impl C3Verdict {
 #[derive(Default)]
 pub struct C3Runner;
 
+/// Per-depth result of a validation-tuned C3 gradient reference run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TunedC3DepthResult {
+    pub depth: usize,
+    pub mean_accuracy_gradient: f32,
+    pub seed_accuracies_gradient: Vec<f32>,
+    pub selected_lrs: Vec<f32>,
+    pub certificates: Vec<crate::tuning::TuningCertificate>,
+}
+
+/// Aggregated report for [`C3Runner::run_c3_tuned`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TunedC3Report {
+    pub config_hash: String,
+    pub depth_results: Vec<TunedC3DepthResult>,
+}
+
 impl C3Runner {
     pub fn new() -> Self {
         Self
@@ -130,6 +147,93 @@ impl C3Runner {
             d_star,
             d_star_gradient,
             verdict,
+        }
+    }
+
+    /// Run C3 gradient credit reference on a [`crate::tuning::SealedEvaluationSplit`]
+    /// with learning rate selected on `split.val()` via [`crate::tuning::ValidationTuner`].
+    pub fn run_c3_tuned(&mut self, config: &C3Config, lr_grid: &[f32]) -> TunedC3Report {
+        assert!(
+            config.kill_gate_override,
+            "C3Runner::run_c3_tuned requires kill_gate_override (CLI --enable-c3)"
+        );
+        assert!(config.min_depth >= 1);
+        assert!(config.max_depth >= config.min_depth);
+        assert!(
+            !lr_grid.is_empty(),
+            "run_c3_tuned requires non-empty lr_grid"
+        );
+
+        let n_val = (config.n_test / 2).max(16);
+        let mut depth_results = Vec::new();
+        for depth in config.min_depth..=config.max_depth {
+            let mut seed_accuracies = Vec::with_capacity(config.n_seeds);
+            let mut selected_lrs = Vec::with_capacity(config.n_seeds);
+            let mut certificates = Vec::with_capacity(config.n_seeds);
+            for seed in config.seeds() {
+                let mut task_cfg = binn_data::CreditDepthConfig::new(seed, depth);
+                task_cfg.n_states = config.n_states;
+                task_cfg.n_operations = config.n_operations;
+                let split = binn_data::CreditDepthTask::generate_sealed(
+                    &task_cfg,
+                    config.n_train,
+                    n_val,
+                    config.n_test,
+                );
+                let tuner = crate::tuning::ValidationTuner::new(seed ^ (depth as u64) ^ 0xC3_7001);
+                let (selected_lr, cert) = tuner.select(
+                    &split,
+                    lr_grid,
+                    |lr| format!("lr={lr}"),
+                    |train, val, &lr, cand_seed| {
+                        let mut tuned_cfg = config.clone();
+                        tuned_cfg.gradient_lr = lr;
+                        let mut learner =
+                            GradientCreditReference::new(&tuned_cfg, depth, cand_seed);
+                        for ex in train {
+                            learner.observe_supervised(ex);
+                        }
+                        let correct = val
+                            .iter()
+                            .filter(|ex| learner.predict(ex) == ex.target)
+                            .count();
+                        correct as f32 / val.len().max(1) as f32
+                    },
+                );
+                let train = split.train().to_vec();
+                let test_acc = split.evaluate_once(&cert, |test| {
+                    let mut tuned_cfg = config.clone();
+                    tuned_cfg.gradient_lr = selected_lr;
+                    let mut learner = GradientCreditReference::new(
+                        &tuned_cfg,
+                        depth,
+                        seed ^ 0xC3A0_D1E7_0000_0001,
+                    );
+                    for ex in &train {
+                        learner.observe_supervised(ex);
+                    }
+                    let correct = test
+                        .iter()
+                        .filter(|ex| learner.predict(ex) == ex.target)
+                        .count();
+                    correct as f32 / test.len().max(1) as f32
+                });
+                seed_accuracies.push(test_acc);
+                selected_lrs.push(selected_lr);
+                certificates.push(cert);
+            }
+            depth_results.push(TunedC3DepthResult {
+                depth,
+                mean_accuracy_gradient: mean(&seed_accuracies),
+                seed_accuracies_gradient: seed_accuracies,
+                selected_lrs,
+                certificates,
+            });
+        }
+
+        TunedC3Report {
+            config_hash: config.hash_string(),
+            depth_results,
         }
     }
 

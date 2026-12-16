@@ -53,6 +53,60 @@ pub struct ShdSplit {
     pub fixture: bool,
 }
 
+impl ShdSplit {
+    /// Convert into a speaker-disjoint [`crate::SealedEvaluationSplit`].
+    pub fn into_sealed_by_speaker(
+        self,
+        speakers: &[u16],
+        val_speakers: &[u16],
+        seed: u64,
+    ) -> Result<crate::SealedEvaluationSplit<ShdSample>, String> {
+        crate::partition_sealed_by_speaker(self.train, speakers, val_speakers, self.test, seed)
+    }
+
+    /// Deterministically partition `self.train` into `(train, val)` when no
+    /// speaker sidecar is available (e.g., CI fixture or binned calibration cache),
+    /// keeping `self.test` sealed.
+    pub fn into_sealed_deterministic(
+        self,
+        val_fraction_pct: usize,
+        seed: u64,
+    ) -> Result<crate::SealedEvaluationSplit<ShdSample>, String> {
+        if self.train.len() < 2 {
+            return Err("SHD train split needs at least 2 samples to form train+val".into());
+        }
+        if self.test.is_empty() {
+            return Err("SHD test split must be non-empty".into());
+        }
+        let pct = val_fraction_pct.clamp(1, 50);
+        let n_val = ((self.train.len() * pct) / 100)
+            .max(1)
+            .min(self.train.len() - 1);
+        let mut indices: Vec<usize> = (0..self.train.len()).collect();
+        let mut rng = binn_core::Rng::new(seed ^ 0x5AD0_5A1D_0001);
+        for i in 0..indices.len() {
+            let j = i + rng.gen_index(indices.len() - i);
+            indices.swap(i, j);
+        }
+        let mut is_val = vec![false; self.train.len()];
+        for &idx in &indices[..n_val] {
+            is_val[idx] = true;
+        }
+        let mut train = Vec::with_capacity(self.train.len() - n_val);
+        let mut val = Vec::with_capacity(n_val);
+        for (idx, sample) in self.train.into_iter().enumerate() {
+            if is_val[idx] {
+                val.push(sample);
+            } else {
+                train.push(sample);
+            }
+        }
+        Ok(crate::SealedEvaluationSplit::new(
+            train, val, self.test, seed,
+        ))
+    }
+}
+
 /// Resolve cache directory: `$BINN_SHD_DIR` or `<crate>/../data/shd` relative to CWD.
 pub fn default_shd_dir() -> PathBuf {
     if let Ok(p) = std::env::var("BINN_SHD_DIR") {

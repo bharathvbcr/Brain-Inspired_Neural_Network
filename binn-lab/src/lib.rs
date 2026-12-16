@@ -51,6 +51,7 @@ pub mod shd_dense;
 pub mod shd_sweep_runner;
 pub mod timestamp;
 pub mod transfer_harness;
+pub mod tuning;
 
 pub use c2_config::{C2Config, C2_EXPERIMENT, C2_HASH_PREFIX, C2_PROTOCOL_VERSION};
 pub use c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_HASH_PREFIX, C3_BPTT_PROTOCOL_VERSION};
@@ -151,11 +152,15 @@ pub use runner::{
     samples_to_gradient_examples, std_error, temporal_order_to_dense_examples,
     temporal_order_to_shd_examples, BudgetDisclosure, C1Report, ConditionLabel, FrozenSplit,
     GateG2Verdict, MacProbeDiagnostics, PairedSummary, RunRecord, Runner, SeedResult,
+    TunedC1Report, TunedC1SeedResult,
 };
-pub use runner_c2::{C2Report, C2Runner, C2SeedResult, GateG3Verdict, OverlapIntervention};
+pub use runner_c2::{
+    C2Report, C2Runner, C2SeedResult, GateG3Verdict, OverlapIntervention, TunedC2Report,
+    TunedC2SeedResult,
+};
 pub use runner_c3::{
-    C3Report, C3Runner, C3Verdict, DepthResult, C3_GRADIENT_CREDIT_REFERENCE,
-    C3_ORACLE_TEACHER_FORCED_REFERENCE,
+    C3Report, C3Runner, C3Verdict, DepthResult, TunedC3DepthResult, TunedC3Report,
+    C3_GRADIENT_CREDIT_REFERENCE, C3_ORACLE_TEACHER_FORCED_REFERENCE,
 };
 pub use runner_c3_bptt::{
     C3BpttArmResult, C3BpttDepthResult, C3BpttReport, C3BpttRunner, C3BpttVerdict,
@@ -163,7 +168,7 @@ pub use runner_c3_bptt::{
 };
 pub use runner_c3_v2::{
     C3V2ArmResult, C3V2DepthResult, C3V2ParityEvidence, C3V2Report, C3V2Runner, C3V2Verdict,
-    C3_V2_MATCHED_GRADIENT_REFERENCE,
+    TunedC3V2DepthResult, TunedC3V2Report, C3_V2_MATCHED_GRADIENT_REFERENCE,
 };
 pub use runner_credit::{
     CreditArmSummary, CreditConditionOutcome, CreditReport, CreditRunner, CreditSeedResult,
@@ -181,7 +186,10 @@ pub use runner_eprop_true::{
 pub use runner_eventprop_match::{
     EventPropMatchReport, EventPropMatchRunner, EventPropMatchSeedResult,
 };
-pub use runner_match::{gap_closed_matched, MatchReport, MatchRunner, MatchSeedResult};
+pub use runner_match::{
+    gap_closed_matched, MatchReport, MatchRunner, MatchSeedResult, TunedMatchReport,
+    TunedMatchSeedResult,
+};
 pub use runner_mech::{MechReport, MechRunner, MechSeedResult};
 pub use runner_r1::{AreaSweepPoint, R1Report, R1Runner, R1Verdict};
 pub use runner_r2::{CurveShape, GateG4Decision, LogLinearFit, R2Report, R2Runner, ScalingPoint};
@@ -189,7 +197,9 @@ pub use runner_r2_credit::{
     R2CreditArmCurve, R2CreditReport, R2CreditRunner, FROZEN_G2_HASH, FROZEN_R2_G4_HASH,
 };
 pub use runner_rl_match::{RlMatchReport, RlMatchRunner, RlMatchSeedResult};
-pub use runner_shd_cal::{ShdCalReport, ShdCalRunner, ShdCalSeedResult};
+pub use runner_shd_cal::{
+    ShdCalReport, ShdCalRunner, ShdCalSeedResult, TunedShdCalReport, TunedShdCalSeedResult,
+};
 pub use shd_cal_config::{
     ShdCalConfig, C1_SHD_CAL_CHANCE, C1_SHD_CAL_EXPERIMENT, C1_SHD_CAL_HASH_PREFIX,
     C1_SHD_CAL_HIDDEN256_SCIENTIFIC_HASH, C1_SHD_CAL_PROTOCOL_VERSION,
@@ -206,4 +216,10 @@ pub use transfer_harness::{
     MicroTrace, Selection, ThresholdReset, Timing, TraceMode, TransferEval, TransferModel,
     TransferPole, MICRO_TOLERANCE, TRACE_TAU_E, TRANSFER_HASH_PREFIX, TRANSFER_K,
     TRANSFER_PROTOCOL_VERSION,
+};
+pub use tuning::{
+    evaluate_sealed_binary_audited, freeze_sealed_trials, partition_sealed_by_speaker,
+    AuditedSealedOutcome, SealedEvaluationSplit, TunedCeilingAssessment, TuningCertificate,
+    TuningTrialRecord, ValidationTuner, DEFAULT_ADAM_LR_GRID, DEFAULT_C2_LR_GRID,
+    DEFAULT_C3_LR_GRID, DEFAULT_LR_GRID, DEFAULT_SHD_LR_GRID,
 };

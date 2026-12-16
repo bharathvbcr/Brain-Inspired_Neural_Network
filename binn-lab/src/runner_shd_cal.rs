@@ -70,9 +70,138 @@ pub struct ShdCalReport {
 #[derive(Default)]
 pub struct ShdCalRunner;
 
+/// Per-seed result of a validation-tuned SHD calibration ceiling run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TunedShdCalSeedResult {
+    pub seed: u64,
+    pub selected_lr: f32,
+    pub ceiling_accuracy: f32,
+    pub dfa_accuracy: f32,
+    pub certificate: crate::tuning::TuningCertificate,
+}
+
+/// Aggregated report for [`ShdCalRunner::run_tuned`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TunedShdCalReport {
+    pub config_hash: String,
+    pub protocol_version: u64,
+    pub seeds: Vec<TunedShdCalSeedResult>,
+    pub mean_ceiling_accuracy: f32,
+    pub mean_dfa_accuracy: f32,
+}
+
 impl ShdCalRunner {
     pub fn new() -> Self {
         Self
+    }
+
+    /// Run SHD calibration ceiling on a [`crate::tuning::SealedEvaluationSplit`]
+    /// with learning rate selected on `split.val()` via [`crate::tuning::ValidationTuner`].
+    pub fn run_tuned(
+        &mut self,
+        config: &ShdCalConfig,
+        lr_grid: &[f32],
+    ) -> Result<TunedShdCalReport, String> {
+        if lr_grid.is_empty() {
+            return Err("run_tuned requires a non-empty lr_grid".into());
+        }
+        let mut raw_split = if config.use_fixture {
+            load_fixture()?
+        } else {
+            let max_train = (config.max_train > 0).then_some(config.max_train);
+            let max_test = (config.max_test > 0).then_some(config.max_test);
+            load_shd_split_capped(&default_shd_dir(), max_train, max_test)?
+        };
+        if config.max_train > 0 && raw_split.train.len() > config.max_train {
+            raw_split.train.truncate(config.max_train);
+        }
+        if config.max_test > 0 && raw_split.test.len() > config.max_test {
+            raw_split.test.truncate(config.max_test);
+        }
+        let n_classes = raw_split.n_classes;
+        let beta = if config.base.surrogate_beta > 0.0 {
+            config.base.surrogate_beta
+        } else {
+            5.0
+        };
+
+        let mut seeds = Vec::with_capacity(config.base.n_seeds);
+        for seed in config.seeds() {
+            let sealed = raw_split
+                .clone()
+                .into_sealed_deterministic(20, seed)?
+                .map(|s| to_example(&s));
+            let tuner = crate::tuning::ValidationTuner::new(seed ^ 0x5AD0_7001);
+            let (selected_lr, certificate) = tuner.select(
+                &sealed,
+                lr_grid,
+                |lr| format!("lr={lr}"),
+                |train, val, &lr, cand_seed| {
+                    let cfg = ShdTrainConfig {
+                        hidden: config.shd_hidden,
+                        n_classes,
+                        lr,
+                        beta,
+                        epochs: config.shd_epochs,
+                    };
+                    if config.include_superspike {
+                        let mut ss = ShdSuperSpikeCeiling::new(&train[0], cfg, cand_seed);
+                        ss.train_and_evaluate(cfg.epochs, train, val).accuracy
+                    } else {
+                        let mut ep = ShdEpropCeiling::new(&train[0], cfg, cand_seed);
+                        ep.train_and_evaluate(cfg.epochs, train, val).accuracy
+                    }
+                },
+            );
+            let train = sealed.train().to_vec();
+            let (ceiling_accuracy, dfa_accuracy) = sealed.evaluate_once(&certificate, |test| {
+                let cfg_ceiling = ShdTrainConfig {
+                    hidden: config.shd_hidden,
+                    n_classes,
+                    lr: selected_lr,
+                    beta,
+                    epochs: config.shd_epochs,
+                };
+                let c_acc = if config.include_superspike {
+                    let mut ss = ShdSuperSpikeCeiling::new(&train[0], cfg_ceiling, seed ^ 0x5055);
+                    ss.train_and_evaluate(cfg_ceiling.epochs, &train, test)
+                        .accuracy
+                } else {
+                    let mut ep = ShdEpropCeiling::new(&train[0], cfg_ceiling, seed ^ 0xE940);
+                    ep.train_and_evaluate(cfg_ceiling.epochs, &train, test)
+                        .accuracy
+                };
+                let cfg_dfa = ShdTrainConfig {
+                    hidden: config.shd_hidden,
+                    n_classes,
+                    lr: config.shd_lr,
+                    beta,
+                    epochs: config.shd_epochs,
+                };
+                let mut dfa = ShdDfa::new(&train[0], cfg_dfa, seed ^ 0xDFA);
+                let d_acc = dfa
+                    .train_and_evaluate(cfg_dfa.epochs, &train, test)
+                    .accuracy;
+                (c_acc, d_acc)
+            });
+            seeds.push(TunedShdCalSeedResult {
+                seed,
+                selected_lr,
+                ceiling_accuracy,
+                dfa_accuracy,
+                certificate,
+            });
+        }
+
+        let mean_ceiling_accuracy = mean(seeds.iter().map(|s| s.ceiling_accuracy));
+        let mean_dfa_accuracy = mean(seeds.iter().map(|s| s.dfa_accuracy));
+        Ok(TunedShdCalReport {
+            config_hash: config.hash_string(),
+            protocol_version: config.protocol_version,
+            seeds,
+            mean_ceiling_accuracy,
+            mean_dfa_accuracy,
+        })
     }
 
     pub fn run(&mut self, config: &ShdCalConfig) -> Result<ShdCalReport, String> {

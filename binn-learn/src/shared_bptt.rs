@@ -664,15 +664,29 @@ pub struct Adam {
     moment1: Vec<f32>,
     moment2: Vec<f32>,
     step: u64,
+    lr: f32,
 }
 
 impl Adam {
     pub fn new(model: &SharedTemporalNet) -> Self {
+        Self::with_lr(model, ADAM_LR)
+    }
+
+    pub fn with_lr(model: &SharedTemporalNet, lr: f32) -> Self {
+        assert!(
+            lr.is_finite() && lr > 0.0,
+            "Adam learning rate must be finite and positive, got {lr}"
+        );
         Self {
             moment1: vec![0.0; model.parameter_count()],
             moment2: vec![0.0; model.parameter_count()],
             step: 0,
+            lr,
         }
+    }
+
+    pub fn lr(&self) -> f32 {
+        self.lr
     }
 
     pub fn update(
@@ -707,7 +721,7 @@ impl Adam {
                 self.moment2[index] = ADAM_BETA2 * self.moment2[index] + (1.0 - ADAM_BETA2) * g * g;
                 let m_hat = self.moment1[index] / bias1;
                 let v_hat = self.moment2[index] / bias2;
-                let applied = -ADAM_LR * m_hat / (v_hat.sqrt() + ADAM_EPS);
+                let applied = -self.lr * m_hat / (v_hat.sqrt() + ADAM_EPS);
                 grad_sq += g * g;
                 step_sq += applied * applied;
                 *param += applied;
@@ -730,7 +744,7 @@ impl Adam {
             self.moment2[index] = ADAM_BETA2 * self.moment2[index] + (1.0 - ADAM_BETA2) * g * g;
             let m_hat = self.moment1[index] / bias1;
             let v_hat = self.moment2[index] / bias2;
-            let applied = -ADAM_LR * m_hat / (v_hat.sqrt() + ADAM_EPS);
+            let applied = -self.lr * m_hat / (v_hat.sqrt() + ADAM_EPS);
             grad_sq += g * g;
             step_sq += applied * applied;
             *param += applied;
@@ -837,14 +851,24 @@ fn apply_sgd_step(
     })
 }
 
-/// Train a BPTT ceiling for a fixed number of epochs.
+/// Train a BPTT ceiling for a fixed number of epochs using [`ADAM_LR`].
 pub fn train_bptt(
     model: &mut SharedTemporalNet,
     train: &[DenseTemporalExample],
     epochs: usize,
 ) -> Vec<StepDiagnostics> {
+    train_bptt_with_lr(model, train, epochs, ADAM_LR)
+}
+
+/// Train a BPTT ceiling for a fixed number of epochs with an explicit Adam learning rate.
+pub fn train_bptt_with_lr(
+    model: &mut SharedTemporalNet,
+    train: &[DenseTemporalExample],
+    epochs: usize,
+    lr: f32,
+) -> Vec<StepDiagnostics> {
     assert!(!train.is_empty());
-    let mut optimizer = Adam::new(model);
+    let mut optimizer = Adam::with_lr(model, lr);
     let mut diagnostics = Vec::new();
     for _ in 0..epochs {
         for example in train {
@@ -1627,5 +1651,32 @@ mod tests {
             sgd_opt.parameter_fingerprint(),
             sgd_ref.parameter_fingerprint()
         );
+    }
+
+    #[test]
+    fn train_bptt_with_lr_matches_train_bptt_at_adam_lr_and_differs_at_other_lr() {
+        let base = SharedTemporalNet::new(3, 4, 3, &[5, 4], 0.8, 0.5, 2.0, 123);
+        let dataset = vec![example(0), example(1), example(2)];
+
+        let mut legacy = base.clone();
+        let mut explicit_default = base.clone();
+        let mut faster = base.clone();
+
+        let d_legacy = train_bptt(&mut legacy, &dataset, 2);
+        let d_default = train_bptt_with_lr(&mut explicit_default, &dataset, 2, ADAM_LR);
+        let d_faster = train_bptt_with_lr(&mut faster, &dataset, 2, 5e-3);
+
+        assert_eq!(d_legacy.len(), d_default.len());
+        assert_eq!(
+            legacy.parameter_fingerprint(),
+            explicit_default.parameter_fingerprint()
+        );
+        assert_ne!(
+            legacy.parameter_fingerprint(),
+            faster.parameter_fingerprint()
+        );
+        assert_eq!(Adam::new(&base).lr(), ADAM_LR);
+        assert_eq!(Adam::with_lr(&base, 5e-3).lr(), 5e-3);
+        assert!(d_faster.iter().all(|d| d.readout_step_rms.is_finite()));
     }
 }

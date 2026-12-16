@@ -41,6 +41,30 @@ pub struct MatchReport {
 #[derive(Default)]
 pub struct MatchRunner;
 
+/// Per-seed result of a validation-tuned matched-architecture run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TunedMatchSeedResult {
+    pub seed: u64,
+    pub selected_lr: f32,
+    pub matched_local: f32,
+    pub matched_gradient: f32,
+    pub gap_closed_matched: f32,
+    pub certificate: crate::tuning::TuningCertificate,
+}
+
+/// Aggregated report for [`MatchRunner::run_tuned`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TunedMatchReport {
+    pub config_hash: String,
+    pub protocol_version: u64,
+    pub seeds: Vec<TunedMatchSeedResult>,
+    pub mean_matched_local: f32,
+    pub mean_matched_gradient: f32,
+    pub mean_gap_closed_matched: f32,
+    pub verdict: GateG2Verdict,
+    pub pilot: bool,
+}
+
 impl MatchRunner {
     pub fn new() -> Self {
         Self
@@ -77,6 +101,118 @@ impl MatchRunner {
             mean_gap_closed_matched: summary.mean_gap,
             variance_gap_closed_matched: summary.var_gap,
             gap_closed_matched_lower_95: summary.gap_lcb,
+            verdict: summary.verdict,
+            pilot,
+        }
+    }
+
+    /// Run paired MatchedLocal vs validation-tuned MatchedGradient on a
+    /// [`crate::tuning::SealedEvaluationSplit`], emitting full per-seed
+    /// [`crate::tuning::TuningCertificate`] ledgers.
+    pub fn run_tuned(&mut self, config: &MatchConfig, lr_grid: &[f32]) -> TunedMatchReport {
+        assert!(config.base.n_seeds >= 1);
+        assert!(config.base.bptt_epochs >= 1);
+        assert!(!lr_grid.is_empty(), "run_tuned requires non-empty lr_grid");
+        assert_eq!(
+            config.base.sequence_len, REFERENCE_SEQUENCE_LEN,
+            "matched-arch requires sequence_len={REFERENCE_SEQUENCE_LEN}"
+        );
+        let beta = if config.base.surrogate_beta > 0.0 {
+            config.base.surrogate_beta
+        } else {
+            DEFAULT_MATCHED_BETA
+        };
+        let epochs = config.base.bptt_epochs;
+        let n_val = (config.base.n_test / 2).max(4);
+        let mut seeds = Vec::with_capacity(config.base.n_seeds);
+
+        for seed in config.seeds() {
+            let sealed = crate::tuning::freeze_sealed_trials(&config.base, n_val, seed).map(
+                |(seq, label)| {
+                    let mut x1 = [0.0f32; REFERENCE_SEQUENCE_LEN];
+                    let mut x2 = [0.0f32; REFERENCE_SEQUENCE_LEN];
+                    for (t, sample) in seq.iter().take(REFERENCE_SEQUENCE_LEN).enumerate() {
+                        x1[t] = sample.values[0];
+                        x2[t] = sample.values[1];
+                    }
+                    (x1, x2, label as f32)
+                },
+            );
+
+            let tuner = crate::tuning::ValidationTuner::new(seed ^ 0xA4C4_7001);
+            let (selected_lr, certificate) = tuner.select(
+                &sealed,
+                lr_grid,
+                |lr| format!("lr={lr}"),
+                |train, val, &lr, cand_seed| {
+                    let mut g = MatchedGradient::on(
+                        config.forward,
+                        config.base.n_hidden,
+                        lr,
+                        beta,
+                        cand_seed,
+                    );
+                    g.train_and_evaluate(epochs, train, val).accuracy
+                },
+            );
+
+            let train = sealed.train().to_vec();
+            let (matched_gradient, matched_local) = sealed.evaluate_once(&certificate, |test| {
+                let mut gradient = MatchedGradient::on(
+                    config.forward,
+                    config.base.n_hidden,
+                    selected_lr,
+                    beta,
+                    seed,
+                );
+                let grad_acc = gradient.train_and_evaluate(epochs, &train, test).accuracy;
+
+                let mut local = MatchedLocal::on(
+                    config.forward,
+                    config.base.n_hidden,
+                    config.base.eta,
+                    config.base.lambda,
+                    beta,
+                    seed,
+                );
+                let local_acc = local.train_and_evaluate(epochs, &train, test).accuracy;
+                (grad_acc, local_acc)
+            });
+
+            let gap = gap_closed_matched(
+                matched_local,
+                matched_gradient,
+                config.chance_baseline,
+                config.base.g2_min_reference_gap,
+            );
+            seeds.push(TunedMatchSeedResult {
+                seed,
+                selected_lr,
+                matched_local,
+                matched_gradient,
+                gap_closed_matched: gap,
+                certificate,
+            });
+        }
+
+        let seed_rows: Vec<MatchSeedResult> = seeds
+            .iter()
+            .map(|s| MatchSeedResult {
+                seed: s.seed,
+                matched_local: s.matched_local,
+                matched_gradient: s.matched_gradient,
+                gap_closed_matched: s.gap_closed_matched,
+            })
+            .collect();
+        let summary = summarize(config, &seed_rows);
+        let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
+        TunedMatchReport {
+            config_hash: config.hash_string(),
+            protocol_version: config.protocol_version,
+            seeds,
+            mean_matched_local: summary.mean_local,
+            mean_matched_gradient: summary.mean_gradient,
+            mean_gap_closed_matched: summary.mean_gap,
             verdict: summary.verdict,
             pilot,
         }

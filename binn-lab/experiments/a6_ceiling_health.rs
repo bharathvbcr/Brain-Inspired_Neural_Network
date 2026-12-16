@@ -70,11 +70,12 @@ use std::process::ExitCode;
 use std::thread;
 
 use binn_lab::{
-    freeze_trials, mean_or_nan, samples_to_gradient_examples, DfaMatchConfig, RlMatchConfig,
+    freeze_sealed_trials, mean_or_nan, Config, DfaMatchConfig, RlMatchConfig,
+    SealedEvaluationSplit, TuningCertificate, ValidationTuner,
 };
 use binn_learn::{
     GradientExample, MatchedBroadcastErr, MatchedDfa, MatchedGradient, MatchedRlFlat,
-    MatchedRlGraded, MatchedRlReinforceFb, DEFAULT_MATCHED_BETA,
+    MatchedRlGraded, MatchedRlReinforceFb, DEFAULT_MATCHED_BETA, REFERENCE_SEQUENCE_LEN,
 };
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -148,6 +149,7 @@ impl Suite {
 /// published numbers came from.
 struct Substrate {
     suite: Suite,
+    base: Config,
     seeds: Vec<u64>,
     n_hidden: usize,
     eta: f32,
@@ -157,8 +159,6 @@ struct Substrate {
     arm_epochs: usize,
     /// Canonical reference budget, always included as the self-check row.
     canonical: Budget,
-    /// Frozen per-seed train/test splits.
-    splits: Vec<(Vec<GradientExample>, Vec<GradientExample>)>,
 }
 
 fn beta_of(surrogate_beta: f32) -> f32 {
@@ -224,22 +224,9 @@ impl Substrate {
             }
         };
 
-        // Freeze the splits once. Every budget point and every arm reads these
-        // same examples, which is what "holding the forward and splits fixed"
-        // has to mean for the comparison to be about the budget.
-        let splits = seeds
-            .iter()
-            .map(|&seed| {
-                let split = freeze_trials(&base, seed);
-                (
-                    samples_to_gradient_examples(&split.train),
-                    samples_to_gradient_examples(&split.test),
-                )
-            })
-            .collect();
-
         Self {
             suite,
+            base,
             seeds,
             n_hidden,
             eta,
@@ -247,27 +234,43 @@ impl Substrate {
             beta,
             arm_epochs,
             canonical,
-            splits,
         }
     }
 
-    /// Train the arms once per seed at the canonical budget. They do not depend
-    /// on the swept reference budget, so computing them once is both correct and
-    /// what keeps the sweep affordable.
-    fn arm_accuracies(&self, index: usize) -> ArmRow {
-        let (train, test) = &self.splits[index];
+    /// Construct the per-seed [`SealedEvaluationSplit`] of gradient examples.
+    fn sealed_split(&self, index: usize) -> SealedEvaluationSplit<GradientExample> {
+        let seed = self.seeds[index];
+        let n_val = (self.base.n_test / 2).max(4);
+        freeze_sealed_trials(&self.base, n_val, seed).map(|(seq, label)| {
+            let mut x1 = [0.0f32; REFERENCE_SEQUENCE_LEN];
+            let mut x2 = [0.0f32; REFERENCE_SEQUENCE_LEN];
+            for (t, sample) in seq.iter().take(REFERENCE_SEQUENCE_LEN).enumerate() {
+                x1[t] = sample.values[0];
+                x2[t] = sample.values[1];
+            }
+            (x1, x2, label as f32)
+        })
+    }
+
+    /// Train the arms on `train` and evaluate on `eval` for one seed.
+    fn arm_accuracies_on(
+        &self,
+        index: usize,
+        train: &[GradientExample],
+        eval: &[GradientExample],
+    ) -> ArmRow {
         let seed = self.seeds[index];
         match self.suite {
             Suite::Dfa => {
                 let mut arm =
                     MatchedDfa::new(self.n_hidden, self.eta, self.lambda, self.beta, seed);
                 let arm_acc = arm
-                    .train_and_evaluate(self.arm_epochs, train, test)
+                    .train_and_evaluate(self.arm_epochs, train, eval)
                     .accuracy;
                 let mut control =
                     MatchedBroadcastErr::new(self.n_hidden, self.eta, self.lambda, self.beta, seed);
                 let control_acc = control
-                    .train_and_evaluate(self.arm_epochs, train, test)
+                    .train_and_evaluate(self.arm_epochs, train, eval)
                     .accuracy;
                 ArmRow {
                     arm: arm_acc,
@@ -284,17 +287,17 @@ impl Substrate {
                     seed,
                 );
                 let arm_acc = arm
-                    .train_and_evaluate(self.arm_epochs, train, test)
+                    .train_and_evaluate(self.arm_epochs, train, eval)
                     .accuracy;
                 let mut graded =
                     MatchedRlGraded::new(self.n_hidden, self.eta, self.lambda, self.beta, seed);
                 let graded_acc = graded
-                    .train_and_evaluate(self.arm_epochs, train, test)
+                    .train_and_evaluate(self.arm_epochs, train, eval)
                     .accuracy;
                 let mut flat =
                     MatchedRlFlat::new(self.n_hidden, self.eta, self.lambda, self.beta, seed);
                 let flat_acc = flat
-                    .train_and_evaluate(self.arm_epochs, train, test)
+                    .train_and_evaluate(self.arm_epochs, train, eval)
                     .accuracy;
                 ArmRow {
                     arm: arm_acc,
@@ -305,18 +308,48 @@ impl Substrate {
         }
     }
 
-    /// Train the gradient reference at one budget for one seed.
-    fn reference_accuracy(&self, index: usize, budget: Budget) -> f32 {
-        let (train, test) = &self.splits[index];
-        let mut gradient = MatchedGradient::new_feedforward(
-            self.n_hidden,
-            budget.lr,
-            self.beta,
-            self.seeds[index],
+    /// Score all reference budgets on `split.val()` via [`ValidationTuner`],
+    /// then evaluate the selected budget and arms once on the sealed test split.
+    fn evaluate_seed_sealed(
+        &self,
+        index: usize,
+        budgets: &[Budget],
+    ) -> (ArmRow, Vec<f32>, f32, TuningCertificate) {
+        let sealed = self.sealed_split(index);
+        let seed = self.seeds[index];
+        let tuner = ValidationTuner::new(seed ^ 0xA6_7001);
+        let (selected_budget, cert) = tuner.select(
+            &sealed,
+            budgets,
+            |b| b.label(),
+            |train, val, budget, cand_seed| {
+                let mut gradient = MatchedGradient::new_feedforward(
+                    self.n_hidden,
+                    budget.lr,
+                    self.beta,
+                    cand_seed,
+                );
+                gradient
+                    .train_and_evaluate(budget.epochs, train, val)
+                    .accuracy
+            },
         );
-        gradient
-            .train_and_evaluate(budget.epochs, train, test)
-            .accuracy
+        let val_scores: Vec<f32> = cert.ledger().iter().map(|r| r.val_score).collect();
+        let train = sealed.train().to_vec();
+        let (arms, selected_test_acc) = sealed.evaluate_once(&cert, |test| {
+            let arms = self.arm_accuracies_on(index, &train, test);
+            let mut gradient = MatchedGradient::new_feedforward(
+                self.n_hidden,
+                selected_budget.lr,
+                self.beta,
+                seed,
+            );
+            let ref_acc = gradient
+                .train_and_evaluate(selected_budget.epochs, &train, test)
+                .accuracy;
+            (arms, ref_acc)
+        });
+        (arms, val_scores, selected_test_acc, cert)
     }
 }
 
@@ -373,8 +406,12 @@ struct SuiteResult {
     arm_epochs: usize,
     canonical: Budget,
     arms: ArmRow,
-    /// Budget -> (mean reference, SE, per-seed accuracies).
+    /// Budget -> (mean validation reference, SE across seeds).
     references: Vec<(Budget, f32, f32)>,
+    /// Mean held-out sealed test accuracy of the validation-selected reference.
+    selected_test_reference: f32,
+    /// Representative tuning ledger (seed 0).
+    sample_ledger: String,
 }
 
 fn run_suite(
@@ -386,20 +423,20 @@ fn run_suite(
     arm_epochs: Option<usize>,
 ) -> SuiteResult {
     let mut substrate = Substrate::build(suite, n_seeds, quick);
-    // Raising only the reference's budget invites the obvious objection that the
-    // arms were simply given less compute. `--arm-epochs` answers it by putting
-    // both sides on the same budget, which turns "the reference was
-    // undertrained" into a claim that survives a matched-compute reading.
     if let Some(e) = arm_epochs {
         substrate.arm_epochs = e;
     }
     let n = substrate.seeds.len();
 
-    // Arms: one task per seed, canonical budget, computed once.
-    let arm_rows = parallel_map((0..n).collect::<Vec<_>>(), jobs, |&i| {
-        Some(substrate.arm_accuracies(i))
+    let per_seed = parallel_map((0..n).collect::<Vec<_>>(), jobs, |&i| {
+        Some(substrate.evaluate_seed_sealed(i, budgets))
     });
-    let arm_rows: Vec<ArmRow> = arm_rows.into_iter().map(|r| r.expect("arm row")).collect();
+    let per_seed: Vec<_> = per_seed
+        .into_iter()
+        .map(|r| r.expect("seed result"))
+        .collect();
+
+    let arm_rows: Vec<ArmRow> = per_seed.iter().map(|(a, _, _, _)| *a).collect();
     let arms = ArmRow {
         arm: mean_or_nan(&arm_rows.iter().map(|r| r.arm).collect::<Vec<_>>()),
         control: mean_or_nan(&arm_rows.iter().map(|r| r.control).collect::<Vec<_>>()),
@@ -415,22 +452,11 @@ fn run_suite(
         },
     };
 
-    // References: one task per (budget, seed).
-    let tasks: Vec<(usize, usize)> = budgets
-        .iter()
-        .enumerate()
-        .flat_map(|(b, _)| (0..n).map(move |i| (b, i)))
-        .collect();
-    let accuracies = parallel_map(tasks.clone(), jobs, |&(b, i)| {
-        Some(substrate.reference_accuracy(i, budgets[b]))
-    });
-
     let mut per_budget: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
-    for ((b, _), acc) in tasks.iter().zip(accuracies) {
-        per_budget
-            .entry(*b)
-            .or_default()
-            .push(acc.expect("reference accuracy"));
+    for (_, val_scores, _, _) in &per_seed {
+        for (b, &score) in val_scores.iter().enumerate() {
+            per_budget.entry(b).or_default().push(score);
+        }
     }
     let references = budgets
         .iter()
@@ -440,6 +466,12 @@ fn run_suite(
             (*budget, mean_or_nan(&values), standard_error(&values))
         })
         .collect();
+    let selected_test_vals: Vec<f32> = per_seed.iter().map(|(_, _, t, _)| *t).collect();
+    let selected_test_reference = mean_or_nan(&selected_test_vals);
+    let sample_ledger = per_seed
+        .first()
+        .map(|(_, _, _, cert)| cert.render_markdown_ledger())
+        .unwrap_or_default();
 
     SuiteResult {
         suite,
@@ -448,6 +480,8 @@ fn run_suite(
         canonical: substrate.canonical,
         arms,
         references,
+        selected_test_reference,
+        sample_ledger,
     }
 }
 
@@ -493,7 +527,17 @@ fn render(results: &[SuiteResult], quick: bool) -> String {
         if let (Some(label), Some(value)) = (result.suite.third_label(), result.arms.third) {
             let _ = writeln!(md, "- {label} (fixed): **{value:.4}**");
         }
+        let _ = writeln!(
+            md,
+            "- validation-selected reference (sealed test, evaluated once): **{:.4}**",
+            result.selected_test_reference
+        );
         md.push('\n');
+        if !result.sample_ledger.is_empty() {
+            md.push_str("### Seed-0 validation tuning ledger\n\n");
+            md.push_str(&result.sample_ledger);
+            md.push('\n');
+        }
 
         md.push_str("| reference budget | reference mean | SE | vs arm | vs control |\n");
         md.push_str("|---|---|---|---|---|\n");

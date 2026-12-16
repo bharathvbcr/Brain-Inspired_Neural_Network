@@ -98,6 +98,23 @@ impl C3V2Report {
 #[derive(Default)]
 pub struct C3V2Runner;
 
+/// Per-depth result of a validation-tuned C3 v2 `MatchedGradient` run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TunedC3V2DepthResult {
+    pub depth: usize,
+    pub mean_accuracy: f32,
+    pub seed_accuracies: Vec<f32>,
+    pub selected_etas: Vec<f32>,
+    pub certificates: Vec<crate::tuning::TuningCertificate>,
+}
+
+/// Aggregated report for [`C3V2Runner::run_tuned`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TunedC3V2Report {
+    pub protocol_version: u64,
+    pub depth_results: Vec<TunedC3V2DepthResult>,
+}
+
 impl C3V2Runner {
     pub fn new() -> Self {
         Self
@@ -190,6 +207,103 @@ impl C3V2Runner {
             depth_results,
             arm_results,
             parity,
+        }
+    }
+
+    /// Run C3 v2 `MatchedGradient` reference on a [`crate::tuning::SealedEvaluationSplit`]
+    /// with `eta` selected on `split.val()` via [`crate::tuning::ValidationTuner`].
+    pub fn run_tuned(&mut self, config: &C3V2Config, eta_grid: &[f32]) -> TunedC3V2Report {
+        assert!(
+            config.kill_gate_override,
+            "C3V2Runner::run_tuned requires explicit kill_gate_override"
+        );
+        assert!(config.min_depth >= 1);
+        assert!(config.max_depth >= config.min_depth);
+        assert!(
+            !eta_grid.is_empty(),
+            "run_tuned requires non-empty eta_grid"
+        );
+
+        let n_val = (config.n_test / 2).max(16);
+        let mut depth_results = Vec::new();
+        for depth in config.min_depth..=config.max_depth {
+            let mut seed_accuracies = Vec::with_capacity(config.n_seeds);
+            let mut selected_etas = Vec::with_capacity(config.n_seeds);
+            let mut certificates = Vec::with_capacity(config.n_seeds);
+            for seed in config.seeds() {
+                let mut task_cfg = binn_data::CreditDepthConfig::new(seed, depth);
+                task_cfg.n_states = config.n_states;
+                task_cfg.n_operations = config.n_operations;
+                let split = binn_data::CreditDepthTask::generate_sealed(
+                    &task_cfg,
+                    config.n_train,
+                    n_val,
+                    config.n_test,
+                );
+                let tuner =
+                    crate::tuning::ValidationTuner::new(seed ^ (depth as u64) ^ 0xC3F2_7001);
+                let (selected_eta, cert) = tuner.select(
+                    &split,
+                    eta_grid,
+                    |eta| format!("eta={eta}"),
+                    |train, val, &eta, cand_seed| {
+                        let mut tuned_cfg = config.clone();
+                        tuned_cfg.eta = eta;
+                        let mut net = C3ProductionGraph::new(&tuned_cfg, cand_seed, depth);
+                        for ex in train {
+                            let trace = net.forward(ex);
+                            let _ = net.learn_and_finish(trace, C3V2Arm::MatchedGradient, true);
+                        }
+                        let correct = val
+                            .iter()
+                            .filter(|ex| {
+                                let trace = net.forward(ex);
+                                let ok = trace.prediction == trace.target;
+                                let _ =
+                                    net.learn_and_finish(trace, C3V2Arm::MatchedGradient, false);
+                                ok
+                            })
+                            .count();
+                        correct as f32 / val.len().max(1) as f32
+                    },
+                );
+                let train = split.train().to_vec();
+                let test_acc = split.evaluate_once(&cert, |test| {
+                    let mut tuned_cfg = config.clone();
+                    tuned_cfg.eta = selected_eta;
+                    let mut net = C3ProductionGraph::new(&tuned_cfg, seed, depth);
+                    for ex in &train {
+                        let trace = net.forward(ex);
+                        let _ = net.learn_and_finish(trace, C3V2Arm::MatchedGradient, true);
+                    }
+                    let correct = test
+                        .iter()
+                        .filter(|ex| {
+                            let trace = net.forward(ex);
+                            let ok = trace.prediction == trace.target;
+                            let _ = net.learn_and_finish(trace, C3V2Arm::MatchedGradient, false);
+                            ok
+                        })
+                        .count();
+                    correct as f32 / test.len().max(1) as f32
+                });
+                seed_accuracies.push(test_acc);
+                selected_etas.push(selected_eta);
+                certificates.push(cert);
+            }
+            let (mean_accuracy, _) = mean_var(&seed_accuracies);
+            depth_results.push(TunedC3V2DepthResult {
+                depth,
+                mean_accuracy,
+                seed_accuracies,
+                selected_etas,
+                certificates,
+            });
+        }
+
+        TunedC3V2Report {
+            protocol_version: C3_V2_PROTOCOL_VERSION,
+            depth_results,
         }
     }
 
