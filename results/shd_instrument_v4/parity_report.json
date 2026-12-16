@@ -1,10 +1,30 @@
 {
+  "arms": {
+    "ff+fixed": {
+      "forward_error": 1.0951819377510438e-08,
+      "forward_parity": true,
+      "frame_hash_match": true,
+      "gradient_error": 2.027892541417723e-06,
+      "gradient_parity": true,
+      "update_error": 1.809524052839077e-07,
+      "update_parity": true
+    },
+    "ff+fixed+attn": {
+      "forward_error": 3.915995348662951e-07,
+      "forward_parity": true,
+      "frame_hash_match": true,
+      "gradient_error": 9.333261082409685e-07,
+      "gradient_parity": true,
+      "update_error": 1.7646289627643643e-07,
+      "update_parity": true
+    }
+  },
   "data_parity": true,
-  "forward_error": 1.0951819377510438e-08,
+  "forward_error": 3.915995348662951e-07,
   "forward_parity": true,
   "frame_hash_match": true,
-  "gradient_error": 2.0354141806523185e-06,
+  "gradient_error": 2.027892541417723e-06,
   "gradient_parity": true,
-  "update_error": 1.8095240528390774e-07,
+  "update_error": 1.809524052839077e-07,
   "update_parity": true
 }
