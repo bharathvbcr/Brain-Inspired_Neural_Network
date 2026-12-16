@@ -49,6 +49,12 @@ pub struct EpropReference {
     by: f32,
 }
 
+impl crate::ParameterCount for EpropReference {
+    fn n_params(&self) -> usize {
+        self.win.len() + self.wout.len() + 1
+    }
+}
+
 impl EpropReference {
     /// Fresh reference with deterministic weights from `seed`.
     pub fn new(hidden: usize, lr: f32, beta: f32, seed: u64) -> Self {

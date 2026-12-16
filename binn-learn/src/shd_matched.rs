@@ -100,6 +100,12 @@ pub struct MatchedWeights {
     pub b_out: Vec<f32>,
 }
 
+impl crate::ParameterCount for MatchedWeights {
+    fn n_params(&self) -> usize {
+        self.w_in.len() + self.w_out.len() + self.b_out.len()
+    }
+}
+
 impl MatchedWeights {
     pub fn deterministic(n_inputs: usize, hidden: usize, n_classes: usize, seed: u64) -> Self {
         let mut rng = PortableRng::new(seed);

@@ -190,6 +190,12 @@ pub struct MatchedDeepGradient {
     input_modulator_scale: ModulatorScale,
 }
 
+impl crate::ParameterCount for MatchedDeepGradient {
+    fn n_params(&self) -> usize {
+        self.w_in.len() + self.w_hh.iter().map(Vec::len).sum::<usize>() + self.w_out.len() + 1
+    }
+}
+
 impl MatchedDeepGradient {
     /// Construct a depth-matched ceiling.
     ///

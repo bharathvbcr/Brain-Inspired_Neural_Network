@@ -6,14 +6,16 @@
 //! to synapses — no oracle `force_spike` correction loop.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use binn_areas::k_wta;
 use binn_core::{Csr, Rng, Tick};
-use binn_data::{draw_example, true_transition, CreditDepthExample};
+use binn_data::{draw_example, true_transition, CreditDepthExample, WorkCounters};
 use binn_engine::{Cell, CellId, Engine};
 use binn_learn::{PostSynapticCredit, ThreeFactor};
 
 use crate::c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_PROTOCOL_VERSION};
+use crate::guards::{peak_rss_bytes, ArmBudget, ParityGuard, ParityPolicy, ParityReport};
 use crate::runner::{clear_eligibility, mean_var};
 
 pub const C3_BPTT_SUPERSPIKE_REFERENCE: &str = "C3_SUPERSPIKE_SURROGATE_BPTT_REFERENCE";
@@ -32,6 +34,7 @@ pub struct C3BpttDepthResult {
 pub enum C3BpttVerdict {
     Pilot,
     Measured,
+    InvalidHarness,
 }
 
 impl C3BpttVerdict {
@@ -39,6 +42,7 @@ impl C3BpttVerdict {
         match self {
             Self::Pilot => "PILOT",
             Self::Measured => "MEASURED",
+            Self::InvalidHarness => "INVALID_HARNESS",
         }
     }
 }
@@ -56,6 +60,8 @@ pub struct C3BpttReport {
     pub verdict: C3BpttVerdict,
     pub depth_results: Vec<C3BpttDepthResult>,
     pub arm_results: Vec<C3BpttArmResult>,
+    pub arm_budgets: Vec<ArmBudget>,
+    pub parity_report: ParityReport,
 }
 
 #[derive(Default)]
@@ -79,15 +85,19 @@ impl C3BpttRunner {
         );
 
         let mut depth_results = Vec::new();
+        let mut arm_budgets = Vec::new();
         for depth in config.min_depth..=config.max_depth {
             let mut per_arm: BTreeMap<&'static str, Vec<f32>> = C3BpttArm::ALL
                 .into_iter()
                 .map(|arm| (arm.as_str(), Vec::with_capacity(config.n_seeds)))
                 .collect();
-            for seed in config.seeds() {
+            for (seed_idx, seed) in config.seeds().into_iter().enumerate() {
                 let frozen = FrozenDepthSplit::new(config, seed, depth);
                 for arm in C3BpttArm::ALL {
                     let outcome = run_arm(config, seed, depth, &frozen, arm);
+                    if depth == config.min_depth && seed_idx == 0 {
+                        arm_budgets.push(outcome.budget);
+                    }
                     per_arm
                         .get_mut(arm.as_str())
                         .expect("arm accumulator")
@@ -124,8 +134,23 @@ impl C3BpttRunner {
                 }
             })
             .collect();
+        let oracle_budget = arm_budgets
+            .iter()
+            .find(|b| b.arm_label == C3BpttArm::OraclePulses.as_str())
+            .expect("C3 BPTT oracle budget missing");
+        let bptt_budget = arm_budgets
+            .iter()
+            .find(|b| b.arm_label == C3BpttArm::SuperSpikeBptt.as_str())
+            .expect("C3 BPTT superspike budget missing");
+        let parity_report = ParityGuard::evaluate(
+            oracle_budget,
+            bptt_budget,
+            ParityPolicy::cross_rule_default(),
+        );
         let verdict = if config.quick || config.n_seeds < config.scientific_n_seeds {
             C3BpttVerdict::Pilot
+        } else if !parity_report.is_valid() {
+            C3BpttVerdict::InvalidHarness
         } else {
             C3BpttVerdict::Measured
         };
@@ -134,6 +159,8 @@ impl C3BpttRunner {
             verdict,
             depth_results,
             arm_results,
+            arm_budgets,
+            parity_report,
         }
     }
 
@@ -203,6 +230,9 @@ impl C3BpttRunner {
                 result.variance_accuracy
             ));
         }
+
+        md.push('\n');
+        md.push_str(&report.parity_report.render_markdown(&report.arm_budgets));
 
         md.push_str(
             "\n## Interpretation contract\n\n\
@@ -487,6 +517,7 @@ struct DepthTrace {
 
 struct ArmOutcome {
     accuracy: f32,
+    budget: ArmBudget,
 }
 
 fn run_arm(
@@ -496,10 +527,17 @@ fn run_arm(
     split: &FrozenDepthSplit,
     arm: C3BpttArm,
 ) -> ArmOutcome {
+    let t0 = Instant::now();
     let mut graph = C3BpttGraph::new(config, seed, depth);
+    let mut plasticity_updates: u64 = 0;
     for example in &split.train {
         let trace = graph.forward(example);
-        let _ = graph.learn_and_finish(trace, arm, true, config.surrogate_beta);
+        plasticity_updates = plasticity_updates.saturating_add(graph.learn_and_finish(
+            trace,
+            arm,
+            true,
+            config.surrogate_beta,
+        ));
     }
     let mut correct = 0usize;
     for example in &split.test {
@@ -507,8 +545,29 @@ fn run_arm(
         correct += usize::from(trace.prediction == example.target);
         let _ = graph.learn_and_finish(trace, arm, false, config.surrogate_beta);
     }
+    let w = graph.engine.work();
+    let optimizer_label = match arm {
+        C3BpttArm::SuperSpikeBptt => "sgd",
+        C3BpttArm::OraclePulses => "three_factor",
+    };
+    let budget = ArmBudget {
+        arm_label: arm.as_str().to_string(),
+        n_params: graph.engine.edge_w.len(),
+        aux_params: 0,
+        train_epochs: 1,
+        optimizer_label: optimizer_label.to_string(),
+        work: WorkCounters {
+            source_spikes: w.source_spikes,
+            synaptic_deliveries: w.synaptic_deliveries,
+            cell_updates: w.cell_updates,
+            plasticity_updates,
+        },
+        wall_secs: t0.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes(),
+    };
     ArmOutcome {
         accuracy: correct as f32 / split.test.len().max(1) as f32,
+        budget,
     }
 }
 

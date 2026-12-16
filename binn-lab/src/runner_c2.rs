@@ -8,16 +8,20 @@
 //! `binn_learn::c2_replay_baseline` (GC1-exempt).
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use binn_areas::{k_wta, wire, Area, AreaRole, Pos, WiringPrior};
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
-    ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample,
+    ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample, WorkCounters,
 };
 use binn_engine::{CellId, Engine};
-use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL};
+use binn_learn::{
+    C2ReplayBaseline, Modulators, ParameterCount, ThreeFactor, C2_REPLAY_BASELINE_LABEL,
+};
 
 use crate::c2_config::C2Config;
+use crate::guards::{peak_rss_bytes, ArmBudget, ParityGuard, ParityPolicy, ParityReport};
 use crate::runner::clear_eligibility;
 
 /// Preregistered overlap interventions (U14): mechanistic, not correlation alone.
@@ -54,6 +58,8 @@ pub enum GateG3Verdict {
     Pass,
     /// Missed one or both preregistered criteria.
     Fail,
+    /// Harness parity or validity gate failed.
+    InvalidHarness,
 }
 
 impl GateG3Verdict {
@@ -62,6 +68,7 @@ impl GateG3Verdict {
             Self::Pilot => "PILOT",
             Self::Pass => "PASS",
             Self::Fail => "FAIL",
+            Self::InvalidHarness => "INVALID_HARNESS",
         }
     }
 }
@@ -108,6 +115,8 @@ pub struct C2Report {
     pub intervention_direction_ok: bool,
     pub below_baseline: bool,
     pub verdict: GateG3Verdict,
+    pub arm_budgets: Vec<ArmBudget>,
+    pub parity_report: ParityReport,
 }
 
 /// C2 experiment runner.
@@ -130,9 +139,20 @@ impl C2Runner {
         );
 
         let mut seeds = Vec::with_capacity(config.n_seeds);
+        let mut arm_budgets: Option<Vec<ArmBudget>> = None;
         for seed in config.seeds() {
-            seeds.push(run_c2_seed(config, seed));
+            let (seed_result, local_budget, baseline_budget) = run_c2_seed(config, seed);
+            if arm_budgets.is_none() {
+                arm_budgets = Some(vec![local_budget, baseline_budget]);
+            }
+            seeds.push(seed_result);
         }
+        let arm_budgets = arm_budgets.expect("C2 requires at least one seed");
+        let parity_report = ParityGuard::evaluate(
+            &arm_budgets[0],
+            &arm_budgets[1],
+            ParityPolicy::cross_rule_default(),
+        );
 
         let mean_forgetting_local = mean_f32(seeds.iter().map(|s| s.mean_forgetting_local));
         let mean_forgetting_baseline = mean_f32(seeds.iter().map(|s| s.mean_forgetting_baseline));
@@ -146,6 +166,8 @@ impl C2Runner {
 
         let verdict = if config.quick || config.n_seeds < config.scientific_n_seeds {
             GateG3Verdict::Pilot
+        } else if !parity_report.is_valid() {
+            GateG3Verdict::InvalidHarness
         } else if below_baseline && intervention_direction_ok {
             GateG3Verdict::Pass
         } else {
@@ -166,6 +188,8 @@ impl C2Runner {
             intervention_direction_ok,
             below_baseline,
             verdict,
+            arm_budgets,
+            parity_report,
         }
     }
 
@@ -217,6 +241,9 @@ impl C2Runner {
             report.intervention_direction_ok
         ));
 
+        md.push_str(&report.parity_report.render_markdown(&report.arm_budgets));
+        md.push('\n');
+
         md.push_str("## Per-seed\n\n");
         md.push_str(
             "| seed | forget_local | forget_baseline | high | low | shuffle | overlap | acc_local | acc_base |\n",
@@ -264,14 +291,35 @@ fn mean_f32(iter: impl Iterator<Item = f32>) -> f32 {
     }
 }
 
-fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
+fn run_c2_seed(config: &C2Config, seed: u64) -> (C2SeedResult, ArmBudget, ArmBudget) {
     let natural = run_local_continual(config, seed, OverlapIntervention::None);
     let high = run_local_continual(config, seed, OverlapIntervention::ForceHigh);
     let low = run_local_continual(config, seed, OverlapIntervention::ForceLow);
     let shuffle = run_local_continual(config, seed, OverlapIntervention::ShuffleOverlap);
     let baseline = run_baseline_continual(config, seed);
 
-    C2SeedResult {
+    let local_budget = ArmBudget {
+        arm_label: "local-three-factor".to_string(),
+        n_params: natural.n_params,
+        aux_params: 0,
+        train_epochs: 1,
+        optimizer_label: "three_factor".to_string(),
+        work: natural.work,
+        wall_secs: natural.wall_secs,
+        peak_rss_bytes: natural.peak_rss_bytes,
+    };
+    let baseline_budget = ArmBudget {
+        arm_label: C2_REPLAY_BASELINE_LABEL.to_string(),
+        n_params: baseline.n_params,
+        aux_params: 0,
+        train_epochs: 1,
+        optimizer_label: "sgd".to_string(),
+        work: baseline.work,
+        wall_secs: baseline.wall_secs,
+        peak_rss_bytes: baseline.peak_rss_bytes,
+    };
+
+    let result = C2SeedResult {
         seed,
         mean_forgetting_local: natural.mean_forgetting,
         mean_forgetting_baseline: baseline.mean_forgetting,
@@ -283,7 +331,8 @@ fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
         n_params_baseline: baseline.n_params,
         final_accuracy_local: natural.final_accuracy,
         final_accuracy_baseline: baseline.final_accuracy,
-    }
+    };
+    (result, local_budget, baseline_budget)
 }
 
 struct ContinualOutcome {
@@ -291,9 +340,13 @@ struct ContinualOutcome {
     mean_overlap: f32,
     final_accuracy: f32,
     n_params: usize,
+    work: WorkCounters,
+    wall_secs: f64,
+    peak_rss_bytes: u64,
 }
 
 fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
+    let t0 = Instant::now();
     let mut stream_cfg = config.stream.clone();
     stream_cfg.seed ^= seed;
     let mut stream = ClassIncrementalStream::new(stream_cfg);
@@ -309,12 +362,14 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
 
     let mut acc_after_learn = vec![0.0f32; n_classes];
     let mut forgettings = Vec::new();
+    let mut observed: u64 = 0;
 
     while !stream.exhausted() {
         let class = stream.phase();
         let batch = stream.drain_phase_train();
         for ex in &batch {
             baseline.observe(&ex.flat_features(), ex.label);
+            observed = observed.saturating_add(1);
         }
         // Probe accuracy right after learning this class.
         let probe = stream.probe_class(class as u32);
@@ -342,11 +397,20 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
     }
     final_acc /= n_classes.max(1) as f32;
 
+    let n_params = ParameterCount::n_params(&baseline);
     ContinualOutcome {
         mean_forgetting: mean_f32(forgettings.into_iter()),
         mean_overlap: 0.0,
         final_accuracy: final_acc,
-        n_params: baseline.n_params(),
+        n_params,
+        work: WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: observed.saturating_mul(n_params as u64),
+            cell_updates: observed.saturating_mul(n_classes as u64),
+            plasticity_updates: observed,
+        },
+        wall_secs: t0.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes(),
     }
 }
 
@@ -355,6 +419,7 @@ fn run_local_continual(
     seed: u64,
     intervention: OverlapIntervention,
 ) -> ContinualOutcome {
+    let t0 = Instant::now();
     let mut stream_cfg = config.stream.clone();
     stream_cfg.seed ^= seed;
     let mut stream = ClassIncrementalStream::new(stream_cfg);
@@ -381,6 +446,7 @@ fn run_local_continual(
     let mut forgettings = Vec::new();
     let mut t_cursor: Tick = 0;
     let mut intervention_rng = Rng::new(seed ^ 0x0FE8_1AF0);
+    let mut plasticity_updates: u64 = 0;
 
     while !stream.exhausted() {
         let class = stream.phase();
@@ -388,6 +454,7 @@ fn run_local_continual(
         let mut assembly_hits: Vec<usize> = vec![0; n_hidden];
 
         for ex in &batch {
+            plasticity_updates = plasticity_updates.saturating_add(1);
             let reserved = reserved_set(
                 intervention,
                 &class_assemblies,
@@ -491,11 +558,20 @@ fn run_local_continual(
         }
     }
 
+    let w = eng.work();
     ContinualOutcome {
         mean_forgetting: mean_f32(forgettings.into_iter()),
         mean_overlap: mean_f32(overlaps.into_iter()),
         final_accuracy: final_acc,
         n_params: nnz,
+        work: WorkCounters {
+            source_spikes: w.source_spikes,
+            synaptic_deliveries: w.synaptic_deliveries,
+            cell_updates: w.cell_updates,
+            plasticity_updates,
+        },
+        wall_secs: t0.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes(),
     }
 }
 

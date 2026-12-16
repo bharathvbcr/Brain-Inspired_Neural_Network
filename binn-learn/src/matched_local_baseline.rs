@@ -164,6 +164,12 @@ impl MatchedForward {
     }
 }
 
+impl crate::ParameterCount for MatchedArch {
+    fn n_params(&self) -> usize {
+        self.win.len() + self.wrec.len() + self.wout.len() + 1
+    }
+}
+
 impl MatchedArch {
     /// Fresh shared forward on an explicitly named graph.
     pub fn on(forward: MatchedForward, hidden: usize, beta: f32, seed: u64) -> Self {
@@ -292,6 +298,12 @@ pub struct MatchedGradient {
     lr: f32,
 }
 
+impl crate::ParameterCount for MatchedGradient {
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
+}
+
 impl MatchedGradient {
     /// New ceiling arm sized to `hidden`.
     pub fn new(hidden: usize, lr: f32, beta: f32, seed: u64) -> Self {
@@ -400,6 +412,12 @@ pub struct MatchedLocal {
     eta: f32,
     lambda: f32,
     rng: Rng,
+}
+
+impl crate::ParameterCount for MatchedLocal {
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
 }
 
 impl MatchedLocal {

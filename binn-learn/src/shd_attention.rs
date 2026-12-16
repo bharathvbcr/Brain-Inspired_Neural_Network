@@ -344,6 +344,18 @@ fn glorot(rng: &mut PortableRng, count: usize, fan_in: usize, fan_out: usize) ->
     (0..count).map(|_| rng.uniform(-limit, limit)).collect()
 }
 
+impl crate::ParameterCount for AttentionParams {
+    fn n_params(&self) -> usize {
+        self.w_e.len()
+            + self
+                .blocks
+                .iter()
+                .map(|b| b.w_q.len() + b.w_k.len() + b.w_v.len() + b.w_o.len())
+                .sum::<usize>()
+            + self.w_a.len()
+    }
+}
+
 impl AttentionParams {
     /// Deterministic initialisation from `seed`.
     ///
@@ -391,8 +403,7 @@ impl AttentionParams {
     }
 
     pub fn parameter_count(&self) -> usize {
-        let d = self.config.d_model;
-        self.hidden * d + self.blocks.len() * 4 * d * d + self.n_classes * d
+        <Self as crate::ParameterCount>::n_params(self)
     }
 
     /// Every parameter, in the canonical order used by save/load and by the

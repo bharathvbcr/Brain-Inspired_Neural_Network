@@ -235,6 +235,17 @@ pub struct StepDiagnostics {
     pub readout_step_rms: f32,
 }
 
+impl crate::ParameterCount for SharedTemporalNet {
+    fn n_params(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|layer| layer.weights.len() + layer.bias.len())
+            .sum::<usize>()
+            + self.readout.len()
+            + self.readout_bias.len()
+    }
+}
+
 impl SharedTemporalNet {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -570,12 +581,7 @@ impl SharedTemporalNet {
     }
 
     pub fn parameter_count(&self) -> usize {
-        self.layers
-            .iter()
-            .map(|layer| layer.weights.len() + layer.bias.len())
-            .sum::<usize>()
-            + self.readout.len()
-            + self.readout_bias.len()
+        <Self as crate::ParameterCount>::n_params(self)
     }
 
     pub fn parameter_values(&self) -> Vec<f32> {

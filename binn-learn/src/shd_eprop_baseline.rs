@@ -230,6 +230,12 @@ pub struct ShdBroadcastPm1 {
     rng: Rng,
 }
 
+impl crate::ParameterCount for ShdBroadcastPm1 {
+    fn n_params(&self) -> usize {
+        self.arch.win.len() + self.arch.wout.len() + self.arch.bout.len()
+    }
+}
+
 impl ShdBroadcastPm1 {
     pub fn new(ex: &ShdExample, cfg: ShdTrainConfig, seed: u64) -> Self {
         Self {
@@ -305,6 +311,16 @@ pub struct ShdDfa {
     lr: f32,
     feedback: Vec<f32>, // hidden × n_classes
     modulator: ModulatorScale,
+}
+
+impl crate::ParameterCount for ShdDfa {
+    fn n_params(&self) -> usize {
+        self.arch.win.len() + self.arch.wout.len() + self.arch.bout.len()
+    }
+
+    fn aux_params(&self) -> usize {
+        self.feedback.len()
+    }
 }
 
 impl ShdDfa {
@@ -397,6 +413,16 @@ pub struct ShdRlReinforceFb {
     rng: Rng,
 }
 
+impl crate::ParameterCount for ShdRlReinforceFb {
+    fn n_params(&self) -> usize {
+        self.arch.win.len() + self.arch.wout.len() + self.arch.bout.len()
+    }
+
+    fn aux_params(&self) -> usize {
+        self.feedback.len()
+    }
+}
+
 impl ShdRlReinforceFb {
     pub fn new(ex: &ShdExample, cfg: ShdTrainConfig, seed: u64) -> Self {
         let feedback = ReinforceFeedback::new(cfg.hidden, seed).weights().to_vec();
@@ -465,6 +491,16 @@ pub struct ShdRlLearnedFb {
     lr: f32,
     feedback: LearnedReinforceFeedback,
     rng: Rng,
+}
+
+impl crate::ParameterCount for ShdRlLearnedFb {
+    fn n_params(&self) -> usize {
+        self.arch.win.len() + self.arch.wout.len() + self.arch.bout.len()
+    }
+
+    fn aux_params(&self) -> usize {
+        self.feedback.weights().len()
+    }
 }
 
 impl ShdRlLearnedFb {
@@ -557,6 +593,12 @@ pub struct ShdEpropCeiling {
     /// Whether the transport matrix is rescaled to [`shd_out_scale`] before use.
     normalise_transport: bool,
     modulator: ModulatorScale,
+}
+
+impl crate::ParameterCount for ShdEpropCeiling {
+    fn n_params(&self) -> usize {
+        self.arch.win.len() + self.arch.wout.len() + self.arch.bout.len()
+    }
 }
 
 impl ShdEpropCeiling {
@@ -670,6 +712,12 @@ impl ShdEpropCeiling {
 pub struct ShdSuperSpikeCeiling {
     arch: ShdArch,
     lr: f32,
+}
+
+impl crate::ParameterCount for ShdSuperSpikeCeiling {
+    fn n_params(&self) -> usize {
+        self.arch.win.len() + self.arch.wout.len() + self.arch.bout.len()
+    }
 }
 
 impl ShdSuperSpikeCeiling {

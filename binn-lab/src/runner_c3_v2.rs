@@ -6,16 +6,18 @@
 //! [`ThreeFactor`] eligibility receives broadcast or postsynaptic credit.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use binn_areas::k_wta;
 use binn_core::{Csr, Rng, Tick};
-use binn_data::{draw_example, true_transition, CreditDepthExample};
+use binn_data::{draw_example, true_transition, CreditDepthExample, WorkCounters};
 use binn_engine::{Cell, CellId, Engine, K};
 use binn_learn::{
     FixedRandomFeedback, Modulators, PostSynapticCredit, RunningMeanBaseline, ThreeFactor,
 };
 
 use crate::c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_PROTOCOL_VERSION};
+use crate::guards::{peak_rss_bytes, ArmBudget, ParityGuard, ParityPolicy, ParityReport};
 use crate::runner::{clear_eligibility, mean_var};
 
 pub const C3_V2_MATCHED_GRADIENT_REFERENCE: &str =
@@ -41,6 +43,7 @@ pub struct C3V2ArmResult {
 pub enum C3V2Verdict {
     Pilot,
     Measured,
+    InvalidHarness,
 }
 
 impl C3V2Verdict {
@@ -48,6 +51,7 @@ impl C3V2Verdict {
         match self {
             Self::Pilot => "PILOT",
             Self::Measured => "MEASURED",
+            Self::InvalidHarness => "INVALID_HARNESS",
         }
     }
 }
@@ -84,6 +88,8 @@ pub struct C3V2Report {
     pub depth_results: Vec<C3V2DepthResult>,
     pub arm_results: Vec<C3V2ArmResult>,
     pub parity: C3V2ParityEvidence,
+    pub arm_budgets: Vec<ArmBudget>,
+    pub parity_report: ParityReport,
 }
 
 impl C3V2Report {
@@ -127,18 +133,22 @@ impl C3V2Runner {
             test_updates_absent: true,
         };
 
+        let mut arm_budgets: Vec<ArmBudget> = Vec::new();
         for depth in config.min_depth..=config.max_depth {
             let mut per_arm: BTreeMap<&'static str, Vec<f32>> = C3V2Arm::ALL
                 .into_iter()
                 .map(|arm| (arm.as_str(), Vec::with_capacity(config.n_seeds)))
                 .collect();
-            for seed in config.seeds() {
+            for (seed_idx, seed) in config.seeds().into_iter().enumerate() {
                 let frozen = FrozenDepthSplit::new(config, seed, depth);
                 let probe = parity_probe(config, seed, depth, &frozen);
                 parity = and_parity(parity, probe);
                 for arm in C3V2Arm::ALL {
                     let outcome = run_arm(config, seed, depth, &frozen, arm);
                     parity.test_updates_absent &= outcome.test_weights_unchanged;
+                    if depth == config.min_depth && seed_idx == 0 {
+                        arm_budgets.push(outcome.budget);
+                    }
                     per_arm
                         .get_mut(arm.as_str())
                         .expect("arm accumulator")
@@ -179,8 +189,20 @@ impl C3V2Runner {
                 }
             })
             .collect();
+        let local_budget = arm_budgets
+            .iter()
+            .find(|b| b.arm_label == C3V2Arm::Broadcast.as_str())
+            .expect("C3 v2 broadcast budget missing");
+        let reference_budget = arm_budgets
+            .iter()
+            .find(|b| b.arm_label == C3V2Arm::MatchedGradient.as_str())
+            .expect("C3 v2 matched gradient budget missing");
+        let parity_report =
+            ParityGuard::evaluate(local_budget, reference_budget, ParityPolicy::strict());
         let verdict = if config.quick || config.n_seeds < config.scientific_n_seeds {
             C3V2Verdict::Pilot
+        } else if !parity_report.is_valid() {
+            C3V2Verdict::InvalidHarness
         } else {
             C3V2Verdict::Measured
         };
@@ -190,6 +212,8 @@ impl C3V2Runner {
             depth_results,
             arm_results,
             parity,
+            arm_budgets,
+            parity_report,
         }
     }
 
@@ -272,6 +296,9 @@ impl C3V2Runner {
         ] {
             md.push_str(&format!("| {label} | {passed} |\n"));
         }
+
+        md.push('\n');
+        md.push_str(&report.parity_report.render_markdown(&report.arm_budgets));
 
         md.push_str(
             "\n## Protocol\n\n\
@@ -609,6 +636,7 @@ impl From<&DepthTrace> for DepthSignature {
 struct ArmOutcome {
     accuracy: f32,
     test_weights_unchanged: bool,
+    budget: ArmBudget,
 }
 
 fn run_arm(
@@ -618,10 +646,13 @@ fn run_arm(
     split: &FrozenDepthSplit,
     arm: C3V2Arm,
 ) -> ArmOutcome {
+    let t0 = Instant::now();
     let mut graph = C3ProductionGraph::new(config, seed, depth);
+    let mut plasticity_updates: u64 = 0;
     for example in &split.train {
         let trace = graph.forward(example);
-        let _ = graph.learn_and_finish(trace, arm, true);
+        plasticity_updates =
+            plasticity_updates.saturating_add(graph.learn_and_finish(trace, arm, true));
     }
     let before_test = fingerprint_weights(&graph.engine.edge_w);
     let mut correct = 0usize;
@@ -631,9 +662,31 @@ fn run_arm(
         let _ = graph.learn_and_finish(trace, arm, false);
     }
     let after_test = fingerprint_weights(&graph.engine.edge_w);
+    let w = graph.engine.work();
+    let aux_params = if arm == C3V2Arm::Dfa {
+        graph.engine.num_cells().saturating_mul(config.n_states)
+    } else {
+        0
+    };
+    let budget = ArmBudget {
+        arm_label: arm.as_str().to_string(),
+        n_params: graph.engine.edge_w.len(),
+        aux_params,
+        train_epochs: 1,
+        optimizer_label: "three_factor".to_string(),
+        work: WorkCounters {
+            source_spikes: w.source_spikes,
+            synaptic_deliveries: w.synaptic_deliveries,
+            cell_updates: w.cell_updates,
+            plasticity_updates,
+        },
+        wall_secs: t0.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes(),
+    };
     ArmOutcome {
         accuracy: correct as f32 / split.test.len().max(1) as f32,
         test_weights_unchanged: before_test == after_test,
+        budget,
     }
 }
 

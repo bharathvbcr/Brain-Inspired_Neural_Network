@@ -55,6 +55,12 @@ pub struct GradientReferenceReport {
 /// One fixed-length temporal example accepted by the gradient reference.
 pub type GradientExample = ([f32; T], [f32; T], f32);
 
+impl crate::ParameterCount for BpttBaseline {
+    fn n_params(&self) -> usize {
+        self.wx.len() + self.wh.len() + self.wy.len() + 1
+    }
+}
+
 impl BpttBaseline {
     /// Fresh baseline with small deterministic weights from `seed`.
     pub fn new(lr: f32, seed: u64) -> Self {

@@ -9,16 +9,18 @@
 //! Does not reopen protocol-v2 or frozen credit DFA hashes.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use binn_areas::{k_wta, Area};
 use binn_core::Tick;
-use binn_data::{Encoder, LatencyEncoder, Metrics, Sample};
+use binn_data::{Encoder, LatencyEncoder, Metrics, Sample, WorkCounters};
 use binn_engine::{CellId, Engine};
 use binn_learn::{CreditSignal, FixedRandomFeedback, PostSynapticCredit, ThreeFactor};
 
 use crate::dfa_spike_config::{
     DfaSpikeArm, DfaSpikeConfig, DFA_SPIKE_CHANCE_BASELINE, DFA_SPIKE_PROTOCOL_VERSION,
 };
+use crate::guards::{peak_rss_bytes, ArmBudget, ParityGuard, ParityPolicy, ParityReport};
 use crate::runner::{
     boost_readout_incoming, build_sparse_assembly, clear_eligibility, edge_index, freeze_trials,
     mean, mean_var, reset_c1_dynamic_state, run_positive_control, FrozenSplit, GateG2Verdict,
@@ -65,6 +67,8 @@ pub struct DfaSpikeReport {
     pub mean_activity_sparsity: f32,
     pub verdict: GateG2Verdict,
     pub pilot: bool,
+    pub arm_budgets: Vec<ArmBudget>,
+    pub parity_report: ParityReport,
 }
 
 #[derive(Default)]
@@ -87,12 +91,20 @@ impl DfaSpikeRunner {
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
         let mut positive_controls = Vec::with_capacity(config.base.n_seeds);
         let mut sparsities = Vec::with_capacity(config.base.n_seeds);
+        let mut arm_budgets: Option<Vec<ArmBudget>> = None;
 
         for seed in config.seeds() {
             let split = freeze_trials(&config.base, seed);
             let true_out = run_arm(config, seed, &split, DfaSpikeArm::TrueDfa);
             let hybrid_out = run_arm(config, seed, &split, DfaSpikeArm::HybridStdpDfa);
             let grad_out = run_arm(config, seed, &split, DfaSpikeArm::SurrogateGradient);
+            if arm_budgets.is_none() {
+                arm_budgets = Some(vec![
+                    true_out.budget.clone(),
+                    hybrid_out.budget.clone(),
+                    grad_out.budget.clone(),
+                ]);
+            }
             sparsities.push(true_out.activity_sparsity);
             let gap = gap_closed_matched(
                 true_out.accuracy,
@@ -137,10 +149,16 @@ impl DfaSpikeRunner {
             mean_gap_closed_dfa
         };
 
+        let arm_budgets = arm_budgets.expect("dfa-spike requires at least one seed");
+        let parity_report = ParityGuard::evaluate(
+            &arm_budgets[0],
+            &arm_budgets[2],
+            ParityPolicy::cross_rule_default(),
+        );
         let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
         let positive_control_mean = mean(&positive_controls);
         let mean_activity_sparsity = mean(&sparsities);
-        let verdict = decide_verdict(
+        let raw_verdict = decide_verdict(
             config,
             mean_true_dfa,
             mean_surrogate_gradient,
@@ -149,6 +167,7 @@ impl DfaSpikeRunner {
             mean_activity_sparsity,
             pilot,
         );
+        let verdict = ParityGuard::enforce_g2_verdict(&parity_report, raw_verdict, !pilot);
 
         DfaSpikeReport {
             protocol_version: DFA_SPIKE_PROTOCOL_VERSION,
@@ -164,6 +183,8 @@ impl DfaSpikeRunner {
             mean_activity_sparsity,
             verdict,
             pilot,
+            arm_budgets,
+            parity_report,
         }
     }
 
@@ -259,6 +280,9 @@ impl DfaSpikeRunner {
             ));
         }
 
+        md.push('\n');
+        md.push_str(&report.parity_report.render_markdown(&report.arm_budgets));
+
         md.push_str("\n## Interpretation contract\n\n");
         md.push_str(
             "- True graded DFA tests whether the matched dense-LIF recipe can \
@@ -275,6 +299,7 @@ struct ArmOutcome {
     accuracy: f32,
     activity_sparsity: f32,
     training_updates: u64,
+    budget: ArmBudget,
 }
 
 struct DfaSpikeGraph {
@@ -612,6 +637,7 @@ fn run_arm(
     split: &FrozenSplit,
     arm: DfaSpikeArm,
 ) -> ArmOutcome {
+    let t0 = Instant::now();
     let mut graph = DfaSpikeGraph::new(config, seed);
     let mut training_updates = 0u64;
     for _ in 0..config.matched_epochs {
@@ -635,10 +661,37 @@ fn run_arm(
         population += graph.n_hidden;
         let _ = graph.finish_trial(trace, arm, false, config.surrogate_beta);
     }
+    let w = graph.engine.work();
+    let aux_params = match arm {
+        DfaSpikeArm::TrueDfa | DfaSpikeArm::HybridStdpDfa => {
+            graph.engine.num_cells().saturating_mul(2)
+        }
+        DfaSpikeArm::SurrogateGradient => 0,
+    };
+    let optimizer_label = match arm {
+        DfaSpikeArm::TrueDfa | DfaSpikeArm::SurrogateGradient => "sgd",
+        DfaSpikeArm::HybridStdpDfa => "three_factor",
+    };
+    let budget = ArmBudget {
+        arm_label: arm.as_str().to_string(),
+        n_params: graph.engine.edge_w.len(),
+        aux_params,
+        train_epochs: config.matched_epochs,
+        optimizer_label: optimizer_label.to_string(),
+        work: WorkCounters {
+            source_spikes: w.source_spikes,
+            synaptic_deliveries: w.synaptic_deliveries,
+            cell_updates: w.cell_updates,
+            plasticity_updates: training_updates,
+        },
+        wall_secs: t0.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes(),
+    };
     ArmOutcome {
         accuracy: correct as f32 / split.test.len().max(1) as f32,
         activity_sparsity: Metrics::sparsity(active.min(population), population.max(1)),
         training_updates,
+        budget,
     }
 }
 

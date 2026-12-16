@@ -4,11 +4,15 @@
 //! rule differs ([`MatchedLocal`] broadcast three-factor vs [`MatchedGradient`]
 //! SuperSpike BPTT). Canonical C1 protocol v2 is never called or mutated.
 
+use std::time::Instant;
+
+use binn_data::WorkCounters;
 use binn_learn::{
-    MatchedGradient, MatchedLocal, DEFAULT_MATCHED_BETA, MATCHED_GRADIENT_LABEL,
+    MatchedGradient, MatchedLocal, ParameterCount, DEFAULT_MATCHED_BETA, MATCHED_GRADIENT_LABEL,
     MATCHED_LOCAL_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
+use crate::guards::{peak_rss_bytes, ArmBudget, ParityGuard, ParityPolicy, ParityReport};
 use crate::match_config::{MatchConfig, C1_MATCH_CHANCE_BASELINE};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 
@@ -36,6 +40,8 @@ pub struct MatchReport {
     pub gap_closed_matched_lower_95: f32,
     pub verdict: GateG2Verdict,
     pub pilot: bool,
+    pub arm_budgets: Vec<ArmBudget>,
+    pub parity_report: ParityReport,
 }
 
 #[derive(Default)]
@@ -60,12 +66,23 @@ impl MatchRunner {
         );
 
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
-        for seed in config.seeds() {
-            seeds.push(run_seed(config, seed));
+        let mut arm_budgets = Vec::new();
+        for (idx, seed) in config.seeds().into_iter().enumerate() {
+            let (seed_res, budgets) = run_seed_with_budgets(config, seed);
+            if idx == 0 {
+                arm_budgets = budgets;
+            }
+            seeds.push(seed_res);
         }
 
         let summary = summarize(config, &seeds);
         let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
+        let parity_report = ParityGuard::evaluate(
+            &arm_budgets[0],
+            &arm_budgets[1],
+            ParityPolicy::cross_rule_default(),
+        );
+        let verdict = ParityGuard::enforce_g2_verdict(&parity_report, summary.verdict, !pilot);
         MatchReport {
             config_hash: config.hash_string(),
             protocol_version: config.protocol_version,
@@ -77,8 +94,10 @@ impl MatchRunner {
             mean_gap_closed_matched: summary.mean_gap,
             variance_gap_closed_matched: summary.var_gap,
             gap_closed_matched_lower_95: summary.gap_lcb,
-            verdict: summary.verdict,
+            verdict,
             pilot,
+            arm_budgets,
+            parity_report,
         }
     }
 
@@ -194,8 +213,10 @@ impl MatchRunner {
             ));
         }
 
+        md.push('\n');
+        md.push_str(&report.parity_report.render_markdown(&report.arm_budgets));
         md.push_str(
-            "\n## Gate (unchanged thresholds)\n\n\
+            "## Gate (unchanged thresholds)\n\n\
              `gap_closed_matched = (matched_local − 0.5) / (matched_gradient − 0.5)`, \
              clamped to [0,1]; seeds with `(matched_gradient − 0.5) < g2_min_reference_gap` \
              contribute `closed = 0`. PASS requires gap LCB > 0.5 and mean matched-local \
@@ -223,7 +244,12 @@ struct SummaryParts {
     verdict: GateG2Verdict,
 }
 
+#[cfg(test)]
 fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
+    run_seed_with_budgets(config, seed).0
+}
+
+fn run_seed_with_budgets(config: &MatchConfig, seed: u64) -> (MatchSeedResult, Vec<ArmBudget>) {
     let split = freeze_trials(&config.base, seed);
     let train = samples_to_gradient_examples(&split.train);
     let test = samples_to_gradient_examples(&split.test);
@@ -234,6 +260,8 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
     };
     let epochs = config.base.bptt_epochs;
 
+    let wall_g = Instant::now();
+    let rss_g0 = peak_rss_bytes();
     let mut gradient = MatchedGradient::on(
         config.forward,
         config.base.n_hidden,
@@ -242,7 +270,26 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
         seed,
     );
     let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
+    let grad_n_params = gradient.n_params();
+    let grad_budget = ArmBudget {
+        arm_label: MATCHED_GRADIENT_LABEL.to_string(),
+        n_params: grad_n_params,
+        aux_params: gradient.aux_params(),
+        train_epochs: epochs,
+        optimizer_label: "sgd_bptt".to_string(),
+        work: WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (epochs * train.len() * config.base.sequence_len) as u64,
+            cell_updates: (epochs * train.len() * config.base.n_hidden * config.base.sequence_len)
+                as u64,
+            plasticity_updates: (epochs * train.len() * grad_n_params) as u64,
+        },
+        wall_secs: wall_g.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes().max(rss_g0),
+    };
 
+    let wall_l = Instant::now();
+    let rss_l0 = peak_rss_bytes();
     let mut local = MatchedLocal::on(
         config.forward,
         config.base.n_hidden,
@@ -252,6 +299,23 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
         seed,
     );
     let local_report = local.train_and_evaluate(epochs, &train, &test);
+    let local_n_params = local.n_params();
+    let local_budget = ArmBudget {
+        arm_label: MATCHED_LOCAL_LABEL.to_string(),
+        n_params: local_n_params,
+        aux_params: local.aux_params(),
+        train_epochs: epochs,
+        optimizer_label: "three_factor".to_string(),
+        work: WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (epochs * train.len() * config.base.sequence_len) as u64,
+            cell_updates: (epochs * train.len() * config.base.n_hidden * config.base.sequence_len)
+                as u64,
+            plasticity_updates: (epochs * train.len() * local_n_params) as u64,
+        },
+        wall_secs: wall_l.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes().max(rss_l0),
+    };
 
     let gap = gap_closed_matched(
         local_report.accuracy,
@@ -259,12 +323,15 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
-    MatchSeedResult {
-        seed,
-        matched_local: local_report.accuracy,
-        matched_gradient: grad_report.accuracy,
-        gap_closed_matched: gap,
-    }
+    (
+        MatchSeedResult {
+            seed,
+            matched_local: local_report.accuracy,
+            matched_gradient: grad_report.accuracy,
+            gap_closed_matched: gap,
+        },
+        vec![local_budget, grad_budget],
+    )
 }
 
 /// Preregistered gap metric with chance baseline 0.5.

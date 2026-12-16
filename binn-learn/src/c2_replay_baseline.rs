@@ -37,6 +37,12 @@ pub struct C2ReplayBaseline {
     replay_cursor: usize,
 }
 
+impl crate::ParameterCount for C2ReplayBaseline {
+    fn n_params(&self) -> usize {
+        self.w.len() + self.b.len()
+    }
+}
+
 impl C2ReplayBaseline {
     /// Build a baseline with `replay_capacity` stored raw examples.
     ///
@@ -67,7 +73,7 @@ impl C2ReplayBaseline {
     /// Parameter count (`n_classes * (n_in + 1)`).
     #[inline]
     pub fn n_params(&self) -> usize {
-        self.n_classes * (self.n_in + 1)
+        <Self as crate::ParameterCount>::n_params(self)
     }
 
     /// Disclosed replay occupancy.

@@ -7,12 +7,16 @@
 //!
 //! Does not reopen protocol-v2 or mutate protocol-v4 `c1-match-*`.
 
+use std::time::Instant;
+
+use binn_data::WorkCounters;
 use binn_learn::{
-    MatchedBroadcastErr, MatchedDfa, MatchedGradient, DEFAULT_MATCHED_BETA,
+    MatchedBroadcastErr, MatchedDfa, MatchedGradient, ParameterCount, DEFAULT_MATCHED_BETA,
     MATCHED_BROADCAST_ERR_LABEL, MATCHED_DFA_LABEL, MATCHED_GRADIENT_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
 use crate::dfa_match_config::{DfaMatchConfig, C1_DFA_CHANCE_BASELINE};
+use crate::guards::{peak_rss_bytes, ArmBudget, ParityGuard, ParityPolicy, ParityReport};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
 
@@ -43,6 +47,8 @@ pub struct DfaMatchReport {
     pub gap_closed_dfa_lower_95: f32,
     pub verdict: GateG2Verdict,
     pub pilot: bool,
+    pub arm_budgets: Vec<ArmBudget>,
+    pub parity_report: ParityReport,
 }
 
 #[derive(Default)]
@@ -67,12 +73,23 @@ impl DfaMatchRunner {
         );
 
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
-        for seed in config.seeds() {
-            seeds.push(run_seed(config, seed));
+        let mut arm_budgets = Vec::new();
+        for (idx, seed) in config.seeds().into_iter().enumerate() {
+            let (seed_res, budgets) = run_seed(config, seed);
+            if idx == 0 {
+                arm_budgets = budgets;
+            }
+            seeds.push(seed_res);
         }
 
         let summary = summarize(config, &seeds);
         let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
+        let parity_report = ParityGuard::evaluate(
+            &arm_budgets[0],
+            &arm_budgets[2],
+            ParityPolicy::cross_rule_default(),
+        );
+        let verdict = ParityGuard::enforce_g2_verdict(&parity_report, summary.verdict, !pilot);
         DfaMatchReport {
             config_hash: config.hash_string(),
             protocol_version: config.protocol_version,
@@ -86,8 +103,10 @@ impl DfaMatchRunner {
             mean_gap_closed_dfa: summary.mean_gap,
             variance_gap_closed_dfa: summary.var_gap,
             gap_closed_dfa_lower_95: summary.gap_lcb,
-            verdict: summary.verdict,
+            verdict,
             pilot,
+            arm_budgets,
+            parity_report,
         }
     }
 
@@ -193,8 +212,10 @@ impl DfaMatchRunner {
             ));
         }
 
+        md.push('\n');
+        md.push_str(&report.parity_report.render_markdown(&report.arm_budgets));
         md.push_str(
-            "\n## Gate (unchanged thresholds)\n\n\
+            "## Gate (unchanged thresholds)\n\n\
              Primary arm = DFA. `gap_closed_dfa = (matched_dfa − 0.5) / \
              (matched_gradient − 0.5)`, clamped to [0,1]; seeds with \
              `(matched_gradient − 0.5) < g2_min_reference_gap` contribute \
@@ -236,7 +257,7 @@ struct SummaryParts {
     verdict: GateG2Verdict,
 }
 
-fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
+fn run_seed(config: &DfaMatchConfig, seed: u64) -> (DfaMatchSeedResult, Vec<ArmBudget>) {
     let split = freeze_trials(&config.base, seed);
     let train = samples_to_gradient_examples(&split.train);
     let test = samples_to_gradient_examples(&split.test);
@@ -247,6 +268,8 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
     };
     let epochs = config.base.bptt_epochs;
 
+    let wall_g = Instant::now();
+    let rss_g0 = peak_rss_bytes();
     let mut gradient = MatchedGradient::on(
         config.forward,
         config.base.n_hidden,
@@ -255,7 +278,26 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
         seed,
     );
     let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
+    let grad_n_params = gradient.n_params();
+    let grad_budget = ArmBudget {
+        arm_label: MATCHED_GRADIENT_LABEL.to_string(),
+        n_params: grad_n_params,
+        aux_params: gradient.aux_params(),
+        train_epochs: epochs,
+        optimizer_label: "sgd_bptt".to_string(),
+        work: WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (epochs * train.len() * config.base.sequence_len) as u64,
+            cell_updates: (epochs * train.len() * config.base.n_hidden * config.base.sequence_len)
+                as u64,
+            plasticity_updates: (epochs * train.len() * grad_n_params) as u64,
+        },
+        wall_secs: wall_g.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes().max(rss_g0),
+    };
 
+    let wall_d = Instant::now();
+    let rss_d0 = peak_rss_bytes();
     let mut dfa = MatchedDfa::on(
         config.forward,
         config.base.n_hidden,
@@ -265,7 +307,26 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
         seed,
     );
     let dfa_report = dfa.train_and_evaluate(epochs, &train, &test);
+    let dfa_n_params = dfa.n_params();
+    let dfa_budget = ArmBudget {
+        arm_label: MATCHED_DFA_LABEL.to_string(),
+        n_params: dfa_n_params,
+        aux_params: dfa.aux_params(),
+        train_epochs: epochs,
+        optimizer_label: "dfa_three_factor".to_string(),
+        work: WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (epochs * train.len() * config.base.sequence_len) as u64,
+            cell_updates: (epochs * train.len() * config.base.n_hidden * config.base.sequence_len)
+                as u64,
+            plasticity_updates: (epochs * train.len() * dfa_n_params) as u64,
+        },
+        wall_secs: wall_d.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes().max(rss_d0),
+    };
 
+    let wall_b = Instant::now();
+    let rss_b0 = peak_rss_bytes();
     let mut broadcast = MatchedBroadcastErr::new(
         config.base.n_hidden,
         config.base.eta,
@@ -274,6 +335,23 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
         seed,
     );
     let broadcast_report = broadcast.train_and_evaluate(epochs, &train, &test);
+    let bc_n_params = broadcast.n_params();
+    let bc_budget = ArmBudget {
+        arm_label: MATCHED_BROADCAST_ERR_LABEL.to_string(),
+        n_params: bc_n_params,
+        aux_params: broadcast.aux_params(),
+        train_epochs: epochs,
+        optimizer_label: "broadcast_three_factor".to_string(),
+        work: WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (epochs * train.len() * config.base.sequence_len) as u64,
+            cell_updates: (epochs * train.len() * config.base.n_hidden * config.base.sequence_len)
+                as u64,
+            plasticity_updates: (epochs * train.len() * bc_n_params) as u64,
+        },
+        wall_secs: wall_b.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes().max(rss_b0),
+    };
 
     let gap = gap_closed_matched(
         dfa_report.accuracy,
@@ -281,13 +359,16 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
-    DfaMatchSeedResult {
-        seed,
-        matched_dfa: dfa_report.accuracy,
-        matched_broadcast_err: broadcast_report.accuracy,
-        matched_gradient: grad_report.accuracy,
-        gap_closed_dfa: gap,
-    }
+    (
+        DfaMatchSeedResult {
+            seed,
+            matched_dfa: dfa_report.accuracy,
+            matched_broadcast_err: broadcast_report.accuracy,
+            matched_gradient: grad_report.accuracy,
+            gap_closed_dfa: gap,
+        },
+        vec![dfa_budget, bc_budget, grad_budget],
+    )
 }
 
 fn summarize(config: &DfaMatchConfig, seeds: &[DfaMatchSeedResult]) -> SummaryParts {

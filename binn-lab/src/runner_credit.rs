@@ -7,16 +7,18 @@
 //! mutated by this runner.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use binn_areas::{k_wta, Area};
 use binn_core::{Csr, Tick};
-use binn_data::{Encoder, LatencyEncoder, Metrics, Sample};
+use binn_data::{Encoder, LatencyEncoder, Metrics, Sample, WorkCounters};
 use binn_engine::{CellId, Engine};
 use binn_learn::{
     FixedRandomFeedback, Modulators, PostSynapticCredit, RunningMeanBaseline, ThreeFactor,
 };
 
 use crate::credit_config::{CreditArm, CreditConfig};
+use crate::guards::{peak_rss_bytes, ArmBudget, ParityGuard, ParityPolicy, ParityReport};
 use crate::runner::{
     boost_readout_incoming, build_dense_local, build_sparse_assembly, clear_eligibility,
     edge_index, freeze_trials, mean, mean_var, reset_c1_dynamic_state, run_positive_control,
@@ -109,6 +111,8 @@ pub struct CreditReport {
     pub mean_activity_sparsity: f32,
     pub parity: ForwardParityEvidence,
     pub pilot: bool,
+    pub arm_budgets: Vec<ArmBudget>,
+    pub parity_report: ParityReport,
 }
 
 impl CreditReport {
@@ -135,14 +139,21 @@ impl CreditRunner {
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
         let mut positive_controls = Vec::with_capacity(config.base.n_seeds);
         let mut parity_acc: Option<ForwardParityEvidence> = None;
+        let mut arm_budgets: Option<Vec<ArmBudget>> = None;
 
         for seed in config.seeds() {
             let split = freeze_trials(&config.base, seed);
             let mut parity = parity_probe(config, seed, &split);
-            let outcomes: Vec<_> = CreditArm::ALL
-                .into_iter()
-                .map(|arm| run_condition(config, seed, &split, arm))
-                .collect();
+            let mut outcomes = Vec::with_capacity(CreditArm::ALL.len());
+            let mut seed_budgets = Vec::with_capacity(CreditArm::ALL.len());
+            for arm in CreditArm::ALL {
+                let (outcome, budget) = run_condition_with_budget(config, seed, &split, arm);
+                outcomes.push(outcome);
+                seed_budgets.push(budget);
+            }
+            if arm_budgets.is_none() {
+                arm_budgets = Some(seed_budgets);
+            }
             parity.test_updates_absent = outcomes
                 .iter()
                 .all(|outcome| outcome.test_weights_unchanged);
@@ -153,6 +164,21 @@ impl CreditRunner {
             seeds.push(CreditSeedResult { seed, outcomes });
             positive_controls.push(run_positive_control(&config.base, seed));
         }
+
+        let arm_budgets = arm_budgets.expect("at least one seed");
+        let broadcast_budget = arm_budgets
+            .iter()
+            .find(|b| b.arm_label == CreditArm::BroadcastEpochMatched.as_str())
+            .expect("broadcast epoch-matched budget missing");
+        let reference_budget = arm_budgets
+            .iter()
+            .find(|b| b.arm_label == CreditArm::SurrogateGradient.as_str())
+            .expect("surrogate gradient budget missing");
+        let parity_report = ParityGuard::evaluate(
+            broadcast_budget,
+            reference_budget,
+            ParityPolicy::cross_rule_default(),
+        );
 
         let positive_control_mean = mean(&positive_controls);
         let mean_activity_sparsity = mean(
@@ -180,6 +206,7 @@ impl CreditRunner {
                     positive_control_mean,
                     mean_activity_sparsity,
                     &parity,
+                    &parity_report,
                 )
             })
             .collect();
@@ -191,6 +218,8 @@ impl CreditRunner {
             mean_activity_sparsity,
             parity,
             pilot: config.quick || config.base.n_seeds < config.scientific_n_seeds,
+            arm_budgets,
+            parity_report,
         }
     }
 
@@ -301,6 +330,9 @@ impl CreditRunner {
         ] {
             md.push_str(&format!("| {name} | {passed} |\n"));
         }
+
+        md.push('\n');
+        md.push_str(&report.parity_report.render_markdown(&report.arm_budgets));
 
         md.push_str(
             "\n## Preregistered interpretation contract\n\n\
@@ -693,12 +725,23 @@ impl From<&TrialTrace> for TraceSignature {
     }
 }
 
+#[cfg(test)]
 fn run_condition(
     config: &CreditConfig,
     seed: u64,
     split: &FrozenSplit,
     arm: CreditArm,
 ) -> CreditConditionOutcome {
+    run_condition_with_budget(config, seed, split, arm).0
+}
+
+fn run_condition_with_budget(
+    config: &CreditConfig,
+    seed: u64,
+    split: &FrozenSplit,
+    arm: CreditArm,
+) -> (CreditConditionOutcome, ArmBudget) {
+    let t0 = Instant::now();
     let assembly = arm != CreditArm::DenseEpochMatched;
     let mut graph = ExactGraph::new(config, seed, assembly);
     let topology_fingerprint = graph.topology_fingerprint;
@@ -707,11 +750,17 @@ fn run_condition(
     let epochs = config.epochs_for(arm);
     let exposure_fingerprint = fingerprint_exposures(split, epochs);
     let mut training_exposures = 0usize;
+    let mut plasticity_updates: u64 = 0;
 
     for _ in 0..epochs {
         for (sequence, label) in &split.train {
             let trace = graph.forward(sequence, *label);
-            let _ = graph.finish_trial(trace, arm, true, config.surrogate_beta);
+            plasticity_updates = plasticity_updates.saturating_add(graph.finish_trial(
+                trace,
+                arm,
+                true,
+                config.surrogate_beta,
+            ));
             training_exposures = training_exposures.saturating_add(1);
         }
     }
@@ -728,18 +777,45 @@ fn run_condition(
         let _ = graph.finish_trial(trace, arm, false, config.surrogate_beta);
     }
     let weights_after_test = fingerprint_weights(&graph.engine.edge_w);
-    CreditConditionOutcome {
+    let n_params = graph.engine.edge_w.len();
+    let aux_params = if arm == CreditArm::DfaExactForward {
+        graph.engine.num_cells().saturating_mul(2)
+    } else {
+        0
+    };
+    let optimizer_label = match arm {
+        CreditArm::SurrogateGradient => "sgd",
+        _ => "three_factor",
+    };
+    let w = graph.engine.work();
+    let budget = ArmBudget {
+        arm_label: arm.as_str().to_string(),
+        n_params,
+        aux_params,
+        train_epochs: epochs,
+        optimizer_label: optimizer_label.to_string(),
+        work: WorkCounters {
+            source_spikes: w.source_spikes,
+            synaptic_deliveries: w.synaptic_deliveries,
+            cell_updates: w.cell_updates,
+            plasticity_updates,
+        },
+        wall_secs: t0.elapsed().as_secs_f64(),
+        peak_rss_bytes: peak_rss_bytes(),
+    };
+    let outcome = CreditConditionOutcome {
         arm,
         accuracy: correct as f32 / split.test.len().max(1) as f32,
         activity_sparsity: Metrics::sparsity(active.min(population), population.max(1)),
-        n_params: graph.engine.edge_w.len(),
+        n_params,
         training_exposures,
         topology_fingerprint,
         initial_weight_fingerprint,
         split_fingerprint,
         exposure_fingerprint,
         test_weights_unchanged: weights_before_test == weights_after_test,
-    }
+    };
+    (outcome, budget)
 }
 
 fn parity_probe(config: &CreditConfig, seed: u64, split: &FrozenSplit) -> ForwardParityEvidence {
@@ -814,6 +890,7 @@ fn summarize_arm(
     positive_control_mean: f32,
     mean_activity_sparsity: f32,
     parity: &ForwardParityEvidence,
+    parity_report: &ParityReport,
 ) -> CreditArmSummary {
     let values: Vec<f32> = seeds
         .iter()
@@ -868,7 +945,8 @@ fn summarize_arm(
                 .collect::<Vec<_>>(),
         )
         .0;
-        crate::guards::decide_matched_verdict(
+        let scientific = !(config.quick || config.base.n_seeds < config.scientific_n_seeds);
+        let raw_verdict = crate::guards::decide_matched_verdict(
             gradient_mean,
             mean_accuracy,
             gap_closed_lower_95,
@@ -878,8 +956,9 @@ fn summarize_arm(
             dense_mean,
             config.base.g2_min_accuracy,
             config.base.g2_min_gap_closed,
-            config.quick || config.base.n_seeds < config.scientific_n_seeds,
-        )
+            !scientific,
+        );
+        ParityGuard::enforce_g2_verdict(parity_report, raw_verdict, scientific)
     };
     CreditArmSummary {
         arm,
