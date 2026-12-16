@@ -1254,4 +1254,54 @@ mod tests {
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
     }
+
+    #[test]
+    fn pruned_edges_do_not_regrow_under_three_factor_updates() {
+        use crate::pruning::{prune, PruningStrategy};
+        use binn_core::Csr;
+
+        // Cell 0 connects to cells 1 and 2; edge 0->1 is weak (0.1), edge 0->2 is strong (0.8).
+        let conn = Csr::from_adjacency(&[vec![1, 2], vec![], vec![]]);
+        let mut eng = Engine::with_cells(3);
+        eng.set_connectivity(conn, vec![0.1, 0.8]);
+
+        let mut learner = ThreeFactor::new(0.25, 0.0, 30.0);
+
+        // Prune 50% by magnitude -> removes 0->1, retains 0->2.
+        let report = prune(
+            &mut eng,
+            PruningStrategy::Magnitude,
+            0.5,
+            0,
+            Some(learner.tau_e),
+        );
+        assert_eq!(report.pruned, 1);
+        assert_eq!(report.active_after, 1);
+        assert_eq!(eng.conn.nnz(), 1);
+        assert_eq!(eng.conn_rev.nnz(), 1);
+        assert_eq!(eng.conn.row_cols(0), &[2]);
+
+        // Drive pre=0 followed by both post=1 (pruned) and post=2 (kept) with positive reward.
+        eng.force_spike(0, 10);
+        eng.step_until(10);
+        eng.force_spike(1, 15);
+        eng.force_spike(2, 15);
+        eng.step_until(15);
+
+        let w_before = eng.edge_w[0];
+        let applied = learner.update_counted(&mut eng, Modulators::reward(1.0));
+        assert_eq!(applied, 1, "only the 1 surviving edge should be updated");
+        assert_eq!(eng.conn.nnz(), 1);
+        assert_eq!(eng.conn_rev.nnz(), 1);
+        assert_eq!(eng.edge_w.len(), 1);
+        assert_eq!(eng.syn.len(), 1);
+        assert!(
+            eng.conn_rev.incoming(1).next().is_none(),
+            "pruned postsynaptic cell 1 must have zero incoming CSC edges"
+        );
+        assert!(
+            eng.edge_w[0] > w_before,
+            "surviving edge 0->2 should potentiate under reward"
+        );
+    }
 }

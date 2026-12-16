@@ -16,7 +16,8 @@ use binn_engine::{
 use binn_lab::mean;
 use binn_learn::{
     prune, replay_schedule, ConsolidationBudget, ConsolidationMode, ExactReplayBuffer,
-    GenerativeReplay, PruningStrategy, ReplayItem, ReplaySource, SleepConsolidationLearner,
+    GenerativeReplay, PostSynapticCredit, PruningStrategy, ReplayItem, ReplaySource,
+    SleepConsolidationLearner, ThreeFactor,
 };
 
 const G2_HASH: &str = "c1-118207fbc3eaba53";
@@ -282,6 +283,11 @@ fn probe_items(stream: &ClassIncrementalStream, class: u32) -> Vec<ReplayItem> {
         .collect()
 }
 
+const U22_N_FEATURES: usize = 16;
+const U22_N_CLASSES: usize = 4;
+const U22_N_CELLS: usize = U22_N_FEATURES + U22_N_CLASSES;
+const U22_TAU_E: f32 = 40.0;
+
 fn pruning_note(quick: bool) -> String {
     let strategies = [
         PruningStrategy::Magnitude,
@@ -289,47 +295,107 @@ fn pruning_note(quick: bool) -> String {
         PruningStrategy::Eligibility,
         PruningStrategy::Random,
     ];
+    let train_trials = if quick { 60 } else { 180 };
+    let recover_trials = if quick { 40 } else { 120 };
+    let eval_trials = if quick { 80 } else { 200 };
+
     let mut rows = String::new();
     for strategy in strategies {
-        let mut engine = classification_engine(0x2200);
-        let before = classifier_accuracy(&engine, 200, 0x2201);
-        let report = prune(&mut engine, strategy, 0.5, 0x2202);
-        let after = classifier_accuracy(&engine, 200, 0x2201);
-        recover_classifier(&mut engine, if quick { 80 } else { 400 }, 0x2203);
-        let recovered = classifier_accuracy(&engine, 200, 0x2201);
-        let old_after_recovery = classifier_accuracy_classes(&engine, 200, 0x2204, &[0, 1]);
+        let mut engine = build_spiking_u22_engine(0x2200);
+        let mut learner = ThreeFactor::new(0.05, 0.005, U22_TAU_E);
+
+        // Stage 1: train classes 0 & 1 earlier, then classes 2 & 3 later so
+        // synapse recency and lazily decayed eligibility diverge across classes.
+        let mut total_spikes = 0u64;
+        let mut total_cell_ticks = 0u64;
+        let (sp1, ct1) =
+            train_spiking_classifier(&mut engine, &mut learner, train_trials / 2, 0x2201, &[0, 1]);
+        let (sp2, ct2) = train_spiking_classifier(
+            &mut engine,
+            &mut learner,
+            train_trials - train_trials / 2,
+            0x2205,
+            &[2, 3],
+        );
+        total_spikes += sp1 + sp2;
+        total_cell_ticks += ct1 + ct2;
+
+        let (before, sp_b, ct_b) =
+            spiking_accuracy_classes(&engine, eval_trials, 0x2206, &[0, 1, 2, 3]);
+        total_spikes += sp_b;
+        total_cell_ticks += ct_b;
+
+        let report = prune(&mut engine, strategy, 0.5, 0x2202, Some(learner.tau_e));
+        assert_eq!(engine.conn.nnz(), report.active_after);
+        assert_eq!(engine.conn_rev.nnz(), report.active_after);
+
+        let (after, sp_a, ct_a) =
+            spiking_accuracy_classes(&engine, eval_trials, 0x2206, &[0, 1, 2, 3]);
+        total_spikes += sp_a;
+        total_cell_ticks += ct_a;
+
+        // Recovery runs ThreeFactor on the compacted topology; pruned edges cannot regrow.
+        let (sp_r, ct_r) = train_spiking_classifier(
+            &mut engine,
+            &mut learner,
+            recover_trials,
+            0x2203,
+            &[0, 1, 2, 3],
+        );
+        assert_eq!(engine.conn.nnz(), report.active_after);
+        assert_eq!(engine.conn_rev.nnz(), report.active_after);
+        total_spikes += sp_r;
+        total_cell_ticks += ct_r;
+
+        let (recovered, sp_rec, ct_rec) =
+            spiking_accuracy_classes(&engine, eval_trials, 0x2206, &[0, 1, 2, 3]);
+        let (old_after_recovery, sp_old, ct_old) =
+            spiking_accuracy_classes(&engine, eval_trials, 0x2204, &[0, 1]);
+        total_spikes += sp_rec + sp_old;
+        total_cell_ticks += ct_rec + ct_old;
+
+        let activity_sparsity = if total_cell_ticks == 0 {
+            1.0
+        } else {
+            (1.0 - (total_spikes as f64 / total_cell_ticks as f64)).clamp(0.0, 1.0) as f32
+        };
+
         rows.push_str(&format!(
-            "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {:.3} |\n",
+            "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {} | {:.3} | {:.4} |\n",
             strategy.as_str(),
             before,
             after,
             recovered,
             old_after_recovery,
-            report.realized_sparsity
+            engine.conn.nnz(),
+            report.realized_sparsity,
+            activity_sparsity,
         ));
     }
     format!(
         "# U22 — active forgetting / synaptic pruning\n\n\
          **Exploratory post-G2 override.** `{G2_HASH}` remains a FAIL.\n\n\
          - schedule: {}\n- matched target sparsity: 0.50\n\
-         - recovery uses local reward-modulated regrowth on the unchanged CSR topology\n\n\
-         | rule | accuracy before | after prune | after recovery | old-class retention | realized sparsity |\n\
-         |---|---:|---:|---:|---:|---:|\n{rows}\n\
-         Magnitude, age, eligibility, and random pruning receive the exact same \
-         edge budget. The table exposes recovery, interference on old classes, \
-         and retained active capacity; no rule is selected post hoc.\n",
-        if quick { "PILOT" } else { "scientific" }
+         - spiking `Engine` + `ThreeFactor` plasticity (`tau_e = {:.1}`), ChaCha12 seeded (GC3)\n\
+         - pruning compacts CSR and CSC topology so pruned edges cannot regrow during recovery\n\n\
+         | rule | accuracy before | after prune | after recovery | old-class retention | compacted nnz | realized sparsity | activity sparsity |\n\
+         |---|---:|---:|---:|---:|---:|---:|---:|\n{rows}\n\
+         Magnitude, age, eligibility (decayed to `engine.time()`), and random pruning \
+         receive the exact same edge budget on the compacted CSR/CSC topology. The table \
+         exposes recovery, interference on old classes, compacted edge count, and \
+         activity sparsity (GC7); no rule is selected post hoc.\n",
+        if quick { "PILOT" } else { "scientific" },
+        U22_TAU_E,
     )
 }
 
-fn classification_engine(seed: u64) -> Engine {
-    let n_features = 16usize;
-    let n_classes = 4usize;
-    let n_cells = n_features + n_classes;
-    let rows: Vec<Vec<u32>> = (0..n_cells)
+fn build_spiking_u22_engine(seed: u64) -> Engine {
+    let rows: Vec<Vec<u32>> = (0..U22_N_CELLS)
         .map(|pre| {
-            if pre < n_features {
-                (n_features..n_cells).map(|post| post as u32).collect()
+            if pre < U22_N_FEATURES {
+                (U22_N_FEATURES..U22_N_CELLS)
+                    .map(|post| post as u32)
+                    .collect()
             } else {
                 Vec::new()
             }
@@ -338,78 +404,140 @@ fn classification_engine(seed: u64) -> Engine {
     let conn = Csr::from_adjacency(&rows);
     let mut rng = Rng::new(seed);
     let mut weights = Vec::with_capacity(conn.nnz());
-    for feature in 0..n_features {
-        for class in 0..n_classes {
-            let relevant = feature % n_classes == class;
-            weights.push(if relevant { 0.8 } else { 0.08 } + rng.next_f32() * 0.02);
-        }
+    for _ in 0..conn.nnz() {
+        weights.push(0.15 + rng.next_f32() * 0.15);
     }
-    let mut engine = Engine::with_cells(n_cells);
+    let mut engine = Engine::with_cells(U22_N_CELLS);
     engine.set_connectivity(conn, weights);
-    for (i, synapse) in engine.syn.as_mut_slice().iter_mut().enumerate() {
-        synapse.eligibility = engine.edge_w[i];
-        synapse.last_elig_update = i as u64;
-    }
     engine
 }
 
 fn draw_classification(rng: &mut Rng, label: usize) -> Vec<f32> {
-    (0..16)
+    (0..U22_N_FEATURES)
         .map(|feature| {
-            let prototype = if feature % 4 == label { 0.9 } else { 0.1 };
-            (0.9 * prototype + 0.1 * rng.next_f32()).clamp(0.0, 1.0)
+            let prototype = if feature % U22_N_CLASSES == label {
+                0.85
+            } else {
+                0.15
+            };
+            (0.75 * prototype + 0.25 * rng.next_f32()).clamp(0.0, 1.0)
         })
         .collect()
 }
 
-fn predict_engine(engine: &Engine, features: &[f32]) -> usize {
-    (0..4)
-        .max_by(|&a, &b| {
-            let score = |class: usize| {
-                (0..16)
-                    .map(|feature| engine.edge_w[feature * 4 + class] * features[feature])
-                    .sum::<f32>()
-            };
-            score(a)
-                .partial_cmp(&score(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .unwrap_or(0)
-}
-
-fn classifier_accuracy(engine: &Engine, n: usize, seed: u64) -> f32 {
-    classifier_accuracy_classes(engine, n, seed, &[0, 1, 2, 3])
-}
-
-fn classifier_accuracy_classes(engine: &Engine, n: usize, seed: u64, classes: &[usize]) -> f32 {
-    let mut rng = Rng::new(seed);
-    let correct = (0..n)
-        .filter(|i| {
-            let label = classes[*i % classes.len()];
-            predict_engine(engine, &draw_classification(&mut rng, label)) == label
-        })
-        .count();
-    correct as f32 / n as f32
-}
-
-fn recover_classifier(engine: &mut Engine, n: usize, seed: u64) {
-    let mut rng = Rng::new(seed);
-    for i in 0..n {
-        let label = i % 4;
-        let features = draw_classification(&mut rng, label);
-        let prediction = predict_engine(engine, &features);
-        for (feature, &value) in features.iter().enumerate() {
-            let reward = 0.04 * value;
-            let correct_edge = feature * 4 + label;
-            engine.edge_w[correct_edge] += reward;
-            engine.syn.get_mut(correct_edge).expect("edge").weight = engine.edge_w[correct_edge];
-            if prediction != label {
-                let wrong_edge = feature * 4 + prediction;
-                engine.edge_w[wrong_edge] -= reward;
-                engine.syn.get_mut(wrong_edge).expect("edge").weight = engine.edge_w[wrong_edge];
+fn csr_class_scores(engine: &Engine, features: &[f32]) -> [f32; U22_N_CLASSES] {
+    let mut scores = [0.0f32; U22_N_CLASSES];
+    for (feature, &val) in features.iter().enumerate().take(U22_N_FEATURES) {
+        let start = engine.conn.row_ptr[feature] as usize;
+        let end = engine.conn.row_ptr[feature + 1] as usize;
+        for edge in start..end {
+            let post = engine.conn.col[edge] as usize;
+            if (U22_N_FEATURES..U22_N_CELLS).contains(&post) {
+                scores[post - U22_N_FEATURES] += engine.edge_w[edge] * val;
             }
         }
     }
+    scores
+}
+
+fn run_spiking_trial(engine: &mut Engine, features: &[f32], t0: u64) -> (usize, u64) {
+    for (feature, &val) in features.iter().enumerate().take(U22_N_FEATURES) {
+        if val >= 0.45 {
+            let offset = if val >= 0.72 { 1 } else { 3 };
+            engine.force_spike(feature as u32, t0 + offset);
+        }
+    }
+    let produced = engine.step_until(t0 + 6);
+    let mut class_spikes = [0u32; U22_N_CLASSES];
+    for sp in produced.as_slice() {
+        let cell = sp.cell as usize;
+        if (U22_N_FEATURES..U22_N_CELLS).contains(&cell) {
+            class_spikes[cell - U22_N_FEATURES] += 1;
+        }
+    }
+    let fallback_scores = csr_class_scores(engine, features);
+    let pred = (0..U22_N_CLASSES)
+        .max_by(|&a, &b| {
+            class_spikes[a]
+                .cmp(&class_spikes[b])
+                .then_with(|| {
+                    engine
+                        .cell((U22_N_FEATURES + a) as u32)
+                        .v
+                        .partial_cmp(&engine.cell((U22_N_FEATURES + b) as u32).v)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| {
+                    fallback_scores[a]
+                        .partial_cmp(&fallback_scores[b])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| b.cmp(&a))
+        })
+        .unwrap_or(0);
+    (pred, produced.len() as u64)
+}
+
+fn train_spiking_classifier(
+    engine: &mut Engine,
+    learner: &mut ThreeFactor,
+    n_trials: usize,
+    seed: u64,
+    classes: &[usize],
+) -> (u64, u64) {
+    let mut rng = Rng::new(seed);
+    let mut total_spikes = 0u64;
+    let mut total_cell_ticks = 0u64;
+    for i in 0..n_trials {
+        let label = classes[i % classes.len()];
+        let features = draw_classification(&mut rng, label);
+        let t0 = engine.time() + 1;
+        let (pred, fwd_spikes) = run_spiking_trial(engine, &features, t0);
+        // Teacher spike on the target class cell drives pre-before-post STDP.
+        engine.force_spike((U22_N_FEATURES + label) as u32, t0 + 7);
+        let teach_log = engine.step_until(t0 + 10);
+        total_spikes += fwd_spikes + teach_log.len() as u64;
+        total_cell_ticks += (U22_N_CELLS as u64) * 10;
+
+        let mut credit = PostSynapticCredit::zeros(U22_N_CELLS);
+        credit.set((U22_N_FEATURES + label) as u32, 1.0);
+        if pred != label {
+            credit.set((U22_N_FEATURES + pred) as u32, -0.6);
+        }
+        let _ = learner.update_with_credit_counted(engine, &credit);
+
+        // Allow membrane voltages to relax before the next trial while advancing time.
+        let rest_log = engine.step_until(t0 + 16);
+        total_spikes += rest_log.len() as u64;
+        total_cell_ticks += (U22_N_CELLS as u64) * 6;
+    }
+    (total_spikes, total_cell_ticks)
+}
+
+fn spiking_accuracy_classes(
+    engine: &Engine,
+    n: usize,
+    seed: u64,
+    classes: &[usize],
+) -> (f32, u64, u64) {
+    let mut eval = Engine::with_cells(engine.num_cells());
+    eval.set_connectivity(engine.conn.clone(), engine.edge_w.clone());
+    let mut rng = Rng::new(seed);
+    let mut correct = 0usize;
+    let mut total_spikes = 0u64;
+    let mut total_cell_ticks = 0u64;
+    for i in 0..n {
+        let label = classes[i % classes.len()];
+        let features = draw_classification(&mut rng, label);
+        eval.reset_state();
+        let (pred, sp) = run_spiking_trial(&mut eval, &features, 0);
+        total_spikes += sp;
+        total_cell_ticks += (U22_N_CELLS as u64) * 6;
+        if pred == label {
+            correct += 1;
+        }
+    }
+    (correct as f32 / n as f32, total_spikes, total_cell_ticks)
 }
 
 fn resting_note(quick: bool) -> String {

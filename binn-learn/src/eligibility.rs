@@ -190,8 +190,9 @@ impl DualEligibility {
         } else {
             0.0
         };
-        let fast_decayed = decay(syn.eligibility, dt, self.tau_fast);
+        let fast_decayed = decay(syn.elig_fast, dt, self.tau_fast);
         let slow_decayed = decay(syn.elig_slow, dt, self.tau_slow);
+        syn.elig_fast = fast_decayed;
         syn.elig_slow = slow_decayed;
         syn.eligibility = self.alpha * fast_decayed + (1.0 - self.alpha) * slow_decayed;
         syn.last_elig_update = t;
@@ -207,8 +208,9 @@ impl DualEligibility {
     pub fn add_stdp(&self, syn: &mut Synapse, t_pre: Tick, t_post: Tick) {
         let dt = t_post as f32 - t_pre as f32;
         let stdp_val = stdp(dt);
-        syn.eligibility += stdp_val;
+        syn.elig_fast += stdp_val;
         syn.elig_slow += stdp_val;
+        syn.eligibility = self.alpha * syn.elig_fast + (1.0 - self.alpha) * syn.elig_slow;
     }
 }
 
@@ -335,7 +337,7 @@ mod tests {
     fn dual_eligibility_combines_traces() {
         let de = DualEligibility::new(10.0, 100.0, 0.5);
         let mut syn = Synapse::new(0.5, 1);
-        syn.eligibility = 1.0;
+        syn.elig_fast = 1.0;
         syn.elig_slow = 1.0;
         syn.last_elig_update = 0;
 
@@ -345,6 +347,7 @@ mod tests {
         let expected_slow = decay(1.0, 10.0, 100.0);
         let expected_combined = 0.5 * expected_fast + 0.5 * expected_slow;
 
+        assert!((syn.elig_fast - expected_fast).abs() < 1e-6);
         assert!((syn.elig_slow - expected_slow).abs() < 1e-6);
         assert!((syn.eligibility - expected_combined).abs() < 1e-6);
     }
@@ -353,14 +356,46 @@ mod tests {
     fn dual_eligibility_adds_stdp_to_both() {
         let de = DualEligibility::new(10.0, 100.0, 0.5);
         let mut syn = Synapse::new(0.5, 1);
-        syn.eligibility = 0.0;
+        syn.elig_fast = 0.0;
         syn.elig_slow = 0.0;
 
         de.add_stdp(&mut syn, 10, 15); // pre before post -> dt = 5
 
         let expected = stdp(5.0);
-        assert!((syn.eligibility - expected).abs() < 1e-6);
+        assert!((syn.elig_fast - expected).abs() < 1e-6);
         assert!((syn.elig_slow - expected).abs() < 1e-6);
+        assert!((syn.eligibility - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dual_eligibility_decay_to_is_idempotent_and_semigroup_consistent() {
+        let de = DualEligibility::new(10.0, 100.0, 0.6);
+
+        // Repeated calls at the same tick must be exact no-ops.
+        let mut syn_repeat = Synapse::new(0.5, 1);
+        de.add_stdp(&mut syn_repeat, 0, 5);
+        syn_repeat.last_elig_update = 5;
+        de.decay_to(&mut syn_repeat, 25);
+        let once_fast = syn_repeat.elig_fast;
+        let once_slow = syn_repeat.elig_slow;
+        let once_blend = syn_repeat.eligibility;
+        de.decay_to(&mut syn_repeat, 25);
+        de.decay_to(&mut syn_repeat, 25);
+        assert_eq!(syn_repeat.elig_fast.to_bits(), once_fast.to_bits());
+        assert_eq!(syn_repeat.elig_slow.to_bits(), once_slow.to_bits());
+        assert_eq!(syn_repeat.eligibility.to_bits(), once_blend.to_bits());
+
+        // Splitting decay across intermediate ticks must match a single jump.
+        let mut syn_split = Synapse::new(0.5, 1);
+        de.add_stdp(&mut syn_split, 0, 5);
+        syn_split.last_elig_update = 5;
+        de.decay_to(&mut syn_split, 11);
+        de.decay_to(&mut syn_split, 18);
+        de.decay_to(&mut syn_split, 25);
+
+        assert!((syn_split.elig_fast - once_fast).abs() < 1e-6);
+        assert!((syn_split.elig_slow - once_slow).abs() < 1e-6);
+        assert!((syn_split.eligibility - once_blend).abs() < 1e-6);
     }
 
     #[test]
@@ -445,6 +480,7 @@ mod tests {
         dsyn.last_elig_update = 5;
         dual.decay_to(&mut dsyn, 99);
         assert_eq!(dsyn.eligibility.to_bits(), 0.0f32.to_bits());
+        assert_eq!(dsyn.elig_fast.to_bits(), 0.0f32.to_bits());
         assert_eq!(dsyn.elig_slow.to_bits(), 0.0f32.to_bits());
         assert_eq!(dsyn.last_elig_update, 99);
     }
