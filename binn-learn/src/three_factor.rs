@@ -27,6 +27,7 @@
 use binn_core::{Csc, Csr, Tick};
 use binn_engine::{CellId, Engine};
 
+use crate::delay_plasticity::DelayPlasticity;
 use crate::eligibility::{self, Eligibility};
 use crate::modulators::Modulators;
 use crate::CreditSignal;
@@ -74,6 +75,8 @@ pub struct ThreeFactor {
     last_spike: Vec<Option<Tick>>,
     /// Near-miss events to fold into the next absorb, then drained.
     pending_candidates: Vec<CandidateSpike>,
+    /// Optional per-synapse continuous latent delay plasticity (`O(edges)`).
+    delay_plasticity: Option<DelayPlasticity>,
 }
 
 impl ThreeFactor {
@@ -90,7 +93,27 @@ impl ThreeFactor {
             spike_cursor: 0,
             last_spike: Vec::new(),
             pending_candidates: Vec::new(),
+            delay_plasticity: None,
         }
+    }
+
+    /// Attach continuous latent per-synapse delay plasticity.
+    #[inline]
+    pub fn with_delay_plasticity(mut self, delay_plasticity: DelayPlasticity) -> Self {
+        self.delay_plasticity = Some(delay_plasticity);
+        self
+    }
+
+    /// Borrow attached delay plasticity state, if any.
+    #[inline]
+    pub fn delay_plasticity(&self) -> Option<&DelayPlasticity> {
+        self.delay_plasticity.as_ref()
+    }
+
+    /// Mutably borrow attached delay plasticity state, if any.
+    #[inline]
+    pub fn delay_plasticity_mut(&mut self) -> Option<&mut DelayPlasticity> {
+        self.delay_plasticity.as_mut()
     }
 
     /// Ablation: ignore eligibility (`e ≡ 0`).
@@ -112,6 +135,10 @@ impl ThreeFactor {
         std::mem::size_of::<Self>()
             + self.last_spike.capacity() * std::mem::size_of::<Option<Tick>>()
             + self.pending_candidates.capacity() * std::mem::size_of::<CandidateSpike>()
+            + self
+                .delay_plasticity
+                .as_ref()
+                .map_or(0, DelayPlasticity::resident_bytes)
     }
 
     /// Number of cells tracked by the last-spike table.
@@ -142,6 +169,9 @@ impl ThreeFactor {
         self.reset_pairing_state();
         self.spike_cursor = 0;
         self.last_update = 0;
+        if let Some(dp) = &mut self.delay_plasticity {
+            dp.reset_timestamps();
+        }
     }
 
     /// Queue near-miss events for the next absorb, which drains them.
@@ -193,6 +223,10 @@ impl ThreeFactor {
 
         if self.pending_candidates.is_empty() {
             let (spike_log, conn, conn_rev, syn) = engine.spikes_and_topology_with_syn_mut();
+            let mut delay_dp = self.delay_plasticity.as_mut().filter(|dp| dp.eta_d > 0.0);
+            if let Some(dp) = delay_dp.as_deref_mut() {
+                dp.sync_len(syn);
+            }
             let spikes = spike_log.as_slice();
             if self.spike_cursor > spikes.len() {
                 self.spike_cursor = 0;
@@ -207,6 +241,7 @@ impl ThreeFactor {
                         conn_rev,
                         &mut self.last_spike,
                         &elig,
+                        delay_dp.as_deref_mut(),
                         sp.cell,
                         sp.t,
                     );
@@ -217,7 +252,16 @@ impl ThreeFactor {
                 tail.iter().map(|sp| (sp.cell, sp.t)).collect();
             new_spikes.sort_by_key(|&(_, t)| t);
             for (cell, t) in new_spikes {
-                apply_spike_stdp(syn, conn, conn_rev, &mut self.last_spike, &elig, cell, t);
+                apply_spike_stdp(
+                    syn,
+                    conn,
+                    conn_rev,
+                    &mut self.last_spike,
+                    &elig,
+                    delay_dp.as_deref_mut(),
+                    cell,
+                    t,
+                );
             }
             return;
         }
@@ -235,6 +279,10 @@ impl ThreeFactor {
         new_spikes.sort_by_key(|&(_, t)| t);
         self.spike_cursor = spikes.len();
         let (_, conn, conn_rev, syn) = engine.spikes_and_topology_with_syn_mut();
+        let mut delay_dp = self.delay_plasticity.as_mut().filter(|dp| dp.eta_d > 0.0);
+        if let Some(dp) = delay_dp.as_deref_mut() {
+            dp.sync_len(syn);
+        }
 
         // Near-miss deposits are interleaved into the same chronological stream
         // rather than appended after it. `Eligibility::decay_to` rewinds a
@@ -259,9 +307,27 @@ impl ThreeFactor {
 
         for (t, is_candidate, cell, scale) in events {
             if is_candidate == 0 {
-                apply_spike_stdp(syn, conn, conn_rev, &mut self.last_spike, &elig, cell, t);
+                apply_spike_stdp(
+                    syn,
+                    conn,
+                    conn_rev,
+                    &mut self.last_spike,
+                    &elig,
+                    delay_dp.as_deref_mut(),
+                    cell,
+                    t,
+                );
             } else {
-                apply_candidate_stdp(syn, conn_rev, &self.last_spike, &elig, cell, t, scale);
+                apply_candidate_stdp(
+                    syn,
+                    conn_rev,
+                    &self.last_spike,
+                    &elig,
+                    delay_dp.as_deref_mut(),
+                    cell,
+                    t,
+                    scale,
+                );
             }
         }
         self.pending_candidates.clear();
@@ -379,6 +445,11 @@ impl ThreeFactor {
         let now = engine.time();
         self.absorb_spikes(engine);
         let n = self.apply_weights(engine, signal, now);
+        if let Some(dp) = &mut self.delay_plasticity {
+            if self.use_eligibility && dp.eta_d > 0.0 {
+                let _ = dp.apply(engine, signal, self.use_modulator, now);
+            }
+        }
         self.last_update = now;
         n
     }
@@ -400,13 +471,14 @@ impl Learner for ThreeFactor {
     }
 }
 
-#[allow(clippy::needless_range_loop)]
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 fn apply_spike_stdp(
     syns: &mut binn_engine::Synapses,
     conn: &Csr,
     conn_rev: &Csc,
     last_spike: &mut [Option<Tick>],
     elig: &Eligibility,
+    mut delay_dp: Option<&mut DelayPlasticity>,
     cell: CellId,
     t: Tick,
 ) {
@@ -423,16 +495,27 @@ fn apply_spike_stdp(
                 let syn = &mut items[e];
                 elig.decay_to(syn, t);
                 if let Some(t_post) = last_spike[post] {
-                    syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
+                    let shift = syn.delay.saturating_sub(1);
+                    syn.eligibility +=
+                        eligibility::stdp(t_post as f32 - t.saturating_add(shift) as f32);
+                    if let Some(dp) = delay_dp.as_deref_mut() {
+                        dp.deposit_arrival_stdp(e, t, t_post, syn.delay, t, 1.0);
+                    }
                 }
             }
         }
         if c < conn_rev.ncols() {
             for (pre, edge) in conn_rev.incoming(c) {
-                let syn = &mut items[edge as usize];
+                let e = edge as usize;
+                let syn = &mut items[e];
                 elig.decay_to(syn, t);
                 if let Some(t_pre) = last_spike[pre as usize] {
-                    syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
+                    let shift = syn.delay.saturating_sub(1);
+                    syn.eligibility +=
+                        eligibility::stdp(t as f32 - t_pre.saturating_add(shift) as f32);
+                    if let Some(dp) = delay_dp.as_deref_mut() {
+                        dp.deposit_arrival_stdp(e, t_pre, t, syn.delay, t, 1.0);
+                    }
                 }
             }
         }
@@ -449,7 +532,13 @@ fn apply_spike_stdp(
             if let Some(t_post) = last_spike[post] {
                 let syn = syns.touch_elig(e);
                 elig.decay_to(syn, t);
-                syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
+                let syn_delay = syn.delay;
+                let shift = syn_delay.saturating_sub(1);
+                syn.eligibility +=
+                    eligibility::stdp(t_post as f32 - t.saturating_add(shift) as f32);
+                if let Some(dp) = delay_dp.as_deref_mut() {
+                    dp.deposit_arrival_stdp(e, t, t_post, syn_delay, t, 1.0);
+                }
             } else if syns.is_elig_dirty(e) {
                 let syn = syns.touch_elig(e);
                 elig.decay_to(syn, t);
@@ -466,7 +555,12 @@ fn apply_spike_stdp(
             if let Some(t_pre) = last_spike[pre as usize] {
                 let syn = syns.touch_elig(e);
                 elig.decay_to(syn, t);
-                syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
+                let syn_delay = syn.delay;
+                let shift = syn_delay.saturating_sub(1);
+                syn.eligibility += eligibility::stdp(t as f32 - t_pre.saturating_add(shift) as f32);
+                if let Some(dp) = delay_dp.as_deref_mut() {
+                    dp.deposit_arrival_stdp(e, t_pre, t, syn_delay, t, 1.0);
+                }
             } else if syns.is_elig_dirty(e) {
                 let syn = syns.touch_elig(e);
                 elig.decay_to(syn, t);
@@ -495,12 +589,13 @@ fn apply_spike_stdp(
 ///
 /// What remains is exactly the counterfactual question: of the inputs that
 /// arrived, which ones would have been responsible had this cell won?
-#[allow(clippy::needless_range_loop)]
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 fn apply_candidate_stdp(
     syns: &mut binn_engine::Synapses,
     conn_rev: &Csc,
     last_spike: &[Option<Tick>],
     elig: &Eligibility,
+    mut delay_dp: Option<&mut DelayPlasticity>,
     cell: CellId,
     t: Tick,
     scale: f32,
@@ -513,10 +608,16 @@ fn apply_candidate_stdp(
     if syns.is_all_elig_dirty() {
         let items = syns.as_mut_slice_for_all_dirty_elig();
         for (pre, edge) in conn_rev.incoming(c) {
-            let syn = &mut items[edge as usize];
+            let e = edge as usize;
+            let syn = &mut items[e];
             elig.decay_to(syn, t);
             if let Some(t_pre) = last_spike[pre as usize] {
-                syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
+                let shift = syn.delay.saturating_sub(1);
+                syn.eligibility +=
+                    scale * eligibility::stdp(t as f32 - t_pre.saturating_add(shift) as f32);
+                if let Some(dp) = delay_dp.as_deref_mut() {
+                    dp.deposit_arrival_stdp(e, t_pre, t, syn.delay, t, scale);
+                }
             }
         }
         return;
@@ -526,7 +627,13 @@ fn apply_candidate_stdp(
         if let Some(t_pre) = last_spike[pre as usize] {
             let syn = syns.touch_elig(e);
             elig.decay_to(syn, t);
-            syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
+            let syn_delay = syn.delay;
+            let shift = syn_delay.saturating_sub(1);
+            syn.eligibility +=
+                scale * eligibility::stdp(t as f32 - t_pre.saturating_add(shift) as f32);
+            if let Some(dp) = delay_dp.as_deref_mut() {
+                dp.deposit_arrival_stdp(e, t_pre, t, syn_delay, t, scale);
+            }
         } else if syns.is_elig_dirty(e) {
             let syn = syns.touch_elig(e);
             elig.decay_to(syn, t);
@@ -1253,5 +1360,139 @@ mod tests {
         learner.apply_weights(&mut fast_nan, &nan_mod, 25);
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
+    }
+
+    #[test]
+    fn delay_plasticity_aligns_synapse_delay_monotonically_toward_target() {
+        // Synapse initialized at delay = 2 with target postsynaptic firing at t_pre + 8
+        // must increase latent_delay and Synapse::delay monotonically toward 8 under M > 0,
+        // and remain clamped inside [1, max_delay].
+        let max_delay = 12u64;
+        let mut eng = Engine::with_cells(2);
+        let conn = Csr::from_adjacency(&[vec![1], vec![]]);
+        // Small sub-threshold weight so only forced spikes occur at exact target times.
+        eng.set_connectivity_with_delays(conn, vec![0.1], vec![2]);
+
+        let dp = DelayPlasticity::from_synapses(&eng.syn, 0.5, 30.0, max_delay);
+        let mut learner = ThreeFactor::new(0.0, 0.0, 30.0).with_delay_plasticity(dp);
+
+        let mut prev_latent = 2.0f32;
+        let mut prev_delay = 2u64;
+        let mut t0 = 10u64;
+        for _ in 0..25 {
+            eng.force_spike(0, t0);
+            eng.force_spike(1, t0 + 8);
+            let _ = eng.step_until(t0 + 10);
+            learner.update(&mut eng, Modulators::reward(1.0));
+            // Isolate trials so residual trace doesn't overshoot the fixed point.
+            learner.reset_pairing_state();
+            if let Some(dp_mut) = learner.delay_plasticity_mut() {
+                dp_mut.zero_eligibilities();
+            }
+
+            let cur_latent = learner.delay_plasticity().expect("dp").latent_delays()[0];
+            let cur_delay = eng.syn.as_slice()[0].delay;
+            assert!(
+                cur_latent >= prev_latent - 1e-6,
+                "latent delay decreased unexpectedly: {prev_latent} -> {cur_latent}"
+            );
+            assert!(
+                cur_delay >= prev_delay,
+                "integer delay decreased unexpectedly: {prev_delay} -> {cur_delay}"
+            );
+            assert!(
+                (1..=max_delay).contains(&cur_delay),
+                "integer delay {cur_delay} escaped [1, {max_delay}]"
+            );
+            assert!(
+                (1.0..=(max_delay as f32)).contains(&cur_latent),
+                "latent delay {cur_latent} escaped [1.0, {max_delay}]"
+            );
+            assert_eq!(eng.max_synaptic_delay(), cur_delay);
+            prev_latent = cur_latent;
+            prev_delay = cur_delay;
+            t0 += 30;
+        }
+        assert_eq!(
+            eng.syn.as_slice()[0].delay,
+            8,
+            "synapse delay should converge to target 8 (latent={prev_latent})"
+        );
+    }
+
+    #[test]
+    fn delay_plasticity_clamps_within_bounds_at_both_ends() {
+        let max_delay = 5u64;
+        let mut eng = Engine::with_cells(2);
+        let conn = Csr::from_adjacency(&[vec![1], vec![]]);
+        eng.set_connectivity_with_delays(conn, vec![0.1], vec![4]);
+        let dp = DelayPlasticity::from_synapses(&eng.syn, 5.0, 30.0, max_delay);
+        let mut learner = ThreeFactor::new(0.0, 0.0, 30.0).with_delay_plasticity(dp);
+
+        // Push well above max_delay.
+        eng.force_spike(0, 10);
+        eng.force_spike(1, 25);
+        let _ = eng.step_until(30);
+        learner.update(&mut eng, Modulators::reward(10.0));
+        assert_eq!(eng.syn.as_slice()[0].delay, max_delay);
+        assert_eq!(
+            learner.delay_plasticity().expect("dp").latent_delays()[0],
+            max_delay as f32
+        );
+
+        // Now push well below 1 (pre arrives too late relative to post).
+        learner.reset_pairing_state();
+        learner
+            .delay_plasticity_mut()
+            .expect("dp")
+            .zero_eligibilities();
+        eng.force_spike(0, 50);
+        eng.force_spike(1, 51);
+        let _ = eng.step_until(60);
+        learner.update(&mut eng, Modulators::reward(10.0));
+        assert_eq!(eng.syn.as_slice()[0].delay, 1);
+        assert_eq!(
+            learner.delay_plasticity().expect("dp").latent_delays()[0],
+            1.0
+        );
+    }
+
+    #[test]
+    fn eta_d_zero_preserves_uniform_delay_fast_path_bit_for_bit() {
+        let mut base_eng = coincidence_engine(0.15);
+        let mut base_learner = ThreeFactor::new(0.25, 0.001, 30.0);
+
+        let mut dp_eng = coincidence_engine(0.15);
+        let dp = DelayPlasticity::new(0.0, 30.0, 16);
+        let mut dp_learner = ThreeFactor::new(0.25, 0.001, 30.0).with_delay_plasticity(dp);
+
+        for trial in 0..5u64 {
+            let t0 = 10 + trial * 25;
+            run_coincidence_trial(
+                &mut base_eng,
+                &mut base_learner,
+                Modulators::reward(1.0),
+                t0,
+            );
+            run_coincidence_trial(&mut dp_eng, &mut dp_learner, Modulators::reward(1.0), t0);
+            assert_eq!(
+                dp_eng.syn.uniform_delay(),
+                Some(1),
+                "eta_d = 0.0 must keep uniform_delay() == Some(1)"
+            );
+        }
+
+        let weight_bits =
+            |eng: &Engine| -> Vec<u32> { eng.edge_w.iter().map(|w| w.to_bits()).collect() };
+        let elig_bits = |eng: &Engine| -> Vec<u32> {
+            eng.syn
+                .as_slice()
+                .iter()
+                .map(|s| s.eligibility.to_bits())
+                .collect()
+        };
+        assert_eq!(base_eng.spikes(), dp_eng.spikes());
+        assert_eq!(weight_bits(&base_eng), weight_bits(&dp_eng));
+        assert_eq!(elig_bits(&base_eng), elig_bits(&dp_eng));
     }
 }

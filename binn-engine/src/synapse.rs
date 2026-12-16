@@ -343,6 +343,80 @@ impl Synapses {
         }
     }
 
+    /// Update one synapse delay while preserving `edge_w_synced` and maintaining
+    /// `uniform_delay` and `cached_max_delay`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `delay == 0` or `id >= self.len()`.
+    #[inline]
+    pub fn set_delay(&mut self, id: usize, delay: Tick) {
+        assert!(delay > 0, "Synapse delay must be >= 1 (got {delay})");
+        let n = self.items.len();
+        let syn = self.items.get_mut(id).expect("synapse index out of range");
+        let old_delay = syn.delay;
+        if old_delay == delay {
+            return;
+        }
+        syn.delay = delay;
+        if n == 1 {
+            self.uniform_delay = Some(delay);
+            self.cached_max_delay.store(delay, Ordering::Relaxed);
+            return;
+        }
+        if let Some(u) = self.uniform_delay {
+            if u != delay {
+                self.uniform_delay = None;
+            }
+        }
+        let cur_max = self.cached_max_delay.load(Ordering::Relaxed);
+        if cur_max != DIRTY_MAX_DELAY {
+            if delay > cur_max {
+                self.cached_max_delay.store(delay, Ordering::Relaxed);
+            } else if old_delay == cur_max {
+                self.cached_max_delay
+                    .store(DIRTY_MAX_DELAY, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Bulk-update every synapse delay while preserving `edge_w_synced` and
+    /// recomputing `uniform_delay` and `cached_max_delay` in a single pass.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `delays.len() != self.len()` or if any delay is `0`.
+    pub fn set_delays(&mut self, delays: &[Tick]) {
+        assert_eq!(
+            delays.len(),
+            self.items.len(),
+            "edge delays must align with synapses ({} vs {})",
+            delays.len(),
+            self.items.len()
+        );
+        for &delay in delays {
+            assert!(delay > 0, "Synapse delay must be >= 1 (got {delay})");
+        }
+        let Some(&first) = delays.first() else {
+            self.cached_max_delay.store(0, Ordering::Relaxed);
+            self.uniform_delay = None;
+            return;
+        };
+        let mut max_d = first;
+        let mut all_same = true;
+        for (syn, &delay) in self.items.iter_mut().zip(delays.iter()) {
+            syn.delay = delay;
+            if delay > max_d {
+                max_d = delay;
+            }
+            if delay != first {
+                all_same = false;
+            }
+        }
+        self.cached_max_delay.store(max_d, Ordering::Relaxed);
+        self.uniform_delay = if all_same { Some(first) } else { None };
+    }
+
     /// True when [`Synapse::weight`] has not been mutated through an unmirrored
     /// `&mut Synapse` slice since `Engine::edge_w` was last synchronized.
     #[inline]
@@ -444,6 +518,59 @@ impl Synapses {
             self.uniform_delay = Some(delay);
         }
     }
+
+    /// Rebuild one synapse per `(weight, delay)` pair (eligibility reset to zero).
+    ///
+    /// Index `i` matches CSR nnz order / `Engine::edge_w[i]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `weights.len() != delays.len()` or if any delay is `0`.
+    pub fn rebuild_from_weights_and_delays(&mut self, weights: &[f32], delays: &[Tick]) {
+        assert_eq!(
+            weights.len(),
+            delays.len(),
+            "edge delays must align with weights ({} vs {})",
+            delays.len(),
+            weights.len()
+        );
+        for &delay in delays {
+            assert!(delay > 0, "Synapse delay must be >= 1 (got {delay})");
+        }
+        self.items.clear();
+        self.items.reserve(weights.len());
+        let mut clean = true;
+        let mut max_d: Tick = 0;
+        let first = delays.first().copied();
+        let mut all_same = first.is_some();
+        for (&weight, &delay) in weights.iter().zip(delays.iter()) {
+            if !is_clean_finite_weight(weight) {
+                clean = false;
+            }
+            if delay > max_d {
+                max_d = delay;
+            }
+            if Some(delay) != first {
+                all_same = false;
+            }
+            self.items.push(Synapse {
+                weight,
+                delay,
+                eligibility: 0.0,
+                last_elig_update: 0,
+                elig_slow: 0.0,
+            });
+        }
+        self.edge_w_synced = true;
+        self.weights_clean_finite = clean;
+        self.dirty_elig_edges.clear();
+        self.elig_dirty_flag.clear();
+        self.elig_dirty_flag.resize(weights.len(), 0);
+        self.elig_all_dirty = false;
+        self.elig_floor_tick = 0;
+        self.cached_max_delay.store(max_d, Ordering::Relaxed);
+        self.uniform_delay = if all_same { first } else { None };
+    }
 }
 
 #[cfg(test)]
@@ -532,5 +659,73 @@ mod tests {
         s.flush_elig_floor_tick();
         assert_eq!(s.get(1).expect("syn 1").last_elig_update, 20);
         assert_eq!(s.get(3).expect("syn 3").last_elig_update, 20);
+    }
+
+    #[test]
+    fn synapse_size_remains_32_bytes() {
+        assert_eq!(std::mem::size_of::<Synapse>(), 32);
+    }
+
+    #[test]
+    #[should_panic(expected = "Synapse delay must be >= 1")]
+    fn set_delay_refuses_zero() {
+        let mut s = Synapses::new();
+        s.rebuild_from_weights(&[0.5, 0.25], 1);
+        s.set_delay(0, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "Synapse delay must be >= 1")]
+    fn rebuild_from_weights_and_delays_refuses_zero() {
+        let mut s = Synapses::new();
+        s.rebuild_from_weights_and_delays(&[0.5, 0.25], &[2, 0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "Synapse delay must be >= 1")]
+    fn set_delays_refuses_zero() {
+        let mut s = Synapses::new();
+        s.rebuild_from_weights(&[0.5, 0.25], 1);
+        s.set_delays(&[3, 0]);
+    }
+
+    #[test]
+    fn set_delay_and_bulk_helpers_preserve_edge_w_synced_and_caches() {
+        let mut s = Synapses::new();
+        s.rebuild_from_weights_and_delays(&[0.1, 0.2, 0.3], &[1, 1, 1]);
+        assert!(s.is_edge_w_synced());
+        assert_eq!(s.uniform_delay(), Some(1));
+        assert_eq!(s.max_delay(), 1);
+
+        // No-op write keeps uniform_delay intact.
+        s.set_delay(1, 1);
+        assert_eq!(s.uniform_delay(), Some(1));
+        assert_eq!(s.max_delay(), 1);
+        assert!(s.is_edge_w_synced());
+
+        // Heterogeneous update invalidates uniform_delay and updates max_delay without clearing edge_w_synced.
+        s.set_delay(1, 7);
+        assert_eq!(s.uniform_delay(), None);
+        assert_eq!(s.max_delay(), 7);
+        assert!(s.is_edge_w_synced());
+
+        // Shrinking the max-holding synapse recomputes max_delay accurately.
+        s.set_delay(2, 4);
+        assert_eq!(s.max_delay(), 7);
+        s.set_delay(1, 3);
+        assert_eq!(s.max_delay(), 4);
+        assert!(s.is_edge_w_synced());
+
+        // Bulk uniform update restores uniform_delay.
+        s.set_delays(&[5, 5, 5]);
+        assert_eq!(s.uniform_delay(), Some(5));
+        assert_eq!(s.max_delay(), 5);
+        assert!(s.is_edge_w_synced());
+
+        // Bulk heterogeneous update clears uniform_delay and updates max_delay.
+        s.set_delays(&[2, 9, 4]);
+        assert_eq!(s.uniform_delay(), None);
+        assert_eq!(s.max_delay(), 9);
+        assert!(s.is_edge_w_synced());
     }
 }

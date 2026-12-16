@@ -38,6 +38,35 @@ fn engine_step(c: &mut Criterion) {
             black_box(connected.max_synaptic_delay());
         });
     });
+
+    // Heterogeneous per-synapse delays (1..=16 ticks) on a 1,024-cell sparse graph.
+    let het_n = 1_024usize;
+    let mut het_rng = Rng::new(0xDE1A_7001);
+    let mut het_rows = Vec::with_capacity(het_n);
+    for _ in 0..het_n {
+        let mut r: Vec<u32> = (0..32).map(|_| het_rng.gen_index(het_n) as u32).collect();
+        r.sort_unstable();
+        r.dedup();
+        het_rows.push(r);
+    }
+    let het_csr = Csr::from_adjacency(&het_rows);
+    let het_nnz = het_csr.nnz();
+    let het_weights = vec![0.15f32; het_nnz];
+    let het_delays: Vec<u64> = (0..het_nnz)
+        .map(|_| (het_rng.gen_index(16) as u64) + 1)
+        .collect();
+    let mut het_engine = Engine::with_cells(het_n);
+    het_engine.set_connectivity_with_delays(het_csr, het_weights, het_delays);
+    group.throughput(Throughput::Elements(64));
+    group.bench_function("heterogeneous_delay_step_1024", |b| {
+        b.iter(|| {
+            het_engine.reset_state();
+            for cell in 0..64u32 {
+                het_engine.force_spike(cell, 1);
+            }
+            black_box(het_engine.step_until(32));
+        });
+    });
     group.finish();
 }
 

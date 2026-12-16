@@ -130,13 +130,57 @@ impl Engine {
         eng
     }
 
-    /// Install directed connectivity and per-edge weights.
+    /// Install directed connectivity and per-edge weights (uniform 1-tick delay).
     ///
     /// # Panics
     ///
     /// Panics if `weights.len() != conn.nnz()`, if `conn.nrows()` is neither `0`
     /// nor `num_cells()`, or if any column index is out of range.
     pub fn set_connectivity(&mut self, conn: Csr, weights: Vec<f32>) {
+        self.validate_connectivity(&conn, &weights);
+        self.conn_rev = Csc::from_csr(&conn);
+        self.conn = conn;
+        self.edge_w = weights;
+        // Keep synapse table (eligibility storage) aligned with CSR nnz order.
+        self.syn.rebuild_from_weights(&self.edge_w, 1);
+    }
+
+    /// Install directed connectivity with per-edge weights and per-edge delays.
+    ///
+    /// Every delay must be `>= 1` so `Engine::step_until` always terminates.
+    /// Maintains [`Synapses::uniform_delay`] and [`Synapses::max_delay`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `weights.len() != conn.nnz()`, `delays.len() != conn.nnz()`,
+    /// `conn.nrows()` is neither `0` nor `num_cells()`, any column index is out
+    /// of range, or any delay is `0`.
+    pub fn set_connectivity_with_delays(
+        &mut self,
+        conn: Csr,
+        weights: Vec<f32>,
+        delays: impl AsRef<[Tick]>,
+    ) {
+        let delays = delays.as_ref();
+        self.validate_connectivity(&conn, &weights);
+        assert_eq!(
+            delays.len(),
+            conn.nnz(),
+            "edge delays must align with CSR nnz ({} vs {})",
+            delays.len(),
+            conn.nnz()
+        );
+        for &d in delays {
+            assert!(d > 0, "Synapse delay must be >= 1 (got {d})");
+        }
+        self.conn_rev = Csc::from_csr(&conn);
+        self.conn = conn;
+        self.edge_w = weights;
+        self.syn
+            .rebuild_from_weights_and_delays(&self.edge_w, delays);
+    }
+
+    fn validate_connectivity(&self, conn: &Csr, weights: &[f32]) {
         assert_eq!(
             weights.len(),
             conn.nnz(),
@@ -156,11 +200,6 @@ impl Engine {
                 "connectivity column {c} out of range (n={n})"
             );
         }
-        self.conn_rev = Csc::from_csr(&conn);
-        self.conn = conn;
-        self.edge_w = weights;
-        // Keep synapse table (eligibility storage) aligned with CSR nnz order.
-        self.syn.rebuild_from_weights(&self.edge_w, 1);
     }
 
     /// Install connectivity with unit weights on every edge.
@@ -1143,5 +1182,48 @@ mod tests {
             assert_eq!(eng.cell(id).v.to_bits(), fresh.cell(id).v.to_bits());
             assert_eq!(eng.cell(id).theta.to_bits(), fresh.cell(id).theta.to_bits());
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "Synapse delay must be >= 1")]
+    fn set_connectivity_with_delays_refuses_zero_delay() {
+        let mut eng = Engine::with_cells(3);
+        let conn = Csr::from_adjacency(&[vec![1], vec![2], vec![]]);
+        eng.set_connectivity_with_delays(conn, vec![1.0, 1.0], vec![2, 0]);
+    }
+
+    #[test]
+    fn set_connectivity_with_delays_propagates_heterogeneous_delays() {
+        let mut eng = Engine::with_cells(3);
+        let conn = Csr::from_adjacency(&[vec![1], vec![2], vec![]]);
+        eng.set_connectivity_with_delays(conn, vec![1.0, 1.0], vec![2, 5]);
+        assert_eq!(eng.syn.uniform_delay(), None);
+        assert_eq!(eng.max_synaptic_delay(), 5);
+        assert!(eng.syn.is_edge_w_synced());
+
+        eng.force_spike(0, 4);
+        let produced = eng.step_until(20);
+        let observed: Vec<(Tick, CellId)> = produced.iter().map(|s| (s.t, s.cell)).collect();
+        assert_eq!(observed, vec![(4, 0), (6, 1), (11, 2)]);
+    }
+
+    #[test]
+    fn set_connectivity_with_uniform_one_delays_matches_fast_path() {
+        let conn = Csr::from_adjacency(&[vec![1, 2], vec![2], vec![]]);
+        let weights = vec![0.8, 0.5, 0.9];
+
+        let mut base = Engine::with_cells(3);
+        base.set_connectivity(conn.clone(), weights.clone());
+        base.force_spike(0, 3);
+        let log_base = base.step_until(15);
+
+        let mut explicit = Engine::with_cells(3);
+        explicit.set_connectivity_with_delays(conn, weights, vec![1, 1, 1]);
+        assert_eq!(explicit.syn.uniform_delay(), Some(1));
+        assert_eq!(explicit.max_synaptic_delay(), 1);
+        explicit.force_spike(0, 3);
+        let log_explicit = explicit.step_until(15);
+
+        assert_eq!(log_base, log_explicit);
     }
 }
