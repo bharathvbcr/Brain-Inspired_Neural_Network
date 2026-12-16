@@ -2,6 +2,8 @@
 //!
 //! Nothing in this crate belongs in a teacher-free deployment binary.
 
+#![deny(unsafe_code)]
+
 pub mod benchmark;
 pub mod diagnostics;
 pub mod distill;
@@ -24,9 +26,10 @@ pub use production_diagnostics::{
     run_production_diagnostics, ProductionDiagnosticArm, ProductionDiagnosticConfig,
     ProductionDiagnosticReport, PRODUCTION_DIAGNOSTIC_PROTOCOL_VERSION,
 };
-pub use protocol::{HybridProtocol, HYBRID_PROTOCOL_VERSION};
+pub use protocol::{HybridProtocol, HYBRID_PROTOCOL_VERSION, HYBRID_V4_DEV_SEED_MASTER};
 pub use teacher::{
-    SparseTerminalModel, TeacherTargets, TerminalTeacher, TerminalTrace, TerminalTraceTeacher,
+    FeedbackAlignmentProjector, LocalAuxiliaryTeacher, SparseTerminalModel, TeacherTargets,
+    TerminalTeacher, TerminalTrace, TerminalTraceTeacher,
 };
 pub use temperature_ablation::{
     run_temperature_ablation, AblationVariant, ConnectivityPattern, TemperatureAblationConfig,

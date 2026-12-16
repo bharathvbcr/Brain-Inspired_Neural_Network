@@ -125,6 +125,9 @@ pub fn stdp_surrogate(dt: f32, v_post: f32, theta_post: f32, beta: f32) -> f32 {
         return 0.0;
     }
     let dist = (v_post - theta_post).abs();
+    if dist == 0.0 {
+        return base;
+    }
     let prox = 1.0 / (1.0 + beta * dist).powi(2);
     base * prox
 }
@@ -141,6 +144,25 @@ impl SurrogateEligibility {
         assert!(tau_e > 0.0, "tau_e must be positive");
         assert!(beta >= 0.0, "beta must be non-negative");
         Self { tau_e, beta }
+    }
+
+    /// Lazy-decay one synapse from `last_elig_update` to `t`.
+    #[inline]
+    pub fn decay_to(&self, syn: &mut Synapse, t: Tick) {
+        let dt = if t >= syn.last_elig_update {
+            (t - syn.last_elig_update) as f32
+        } else {
+            0.0
+        };
+        syn.eligibility = decay(syn.eligibility, dt, self.tau_e);
+        syn.last_elig_update = t;
+    }
+
+    /// Lazy-decay every synapse to absolute time `t`.
+    pub fn decay_all_to(&self, synapses: &mut [Synapse], t: Tick) {
+        for syn in synapses {
+            self.decay_to(syn, t);
+        }
     }
 
     #[inline]
@@ -329,6 +351,60 @@ mod tests {
             near < base_stdp,
             "surrogate proximity should attenuate STDP when dist > 0"
         );
+    }
+
+    #[test]
+    fn surrogate_eligibility_deposits_bounded_finite_traces_and_matches_pure_stdp_as_beta_grows() {
+        let surrogate = SurrogateEligibility::new(40.0, 2.0);
+        let mut winner_a = Synapse::new(0.5, 1);
+        let mut near_miss_a = Synapse::new(0.5, 1);
+        let mut winner_b = Synapse::new(0.5, 1);
+        let mut near_miss_b = Synapse::new(0.5, 1);
+
+        surrogate.add_stdp(&mut winner_a, 10, 12, 1.0, 1.0);
+        surrogate.add_stdp(&mut near_miss_a, 10, 12, 0.85, 1.0);
+        surrogate.add_stdp(&mut winner_b, 10, 12, 1.0, 1.0);
+        surrogate.add_stdp(&mut near_miss_b, 10, 12, 0.85, 1.0);
+
+        // Deterministic bit-exact deposits.
+        assert_eq!(
+            winner_a.eligibility.to_bits(),
+            winner_b.eligibility.to_bits()
+        );
+        assert_eq!(
+            near_miss_a.eligibility.to_bits(),
+            near_miss_b.eligibility.to_bits()
+        );
+        // Bounded and finite on near-miss cells.
+        assert!(near_miss_a.eligibility.is_finite());
+        assert!(near_miss_a.eligibility > 0.0);
+        assert!(near_miss_a.eligibility < winner_a.eligibility);
+        assert!((winner_a.eligibility - stdp(2.0)).abs() < 1e-6);
+
+        // Large/infinite beta matches pure STDP on winner and vanishes on losers.
+        let large_beta = SurrogateEligibility::new(40.0, 1e6);
+        let mut large_winner = Synapse::new(0.5, 1);
+        let mut large_loser = Synapse::new(0.5, 1);
+        large_beta.add_stdp(&mut large_winner, 10, 12, 1.0, 1.0);
+        large_beta.add_stdp(&mut large_loser, 10, 12, 0.85, 1.0);
+        assert_eq!(large_winner.eligibility.to_bits(), stdp(2.0).to_bits());
+        assert!(large_loser.eligibility.is_finite());
+        assert!(large_loser.eligibility < 1e-10);
+
+        let inf_beta = SurrogateEligibility::new(40.0, f32::INFINITY);
+        let mut inf_winner = Synapse::new(0.5, 1);
+        let mut inf_loser = Synapse::new(0.5, 1);
+        inf_beta.add_stdp(&mut inf_winner, 10, 12, 1.0, 1.0);
+        inf_beta.add_stdp(&mut inf_loser, 10, 12, 0.85, 1.0);
+        assert_eq!(inf_winner.eligibility.to_bits(), stdp(2.0).to_bits());
+        assert_eq!(inf_loser.eligibility, 0.0);
+
+        // Decay matches Eligibility::decay_to.
+        winner_a.last_elig_update = 12;
+        surrogate.decay_to(&mut winner_a, 22);
+        let expected_decayed = decay(stdp(2.0), 10.0, 40.0);
+        assert!((winner_a.eligibility - expected_decayed).abs() < 1e-6);
+        assert_eq!(winner_a.last_elig_update, 22);
     }
 
     #[test]
