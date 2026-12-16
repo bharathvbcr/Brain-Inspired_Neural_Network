@@ -490,6 +490,13 @@ impl MatchedDeepGradient {
     }
 }
 
+impl crate::ParameterCount for MatchedDeepGradient {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.w_in.len() + self.w_hh.iter().map(Vec::len).sum::<usize>() + self.w_out.len() + 1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

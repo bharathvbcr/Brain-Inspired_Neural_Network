@@ -4,11 +4,18 @@
 //! rule differs ([`MatchedLocal`] broadcast three-factor vs [`MatchedGradient`]
 //! SuperSpike BPTT). Canonical C1 protocol v2 is never called or mutated.
 
+use std::time::Instant;
+
+use binn_data::WorkCounters;
 use binn_learn::{
-    MatchedGradient, MatchedLocal, DEFAULT_MATCHED_BETA, MATCHED_GRADIENT_LABEL,
-    MATCHED_LOCAL_LABEL, REFERENCE_SEQUENCE_LEN,
+    GradientExample, MatchedGradient, MatchedLocal, ParameterCount, DEFAULT_MATCHED_BETA,
+    MATCHED_GRADIENT_LABEL, MATCHED_LOCAL_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
+use crate::benchmark_harness::{
+    safe_work_per_accuracy, ArmRole, BenchmarkArm, BenchmarkHarness, BudgetTarget, MeasuredArm,
+    MeasuredArmSummary, ParityReport,
+};
 use crate::match_config::{MatchConfig, C1_MATCH_CHANCE_BASELINE};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 
@@ -36,6 +43,8 @@ pub struct MatchReport {
     pub gap_closed_matched_lower_95: f32,
     pub verdict: GateG2Verdict,
     pub pilot: bool,
+    pub measured_arms: Vec<MeasuredArmSummary>,
+    pub parity: ParityReport,
 }
 
 #[derive(Default)]
@@ -59,12 +68,28 @@ impl MatchRunner {
             "chance baseline is locked at {C1_MATCH_CHANCE_BASELINE}"
         );
 
+        let harness = BenchmarkHarness::strict();
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
+        let mut measured_arms = Vec::new();
+        let mut parity_report: Option<ParityReport> = None;
         for seed in config.seeds() {
-            seeds.push(run_seed(config, seed));
+            let (seed_res, seed_arms, seed_parity) = run_seed(config, seed, &harness);
+            if measured_arms.is_empty() {
+                measured_arms = seed_arms;
+            }
+            if parity_report.is_none() || seed_parity.requires_invalid_harness() {
+                parity_report = Some(seed_parity);
+            }
+            seeds.push(seed_res);
         }
 
         let summary = summarize(config, &seeds);
+        let parity = parity_report.unwrap_or_else(ParityReport::empty_ok);
+        let verdict = if parity.requires_invalid_harness() {
+            GateG2Verdict::InvalidHarness
+        } else {
+            summary.verdict
+        };
         let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
         MatchReport {
             config_hash: config.hash_string(),
@@ -77,8 +102,10 @@ impl MatchRunner {
             mean_gap_closed_matched: summary.mean_gap,
             variance_gap_closed_matched: summary.var_gap,
             gap_closed_matched_lower_95: summary.gap_lcb,
-            verdict: summary.verdict,
+            verdict,
             pilot,
+            measured_arms,
+            parity,
         }
     }
 
@@ -194,8 +221,13 @@ impl MatchRunner {
             ));
         }
 
+        md.push('\n');
+        md.push_str(&BenchmarkHarness::render_budget_section(
+            &report.measured_arms,
+            &report.parity,
+        ));
         md.push_str(
-            "\n## Gate (unchanged thresholds)\n\n\
+            "## Gate (unchanged thresholds)\n\n\
              `gap_closed_matched = (matched_local − 0.5) / (matched_gradient − 0.5)`, \
              clamped to [0,1]; seeds with `(matched_gradient − 0.5) < g2_min_reference_gap` \
              contribute `closed = 0`. PASS requires gap LCB > 0.5 and mean matched-local \
@@ -223,7 +255,130 @@ struct SummaryParts {
     verdict: GateG2Verdict,
 }
 
-fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
+struct MatchLocalArm<'a> {
+    config: &'a MatchConfig,
+    seed: u64,
+    beta: f32,
+    epochs: usize,
+    train: &'a [GradientExample],
+    test: &'a [GradientExample],
+}
+
+impl BenchmarkArm for MatchLocalArm<'_> {
+    type Output = f32;
+
+    fn label(&self) -> &str {
+        MATCHED_LOCAL_LABEL
+    }
+
+    fn role(&self) -> ArmRole {
+        ArmRole::Local
+    }
+
+    fn run(&mut self, _budget_target: Option<BudgetTarget>) -> MeasuredArm<f32> {
+        let wall = Instant::now();
+        let mut local = MatchedLocal::on(
+            self.config.forward,
+            self.config.base.n_hidden,
+            self.config.base.eta,
+            self.config.base.lambda,
+            self.beta,
+            self.seed,
+        );
+        let n_params = local.n_params();
+        let report = local.train_and_evaluate(self.epochs, self.train, self.test);
+        let wall_secs = wall.elapsed().as_secs_f64();
+        let work = WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (self.epochs * self.train.len() * REFERENCE_SEQUENCE_LEN) as u64,
+            cell_updates: (self.epochs
+                * self.train.len()
+                * self.config.base.n_hidden
+                * REFERENCE_SEQUENCE_LEN) as u64,
+            plasticity_updates: (self.epochs * self.train.len() * n_params) as u64,
+        };
+        MeasuredArm {
+            label: self.label().to_string(),
+            role: self.role(),
+            accuracy: report.accuracy,
+            activity_sparsity: 1.0,
+            n_cells: self.config.base.n_hidden + 2,
+            n_params,
+            train_epochs: self.epochs,
+            work,
+            wall_secs,
+            peak_rss_bytes: 0,
+            work_per_accuracy: safe_work_per_accuracy(work, report.accuracy),
+            payload: report.accuracy,
+        }
+    }
+}
+
+struct MatchGradientArm<'a> {
+    config: &'a MatchConfig,
+    seed: u64,
+    beta: f32,
+    train: &'a [GradientExample],
+    test: &'a [GradientExample],
+}
+
+impl BenchmarkArm for MatchGradientArm<'_> {
+    type Output = f32;
+
+    fn label(&self) -> &str {
+        MATCHED_GRADIENT_LABEL
+    }
+
+    fn role(&self) -> ArmRole {
+        ArmRole::Reference
+    }
+
+    fn run(&mut self, budget_target: Option<BudgetTarget>) -> MeasuredArm<f32> {
+        let epochs = budget_target
+            .map(|t| t.train_epochs)
+            .unwrap_or(self.config.base.bptt_epochs);
+        let wall = Instant::now();
+        let mut gradient = MatchedGradient::on(
+            self.config.forward,
+            self.config.base.n_hidden,
+            self.config.base.bptt_lr,
+            self.beta,
+            self.seed,
+        );
+        let n_params = gradient.n_params();
+        let report = gradient.train_and_evaluate(epochs, self.train, self.test);
+        let wall_secs = wall.elapsed().as_secs_f64();
+        let work = WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (epochs * self.train.len() * REFERENCE_SEQUENCE_LEN) as u64,
+            cell_updates: (epochs
+                * self.train.len()
+                * self.config.base.n_hidden
+                * REFERENCE_SEQUENCE_LEN) as u64,
+            plasticity_updates: (epochs * self.train.len() * n_params) as u64,
+        };
+        MeasuredArm {
+            label: self.label().to_string(),
+            role: self.role(),
+            accuracy: report.accuracy,
+            activity_sparsity: 1.0,
+            n_cells: self.config.base.n_hidden + 2,
+            n_params,
+            train_epochs: epochs,
+            work,
+            wall_secs,
+            peak_rss_bytes: 0,
+            work_per_accuracy: safe_work_per_accuracy(work, report.accuracy),
+            payload: report.accuracy,
+        }
+    }
+}
+
+fn run_seed(
+    config: &MatchConfig,
+    seed: u64,
+    harness: &BenchmarkHarness,
+) -> (MatchSeedResult, Vec<MeasuredArmSummary>, ParityReport) {
     let split = freeze_trials(&config.base, seed);
     let train = samples_to_gradient_examples(&split.train);
     let test = samples_to_gradient_examples(&split.test);
@@ -234,37 +389,41 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
     };
     let epochs = config.base.bptt_epochs;
 
-    let mut gradient = MatchedGradient::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.bptt_lr,
-        beta,
+    let mut local_arm = MatchLocalArm {
+        config,
         seed,
-    );
-    let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
-
-    let mut local = MatchedLocal::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.eta,
-        config.base.lambda,
         beta,
+        epochs,
+        train: &train,
+        test: &test,
+    };
+    let mut grad_arm = MatchGradientArm {
+        config,
         seed,
-    );
-    let local_report = local.train_and_evaluate(epochs, &train, &test);
+        beta,
+        train: &train,
+        test: &test,
+    };
+    let mut others: [&mut dyn BenchmarkArm<Output = f32>; 1] = [&mut grad_arm];
+    let run = harness.run(&mut local_arm, &mut others);
+    let summaries = run.summaries();
+    let parity = run.parity;
+    let local_acc = run.local.payload;
+    let grad_acc = run.references[0].payload;
 
     let gap = gap_closed_matched(
-        local_report.accuracy,
-        grad_report.accuracy,
+        local_acc,
+        grad_acc,
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
-    MatchSeedResult {
+    let res = MatchSeedResult {
         seed,
-        matched_local: local_report.accuracy,
-        matched_gradient: grad_report.accuracy,
+        matched_local: local_acc,
+        matched_gradient: grad_acc,
         gap_closed_matched: gap,
-    }
+    };
+    (res, summaries, parity)
 }
 
 /// Preregistered gap metric with chance baseline 0.5.
@@ -394,10 +553,11 @@ mod tests {
         config.base.bptt_epochs = 4;
         config.base.n_hidden = 16;
         let seed = config.seeds()[0];
-        let a = run_seed(&config, seed);
-        let b = run_seed(&config, seed);
-        assert_eq!(a, b);
-        assert_eq!(a.seed, seed);
+        let harness = BenchmarkHarness::strict();
+        let a = run_seed(&config, seed, &harness);
+        let b = run_seed(&config, seed, &harness);
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.0.seed, seed);
     }
 
     #[test]

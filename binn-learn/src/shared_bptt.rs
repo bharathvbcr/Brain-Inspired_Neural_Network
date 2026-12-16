@@ -1095,6 +1095,13 @@ fn rms_from_sq_sum(sq_sum: f32, len: usize) -> f32 {
     }
 }
 
+impl crate::ParameterCount for SharedTemporalNet {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.parameter_count()
+    }
+}
+
 #[cfg(test)]
 mod tests {
 

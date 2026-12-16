@@ -26,6 +26,8 @@
 use binn_core::Rng;
 use binn_engine::DEFAULT_TAU_M;
 
+use crate::parameter_count::ParameterCount;
+
 pub use crate::bptt_baseline::{GradientExample, GradientReferenceReport, REFERENCE_SEQUENCE_LEN};
 
 const N_IN: usize = 2;
@@ -77,6 +79,45 @@ impl EpropReference {
     /// Convenience constructor with [`DEFAULT_EPROP_BETA`].
     pub fn with_defaults(hidden: usize, lr: f32, seed: u64) -> Self {
         Self::new(hidden, lr, DEFAULT_EPROP_BETA, seed)
+    }
+
+    /// Number of hidden units.
+    #[inline]
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    /// Parameter count for a given hidden width: `h * N_IN + h + 1`.
+    #[inline]
+    pub const fn params_for_hidden(hidden: usize) -> usize {
+        hidden * N_IN + hidden + 1
+    }
+
+    /// Deterministically select the hidden width `h >= 1` whose parameter count
+    /// `3h + 1` is closest to `target_params` (ties favor smaller `h`).
+    pub fn hidden_for_param_budget(target_params: usize) -> usize {
+        if target_params <= Self::params_for_hidden(1) {
+            return 1;
+        }
+        let approx = target_params.saturating_sub(1) / (N_IN + 1);
+        let lo = approx.saturating_sub(1).max(1);
+        let hi = approx.saturating_add(1).max(1);
+        let mut best_h = lo;
+        let mut best_err = Self::params_for_hidden(lo).abs_diff(target_params);
+        for h in (lo + 1)..=hi {
+            let err = Self::params_for_hidden(h).abs_diff(target_params);
+            if err < best_err {
+                best_h = h;
+                best_err = err;
+            }
+        }
+        best_h
+    }
+
+    /// Construct a reference sized deterministically to match `target_params`.
+    pub fn for_param_budget(target_params: usize, lr: f32, beta: f32, seed: u64) -> Self {
+        let hidden = Self::hidden_for_param_budget(target_params);
+        Self::new(hidden, lr, beta, seed)
     }
 
     /// Train and evaluate on caller-supplied splits (same contract as BPTT refs).
@@ -192,6 +233,13 @@ fn sigmoid(z: f32) -> f32 {
 fn bce(p: f32, y: f32) -> f32 {
     let p = p.clamp(1e-6, 1.0 - 1e-6);
     -(y * p.ln() + (1.0 - y) * (1.0 - p).ln())
+}
+
+impl ParameterCount for EpropReference {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.win.len() + self.wout.len() + 1
+    }
 }
 
 #[cfg(test)]

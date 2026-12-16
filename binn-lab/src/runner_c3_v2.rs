@@ -6,15 +6,20 @@
 //! [`ThreeFactor`] eligibility receives broadcast or postsynaptic credit.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use binn_areas::k_wta;
 use binn_core::{Csr, Rng, Tick};
-use binn_data::{draw_example, true_transition, CreditDepthExample};
+use binn_data::{draw_example, true_transition, CreditDepthExample, WorkCounters};
 use binn_engine::{Cell, CellId, Engine, K};
 use binn_learn::{
     FixedRandomFeedback, Modulators, PostSynapticCredit, RunningMeanBaseline, ThreeFactor,
 };
 
+use crate::benchmark_harness::{
+    safe_work_per_accuracy, ArmRole, BenchmarkArm, BenchmarkHarness, BudgetTarget, MeasuredArm,
+    MeasuredArmSummary, ParityReport,
+};
 use crate::c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_PROTOCOL_VERSION};
 use crate::runner::{clear_eligibility, mean_var};
 
@@ -84,6 +89,8 @@ pub struct C3V2Report {
     pub depth_results: Vec<C3V2DepthResult>,
     pub arm_results: Vec<C3V2ArmResult>,
     pub parity: C3V2ParityEvidence,
+    pub measured_arms: Vec<MeasuredArmSummary>,
+    pub harness_parity: ParityReport,
 }
 
 impl C3V2Report {
@@ -127,6 +134,10 @@ impl C3V2Runner {
             test_updates_absent: true,
         };
 
+        let harness = BenchmarkHarness::strict();
+        let mut last_measured_arms = Vec::new();
+        let mut last_harness_parity = None;
+
         for depth in config.min_depth..=config.max_depth {
             let mut per_arm: BTreeMap<&'static str, Vec<f32>> = C3V2Arm::ALL
                 .into_iter()
@@ -136,14 +147,41 @@ impl C3V2Runner {
                 let frozen = FrozenDepthSplit::new(config, seed, depth);
                 let probe = parity_probe(config, seed, depth, &frozen);
                 parity = and_parity(parity, probe);
-                for arm in C3V2Arm::ALL {
-                    let outcome = run_arm(config, seed, depth, &frozen, arm);
+
+                let mut local_arm = C3V2BenchmarkArm {
+                    config,
+                    seed,
+                    depth,
+                    split: &frozen,
+                    arm: C3V2Arm::Broadcast,
+                };
+                let mut other_arms: Vec<C3V2BenchmarkArm<'_>> = C3V2Arm::ALL
+                    .into_iter()
+                    .filter(|&arm| arm != C3V2Arm::Broadcast)
+                    .map(|arm| C3V2BenchmarkArm {
+                        config,
+                        seed,
+                        depth,
+                        split: &frozen,
+                        arm,
+                    })
+                    .collect();
+                let mut other_refs: Vec<&mut dyn BenchmarkArm<Output = ArmOutcome>> = other_arms
+                    .iter_mut()
+                    .map(|arm| arm as &mut dyn BenchmarkArm<Output = ArmOutcome>)
+                    .collect();
+                let run = harness.run(&mut local_arm, &mut other_refs);
+                let summaries = run.summaries();
+                for measured in std::iter::once(run.local).chain(run.references) {
+                    let outcome = measured.payload;
                     parity.test_updates_absent &= outcome.test_weights_unchanged;
                     per_arm
-                        .get_mut(arm.as_str())
+                        .get_mut(outcome.arm.as_str())
                         .expect("arm accumulator")
                         .push(outcome.accuracy);
                 }
+                last_measured_arms = summaries;
+                last_harness_parity = Some(run.parity);
             }
             for arm in C3V2Arm::ALL {
                 let values = per_arm.remove(arm.as_str()).expect("arm values");
@@ -160,6 +198,11 @@ impl C3V2Runner {
         assert!(
             parity.all_pass(),
             "C3 v2 forward-parity contract failed: {parity:?}"
+        );
+        let harness_parity = last_harness_parity.expect("at least one depth and seed");
+        assert!(
+            !harness_parity.requires_invalid_harness(),
+            "C3 v2 budget-parity contract failed: {harness_parity:?}"
         );
 
         let arm_results = C3V2Arm::ALL
@@ -190,6 +233,8 @@ impl C3V2Runner {
             depth_results,
             arm_results,
             parity,
+            measured_arms: last_measured_arms,
+            harness_parity,
         }
     }
 
@@ -272,6 +317,11 @@ impl C3V2Runner {
         ] {
             md.push_str(&format!("| {label} | {passed} |\n"));
         }
+
+        md.push_str(&format!(
+            "\n{}",
+            BenchmarkHarness::render_budget_section(&report.measured_arms, &report.harness_parity)
+        ));
 
         md.push_str(
             "\n## Protocol\n\n\
@@ -607,8 +657,57 @@ impl From<&DepthTrace> for DepthSignature {
 }
 
 struct ArmOutcome {
+    arm: C3V2Arm,
     accuracy: f32,
     test_weights_unchanged: bool,
+    n_params: usize,
+    n_cells: usize,
+    work: WorkCounters,
+}
+
+struct C3V2BenchmarkArm<'a> {
+    config: &'a C3V2Config,
+    seed: u64,
+    depth: usize,
+    split: &'a FrozenDepthSplit,
+    arm: C3V2Arm,
+}
+
+impl BenchmarkArm for C3V2BenchmarkArm<'_> {
+    type Output = ArmOutcome;
+
+    fn label(&self) -> &str {
+        self.arm.as_str()
+    }
+
+    fn role(&self) -> ArmRole {
+        match self.arm {
+            C3V2Arm::Broadcast => ArmRole::Local,
+            C3V2Arm::MatchedGradient => ArmRole::Reference,
+            _ => ArmRole::Contrast,
+        }
+    }
+
+    fn run(&mut self, _budget_target: Option<BudgetTarget>) -> MeasuredArm<ArmOutcome> {
+        let wall = Instant::now();
+        let outcome = run_arm(self.config, self.seed, self.depth, self.split, self.arm);
+        let wall_secs = wall.elapsed().as_secs_f64();
+        let sparsity = 1.0 / self.config.n_states.max(1) as f32;
+        MeasuredArm {
+            label: self.label().to_string(),
+            role: self.role(),
+            accuracy: outcome.accuracy,
+            activity_sparsity: sparsity,
+            n_cells: outcome.n_cells,
+            n_params: outcome.n_params,
+            train_epochs: 1,
+            work: outcome.work,
+            wall_secs,
+            peak_rss_bytes: 0,
+            work_per_accuracy: safe_work_per_accuracy(outcome.work, outcome.accuracy),
+            payload: outcome,
+        }
+    }
 }
 
 fn run_arm(
@@ -619,9 +718,11 @@ fn run_arm(
     arm: C3V2Arm,
 ) -> ArmOutcome {
     let mut graph = C3ProductionGraph::new(config, seed, depth);
+    let mut plasticity_updates = 0u64;
     for example in &split.train {
         let trace = graph.forward(example);
-        let _ = graph.learn_and_finish(trace, arm, true);
+        plasticity_updates =
+            plasticity_updates.saturating_add(graph.learn_and_finish(trace, arm, true));
     }
     let before_test = fingerprint_weights(&graph.engine.edge_w);
     let mut correct = 0usize;
@@ -631,9 +732,20 @@ fn run_arm(
         let _ = graph.learn_and_finish(trace, arm, false);
     }
     let after_test = fingerprint_weights(&graph.engine.edge_w);
+    let ew = graph.engine.work();
+    let work = WorkCounters {
+        source_spikes: ew.source_spikes,
+        synaptic_deliveries: ew.synaptic_deliveries,
+        cell_updates: ew.cell_updates,
+        plasticity_updates,
+    };
     ArmOutcome {
+        arm,
         accuracy: correct as f32 / split.test.len().max(1) as f32,
         test_weights_unchanged: before_test == after_test,
+        n_params: graph.engine.edge_w.len(),
+        n_cells: graph.engine.num_cells(),
+        work,
     }
 }
 

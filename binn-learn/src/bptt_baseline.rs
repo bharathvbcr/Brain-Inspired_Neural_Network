@@ -11,6 +11,8 @@
 
 use binn_core::Rng;
 
+use crate::parameter_count::ParameterCount;
+
 /// Stable label for C1 / G2 reporting.
 pub const GRADIENT_REFERENCE_LABEL: &str = "BPTT_GRADIENT_REFERENCE";
 
@@ -76,6 +78,12 @@ impl BpttBaseline {
             wy,
             by: 0.0,
         }
+    }
+
+    /// Hidden width of the fixed tiny recurrent net.
+    #[inline]
+    pub const fn hidden(&self) -> usize {
+        H
     }
 
     /// Train on the coincidence/temporal task; return a labeled reference number.
@@ -288,6 +296,13 @@ fn gen_dataset(n: usize, rng: &mut Rng) -> Vec<GradientExample> {
         out.push((x1, x2, y));
     }
     out
+}
+
+impl ParameterCount for BpttBaseline {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.wx.len() + self.wh.len() + self.wy.len() + 1
+    }
 }
 
 #[cfg(test)]

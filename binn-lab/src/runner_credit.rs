@@ -7,15 +7,20 @@
 //! mutated by this runner.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use binn_areas::{k_wta, Area};
 use binn_core::{Csr, Tick};
-use binn_data::{Encoder, LatencyEncoder, Metrics, Sample};
+use binn_data::{Encoder, LatencyEncoder, Metrics, Sample, WorkCounters};
 use binn_engine::{CellId, Engine};
 use binn_learn::{
     FixedRandomFeedback, Modulators, PostSynapticCredit, RunningMeanBaseline, ThreeFactor,
 };
 
+use crate::benchmark_harness::{
+    safe_work_per_accuracy, ArmRole, BenchmarkArm, BenchmarkHarness, BudgetTarget, MeasuredArm,
+    MeasuredArmSummary, ParityReport,
+};
 use crate::credit_config::{CreditArm, CreditConfig};
 use crate::runner::{
     boost_readout_incoming, build_dense_local, build_sparse_assembly, clear_eligibility,
@@ -109,6 +114,8 @@ pub struct CreditReport {
     pub mean_activity_sparsity: f32,
     pub parity: ForwardParityEvidence,
     pub pilot: bool,
+    pub measured_arms: Vec<MeasuredArmSummary>,
+    pub harness_parity: ParityReport,
 }
 
 impl CreditReport {
@@ -136,13 +143,55 @@ impl CreditRunner {
         let mut positive_controls = Vec::with_capacity(config.base.n_seeds);
         let mut parity_acc: Option<ForwardParityEvidence> = None;
 
+        let harness = BenchmarkHarness::strict();
+        let mut last_measured_arms = Vec::new();
+        let mut last_harness_parity = None;
+
         for seed in config.seeds() {
             let split = freeze_trials(&config.base, seed);
             let mut parity = parity_probe(config, seed, &split);
-            let outcomes: Vec<_> = CreditArm::ALL
+
+            let mut local_arm = CreditBenchmarkArm {
+                config,
+                seed,
+                split: &split,
+                arm: CreditArm::BroadcastEpochMatched,
+            };
+            let mut other_arms: Vec<CreditBenchmarkArm<'_>> = CreditArm::ALL
                 .into_iter()
-                .map(|arm| run_condition(config, seed, &split, arm))
+                .filter(|&arm| arm != CreditArm::BroadcastEpochMatched)
+                .map(|arm| CreditBenchmarkArm {
+                    config,
+                    seed,
+                    split: &split,
+                    arm,
+                })
                 .collect();
+            let mut other_refs: Vec<&mut dyn BenchmarkArm<Output = CreditConditionOutcome>> =
+                other_arms
+                    .iter_mut()
+                    .map(|arm| arm as &mut dyn BenchmarkArm<Output = CreditConditionOutcome>)
+                    .collect();
+            let run = harness.run(&mut local_arm, &mut other_refs);
+            let summaries = run.summaries();
+            let mut outcomes_by_arm: Vec<CreditConditionOutcome> = std::iter::once(run.local)
+                .chain(run.references)
+                .map(|measured| measured.payload)
+                .collect();
+            // Preserve canonical CreditArm::ALL order for downstream consumers.
+            let outcomes: Vec<CreditConditionOutcome> = CreditArm::ALL
+                .into_iter()
+                .map(|arm| {
+                    let idx = outcomes_by_arm
+                        .iter()
+                        .position(|o| o.arm == arm)
+                        .expect("credit arm outcome missing");
+                    outcomes_by_arm.swap_remove(idx)
+                })
+                .collect();
+            last_measured_arms = summaries;
+            last_harness_parity = Some(run.parity);
+
             parity.test_updates_absent = outcomes
                 .iter()
                 .all(|outcome| outcome.test_weights_unchanged);
@@ -169,18 +218,23 @@ impl CreditRunner {
             parity.all_pass(),
             "exact-forward parity contract failed: {parity:?}"
         );
+        let harness_parity = last_harness_parity.expect("at least one seed");
 
         let summaries = CreditArm::ALL
             .into_iter()
             .map(|arm| {
-                summarize_arm(
+                let mut summary = summarize_arm(
                     config,
                     &seeds,
                     arm,
                     positive_control_mean,
                     mean_activity_sparsity,
                     &parity,
-                )
+                );
+                if harness_parity.requires_invalid_harness() {
+                    summary.verdict = GateG2Verdict::InvalidHarness;
+                }
+                summary
             })
             .collect();
 
@@ -191,6 +245,8 @@ impl CreditRunner {
             mean_activity_sparsity,
             parity,
             pilot: config.quick || config.base.n_seeds < config.scientific_n_seeds,
+            measured_arms: last_measured_arms,
+            harness_parity,
         }
     }
 
@@ -301,6 +357,11 @@ impl CreditRunner {
         ] {
             md.push_str(&format!("| {name} | {passed} |\n"));
         }
+
+        md.push_str(&format!(
+            "\n{}",
+            BenchmarkHarness::render_budget_section(&report.measured_arms, &report.harness_parity)
+        ));
 
         md.push_str(
             "\n## Preregistered interpretation contract\n\n\
@@ -689,6 +750,56 @@ impl From<&TrialTrace> for TraceSignature {
             winners: trace.winners.clone(),
             charge_0_bits: trace.charge_0.to_bits(),
             charge_1_bits: trace.charge_1.to_bits(),
+        }
+    }
+}
+
+struct CreditBenchmarkArm<'a> {
+    config: &'a CreditConfig,
+    seed: u64,
+    split: &'a FrozenSplit,
+    arm: CreditArm,
+}
+
+impl BenchmarkArm for CreditBenchmarkArm<'_> {
+    type Output = CreditConditionOutcome;
+
+    fn label(&self) -> &str {
+        self.arm.as_str()
+    }
+
+    fn role(&self) -> ArmRole {
+        match self.arm {
+            CreditArm::BroadcastEpochMatched => ArmRole::Local,
+            CreditArm::SurrogateGradient => ArmRole::Reference,
+            _ => ArmRole::Contrast,
+        }
+    }
+
+    fn run(&mut self, _budget_target: Option<BudgetTarget>) -> MeasuredArm<CreditConditionOutcome> {
+        let wall = Instant::now();
+        let outcome = run_condition(self.config, self.seed, self.split, self.arm);
+        let wall_secs = wall.elapsed().as_secs_f64();
+        let n_cells = 2 + self.config.base.n_hidden + 2;
+        let work = WorkCounters {
+            source_spikes: (outcome.training_exposures * 2) as u64,
+            synaptic_deliveries: (outcome.training_exposures * outcome.n_params) as u64,
+            cell_updates: (outcome.training_exposures * self.config.base.n_hidden) as u64,
+            plasticity_updates: (outcome.training_exposures * outcome.n_params) as u64,
+        };
+        MeasuredArm {
+            label: self.label().to_string(),
+            role: self.role(),
+            accuracy: outcome.accuracy,
+            activity_sparsity: outcome.activity_sparsity,
+            n_cells,
+            n_params: outcome.n_params,
+            train_epochs: self.config.epochs_for(self.arm),
+            work,
+            wall_secs,
+            peak_rss_bytes: 0,
+            work_per_accuracy: safe_work_per_accuracy(work, outcome.accuracy),
+            payload: outcome,
         }
     }
 }

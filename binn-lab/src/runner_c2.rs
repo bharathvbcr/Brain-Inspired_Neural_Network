@@ -8,15 +8,22 @@
 //! `binn_learn::c2_replay_baseline` (GC1-exempt).
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use binn_areas::{k_wta, wire, Area, AreaRole, Pos, WiringPrior};
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
-    ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample,
+    ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample, WorkCounters,
 };
 use binn_engine::{CellId, Engine};
-use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL};
+use binn_learn::{
+    C2ReplayBaseline, Modulators, ParameterCount, ThreeFactor, C2_REPLAY_BASELINE_LABEL,
+};
 
+use crate::benchmark_harness::{
+    safe_work_per_accuracy, ArmRole, BenchmarkArm, BenchmarkHarness, BudgetTarget, MeasuredArm,
+    MeasuredArmSummary, ParityReport,
+};
 use crate::c2_config::C2Config;
 use crate::runner::clear_eligibility;
 
@@ -108,6 +115,8 @@ pub struct C2Report {
     pub intervention_direction_ok: bool,
     pub below_baseline: bool,
     pub verdict: GateG3Verdict,
+    pub measured_arms: Vec<MeasuredArmSummary>,
+    pub parity: ParityReport,
 }
 
 /// C2 experiment runner.
@@ -124,14 +133,32 @@ impl C2Runner {
     /// Panics if `kill_gate_override` is false — the CLI must set it after
     /// parsing `--enable-c2` / `--override-g2-for c2`.
     pub fn run_c2(&mut self, config: &C2Config) -> C2Report {
+        self.run_c2_with_harness(config, &BenchmarkHarness::legacy_compat())
+    }
+
+    /// Run the full C2 schedule through an explicit [`BenchmarkHarness`].
+    pub fn run_c2_with_harness(
+        &mut self,
+        config: &C2Config,
+        harness: &BenchmarkHarness,
+    ) -> C2Report {
         assert!(
             config.kill_gate_override,
             "C2Runner::run_c2 requires kill_gate_override (CLI --enable-c2)"
         );
 
         let mut seeds = Vec::with_capacity(config.n_seeds);
+        let mut measured_arms = Vec::new();
+        let mut parity_report: Option<ParityReport> = None;
         for seed in config.seeds() {
-            seeds.push(run_c2_seed(config, seed));
+            let (seed_res, seed_arms, seed_parity) = run_c2_seed(config, seed, harness);
+            if measured_arms.is_empty() {
+                measured_arms = seed_arms;
+            }
+            if parity_report.is_none() || seed_parity.requires_invalid_harness() {
+                parity_report = Some(seed_parity);
+            }
+            seeds.push(seed_res);
         }
 
         let mean_forgetting_local = mean_f32(seeds.iter().map(|s| s.mean_forgetting_local));
@@ -144,9 +171,11 @@ impl C2Runner {
         let intervention_direction_ok = mean_forgetting_high > mean_forgetting_low + 1e-6;
         let below_baseline = mean_forgetting_local < mean_forgetting_baseline - 1e-6;
 
+        let parity = parity_report.unwrap_or_else(ParityReport::empty_ok);
         let verdict = if config.quick || config.n_seeds < config.scientific_n_seeds {
             GateG3Verdict::Pilot
-        } else if below_baseline && intervention_direction_ok {
+        } else if !parity.requires_invalid_harness() && below_baseline && intervention_direction_ok
+        {
             GateG3Verdict::Pass
         } else {
             GateG3Verdict::Fail
@@ -166,6 +195,8 @@ impl C2Runner {
             intervention_direction_ok,
             below_baseline,
             verdict,
+            measured_arms,
+            parity,
         }
     }
 
@@ -237,6 +268,10 @@ impl C2Runner {
             ));
         }
         md.push('\n');
+        md.push_str(&BenchmarkHarness::render_budget_section(
+            &report.measured_arms,
+            &report.parity,
+        ));
         md.push_str(
             "## Preregistered interventions\n\n\
              - `force-high` / `force-low`: bias k-WTA toward / away from earlier class assemblies \
@@ -264,14 +299,151 @@ fn mean_f32(iter: impl Iterator<Item = f32>) -> f32 {
     }
 }
 
-fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
-    let natural = run_local_continual(config, seed, OverlapIntervention::None);
-    let high = run_local_continual(config, seed, OverlapIntervention::ForceHigh);
-    let low = run_local_continual(config, seed, OverlapIntervention::ForceLow);
-    let shuffle = run_local_continual(config, seed, OverlapIntervention::ShuffleOverlap);
-    let baseline = run_baseline_continual(config, seed);
+struct C2LocalArm<'a> {
+    config: &'a C2Config,
+    seed: u64,
+    intervention: OverlapIntervention,
+}
 
-    C2SeedResult {
+impl BenchmarkArm for C2LocalArm<'_> {
+    type Output = ContinualOutcome;
+
+    fn label(&self) -> &str {
+        match self.intervention {
+            OverlapIntervention::None => "local-continual",
+            OverlapIntervention::ForceHigh => "local-force-high",
+            OverlapIntervention::ForceLow => "local-force-low",
+            OverlapIntervention::ShuffleOverlap => "local-shuffle-overlap",
+        }
+    }
+
+    fn role(&self) -> ArmRole {
+        if self.intervention == OverlapIntervention::None {
+            ArmRole::Local
+        } else {
+            ArmRole::Contrast
+        }
+    }
+
+    fn run(&mut self, _budget_target: Option<BudgetTarget>) -> MeasuredArm<ContinualOutcome> {
+        let wall = Instant::now();
+        let outcome = run_local_continual(self.config, self.seed, self.intervention);
+        let wall_secs = wall.elapsed().as_secs_f64();
+        let total_train = self.config.stream.n_classes * self.config.stream.train_per_class;
+        let work = WorkCounters {
+            source_spikes: (total_train * self.config.stream.n_features) as u64,
+            synaptic_deliveries: (total_train * outcome.n_params) as u64,
+            cell_updates: (total_train * self.config.n_hidden) as u64,
+            plasticity_updates: (total_train * outcome.n_params) as u64,
+        };
+        let n_cells =
+            self.config.stream.n_features + self.config.n_hidden + self.config.stream.n_classes;
+        let sparsity = (self.config.k_wta as f32 / self.config.n_hidden.max(1) as f32).min(1.0);
+        MeasuredArm {
+            label: self.label().to_string(),
+            role: self.role(),
+            accuracy: outcome.final_accuracy,
+            activity_sparsity: sparsity,
+            n_cells,
+            n_params: outcome.n_params,
+            train_epochs: 1,
+            work,
+            wall_secs,
+            peak_rss_bytes: 0,
+            work_per_accuracy: safe_work_per_accuracy(work, outcome.final_accuracy),
+            payload: outcome,
+        }
+    }
+}
+
+struct C2BaselineArm<'a> {
+    config: &'a C2Config,
+    seed: u64,
+}
+
+impl BenchmarkArm for C2BaselineArm<'_> {
+    type Output = ContinualOutcome;
+
+    fn label(&self) -> &str {
+        C2_REPLAY_BASELINE_LABEL
+    }
+
+    fn role(&self) -> ArmRole {
+        ArmRole::Reference
+    }
+
+    fn run(&mut self, _budget_target: Option<BudgetTarget>) -> MeasuredArm<ContinualOutcome> {
+        let wall = Instant::now();
+        let outcome = run_baseline_continual(self.config, self.seed);
+        let wall_secs = wall.elapsed().as_secs_f64();
+        let total_train = self.config.stream.n_classes * self.config.stream.train_per_class;
+        let work = WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (total_train * self.config.stream.n_features) as u64,
+            cell_updates: (total_train * self.config.stream.n_classes) as u64,
+            plasticity_updates: (total_train * outcome.n_params) as u64,
+        };
+        MeasuredArm {
+            label: self.label().to_string(),
+            role: self.role(),
+            accuracy: outcome.final_accuracy,
+            activity_sparsity: 1.0,
+            n_cells: self.config.stream.n_features + self.config.stream.n_classes,
+            n_params: outcome.n_params,
+            train_epochs: 1,
+            work,
+            wall_secs,
+            peak_rss_bytes: 0,
+            work_per_accuracy: safe_work_per_accuracy(work, outcome.final_accuracy),
+            payload: outcome,
+        }
+    }
+}
+
+fn run_c2_seed(
+    config: &C2Config,
+    seed: u64,
+    harness: &BenchmarkHarness,
+) -> (C2SeedResult, Vec<MeasuredArmSummary>, ParityReport) {
+    let mut natural_arm = C2LocalArm {
+        config,
+        seed,
+        intervention: OverlapIntervention::None,
+    };
+    let mut high_arm = C2LocalArm {
+        config,
+        seed,
+        intervention: OverlapIntervention::ForceHigh,
+    };
+    let mut low_arm = C2LocalArm {
+        config,
+        seed,
+        intervention: OverlapIntervention::ForceLow,
+    };
+    let mut shuffle_arm = C2LocalArm {
+        config,
+        seed,
+        intervention: OverlapIntervention::ShuffleOverlap,
+    };
+    let mut baseline_arm = C2BaselineArm { config, seed };
+
+    let mut others: [&mut dyn BenchmarkArm<Output = ContinualOutcome>; 4] = [
+        &mut high_arm,
+        &mut low_arm,
+        &mut shuffle_arm,
+        &mut baseline_arm,
+    ];
+    let run = harness.run(&mut natural_arm, &mut others);
+    let summaries = run.summaries();
+    let parity = run.parity;
+    let natural = run.local.payload;
+    let mut iter = run.references.into_iter();
+    let high = iter.next().expect("high").payload;
+    let low = iter.next().expect("low").payload;
+    let shuffle = iter.next().expect("shuffle").payload;
+    let baseline = iter.next().expect("baseline").payload;
+
+    let res = C2SeedResult {
         seed,
         mean_forgetting_local: natural.mean_forgetting,
         mean_forgetting_baseline: baseline.mean_forgetting,
@@ -283,7 +455,8 @@ fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
         n_params_baseline: baseline.n_params,
         final_accuracy_local: natural.final_accuracy,
         final_accuracy_baseline: baseline.final_accuracy,
-    }
+    };
+    (res, summaries, parity)
 }
 
 struct ContinualOutcome {
@@ -346,7 +519,7 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
         mean_forgetting: mean_f32(forgettings.into_iter()),
         mean_overlap: 0.0,
         final_accuracy: final_acc,
-        n_params: baseline.n_params(),
+        n_params: ParameterCount::n_params(&baseline),
     }
 }
 

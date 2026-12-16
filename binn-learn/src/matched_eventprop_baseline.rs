@@ -171,6 +171,13 @@ fn sigmoid(z: f32) -> f32 {
     1.0 / (1.0 + (-z).exp())
 }
 
+impl crate::ParameterCount for MatchedEventProp {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

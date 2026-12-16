@@ -1484,6 +1484,76 @@ fn sigmoid(z: f32) -> f32 {
     1.0 / (1.0 + (-z).exp())
 }
 
+impl crate::ParameterCount for MatchedRlFlat {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
+}
+
+impl crate::ParameterCount for MatchedRlGraded {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
+}
+
+impl crate::ParameterCount for MatchedRlReinforceFb {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
+}
+
+impl crate::ParameterCount for MatchedRlRpe {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.arch.n_params() + self.critic.weights.len() + 1
+    }
+}
+
+impl crate::ParameterCount for MatchedRlLearnedFb {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.arch.n_params() + self.arch.hidden
+    }
+}
+
+impl crate::ParameterCount for MatchedRlDeepLearnedFb {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.w_in.len() + self.w_h1_h2.len() + self.w_out.len() + self.hidden1 + self.hidden2
+    }
+}
+
+impl crate::ParameterCount for MatchedRl3LayerLearnedFb {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.w_in.len()
+            + self.w_h1_h2.len()
+            + self.w_h2_h3.len()
+            + self.w_out.len()
+            + self.hidden1
+            + self.hidden2
+            + self.hidden3
+    }
+}
+
+impl crate::ParameterCount for MatchedRl4LayerLearnedFb {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.w_in.len()
+            + self.w_h1_h2.len()
+            + self.w_h2_h3.len()
+            + self.w_h3_h4.len()
+            + self.w_out.len()
+            + self.hidden1
+            + self.hidden2
+            + self.hidden3
+            + self.hidden4
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

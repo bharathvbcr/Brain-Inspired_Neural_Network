@@ -539,6 +539,27 @@ fn bce(p: f32, y: f32) -> f32 {
     -(y * p.ln() + (1.0 - y) * (1.0 - p).ln())
 }
 
+impl crate::ParameterCount for MatchedArch {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.win.len() + self.wrec.len() + self.wout.len() + 1
+    }
+}
+
+impl crate::ParameterCount for MatchedGradient {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
+}
+
+impl crate::ParameterCount for MatchedLocal {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.arch.n_params()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -45,6 +45,8 @@
 use binn_core::Rng;
 use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 
+use crate::parameter_count::ParameterCount;
+
 // Re-use the reference contract so this drops into the C1 runner exactly where
 // `BpttBaseline` does (same example type, same report type).
 pub use crate::bptt_baseline::{GradientExample, GradientReferenceReport, REFERENCE_SEQUENCE_LEN};
@@ -130,6 +132,47 @@ impl SurrogateLifReference {
     /// Convenience constructor mirroring `BpttBaseline::new`'s default steepness.
     pub fn with_defaults(hidden: usize, lr: f32, seed: u64) -> Self {
         Self::new(hidden, lr, DEFAULT_SURROGATE_BETA, seed)
+    }
+
+    /// Number of hidden units.
+    #[inline]
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    /// Parameter count for a given hidden width: `h * N_IN + h * h + h + 1`.
+    #[inline]
+    pub const fn params_for_hidden(hidden: usize) -> usize {
+        hidden * N_IN + hidden * hidden + hidden + 1
+    }
+
+    /// Deterministically select the hidden width `h >= 1` whose parameter count
+    /// `h^2 + 3h + 1` is closest to `target_params` (ties favor smaller `h`).
+    pub fn hidden_for_param_budget(target_params: usize) -> usize {
+        if target_params <= Self::params_for_hidden(1) {
+            return 1;
+        }
+        // Solve h^2 + 3h + 1 = target_params => h = (-3 + sqrt(9 + 4*(target_params - 1))) / 2.
+        let disc = 9.0 + 4.0 * (target_params.saturating_sub(1) as f64);
+        let approx = ((-3.0 + disc.sqrt()) * 0.5).floor().max(1.0) as usize;
+        let lo = approx.saturating_sub(1).max(1);
+        let hi = approx.saturating_add(1);
+        let mut best_h = lo;
+        let mut best_err = Self::params_for_hidden(lo).abs_diff(target_params);
+        for h in (lo + 1)..=hi {
+            let err = Self::params_for_hidden(h).abs_diff(target_params);
+            if err < best_err {
+                best_h = h;
+                best_err = err;
+            }
+        }
+        best_h
+    }
+
+    /// Construct a reference sized deterministically to match `target_params`.
+    pub fn for_param_budget(target_params: usize, lr: f32, beta: f32, seed: u64) -> Self {
+        let hidden = Self::hidden_for_param_budget(target_params);
+        Self::new(hidden, lr, beta, seed)
     }
 
     /// Train and evaluate on caller-supplied splits.
@@ -307,6 +350,13 @@ fn sigmoid(z: f32) -> f32 {
 fn bce(p: f32, y: f32) -> f32 {
     let p = p.clamp(1e-6, 1.0 - 1e-6);
     -(y * p.ln() + (1.0 - y) * (1.0 - p).ln())
+}
+
+impl ParameterCount for SurrogateLifReference {
+    #[inline]
+    fn n_params(&self) -> usize {
+        self.win.len() + self.wrec.len() + self.wout.len() + 1
+    }
 }
 
 #[cfg(test)]

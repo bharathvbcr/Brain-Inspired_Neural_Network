@@ -7,11 +7,19 @@
 //!
 //! Does not reopen protocol-v2 or mutate protocol-v4 `c1-match-*`.
 
+use std::time::Instant;
+
+use binn_data::WorkCounters;
 use binn_learn::{
-    MatchedBroadcastErr, MatchedDfa, MatchedGradient, DEFAULT_MATCHED_BETA,
-    MATCHED_BROADCAST_ERR_LABEL, MATCHED_DFA_LABEL, MATCHED_GRADIENT_LABEL, REFERENCE_SEQUENCE_LEN,
+    GradientExample, MatchedBroadcastErr, MatchedDfa, MatchedGradient, ParameterCount,
+    DEFAULT_MATCHED_BETA, MATCHED_BROADCAST_ERR_LABEL, MATCHED_DFA_LABEL, MATCHED_GRADIENT_LABEL,
+    REFERENCE_SEQUENCE_LEN,
 };
 
+use crate::benchmark_harness::{
+    safe_work_per_accuracy, ArmRole, BenchmarkArm, BenchmarkHarness, BudgetTarget, MeasuredArm,
+    MeasuredArmSummary, ParityReport,
+};
 use crate::dfa_match_config::{DfaMatchConfig, C1_DFA_CHANCE_BASELINE};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
 use crate::runner_match::gap_closed_matched;
@@ -43,6 +51,8 @@ pub struct DfaMatchReport {
     pub gap_closed_dfa_lower_95: f32,
     pub verdict: GateG2Verdict,
     pub pilot: bool,
+    pub measured_arms: Vec<MeasuredArmSummary>,
+    pub parity: ParityReport,
 }
 
 #[derive(Default)]
@@ -66,12 +76,28 @@ impl DfaMatchRunner {
             "chance baseline is locked at {C1_DFA_CHANCE_BASELINE}"
         );
 
+        let harness = BenchmarkHarness::strict();
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
+        let mut measured_arms = Vec::new();
+        let mut parity_report: Option<ParityReport> = None;
         for seed in config.seeds() {
-            seeds.push(run_seed(config, seed));
+            let (seed_res, seed_arms, seed_parity) = run_seed(config, seed, &harness);
+            if measured_arms.is_empty() {
+                measured_arms = seed_arms;
+            }
+            if parity_report.is_none() || seed_parity.requires_invalid_harness() {
+                parity_report = Some(seed_parity);
+            }
+            seeds.push(seed_res);
         }
 
         let summary = summarize(config, &seeds);
+        let parity = parity_report.unwrap_or_else(ParityReport::empty_ok);
+        let verdict = if parity.requires_invalid_harness() {
+            GateG2Verdict::InvalidHarness
+        } else {
+            summary.verdict
+        };
         let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
         DfaMatchReport {
             config_hash: config.hash_string(),
@@ -86,8 +112,10 @@ impl DfaMatchRunner {
             mean_gap_closed_dfa: summary.mean_gap,
             variance_gap_closed_dfa: summary.var_gap,
             gap_closed_dfa_lower_95: summary.gap_lcb,
-            verdict: summary.verdict,
+            verdict,
             pilot,
+            measured_arms,
+            parity,
         }
     }
 
@@ -193,8 +221,13 @@ impl DfaMatchRunner {
             ));
         }
 
+        md.push('\n');
+        md.push_str(&BenchmarkHarness::render_budget_section(
+            &report.measured_arms,
+            &report.parity,
+        ));
         md.push_str(
-            "\n## Gate (unchanged thresholds)\n\n\
+            "## Gate (unchanged thresholds)\n\n\
              Primary arm = DFA. `gap_closed_dfa = (matched_dfa − 0.5) / \
              (matched_gradient − 0.5)`, clamped to [0,1]; seeds with \
              `(matched_gradient − 0.5) < g2_min_reference_gap` contribute \
@@ -236,7 +269,122 @@ struct SummaryParts {
     verdict: GateG2Verdict,
 }
 
-fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
+enum DfaArmKind {
+    Dfa,
+    BroadcastErr,
+    Gradient,
+}
+
+struct DfaMatchArm<'a> {
+    kind: DfaArmKind,
+    config: &'a DfaMatchConfig,
+    seed: u64,
+    beta: f32,
+    train: &'a [GradientExample],
+    test: &'a [GradientExample],
+}
+
+impl BenchmarkArm for DfaMatchArm<'_> {
+    type Output = f32;
+
+    fn label(&self) -> &str {
+        match self.kind {
+            DfaArmKind::Dfa => MATCHED_DFA_LABEL,
+            DfaArmKind::BroadcastErr => MATCHED_BROADCAST_ERR_LABEL,
+            DfaArmKind::Gradient => MATCHED_GRADIENT_LABEL,
+        }
+    }
+
+    fn role(&self) -> ArmRole {
+        match self.kind {
+            DfaArmKind::Dfa => ArmRole::Local,
+            DfaArmKind::BroadcastErr => ArmRole::Contrast,
+            DfaArmKind::Gradient => ArmRole::Reference,
+        }
+    }
+
+    fn run(&mut self, budget_target: Option<BudgetTarget>) -> MeasuredArm<f32> {
+        let epochs = budget_target
+            .map(|t| t.train_epochs)
+            .unwrap_or(self.config.base.bptt_epochs);
+        let wall = Instant::now();
+        let (acc, n_params) = match self.kind {
+            DfaArmKind::Dfa => {
+                let mut m = MatchedDfa::on(
+                    self.config.forward,
+                    self.config.base.n_hidden,
+                    self.config.base.eta,
+                    self.config.base.lambda,
+                    self.beta,
+                    self.seed,
+                );
+                let n = m.n_params();
+                (
+                    m.train_and_evaluate(epochs, self.train, self.test).accuracy,
+                    n,
+                )
+            }
+            DfaArmKind::BroadcastErr => {
+                let mut m = MatchedBroadcastErr::new(
+                    self.config.base.n_hidden,
+                    self.config.base.eta,
+                    self.config.base.lambda,
+                    self.beta,
+                    self.seed,
+                );
+                let n = m.n_params();
+                (
+                    m.train_and_evaluate(epochs, self.train, self.test).accuracy,
+                    n,
+                )
+            }
+            DfaArmKind::Gradient => {
+                let mut m = MatchedGradient::on(
+                    self.config.forward,
+                    self.config.base.n_hidden,
+                    self.config.base.bptt_lr,
+                    self.beta,
+                    self.seed,
+                );
+                let n = m.n_params();
+                (
+                    m.train_and_evaluate(epochs, self.train, self.test).accuracy,
+                    n,
+                )
+            }
+        };
+        let wall_secs = wall.elapsed().as_secs_f64();
+        let work = WorkCounters {
+            source_spikes: 0,
+            synaptic_deliveries: (epochs * self.train.len() * REFERENCE_SEQUENCE_LEN) as u64,
+            cell_updates: (epochs
+                * self.train.len()
+                * self.config.base.n_hidden
+                * REFERENCE_SEQUENCE_LEN) as u64,
+            plasticity_updates: (epochs * self.train.len() * n_params) as u64,
+        };
+        MeasuredArm {
+            label: self.label().to_string(),
+            role: self.role(),
+            accuracy: acc,
+            activity_sparsity: 1.0,
+            n_cells: self.config.base.n_hidden + 2,
+            n_params,
+            train_epochs: epochs,
+            work,
+            wall_secs,
+            peak_rss_bytes: 0,
+            work_per_accuracy: safe_work_per_accuracy(work, acc),
+            payload: acc,
+        }
+    }
+}
+
+fn run_seed(
+    config: &DfaMatchConfig,
+    seed: u64,
+    harness: &BenchmarkHarness,
+) -> (DfaMatchSeedResult, Vec<MeasuredArmSummary>, ParityReport) {
     let split = freeze_trials(&config.base, seed);
     let train = samples_to_gradient_examples(&split.train);
     let test = samples_to_gradient_examples(&split.test);
@@ -245,49 +393,53 @@ fn run_seed(config: &DfaMatchConfig, seed: u64) -> DfaMatchSeedResult {
     } else {
         DEFAULT_MATCHED_BETA
     };
-    let epochs = config.base.bptt_epochs;
 
-    let mut gradient = MatchedGradient::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.bptt_lr,
-        beta,
+    let mut dfa_arm = DfaMatchArm {
+        kind: DfaArmKind::Dfa,
+        config,
         seed,
-    );
-    let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
-
-    let mut dfa = MatchedDfa::on(
-        config.forward,
-        config.base.n_hidden,
-        config.base.eta,
-        config.base.lambda,
         beta,
+        train: &train,
+        test: &test,
+    };
+    let mut broadcast_arm = DfaMatchArm {
+        kind: DfaArmKind::BroadcastErr,
+        config,
         seed,
-    );
-    let dfa_report = dfa.train_and_evaluate(epochs, &train, &test);
-
-    let mut broadcast = MatchedBroadcastErr::new(
-        config.base.n_hidden,
-        config.base.eta,
-        config.base.lambda,
         beta,
+        train: &train,
+        test: &test,
+    };
+    let mut grad_arm = DfaMatchArm {
+        kind: DfaArmKind::Gradient,
+        config,
         seed,
-    );
-    let broadcast_report = broadcast.train_and_evaluate(epochs, &train, &test);
+        beta,
+        train: &train,
+        test: &test,
+    };
+    let mut others: [&mut dyn BenchmarkArm<Output = f32>; 2] = [&mut broadcast_arm, &mut grad_arm];
+    let run = harness.run(&mut dfa_arm, &mut others);
+    let summaries = run.summaries();
+    let parity = run.parity;
+    let dfa_acc = run.local.payload;
+    let broadcast_acc = run.references[0].payload;
+    let grad_acc = run.references[1].payload;
 
     let gap = gap_closed_matched(
-        dfa_report.accuracy,
-        grad_report.accuracy,
+        dfa_acc,
+        grad_acc,
         config.chance_baseline,
         config.base.g2_min_reference_gap,
     );
-    DfaMatchSeedResult {
+    let res = DfaMatchSeedResult {
         seed,
-        matched_dfa: dfa_report.accuracy,
-        matched_broadcast_err: broadcast_report.accuracy,
-        matched_gradient: grad_report.accuracy,
+        matched_dfa: dfa_acc,
+        matched_broadcast_err: broadcast_acc,
+        matched_gradient: grad_acc,
         gap_closed_dfa: gap,
-    }
+    };
+    (res, summaries, parity)
 }
 
 fn summarize(config: &DfaMatchConfig, seeds: &[DfaMatchSeedResult]) -> SummaryParts {
