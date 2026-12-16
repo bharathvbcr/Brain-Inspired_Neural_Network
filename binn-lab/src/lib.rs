@@ -8,6 +8,7 @@ pub mod c3_v2_config;
 pub mod config;
 pub mod credit_config;
 pub mod credit_depth_dense;
+pub mod delay_plasticity_config;
 pub mod dfa_match_config;
 pub mod dfa_spike_config;
 pub mod eprop_true_config;
@@ -35,6 +36,7 @@ pub mod runner_c3;
 pub mod runner_c3_bptt;
 pub mod runner_c3_v2;
 pub mod runner_credit;
+pub mod runner_delay_plasticity;
 pub mod runner_dfa_match;
 pub mod runner_dfa_spike;
 pub mod runner_eprop_true;
@@ -84,6 +86,10 @@ pub use credit_config::{
 };
 pub use credit_depth_dense::{
     credit_depth_chance, credit_depth_examples, credit_depth_input_width,
+};
+pub use delay_plasticity_config::{
+    DelayDataset, DelayPlasticityConfig, DELAY_PLASTICITY_EXPERIMENT, DELAY_PLASTICITY_HASH_PREFIX,
+    DELAY_PLASTICITY_PROTOCOL_VERSION,
 };
 pub use dfa_match_config::{
     DfaMatchConfig, C1_DFA_CHANCE_BASELINE, C1_DFA_EXPERIMENT, C1_DFA_HASH_PREFIX,
@@ -168,6 +174,9 @@ pub use runner_c3_v2::{
 pub use runner_credit::{
     CreditArmSummary, CreditConditionOutcome, CreditReport, CreditRunner, CreditSeedResult,
     ForwardParityEvidence, EXACT_FORWARD_SURROGATE_GRADIENT_REFERENCE,
+};
+pub use runner_delay_plasticity::{
+    DelayArmSeedResult, DelayArmSummary, DelayPlasticityReport, DelayPlasticityRunner,
 };
 pub use runner_dfa_match::{DfaMatchReport, DfaMatchRunner, DfaMatchSeedResult};
 pub use runner_dfa_spike::{

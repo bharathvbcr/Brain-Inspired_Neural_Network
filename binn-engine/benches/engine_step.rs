@@ -38,6 +38,40 @@ fn engine_step(c: &mut Criterion) {
             black_box(connected.max_synaptic_delay());
         });
     });
+
+    // Heterogeneous per-synapse delays (1..=16) to benchmark the non-uniform
+    // `Engine::schedule_fan_out` hot path (GC5).
+    let n_het = 1_024usize;
+    let mut het_rng = Rng::new(0xDE1A_7001);
+    let mut het_rows = Vec::with_capacity(n_het);
+    for _ in 0..n_het {
+        let mut r: Vec<u32> = (0..64).map(|_| het_rng.gen_index(n_het) as u32).collect();
+        r.sort_unstable();
+        r.dedup();
+        het_rows.push(r);
+    }
+    let het_csr = Csr::from_adjacency(&het_rows);
+    let het_nnz = het_csr.nnz();
+    let het_weights = vec![0.02f32; het_nnz];
+    let het_delays: Vec<u64> = (0..het_nnz)
+        .map(|_| 1 + het_rng.gen_index(16) as u64)
+        .collect();
+    let mut het_engine = Engine::with_cells(n_het);
+    het_engine.set_connectivity_with_delays(het_csr, het_weights, &het_delays);
+    assert_eq!(het_engine.syn.uniform_delay(), None);
+    let mut het_tick = 1u64;
+    group.throughput(Throughput::Elements(32 * 64));
+    group.bench_function("heterogeneous_fan_out_n1024_d16", |b| {
+        b.iter(|| {
+            for k in 0..32u32 {
+                let cell = ((het_tick as u32).wrapping_mul(37).wrapping_add(k * 29)) & 1023;
+                het_engine.force_spike(cell, het_tick);
+            }
+            let spikes = het_engine.step_until(het_tick + 16);
+            het_tick += 20;
+            black_box(spikes.len());
+        });
+    });
     group.finish();
 }
 

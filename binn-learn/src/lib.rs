@@ -31,6 +31,7 @@ pub mod shd_matched_arms;
 pub mod shd_temporal;
 pub mod surrogate_lif_baseline;
 pub mod three_factor;
+pub mod three_factor_delay;
 
 pub use multi_area_learn::{winners_to_activity, MultiAreaLearner};
 
@@ -132,3 +133,4 @@ pub use surrogate_lif_baseline::{
     SurrogateLifReference, DEFAULT_SURROGATE_BETA, SURROGATE_LIF_REFERENCE_LABEL,
 };
 pub use three_factor::{CandidateSpike, Learner, ThreeFactor};
+pub use three_factor_delay::{delay_stdp, ThreeFactorDelay};
