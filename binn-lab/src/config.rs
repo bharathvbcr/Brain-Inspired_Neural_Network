@@ -1240,10 +1240,11 @@ impl Config {
 
     /// Reproduce a run from a previously printed hex hash of a known preset.
     pub fn from_hash(hash: &str) -> Option<Self> {
-        let h = hash
-            .trim()
-            .trim_start_matches("0x")
-            .trim_start_matches(C1_DEFAULT_HASH_PREFIX)
+        let stripped = hash.trim().trim_start_matches("0x");
+        let h = stripped
+            .strip_prefix(C1_PARITY_MATCHED_EXPERIMENT_PREFIX)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .unwrap_or_else(|| stripped.trim_start_matches(C1_DEFAULT_HASH_PREFIX))
             .to_lowercase();
         for preset in Self::known_presets() {
             if h == format!("{:016x}", preset.hash()) {
