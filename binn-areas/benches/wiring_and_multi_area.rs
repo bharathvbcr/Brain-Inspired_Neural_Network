@@ -72,6 +72,18 @@ fn bench_multi_area_and_overlap(c: &mut Criterion) {
             black_box(winners.len());
         });
     });
+    group.bench_function("fused_inter_area_step_2048_soft", |b| {
+        b.iter(|| {
+            let winners = net.fused_inter_area_step(
+                black_box(&mut engine),
+                black_box(0),
+                black_box(1),
+                black_box(&src_winners),
+                InterAreaStepOpts::new(1.0, 0x50F7_2048).with_bias(black_box(&extra)),
+            );
+            black_box(winners.len());
+        });
+    });
 
     let asm_a = Assembly::from_members((0..256u32).map(|i| i * 3).collect());
     let asm_b = Assembly::from_members((0..256u32).map(|i| i * 4).collect());
