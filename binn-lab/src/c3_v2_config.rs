@@ -53,6 +53,9 @@ pub struct C3V2Config {
     pub scientific_n_seeds: usize,
     pub quick: bool,
     pub kill_gate_override: bool,
+    /// When true, selects `MatchedGradient` learning rate via `ValidationTuner`.
+    /// Only mixed into `hash_for_arm` when `true` so legacy hashes stay frozen.
+    pub tuned: bool,
 }
 
 impl C3V2Config {
@@ -74,6 +77,7 @@ impl C3V2Config {
             scientific_n_seeds: 20,
             quick: false,
             kill_gate_override: false,
+            tuned: false,
         }
     }
 
@@ -88,8 +92,38 @@ impl C3V2Config {
         c
     }
 
+    /// Opt-in tuned scientific C3 v2 preset.
+    pub fn tuned() -> Self {
+        let mut c = Self::scientific();
+        c.master_seed = 0xC3F2_70AE_0001;
+        c.tuned = true;
+        c
+    }
+
+    /// Opt-in tuned quick/PILOT C3 v2 preset.
+    pub fn tuned_quick() -> Self {
+        let mut c = Self::quick();
+        c.master_seed = 0xC3D2_70AE_0001;
+        c.n_seeds = 2;
+        c.max_depth = 2;
+        c.n_train = 40;
+        c.n_test = 20;
+        c.tuned = true;
+        c
+    }
+
+    #[inline]
+    pub fn is_tuned(&self) -> bool {
+        self.tuned
+    }
+
     pub fn known_presets() -> Vec<Self> {
-        vec![Self::scientific(), Self::quick()]
+        vec![
+            Self::scientific(),
+            Self::quick(),
+            Self::tuned(),
+            Self::tuned_quick(),
+        ]
     }
 
     pub fn seeds(&self) -> Vec<u64> {
@@ -127,6 +161,9 @@ impl C3V2Config {
             u64::from(self.quick),
         ] {
             mix(&mut h, word);
+        }
+        if self.tuned {
+            mix(&mut h, 0xC3F2_70AE_0001);
         }
         h
     }

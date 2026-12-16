@@ -69,8 +69,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 
+use binn_data::WorkCounters;
+use binn_lab::tuner::{
+    render_tuning_ledgers_markdown, TuningOutcome, ValidationTuner, DEFAULT_VAL_FRACTION,
+};
 use binn_lab::{
-    freeze_trials, mean_or_nan, samples_to_gradient_examples, DfaMatchConfig, RlMatchConfig,
+    freeze_trials, freeze_trials_with_val, mean_or_nan, samples_to_gradient_examples,
+    DfaMatchConfig, RlMatchConfig,
 };
 use binn_learn::{
     GradientExample, MatchedBroadcastErr, MatchedDfa, MatchedGradient, MatchedRlFlat,
@@ -143,6 +148,14 @@ impl Suite {
     }
 }
 
+/// Frozen per-seed train/val/full_train/test splits.
+struct SeedSplits {
+    inner_train: Vec<GradientExample>,
+    val: Vec<GradientExample>,
+    full_train: Vec<GradientExample>,
+    test: Vec<GradientExample>,
+}
+
 /// The frozen substrate a suite is swept against. Cloned from the canonical
 /// config so the forward, splits, and seed lineage are bit-for-bit the ones the
 /// published numbers came from.
@@ -157,8 +170,8 @@ struct Substrate {
     arm_epochs: usize,
     /// Canonical reference budget, always included as the self-check row.
     canonical: Budget,
-    /// Frozen per-seed train/test splits.
-    splits: Vec<(Vec<GradientExample>, Vec<GradientExample>)>,
+    /// Frozen per-seed splits.
+    splits: Vec<SeedSplits>,
 }
 
 fn beta_of(surrogate_beta: f32) -> f32 {
@@ -224,17 +237,20 @@ impl Substrate {
             }
         };
 
-        // Freeze the splits once. Every budget point and every arm reads these
-        // same examples, which is what "holding the forward and splits fixed"
-        // has to mean for the comparison to be about the budget.
+        // Freeze the 3-way splits once. Swept reference budgets are scored strictly
+        // on `val` (training on `inner_train`), while `test` is evaluated only once
+        // for the canonical self-check and the validation-selected winner.
         let splits = seeds
             .iter()
             .map(|&seed| {
-                let split = freeze_trials(&base, seed);
-                (
-                    samples_to_gradient_examples(&split.train),
-                    samples_to_gradient_examples(&split.test),
-                )
+                let legacy = freeze_trials(&base, seed);
+                let val_split = freeze_trials_with_val(&base, seed, DEFAULT_VAL_FRACTION);
+                SeedSplits {
+                    inner_train: samples_to_gradient_examples(&val_split.train),
+                    val: samples_to_gradient_examples(&val_split.val),
+                    full_train: samples_to_gradient_examples(&legacy.train),
+                    test: samples_to_gradient_examples(&legacy.test),
+                }
             })
             .collect();
 
@@ -255,7 +271,8 @@ impl Substrate {
     /// on the swept reference budget, so computing them once is both correct and
     /// what keeps the sweep affordable.
     fn arm_accuracies(&self, index: usize) -> ArmRow {
-        let (train, test) = &self.splits[index];
+        let s = &self.splits[index];
+        let (train, test) = (&s.full_train, &s.test);
         let seed = self.seeds[index];
         match self.suite {
             Suite::Dfa => {
@@ -305,9 +322,9 @@ impl Substrate {
         }
     }
 
-    /// Train the gradient reference at one budget for one seed.
-    fn reference_accuracy(&self, index: usize, budget: Budget) -> f32 {
-        let (train, test) = &self.splits[index];
+    /// Score one candidate reference budget strictly on the held-out validation split.
+    fn reference_val_accuracy(&self, index: usize, budget: Budget) -> f32 {
+        let s = &self.splits[index];
         let mut gradient = MatchedGradient::new_feedforward(
             self.n_hidden,
             budget.lr,
@@ -315,7 +332,21 @@ impl Substrate {
             self.seeds[index],
         );
         gradient
-            .train_and_evaluate(budget.epochs, train, test)
+            .train_and_evaluate(budget.epochs, &s.inner_train, &s.val)
+            .accuracy
+    }
+
+    /// Single-shot test evaluation for one budget (trained on full_train, evaluated once on test).
+    fn reference_test_accuracy(&self, index: usize, budget: Budget) -> f32 {
+        let s = &self.splits[index];
+        let mut gradient = MatchedGradient::new_feedforward(
+            self.n_hidden,
+            budget.lr,
+            self.beta,
+            self.seeds[index],
+        );
+        gradient
+            .train_and_evaluate(budget.epochs, &s.full_train, &s.test)
             .accuracy
     }
 }
@@ -373,8 +404,14 @@ struct SuiteResult {
     arm_epochs: usize,
     canonical: Budget,
     arms: ArmRow,
-    /// Budget -> (mean reference, SE, per-seed accuracies).
-    references: Vec<(Budget, f32, f32)>,
+    /// Per-budget validation scores: (budget, val_mean, val_se).
+    val_references: Vec<(Budget, f32, f32)>,
+    /// Canonical budget single-shot test score (for harness self-check): (test_mean, test_se).
+    canonical_test: (f32, f32),
+    /// Validation-selected winner: (budget, test_mean, test_se).
+    selected_test: (Budget, f32, f32),
+    /// Disclosed validation-split tuning ledger.
+    tuning_ledger: TuningOutcome<Budget>,
 }
 
 fn run_suite(
@@ -415,24 +452,24 @@ fn run_suite(
         },
     };
 
-    // References: one task per (budget, seed).
+    // References: score every candidate budget strictly on the validation split.
     let tasks: Vec<(usize, usize)> = budgets
         .iter()
         .enumerate()
         .flat_map(|(b, _)| (0..n).map(move |i| (b, i)))
         .collect();
-    let accuracies = parallel_map(tasks.clone(), jobs, |&(b, i)| {
-        Some(substrate.reference_accuracy(i, budgets[b]))
+    let val_accuracies = parallel_map(tasks.clone(), jobs, |&(b, i)| {
+        Some(substrate.reference_val_accuracy(i, budgets[b]))
     });
 
     let mut per_budget: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
-    for ((b, _), acc) in tasks.iter().zip(accuracies) {
+    for ((b, _), acc) in tasks.iter().zip(val_accuracies) {
         per_budget
             .entry(*b)
             .or_default()
-            .push(acc.expect("reference accuracy"));
+            .push(acc.expect("reference validation accuracy"));
     }
-    let references = budgets
+    let val_references: Vec<(Budget, f32, f32)> = budgets
         .iter()
         .enumerate()
         .map(|(b, budget)| {
@@ -441,13 +478,71 @@ fn run_suite(
         })
         .collect();
 
+    // Select the winning budget via ValidationTuner strictly on validation accuracy.
+    let candidates: Vec<(String, Budget)> = budgets.iter().map(|b| (b.label(), *b)).collect();
+    let tuner = ValidationTuner::new(
+        format!("a6_{}_reference", suite.label()),
+        candidates,
+        substrate.seeds.first().copied().unwrap_or(0) ^ 0xA670_AE01,
+    );
+    let mut cand_idx = 0usize;
+    let selection = tuner.select(|budget, _| {
+        let (_, val_mean, _) = val_references[cand_idx];
+        let inner_n = substrate
+            .splits
+            .first()
+            .map(|s| s.inner_train.len())
+            .unwrap_or(0);
+        cand_idx += 1;
+        (
+            val_mean,
+            WorkCounters {
+                plasticity_updates: (inner_n * budget.epochs * n) as u64,
+                ..WorkCounters::default()
+            },
+        )
+    });
+
+    // Single-shot test evaluation for canonical (harness self-check) and validation-selected winner.
+    let canonical_vals: Vec<f32> = parallel_map((0..n).collect::<Vec<_>>(), jobs, |&i| {
+        Some(substrate.reference_test_accuracy(i, substrate.canonical))
+    })
+    .into_iter()
+    .map(|v| v.expect("canonical test accuracy"))
+    .collect();
+    let canonical_test = (
+        mean_or_nan(&canonical_vals),
+        standard_error(&canonical_vals),
+    );
+
+    let selected_budget = selection.selected;
+    let selected_test = if selected_budget == substrate.canonical {
+        (selected_budget, canonical_test.0, canonical_test.1)
+    } else {
+        let sel_vals: Vec<f32> = parallel_map((0..n).collect::<Vec<_>>(), jobs, |&i| {
+            Some(substrate.reference_test_accuracy(i, selected_budget))
+        })
+        .into_iter()
+        .map(|v| v.expect("selected test accuracy"))
+        .collect();
+        (
+            selected_budget,
+            mean_or_nan(&sel_vals),
+            standard_error(&sel_vals),
+        )
+    };
+    let tuning_ledger = selection.finish_with_test(selected_test.1);
+
     SuiteResult {
         suite,
         seeds: n,
         arm_epochs: substrate.arm_epochs,
         canonical: substrate.canonical,
         arms,
-        references,
+        val_references,
+        canonical_test,
+        selected_test,
+        tuning_ledger,
     }
 }
 
@@ -495,31 +590,53 @@ fn render(results: &[SuiteResult], quick: bool) -> String {
         }
         md.push('\n');
 
-        md.push_str("| reference budget | reference mean | SE | vs arm | vs control |\n");
-        md.push_str("|---|---|---|---|---|\n");
-        for (budget, mean_ref, se) in &result.references {
+        md.push_str(
+            "| reference budget | val mean | val SE | test mean (selected/canonical) | vs arm (test) | vs control (test) |\n",
+        );
+        md.push_str("|---|---:|---:|---:|---|---|\n");
+        for (budget, mean_val, se_val) in &result.val_references {
             let canonical_mark = if *budget == result.canonical {
                 " *(canonical)*"
             } else {
                 ""
             };
-            let vs_arm = if mean_ref > &result.arms.arm {
-                "**reference above**"
+            let selected_mark = if *budget == result.selected_test.0 {
+                " *(val-selected)*"
             } else {
-                "arm above"
+                ""
             };
-            let vs_control = if mean_ref > &result.arms.control {
-                "**reference above**"
+            let test_opt = if *budget == result.selected_test.0 {
+                Some(result.selected_test.1)
+            } else if *budget == result.canonical {
+                Some(result.canonical_test.0)
             } else {
-                "control above"
+                None
+            };
+            let (test_str, vs_arm, vs_control) = match test_opt {
+                Some(mean_ref) => (
+                    format!("{mean_ref:.4}"),
+                    if mean_ref > result.arms.arm {
+                        "**reference above**"
+                    } else {
+                        "arm above"
+                    },
+                    if mean_ref > result.arms.control {
+                        "**reference above**"
+                    } else {
+                        "control above"
+                    },
+                ),
+                None => ("—".to_string(), "—", "—"),
             };
             let _ = writeln!(
                 md,
-                "| `{}`{} | {:.4} | {:.4} | {} | {} |",
+                "| `{}`{}{} | {:.4} | {:.4} | {} | {} | {} |",
                 budget.label(),
                 canonical_mark,
-                mean_ref,
-                se,
+                selected_mark,
+                mean_val,
+                se_val,
+                test_str,
                 vs_arm,
                 vs_control
             );
@@ -528,76 +645,63 @@ fn render(results: &[SuiteResult], quick: bool) -> String {
 
         // Harness self-check first: if the canonical row does not reproduce the
         // published reference, nothing else in this table is interpretable.
-        let canonical_row = result
-            .references
-            .iter()
-            .find(|(b, _, _)| *b == result.canonical);
         let published = result.suite.published_reference();
-        match canonical_row {
-            Some((_, mean_ref, _)) => {
-                let drift = (mean_ref - published).abs();
-                if drift <= 0.02 {
-                    let _ = writeln!(
-                        md,
-                        "**Harness check: reproduces.** Canonical row {mean_ref:.4} vs published \
-                         {published:.4} (drift {drift:.4})."
-                    );
-                } else {
-                    let _ = writeln!(
-                        md,
-                        "**Harness check: DOES NOT REPRODUCE.** Canonical row {mean_ref:.4} vs \
-                         published {published:.4} (drift {drift:.4}). Treat every row below as \
-                         uninterpretable until this is explained — the sweep is measuring a \
-                         different substrate than the published number."
-                    );
-                }
-            }
-            None => md.push_str("**Harness check: canonical row missing — cannot validate.**\n"),
+        let mean_ref = result.canonical_test.0;
+        let drift = (mean_ref - published).abs();
+        if drift <= 0.02 {
+            let _ = writeln!(
+                md,
+                "**Harness check: reproduces.** Canonical row {mean_ref:.4} vs published \
+                 {published:.4} (drift {drift:.4})."
+            );
+        } else {
+            let _ = writeln!(
+                md,
+                "**Harness check: DOES NOT REPRODUCE.** Canonical row {mean_ref:.4} vs \
+                 published {published:.4} (drift {drift:.4}). Treat every row below as \
+                 uninterpretable until this is explained — the sweep is measuring a \
+                 different substrate than the published number."
+            );
         }
         md.push('\n');
 
-        let best = result
-            .references
-            .iter()
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .copied();
-        match best {
-            Some((budget, mean_ref, _)) if mean_ref > result.arms.arm => {
-                let _ = writeln!(
-                    md,
-                    "**Verdict: at this arm budget, more reference compute inverts the \
-                     ordering.** At `{}` the reference reaches {:.4}, above the {} arm's {:.4} \
-                     (arms held at {} epochs). \n\n> **Scope — read before quoting this.** The \
-                     arms did not receive the extra compute. This row shows the reference was \
-                     undertrained; it does *not* show the reference was *uniquely* undertrained. \
-                     Re-run with `--arm-epochs` equal to the reference budget before claiming \
-                     the published {:.4} is a budget artifact — if the arms rise too, the \
-                     finding is that the whole schedule is undertrained, which is a different \
-                     claim with different consequences for the paper.",
-                    budget.label(),
-                    mean_ref,
-                    result.suite.arm_label(),
-                    result.arms.arm,
-                    result.arm_epochs,
-                    published
-                );
-            }
-            Some((budget, mean_ref, _)) => {
-                let _ = writeln!(
-                    md,
-                    "**Verdict: no budget tested lifts the reference above the arm.** Best is \
-                     `{}` at {:.4}, still below the {} arm's {:.4}. On this evidence the \
-                     published {:.4} is not simply undertrained — but note this is a bounded \
-                     sweep, not a proof of convergence.",
-                    budget.label(),
-                    mean_ref,
-                    result.suite.arm_label(),
-                    result.arms.arm,
-                    published
-                );
-            }
-            None => md.push_str("**Verdict: no budgets ran.**\n"),
+        let (budget, mean_ref, _) = result.selected_test;
+        if mean_ref > result.arms.arm {
+            let _ = writeln!(
+                md,
+                "**Verdict: at this arm budget, more reference compute inverts the \
+                 ordering.** At validation-selected `{}` the single-shot test reference reaches {:.4}, above the {} arm's {:.4} \
+                 (arms held at {} epochs). \n\n> **Scope — read before quoting this.** The \
+                 arms did not receive the extra compute. This row shows the reference was \
+                 undertrained; it does *not* show the reference was *uniquely* undertrained. \
+                 Re-run with `--arm-epochs` equal to the reference budget before claiming \
+                 the published {:.4} is a budget artifact — if the arms rise too, the \
+                 finding is that the whole schedule is undertrained, which is a different \
+                 claim with different consequences for the paper.",
+                budget.label(),
+                mean_ref,
+                result.suite.arm_label(),
+                result.arms.arm,
+                result.arm_epochs,
+                published
+            );
+        } else {
+            let _ = writeln!(
+                md,
+                "**Verdict: validation-selected budget does not lift the reference above the arm.** Selected \
+                 `{}` reaches single-shot test {:.4}, still below the {} arm's {:.4}. On this evidence the \
+                 published {:.4} is not simply undertrained — but note this is a bounded \
+                 sweep, not a proof of convergence.",
+                budget.label(),
+                mean_ref,
+                result.suite.arm_label(),
+                result.arms.arm,
+                published
+            );
         }
+        md.push_str(&render_tuning_ledgers_markdown(std::slice::from_ref(
+            &result.tuning_ledger,
+        )));
         if result.arms.control > result.arms.arm {
             let _ = writeln!(
                 md,

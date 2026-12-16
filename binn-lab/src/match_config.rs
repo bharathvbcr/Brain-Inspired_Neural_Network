@@ -131,12 +131,37 @@ impl MatchConfig {
                 .starts_with(C1_MATCH_UNDERTRAIN_EXPERIMENT)
     }
 
+    /// Opt-in tuned scientific preset (validation-split baseline LR selection).
+    pub fn tuned() -> Self {
+        let mut c = Self::scientific();
+        c.base.experiment = format!("{C1_MATCH_EXPERIMENT}-tuned");
+        c.base.master_seed = 0xC1A4_70AE_0001;
+        c
+    }
+
+    /// Opt-in tuned quick/PILOT preset (compact 3-point validation grid).
+    pub fn tuned_quick() -> Self {
+        let mut c = Self::quick();
+        c.base.experiment = format!("{C1_MATCH_EXPERIMENT}-tuned-quick");
+        c.base.master_seed = 0xC1A4_70AE_D3ED;
+        c.base.bptt_epochs = 12;
+        c
+    }
+
+    /// True when this config selects baseline hyperparameters via `ValidationTuner`.
+    #[inline]
+    pub fn is_tuned(&self) -> bool {
+        self.base.experiment.contains("-tuned")
+    }
+
     pub fn known_presets() -> Vec<Self> {
         vec![
             Self::scientific(),
             Self::quick(),
             Self::undertrain_epochs(),
             Self::undertrain_epochs_quick(),
+            Self::tuned(),
+            Self::tuned_quick(),
         ]
     }
 

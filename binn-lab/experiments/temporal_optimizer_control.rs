@@ -55,14 +55,17 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use binn_data::{
-    RateAccessibility, TemporalDifficulty, TemporalOrderSplit, TEMPORAL_ORDER_CHANCE,
-    TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
+    RateAccessibility, TemporalDifficulty, TemporalOrderThreeWaySplit, WorkCounters,
+    TEMPORAL_ORDER_CHANCE, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
 use binn_lab::guards::{wilson_interval, Z_95};
+use binn_lab::tuner::{
+    default_adam_lr_grid, render_tuning_ledgers_markdown, TuningOutcome, ValidationTuner,
+};
 use binn_lab::{mean, std_error, temporal_order_to_dense_examples};
 use binn_learn::{
-    mean_step_rms, random_feedback, train_bptt, train_bptt_sgd, train_feedback, SharedTemporalNet,
-    ADAM_LR,
+    mean_step_rms, random_feedback, train_bptt_sgd, train_bptt_with_lr, train_feedback,
+    SharedTemporalNet,
 };
 
 const PROTOCOL_VERSION: u64 = 147;
@@ -90,8 +93,8 @@ impl Arm {
             Arm::BpttAdam => "bptt-adam (reference)",
         }
     }
-    /// Adam ignores the swept learning rate.
-    const fn uses_lr(self) -> bool {
+    /// Whether this arm uses the SGD learning-rate grid (vs the Adam LR grid).
+    const fn uses_sgd_lr(self) -> bool {
         !matches!(self, Arm::BpttAdam)
     }
 }
@@ -108,7 +111,9 @@ struct Cell {
     arm: Arm,
     budget: Budget,
     lr: f32,
-    accs: Vec<f32>,
+    val_accs: Vec<f32>,
+    /// Single-shot test accuracies, populated only for the validation-selected winner.
+    test_accs: Option<Vec<f32>>,
     curve: Vec<f32>,
     step_rms: f32,
     modulator_rms: f32,
@@ -116,11 +121,14 @@ struct Cell {
 }
 
 impl Cell {
-    fn mean_acc(&self) -> f32 {
-        mean(&self.accs)
+    fn mean_val_acc(&self) -> f32 {
+        mean(&self.val_accs)
+    }
+    fn mean_test_acc(&self) -> f32 {
+        self.test_accs.as_deref().map(mean).unwrap_or(f32::NAN)
     }
     fn learns(&self) -> bool {
-        self.mean_acc() >= TEMPORAL_ORDER_CHANCE + LEARNS_MARGIN
+        self.mean_test_acc() >= TEMPORAL_ORDER_CHANCE + LEARNS_MARGIN
     }
 }
 
@@ -242,45 +250,67 @@ fn main() -> ExitCode {
     println!("========================================================================\n");
 
     let mut cells: Vec<Cell> = Vec::new();
+    let mut tuning_ledgers: Vec<TuningOutcome<f32>> = Vec::new();
+    let adam_lrs = default_adam_lr_grid(quick);
 
     for accessibility in [RateAccessibility::Accessible, RateAccessibility::Immune] {
         for arm in [Arm::FeedbackSgd, Arm::BpttSgd, Arm::BpttAdam] {
             for budget in &budgets {
-                // Both arms of the `if` must yield the same type, so the
-                // single-element branch has to be a `Vec` too.
-                #[allow(clippy::useless_vec)]
-                let arm_lrs: Vec<f32> = if arm.uses_lr() {
+                let n_val = (budget.n_train / 4).max(8);
+                let arm_lrs: Vec<f32> = if arm.uses_sgd_lr() {
                     lrs.clone()
                 } else {
-                    vec![ADAM_LR]
+                    adam_lrs.clone()
                 };
-                for &lr in &arm_lrs {
+
+                // Pre-generate deterministic 3-way splits once per seed so every LR candidate
+                // is scored strictly on `val` and `test` is held out until after selection.
+                let mut splits = Vec::with_capacity(n_seeds);
+                for s in 0..n_seeds {
+                    let seed = MASTER_SEED ^ (s as u64).wrapping_mul(0x1000_009D);
+                    let split = match TemporalOrderThreeWaySplit::generate_with_rate_accessibility(
+                        budget.n_train,
+                        n_val,
+                        n_test,
+                        DIFFICULTY,
+                        seed,
+                        accessibility,
+                    ) {
+                        Ok(sp) => sp,
+                        Err(e) => {
+                            eprintln!("split generation failed: {e}");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    let train = temporal_order_to_dense_examples(&split.train);
+                    let val = temporal_order_to_dense_examples(&split.validation);
+                    let test = temporal_order_to_dense_examples(&split.test);
+                    splits.push((seed, train, val, test));
+                }
+
+                let arm_tag = format!(
+                    "{}_{}_n{}_ep{}",
+                    accessibility_label(accessibility),
+                    arm.label(),
+                    budget.n_train,
+                    budget.epochs
+                );
+                let tuner = ValidationTuner::from_lrs(
+                    arm_tag,
+                    &arm_lrs,
+                    MASTER_SEED ^ (budget.n_train as u64) ^ ((budget.epochs as u64) << 16),
+                );
+
+                let mut group_cells: Vec<Cell> = Vec::with_capacity(arm_lrs.len());
+                let selection = tuner.select(|&lr, _| {
                     let t0 = Instant::now();
-                    let mut accs = Vec::with_capacity(n_seeds);
-                    // Fixed length (`CHECKPOINTS` is a const) and only ever indexed
-                    // and iterated, so an array is a drop-in with identical arithmetic.
+                    let mut val_accs = Vec::with_capacity(n_seeds);
                     let mut curve_acc = [0.0f32; CHECKPOINTS];
                     let mut step_total = 0.0f32;
                     let mut mod_total = 0.0f32;
+                    let mut updates = 0u64;
 
-                    for s in 0..n_seeds {
-                        let seed = MASTER_SEED ^ (s as u64).wrapping_mul(0x1000_009D);
-                        let split = match TemporalOrderSplit::generate_with_rate_accessibility(
-                            budget.n_train,
-                            n_test,
-                            DIFFICULTY,
-                            seed,
-                            accessibility,
-                        ) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                eprintln!("split generation failed: {e}");
-                                return ExitCode::from(1);
-                            }
-                        };
-                        let train = temporal_order_to_dense_examples(&split.train);
-                        let test = temporal_order_to_dense_examples(&split.test);
-
+                    for (seed, train, val, _) in &splits {
                         let mut model = SharedTemporalNet::new(
                             TEMPORAL_ORDER_N_IN,
                             TEMPORAL_ORDER_T,
@@ -289,29 +319,30 @@ fn main() -> ExitCode {
                             0.9,
                             1.0,
                             5.0,
-                            seed,
+                            *seed,
                         );
-                        let feedback = random_feedback(&model, seed);
+                        let feedback = random_feedback(&model, *seed);
 
-                        // Train in chunks so the learning curve is observable.
+                        // Train in chunks so the learning curve is observable strictly on val.
                         let chunk = (budget.epochs / CHECKPOINTS).max(1);
                         let mut diagnostics = Vec::new();
                         #[allow(clippy::needless_range_loop)]
                         for c in 0..CHECKPOINTS {
                             let mut d = match arm {
                                 Arm::FeedbackSgd => {
-                                    train_feedback(&mut model, &feedback, &train, chunk, lr)
+                                    train_feedback(&mut model, &feedback, train, chunk, lr)
                                 }
-                                Arm::BpttSgd => train_bptt_sgd(&mut model, &train, chunk, lr),
-                                Arm::BpttAdam => train_bptt(&mut model, &train, chunk),
+                                Arm::BpttSgd => train_bptt_sgd(&mut model, train, chunk, lr),
+                                Arm::BpttAdam => train_bptt_with_lr(&mut model, train, chunk, lr),
                             };
                             diagnostics.append(&mut d);
-                            curve_acc[c] += model.accuracy(&test);
+                            curve_acc[c] += model.accuracy(val);
+                            updates += (train.len() * chunk) as u64;
                         }
 
-                        accs.push(model.accuracy(&test));
+                        val_accs.push(model.accuracy(val));
                         step_total += mean_step_rms(&diagnostics);
-                        mod_total += mean(&model.feedback_modulator_rms(&test, &feedback));
+                        mod_total += mean(&model.feedback_modulator_rms(val, &feedback));
                     }
 
                     let n = n_seeds as f32;
@@ -320,30 +351,90 @@ fn main() -> ExitCode {
                         arm,
                         budget: *budget,
                         lr,
-                        accs,
+                        val_accs,
+                        test_accs: None,
                         curve: curve_acc.iter().map(|v| v / n).collect(),
                         step_rms: step_total / n,
                         modulator_rms: mod_total / n,
                         wall_secs: t0.elapsed().as_secs_f64(),
                     };
+                    let val_mean = cell.mean_val_acc();
                     println!(
-                        "  {:<11} {:<22} n={:<5} ep={:<4} lr={:<7.4} acc={:.4} step_rms={:.3e} ({:.1}s)",
+                        "  {:<11} {:<22} n={:<5} ep={:<4} lr={:<7.4} val_acc={:.4} step_rms={:.3e} ({:.1}s)",
                         accessibility_label(accessibility),
                         arm.label(),
                         budget.n_train,
                         budget.epochs,
                         lr,
-                        cell.mean_acc(),
+                        val_mean,
                         cell.step_rms,
                         cell.wall_secs
                     );
-                    cells.push(cell);
+                    group_cells.push(cell);
+                    (
+                        val_mean,
+                        WorkCounters {
+                            plasticity_updates: updates,
+                            ..WorkCounters::default()
+                        },
+                    )
+                });
+
+                // Single-shot test evaluation strictly on the validation-selected LR.
+                let selected_lr = selection.selected;
+                let mut test_accs = Vec::with_capacity(n_seeds);
+                for (seed, train, _, test) in &splits {
+                    let mut model = SharedTemporalNet::new(
+                        TEMPORAL_ORDER_N_IN,
+                        TEMPORAL_ORDER_T,
+                        binn_data::TEMPORAL_ORDER_N_CLASSES,
+                        &[hidden],
+                        0.9,
+                        1.0,
+                        5.0,
+                        *seed,
+                    );
+                    let feedback = random_feedback(&model, *seed);
+                    let total_epochs = (budget.epochs / CHECKPOINTS).max(1) * CHECKPOINTS;
+                    match arm {
+                        Arm::FeedbackSgd => {
+                            let _ = train_feedback(
+                                &mut model,
+                                &feedback,
+                                train,
+                                total_epochs,
+                                selected_lr,
+                            );
+                        }
+                        Arm::BpttSgd => {
+                            let _ = train_bptt_sgd(&mut model, train, total_epochs, selected_lr);
+                        }
+                        Arm::BpttAdam => {
+                            let _ =
+                                train_bptt_with_lr(&mut model, train, total_epochs, selected_lr);
+                        }
+                    }
+                    test_accs.push(model.accuracy(test));
                 }
+                let mean_test = mean(&test_accs);
+                println!(
+                    "  -> SELECTED {:<11} {:<22} n={:<5} ep={:<4} lr={:<7.4} val_acc={:.4} test_acc={:.4}",
+                    accessibility_label(accessibility),
+                    arm.label(),
+                    budget.n_train,
+                    budget.epochs,
+                    selected_lr,
+                    selection.best_val_accuracy,
+                    mean_test
+                );
+                group_cells[selection.selected_index].test_accs = Some(test_accs);
+                tuning_ledgers.push(selection.finish_with_test(mean_test));
+                cells.extend(group_cells);
             }
         }
     }
 
-    let report = render(&cells, n_seeds, n_test, hidden, quick);
+    let report = render(&cells, &tuning_ledgers, n_seeds, n_test, hidden, quick);
     println!("\n{report}");
     if let Some(path) = &out {
         if let Err(e) = fs::write(path, &report) {
@@ -358,15 +449,22 @@ fn main() -> ExitCode {
 fn best(cells: &[Cell], accessibility: RateAccessibility, arm: Arm) -> Option<&Cell> {
     cells
         .iter()
-        .filter(|c| c.accessibility == accessibility && c.arm == arm)
+        .filter(|c| c.accessibility == accessibility && c.arm == arm && c.test_accs.is_some())
         .max_by(|a, b| {
-            a.mean_acc()
-                .partial_cmp(&b.mean_acc())
+            a.mean_val_acc()
+                .partial_cmp(&b.mean_val_acc())
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
 }
 
-fn render(cells: &[Cell], n_seeds: usize, n_test: usize, hidden: usize, quick: bool) -> String {
+fn render(
+    cells: &[Cell],
+    tuning_ledgers: &[TuningOutcome<f32>],
+    n_seeds: usize,
+    n_test: usize,
+    hidden: usize,
+    quick: bool,
+) -> String {
     let mut rows = String::new();
     for c in cells {
         let curve = c
@@ -375,16 +473,20 @@ fn render(cells: &[Cell], n_seeds: usize, n_test: usize, hidden: usize, quick: b
             .map(|v| format!("{v:.3}"))
             .collect::<Vec<_>>()
             .join(" → ");
+        let test_col = match &c.test_accs {
+            Some(accs) => format!("{:.4} (±{:.4})", mean(accs), std_error(accs)),
+            None => "—".to_string(),
+        };
         let _ = writeln!(
             rows,
-            "| {} | {} | {} | {} | {:.4} | {:.4} | {:.4} | {curve} | {:.3e} | {:.3e} |",
+            "| {} | {} | {} | {} | {:.4} | {:.4} | {:.4} | {test_col} | {curve} | {:.3e} | {:.3e} |",
             accessibility_label(c.accessibility),
             c.arm.label(),
             c.budget.n_train,
             c.budget.epochs,
             c.lr,
-            c.mean_acc(),
-            std_error(&c.accs),
+            c.mean_val_acc(),
+            std_error(&c.val_accs),
             c.step_rms,
             c.modulator_rms,
         );
@@ -397,18 +499,18 @@ fn render(cells: &[Cell], n_seeds: usize, n_test: usize, hidden: usize, quick: b
 
     let q1 = fb_acc.map(|c| c.learns()).unwrap_or(false);
     let optimiser_gap = match (adam_acc, sgd_acc) {
-        (Some(a), Some(s)) => a.mean_acc() - s.mean_acc(),
+        (Some(a), Some(s)) => a.mean_test_acc() - s.mean_test_acc(),
         _ => f32::NAN,
     };
     let shortcut_gap = match (fb_acc, fb_imm) {
-        (Some(a), Some(i)) => a.mean_acc() - i.mean_acc(),
+        (Some(a), Some(i)) => a.mean_test_acc() - i.mean_test_acc(),
         _ => f32::NAN,
     };
 
     let (lo, hi) = fb_acc
         .map(|c| {
             wilson_interval(
-                (c.mean_acc() * n_test as f32).round() as usize,
+                (c.mean_test_acc() * n_test as f32).round() as usize,
                 n_test,
                 Z_95,
             )
@@ -430,7 +532,7 @@ fn render(cells: &[Cell], n_seeds: usize, n_test: usize, hidden: usize, quick: b
              rate-immune construction. That is the shortcut effect, measured at matched \
              optimiser. Of the original v144 gap, {optimiser_gap:+.4} is attributable to \
              Adam-vs-SGD alone and must be subtracted before any credit-assignment claim.",
-            fb_acc.map(|c| c.mean_acc()).unwrap_or(f32::NAN)
+            fb_acc.map(|c| c.mean_test_acc()).unwrap_or(f32::NAN)
         )
     } else {
         format!(
@@ -441,6 +543,7 @@ fn render(cells: &[Cell], n_seeds: usize, n_test: usize, hidden: usize, quick: b
              than task structure."
         )
     };
+    let tuning_md = render_tuning_ledgers_markdown(tuning_ledgers);
 
     format!(
         "# v{PROTOCOL_VERSION} — temporal optimiser / budget control\n\n\
@@ -453,9 +556,10 @@ fn render(cells: &[Cell], n_seeds: usize, n_test: usize, hidden: usize, quick: b
         optimiser-matched ceiling — same update rule, same step size, only the gradients \
         differ. It, not `bptt-adam`, is the comparison of record.\n\n\
         ## Grid\n\n\
-        | Accessibility | Arm | n_train | epochs | lr | Mean acc | SE | Learning curve | Step RMS | Modulator RMS |\n\
-        |---|---|---:|---:|---:|---:|---:|---|---:|---:|\n\
+        | Accessibility | Arm | n_train | epochs | lr | Val acc | Val SE | Test acc (selected) | Val learning curve | Step RMS | Modulator RMS |\n\
+        |---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|\n\
         {rows}\n\
+        {tuning_md}\n\
         ## Questions\n\n\
         | ID | Question | Measured | Verdict |\n\
         |---|---|---|---|\n\
@@ -473,7 +577,7 @@ fn render(cells: &[Cell], n_seeds: usize, n_test: usize, hidden: usize, quick: b
         if quick { "QUICK / non-citable" } else { "scientific" },
         DIFFICULTY.jitter_radius,
         DIFFICULTY.distractor_events,
-        fb_acc.map(|c| c.mean_acc()).unwrap_or(f32::NAN),
+        fb_acc.map(|c| c.mean_test_acc()).unwrap_or(f32::NAN),
         if q1 { "learns" } else { "does not learn" },
     )
 }

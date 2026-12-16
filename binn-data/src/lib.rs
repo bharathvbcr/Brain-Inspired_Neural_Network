@@ -36,7 +36,7 @@ pub use shd_contract::{
 pub use synth::{SynthConfig, SyntheticStream};
 pub use temporal_order::{
     time_shuffle, RateAccessibility, TemporalDifficulty, TemporalOrderExample, TemporalOrderSplit,
-    RATE_ACCESSIBLE_MARKER_EVENTS, TEMPORAL_DIFFICULTIES, TEMPORAL_ORDER_CHANCE,
-    TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
+    TemporalOrderThreeWaySplit, RATE_ACCESSIBLE_MARKER_EVENTS, TEMPORAL_DIFFICULTIES,
+    TEMPORAL_ORDER_CHANCE, TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
 pub use transfer_bundle::{TransferBundle, BINNTRF1_MAGIC, BINNTRF1_VERSION};

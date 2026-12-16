@@ -238,6 +238,16 @@ pub const C1_K_ANNEAL_EXPERIMENT_PREFIX: &str = "c1-k-anneal";
 /// Experiment-name prefix that marks counterfactual eligibility × margin (v29).
 pub const C1_COUNTERFACTUAL_EXPERIMENT_PREFIX: &str = "c1-sfb-cf";
 
+/// Validation-split tuned baseline protocol (protocol 30).
+///
+/// Opt-in tuned C1 preset that selects `GradientReference` and
+/// `EligibilityReference` learning rates strictly on a held-out validation
+/// split via `ValidationTuner`. Does **not** touch legacy C1 hashes.
+pub const C1_TUNED_PROTOCOL_VERSION: u64 = 30;
+
+/// Experiment-name prefix that marks validation-split tuned C1 presets (v30).
+pub const C1_TUNED_EXPERIMENT_PREFIX: &str = "c1-tuned";
+
 /// Resolved protocol-29 counterfactual-credit parameters.
 ///
 /// Produced by [`Config::counterfactual_credit`], which returns `None` whenever
@@ -398,6 +408,30 @@ impl Config {
         c.k_wta = 1;
         c.matched_budget_repeat = false;
         c
+    }
+
+    /// Protocol 30: opt-in C1 preset with deterministic validation-split tuning
+    /// for gradient and eligibility baselines.
+    pub fn c1_tuned() -> Self {
+        let mut c = Self::c1_default();
+        c.experiment = C1_TUNED_EXPERIMENT_PREFIX.into();
+        c.master_seed = 0xC170_0E00_0001;
+        c
+    }
+
+    /// Quick/PILOT schedule for protocol 30 tuned C1 (compact 3-point grid).
+    pub fn c1_tuned_quick() -> Self {
+        let mut c = Self::c1_quick();
+        c.experiment = format!("{C1_TUNED_EXPERIMENT_PREFIX}-quick");
+        c.master_seed = 0xC170_0E00_D3ED;
+        c.bptt_epochs = 12;
+        c
+    }
+
+    /// True when this config selects baseline hyperparameters via `ValidationTuner`.
+    #[inline]
+    pub fn is_tuned_protocol(&self) -> bool {
+        self.experiment.starts_with(C1_TUNED_EXPERIMENT_PREFIX)
     }
 
     /// Tier-B capacity sensitivity (protocol v3): richer `k_wta` / `n_train`
@@ -1080,7 +1114,9 @@ impl Config {
     /// Protocol version mixed into [`Self::hash`].
     #[inline]
     pub fn protocol_version(&self) -> u64 {
-        if self.is_k_anneal_protocol() {
+        if self.is_tuned_protocol() {
+            C1_TUNED_PROTOCOL_VERSION
+        } else if self.is_k_anneal_protocol() {
             C1_K_ANNEAL_PROTOCOL_VERSION
         } else if self.is_reinforce_fb_learned_protocol() {
             C1_RFB_LEARNED_PROTOCOL_VERSION
@@ -1186,6 +1222,8 @@ impl Config {
             // the one run that could not be reproduced from its own note.
             Self::c1_counterfactual().with_cf_lambda(0.0),
             Self::c1_counterfactual_quick().with_cf_lambda(0.0),
+            Self::c1_tuned(),
+            Self::c1_tuned_quick(),
         ]
     }
 
