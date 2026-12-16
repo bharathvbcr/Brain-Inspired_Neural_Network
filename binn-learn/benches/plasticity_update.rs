@@ -1,13 +1,14 @@
 use std::hint::black_box;
 
-use binn_core::Csr;
+use binn_core::{Csr, Rng};
 use binn_engine::Engine;
 use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
     shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
-    ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    AttentionConfig, AttentionParams, DelayPlasticity, Learner, MatchedArm, MatchedShdSample,
+    Modulators, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights,
+    ShdArmWorkspace, ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor,
+    MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -59,6 +60,29 @@ fn plasticity_update(c: &mut Criterion) {
             sparse_learner.update(&mut sparse_engine, Modulators::reward(1.0));
             tick += 5;
             black_box(sparse_engine.edge_w[0]);
+        });
+    });
+
+    // Coupled weight-and-delay three-factor updates on heterogeneous per-synapse delays.
+    let mut delay_engine = build_sparse_engine(1024, 64);
+    let mut delay_rng = Rng::new(0xDE1A_BE1C);
+    let init_delays =
+        DelayPlasticity::sample_initial_delays(delay_engine.edge_w.len(), 16, &mut delay_rng);
+    delay_engine.syn.set_delays(&init_delays);
+    let mut delay_learner = ThreeFactor::new(0.05, 1e-4, 30.0).with_delay_plasticity(
+        DelayPlasticity::from_synapses(&delay_engine.syn, 0.1, 30.0, 16),
+    );
+    let mut delay_tick = 10u64;
+    group.bench_function("n1024_nnz64k_coupled_weight_and_delay", |b| {
+        b.iter(|| {
+            for k in 0..10u32 {
+                let cell = ((delay_tick as u32).wrapping_mul(37).wrapping_add(k * 97)) & 1023;
+                delay_engine.inject_weighted(cell, 0, delay_tick, 2.0);
+            }
+            delay_engine.step_until(delay_tick + 2);
+            delay_learner.update(&mut delay_engine, Modulators::reward(1.0));
+            delay_tick += 5;
+            black_box((delay_engine.edge_w[0], delay_engine.max_synaptic_delay()));
         });
     });
     group.finish();

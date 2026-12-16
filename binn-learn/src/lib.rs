@@ -8,6 +8,7 @@ pub mod c2_replay_baseline;
 pub mod consolidation;
 pub mod contrastive;
 pub mod credit;
+pub mod delay_plasticity;
 pub mod eligibility;
 pub mod eprop_baseline;
 pub mod input_rate_control;
@@ -51,6 +52,7 @@ pub use credit::{
     LearnedRpeCritic, MarginScaledCredit, MultiChannelComponents, MultiChannelNeuromodulator,
     PostSynapticCredit, ReinforceFeedback, RunningMeanBaseline,
 };
+pub use delay_plasticity::{quantize_delay, DelayPlasticity, DelayStats};
 pub use eligibility::{
     decay, stdp, stdp_surrogate, DualEligibility, Eligibility, PlateauGatedEligibility,
     SurrogateEligibility,
