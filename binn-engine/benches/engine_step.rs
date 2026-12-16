@@ -39,6 +39,66 @@ fn engine_step(c: &mut Criterion) {
         });
     });
     group.finish();
+
+    // Heterogeneous fan-out benchmark: compare dense SoA `edge_w` + `edge_delay`
+    // with batched `TimingWheel::insert_batch_at` against AoS per-synapse `insert`
+    // and uniform delay-1 fan-out on the same 4,096-cell / ~524k-edge graph.
+    let mut fanout_group = c.benchmark_group("heterogeneous_fan_out");
+    let mut d_rng = Rng::new(0xD31A_BE1C);
+    let delays: Vec<u64> = (0..connected.conn.nnz())
+        .map(|_| 1 + d_rng.gen_index(16) as u64)
+        .collect();
+    let conn_het = connected.conn.clone();
+    let w_het = vec![0.02f32; conn_het.nnz()];
+
+    let mut eng_soa = Engine::with_cells(n);
+    eng_soa.set_connectivity_with_delays(conn_het.clone(), w_het.clone(), delays.clone());
+
+    let mut eng_aos = Engine::with_cells(n);
+    eng_aos.set_connectivity_with_delays(conn_het.clone(), w_het.clone(), delays);
+    // Force AoS fallback path (simulating pre-SoA 32-byte Synapse stride + per-edge insert).
+    let _ = eng_aos.syn.as_mut_slice();
+
+    let mut eng_uniform = Engine::with_cells(n);
+    eng_uniform.set_connectivity(conn_het, w_het);
+
+    let fired_cells: Vec<u32> = (0..256u32).map(|k| k * 15).collect();
+    let total_edges: u64 = fired_cells
+        .iter()
+        .map(|&c| eng_soa.conn.row_cols(c as usize).len() as u64)
+        .sum();
+    fanout_group.throughput(Throughput::Elements(total_edges));
+
+    // Isolate fan-out scheduling (`step_until(1)` fires the 256 sources and
+    // schedules all ~32k heterogeneous outgoing events without cell delivery noise).
+    fanout_group.bench_function("soa_batched_schedule_256x128", |b| {
+        b.iter(|| {
+            eng_soa.reset_state();
+            for &cell in &fired_cells {
+                eng_soa.force_spike(cell, 1);
+            }
+            black_box(eng_soa.step_until(1));
+        });
+    });
+    fanout_group.bench_function("aos_per_synapse_schedule_256x128", |b| {
+        b.iter(|| {
+            eng_aos.reset_state();
+            for &cell in &fired_cells {
+                eng_aos.force_spike(cell, 1);
+            }
+            black_box(eng_aos.step_until(1));
+        });
+    });
+    fanout_group.bench_function("soa_uniform_schedule_256x128", |b| {
+        b.iter(|| {
+            eng_uniform.reset_state();
+            for &cell in &fired_cells {
+                eng_uniform.force_spike(cell, 1);
+            }
+            black_box(eng_uniform.step_until(1));
+        });
+    });
+    fanout_group.finish();
 }
 
 fn resting_nulls(c: &mut Criterion) {

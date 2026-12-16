@@ -68,6 +68,7 @@ fn is_clean_finite_weight(w: f32) -> bool {
 pub struct Synapses {
     items: Vec<Synapse>,
     edge_w_synced: bool,
+    edge_delay_synced: bool,
     weights_clean_finite: bool,
     dirty_elig_edges: Vec<u32>,
     elig_dirty_flag: Vec<u8>,
@@ -83,6 +84,7 @@ impl Default for Synapses {
         Self {
             items: Vec::new(),
             edge_w_synced: true,
+            edge_delay_synced: true,
             weights_clean_finite: true,
             dirty_elig_edges: Vec::new(),
             elig_dirty_flag: Vec::new(),
@@ -99,6 +101,7 @@ impl Clone for Synapses {
         Self {
             items: self.items.clone(),
             edge_w_synced: self.edge_w_synced,
+            edge_delay_synced: self.edge_delay_synced,
             weights_clean_finite: self.weights_clean_finite,
             dirty_elig_edges: self.dirty_elig_edges.clone(),
             elig_dirty_flag: self.elig_dirty_flag.clone(),
@@ -157,6 +160,7 @@ impl Synapses {
             self.cached_max_delay.store(cur.max(d), Ordering::Relaxed);
         }
         self.edge_w_synced = false;
+        self.edge_delay_synced = false;
         if !is_clean_finite_weight(syn.weight) {
             self.weights_clean_finite = false;
         }
@@ -189,6 +193,7 @@ impl Synapses {
             .store(DIRTY_MAX_DELAY, Ordering::Relaxed);
         self.uniform_delay = None;
         self.edge_w_synced = false;
+        self.edge_delay_synced = false;
         self.weights_clean_finite = false;
         self.elig_all_dirty = true;
         self.items.get_mut(id)
@@ -209,6 +214,7 @@ impl Synapses {
             .store(DIRTY_MAX_DELAY, Ordering::Relaxed);
         self.uniform_delay = None;
         self.edge_w_synced = false;
+        self.edge_delay_synced = false;
         self.weights_clean_finite = false;
         self.elig_all_dirty = true;
         &mut self.items
@@ -343,6 +349,36 @@ impl Synapses {
         }
     }
 
+    /// Update one synapse delay while caller also updates `Engine::edge_delay[id]`,
+    /// preserving `edge_w_synced`, `edge_delay_synced`, and eligibility tracking.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `delay == 0` or `id >= self.len()`.
+    #[inline]
+    pub fn set_delay_keeping_weight(&mut self, id: usize, delay: Tick) {
+        assert!(delay > 0, "Synapse delay must be >= 1 (got {delay})");
+        let syn = self.items.get_mut(id).expect("aligned synapse");
+        let prev = syn.delay;
+        syn.delay = delay;
+        if delay != prev {
+            if self.items.len() == 1 {
+                self.uniform_delay = Some(delay);
+            } else if self.uniform_delay == Some(prev) {
+                self.uniform_delay = None;
+            }
+            let cur = self.cached_max_delay.load(Ordering::Relaxed);
+            if cur != DIRTY_MAX_DELAY {
+                if delay > cur {
+                    self.cached_max_delay.store(delay, Ordering::Relaxed);
+                } else if prev == cur {
+                    self.cached_max_delay
+                        .store(DIRTY_MAX_DELAY, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     /// True when [`Synapse::weight`] has not been mutated through an unmirrored
     /// `&mut Synapse` slice since `Engine::edge_w` was last synchronized.
     #[inline]
@@ -355,6 +391,20 @@ impl Synapses {
     #[inline]
     pub fn mark_edge_w_synced(&mut self) {
         self.edge_w_synced = true;
+    }
+
+    /// True when [`Synapse::delay`] has not been mutated through an unmirrored
+    /// `&mut Synapse` slice since `Engine::edge_delay` was last synchronized.
+    #[inline]
+    pub fn is_edge_delay_synced(&self) -> bool {
+        self.edge_delay_synced
+    }
+
+    /// Mark `Engine::edge_delay` as synchronized with [`Synapse::delay`] after a
+    /// bulk pass that updated both arrays together.
+    #[inline]
+    pub fn mark_edge_delay_synced(&mut self) {
+        self.edge_delay_synced = true;
     }
 
     /// Reset all non-zero eligibility traces to `0.0` in `O(dirty)` when tracked,
@@ -430,6 +480,7 @@ impl Synapses {
             });
         }
         self.edge_w_synced = true;
+        self.edge_delay_synced = true;
         self.weights_clean_finite = clean;
         self.dirty_elig_edges.clear();
         self.elig_dirty_flag.clear();
@@ -443,6 +494,58 @@ impl Synapses {
             self.cached_max_delay.store(delay, Ordering::Relaxed);
             self.uniform_delay = Some(delay);
         }
+    }
+
+    /// Rebuild one synapse per `(weight, delay)` pair (eligibility reset to zero).
+    ///
+    /// Index `i` matches CSR nnz order / `Engine::edge_w[i]` / `Engine::edge_delay[i]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `weights.len() != delays.len()` or if any delay is `0`.
+    pub fn rebuild_from_weights_and_delays(&mut self, weights: &[f32], delays: &[Tick]) {
+        assert_eq!(
+            weights.len(),
+            delays.len(),
+            "weights and delays must have equal length ({} vs {})",
+            weights.len(),
+            delays.len()
+        );
+        self.items.clear();
+        self.items.reserve(weights.len());
+        let mut clean = true;
+        let mut max_d: Tick = 0;
+        let first_delay = delays.first().copied();
+        let mut all_same = first_delay.is_some();
+        for (&weight, &delay) in weights.iter().zip(delays.iter()) {
+            assert!(delay > 0, "Synapse delay must be >= 1 (got {delay})");
+            if !is_clean_finite_weight(weight) {
+                clean = false;
+            }
+            if delay > max_d {
+                max_d = delay;
+            }
+            if Some(delay) != first_delay {
+                all_same = false;
+            }
+            self.items.push(Synapse {
+                weight,
+                delay,
+                eligibility: 0.0,
+                last_elig_update: 0,
+                elig_slow: 0.0,
+            });
+        }
+        self.edge_w_synced = true;
+        self.edge_delay_synced = true;
+        self.weights_clean_finite = clean;
+        self.dirty_elig_edges.clear();
+        self.elig_dirty_flag.clear();
+        self.elig_dirty_flag.resize(weights.len(), 0);
+        self.elig_all_dirty = false;
+        self.elig_floor_tick = 0;
+        self.cached_max_delay.store(max_d, Ordering::Relaxed);
+        self.uniform_delay = if all_same { first_delay } else { None };
     }
 }
 
@@ -532,5 +635,47 @@ mod tests {
         s.flush_elig_floor_tick();
         assert_eq!(s.get(1).expect("syn 1").last_elig_update, 20);
         assert_eq!(s.get(3).expect("syn 3").last_elig_update, 20);
+    }
+
+    #[test]
+    fn rebuild_from_weights_and_delays_tracks_sync_and_max_delay() {
+        let mut s = Synapses::new();
+        s.rebuild_from_weights_and_delays(&[0.1, 0.2, 0.3], &[2, 5, 3]);
+        assert!(s.is_edge_w_synced());
+        assert!(s.is_edge_delay_synced());
+        assert_eq!(s.uniform_delay(), None);
+        assert_eq!(s.max_delay(), 5);
+
+        s.set_delay_keeping_weight(1, 2);
+        assert!(s.is_edge_w_synced());
+        assert!(s.is_edge_delay_synced());
+        assert_eq!(s.max_delay(), 3);
+
+        s.set_delay_keeping_weight(0, 9);
+        assert_eq!(s.max_delay(), 9);
+
+        // Uniform delays detected automatically on rebuild.
+        s.rebuild_from_weights_and_delays(&[0.5, 0.5], &[4, 4]);
+        assert_eq!(s.uniform_delay(), Some(4));
+        assert_eq!(s.max_delay(), 4);
+
+        // Mutating via get_mut invalidates edge_delay_synced.
+        s.get_mut(0).expect("syn 0").delay = 6;
+        assert!(!s.is_edge_delay_synced());
+        assert_eq!(s.max_delay(), 6);
+    }
+
+    #[test]
+    #[should_panic(expected = "Synapse delay must be >= 1")]
+    fn rebuild_from_weights_and_delays_rejects_zero() {
+        Synapses::default().rebuild_from_weights_and_delays(&[0.5, 0.25], &[2, 0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "Synapse delay must be >= 1")]
+    fn set_delay_keeping_weight_rejects_zero() {
+        let mut s = Synapses::default();
+        s.rebuild_from_weights(&[0.5], 1);
+        s.set_delay_keeping_weight(0, 0);
     }
 }

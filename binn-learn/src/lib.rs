@@ -81,7 +81,10 @@ pub use matched_rl_baseline::{
 };
 pub use modulators::Modulators;
 pub use numerics::{Numerics, BLAS_UNAVAILABLE};
-pub use pruning::{prune, PruneReport, PruningStrategy};
+pub use pruning::{
+    prune, rewire_pruned_delays, DelayRewireConfig, DelayRewireReport, LocalDelayStats,
+    PruneReport, PruningStrategy,
+};
 pub use scan_training::{forward_scan_training, ScanTrainingTrace};
 pub use shared_bptt::{
     mean_step_rms, random_feedback, train_bptt, train_bptt_sgd, train_feedback,

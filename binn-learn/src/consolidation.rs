@@ -10,6 +10,7 @@ use binn_core::Rng;
 use binn_engine::Engine;
 
 use crate::eligibility::Eligibility;
+use crate::pruning::{rewire_pruned_delays, DelayRewireConfig, DelayRewireReport, LocalDelayStats};
 use crate::three_factor::ThreeFactor;
 use crate::CreditSignal;
 
@@ -911,6 +912,22 @@ impl SpikingSleepConsolidator {
         updates
     }
 
+    /// Runs offline sleep weight consolidation followed by budgeted local
+    /// structural delay rewiring on `engine`, strictly preserving `conn.nnz()`
+    /// and keeping `conn_rev`, `edge_w`, and `edge_delay` synchronized.
+    pub fn consolidate_sleep_with_delay_rewiring(
+        &mut self,
+        engine: &mut Engine,
+        traces: &[SpikingEpisodicTrace],
+        delay_stats: &LocalDelayStats,
+        rewire_config: &DelayRewireConfig,
+        seed: u64,
+    ) -> (usize, DelayRewireReport) {
+        let weight_updates = self.consolidate_sleep_on_engine(engine, traces);
+        let rewire_report = rewire_pruned_delays(engine, delay_stats, rewire_config, seed);
+        (weight_updates, rewire_report)
+    }
+
     /// Surgically revokes an episode from `engine.edge_w` and `engine.syn`.
     pub fn revoke_episode_on_engine(
         &mut self,
@@ -1116,11 +1133,10 @@ mod tests {
         let summary = learner.revoke_task(0);
         assert!(summary.episodes_revoked > 0);
         assert!(summary.synapses_modified > 0);
-        for row_col in 0..n_features {
+        for (row_col, &weight) in learner.slow_weights.iter().enumerate().take(n_features) {
             assert!(
-                learner.slow_weights[row_col].abs() < 1e-5,
-                "revoked class 0 synapse {row_col} not rolled back: {}",
-                learner.slow_weights[row_col]
+                weight.abs() < 1e-5,
+                "revoked class 0 synapse {row_col} not rolled back: {weight}",
             );
         }
         for class in 1..n_classes {
@@ -1211,5 +1227,43 @@ mod tests {
             eng.syn.as_slice()[0].weight.to_bits(),
             eng.edge_w[0].to_bits()
         );
+    }
+
+    #[test]
+    fn spiking_sleep_consolidator_rewires_delays_preserving_nnz_and_sync() {
+        use binn_core::Csr;
+
+        let mut eng = Engine::with_cells(4);
+        let conn = Csr::from_adjacency(&[vec![2, 3], vec![2, 3], vec![], vec![]]);
+        let nnz = conn.nnz();
+        eng.set_connectivity_with_delays(conn, vec![0.4, 0.05, 0.35, 0.04], vec![1, 1, 1, 1]);
+
+        let mut stats = LocalDelayStats::new(4, nnz, 10);
+        eng.force_spike(0, 5);
+        eng.force_spike(1, 7);
+        eng.force_spike(3, 12);
+        let _ = eng.step_until(16);
+        stats.observe_spikes(&eng, 1.0);
+
+        let mut consolidator = SpikingSleepConsolidator::new(4, 0.2, 0.1);
+        let mut cfg = DelayRewireConfig::new(0.5, 10, 0.15);
+        cfg.jitter_radius = 0;
+
+        let (w_updates, rep) =
+            consolidator.consolidate_sleep_with_delay_rewiring(&mut eng, &[], &stats, &cfg, 123);
+        assert_eq!(w_updates, 0);
+        assert_eq!(rep.nnz_before, nnz);
+        assert_eq!(rep.nnz_after, nnz);
+        assert_eq!(rep.rewired, 2);
+        assert_eq!(rep.guided_by_stats, 2);
+        // Weakest edges are 1 (0->3, lag 7) and 3 (1->3, lag 5).
+        assert_eq!(eng.edge_delay[1], 7);
+        assert_eq!(eng.edge_delay[3], 5);
+        assert!(eng.syn.is_edge_delay_synced());
+        assert!(eng
+            .edge_delay
+            .iter()
+            .zip(eng.syn.as_slice())
+            .all(|(&d, s)| d == s.delay));
     }
 }

@@ -54,6 +54,31 @@ struct PartitionScratch {
     fired: Vec<(usize, CellId)>,
 }
 
+/// Maximum synaptic delay handled by the fast flat-table fan-out batcher.
+/// Delays in `1..=FAN_OUT_FAST_MAX_DELAY` are grouped in O(fan-out) without
+/// hashing and dispatched via [`TimingWheel::insert_batch_at`].
+const FAN_OUT_FAST_MAX_DELAY: usize = 256;
+
+/// Reusable scratch buffers for [`Engine::schedule_fan_out`] so heterogeneous
+/// fan-out batches same-delay outgoing events with zero per-spike allocations.
+struct FanOutScratch {
+    counts: [u32; FAN_OUT_FAST_MAX_DELAY + 1],
+    offsets: [u32; FAN_OUT_FAST_MAX_DELAY + 1],
+    active_delays: Vec<u16>,
+    grouped: Vec<Event>,
+}
+
+impl Default for FanOutScratch {
+    fn default() -> Self {
+        Self {
+            counts: [0; FAN_OUT_FAST_MAX_DELAY + 1],
+            offsets: [0; FAN_OUT_FAST_MAX_DELAY + 1],
+            active_delays: Vec::new(),
+            grouped: Vec::new(),
+        }
+    }
+}
+
 /// Event-driven substrate engine.
 pub struct Engine {
     cells: Vec<Cell>,
@@ -65,10 +90,12 @@ pub struct Engine {
     /// edges without a second world object. Generation lives in `binn-areas::wire`.
     pub conn: Csr,
     /// Reverse adjacency (CSC) over `conn` for O(fan-in) postsynaptic lookup.
-    /// Edge indices point into CSR nnz / synapse / `edge_w` order.
+    /// Edge indices point into CSR nnz / synapse / `edge_w` / `edge_delay` order.
     pub conn_rev: Csc,
     /// Per-edge weights aligned with [`Csr::col`] / `conn.nnz()` order.
     pub edge_w: Vec<f32>,
+    /// Per-edge axonal/synaptic delays (ticks, `>= 1`) aligned with [`Csr::col`] / `edge_w`.
+    pub edge_delay: Vec<Tick>,
     queue: TimingWheel,
     /// Current simulation time (last processed event tick, or `step_until` target).
     t: Tick,
@@ -87,6 +114,8 @@ pub struct Engine {
     dirty_cells_armed: bool,
     /// Reusable partitioned-step scratch buffers.
     scratch: PartitionScratch,
+    /// Reusable heterogeneous fan-out batching scratch buffers.
+    fan_out_scratch: FanOutScratch,
     /// Cumulative work counters since construction / [`Self::reset_work`].
     work: EngineWorkCounters,
 }
@@ -106,6 +135,7 @@ impl Engine {
             conn: Csr::empty(0),
             conn_rev: Csc::empty(0),
             edge_w: Vec::new(),
+            edge_delay: Vec::new(),
             queue: TimingWheel::new(),
             t: 0,
             spikes: SpikeLog::new(),
@@ -115,6 +145,7 @@ impl Engine {
             cell_dirty: Vec::new(),
             dirty_cells_armed: false,
             scratch: PartitionScratch::default(),
+            fan_out_scratch: FanOutScratch::default(),
             work: EngineWorkCounters::default(),
         }
     }
@@ -127,21 +158,46 @@ impl Engine {
         eng.conn = Csr::empty(n);
         eng.conn_rev = Csc::empty(n);
         eng.edge_w.clear();
+        eng.edge_delay.clear();
         eng
     }
 
-    /// Install directed connectivity and per-edge weights.
+    /// Install directed connectivity and per-edge weights with uniform delay 1.
     ///
     /// # Panics
     ///
     /// Panics if `weights.len() != conn.nnz()`, if `conn.nrows()` is neither `0`
     /// nor `num_cells()`, or if any column index is out of range.
     pub fn set_connectivity(&mut self, conn: Csr, weights: Vec<f32>) {
+        let delays = vec![1 as Tick; weights.len()];
+        self.set_connectivity_with_delays(conn, weights, delays);
+    }
+
+    /// Install directed connectivity with per-edge weights and heterogeneous delays.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `weights.len() != conn.nnz()`, `delays.len() != conn.nnz()`,
+    /// if `conn.nrows()` is neither `0` nor `num_cells()`, if any column index
+    /// is out of range, or if any delay is `0`.
+    pub fn set_connectivity_with_delays(
+        &mut self,
+        conn: Csr,
+        weights: Vec<f32>,
+        delays: Vec<Tick>,
+    ) {
         assert_eq!(
             weights.len(),
             conn.nnz(),
             "edge weights must align with CSR nnz ({} vs {})",
             weights.len(),
+            conn.nnz()
+        );
+        assert_eq!(
+            delays.len(),
+            conn.nnz(),
+            "edge delays must align with CSR nnz ({} vs {})",
+            delays.len(),
             conn.nnz()
         );
         let n = self.cells.len();
@@ -156,11 +212,17 @@ impl Engine {
                 "connectivity column {c} out of range (n={n})"
             );
         }
+        for &d in &delays {
+            assert!(d > 0, "Synapse delay must be >= 1 (got {d})");
+        }
         self.conn_rev = Csc::from_csr(&conn);
         self.conn = conn;
         self.edge_w = weights;
+        self.edge_delay = delays;
         // Keep synapse table (eligibility storage) aligned with CSR nnz order.
-        self.syn.rebuild_from_weights(&self.edge_w, 1);
+        self.syn
+            .rebuild_from_weights_and_delays(&self.edge_w, &self.edge_delay);
+        self.debug_assert_delay_sync();
     }
 
     /// Install connectivity with unit weights on every edge.
@@ -175,6 +237,38 @@ impl Engine {
         assert!(delta.is_finite(), "weight delta must be finite");
         self.edge_w[edge] += delta;
         self.syn.set_weight_keeping_delay(edge, self.edge_w[edge]);
+    }
+
+    /// Update one existing CSR edge delay while keeping SoA `edge_delay` and
+    /// `Synapses` synchronized.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `edge >= self.edge_delay.len()` or `delay == 0`.
+    pub fn set_delay(&mut self, edge: usize, delay: Tick) {
+        assert!(edge < self.edge_delay.len(), "edge index out of range");
+        assert!(delay > 0, "Synapse delay must be >= 1 (got {delay})");
+        self.edge_delay[edge] = delay;
+        self.syn.set_delay_keeping_weight(edge, delay);
+        self.debug_assert_delay_sync();
+    }
+
+    /// Verify in debug builds that `Engine::edge_delay` and `Synapses` delays
+    /// remain synchronized and every delay is `>= 1`.
+    #[inline]
+    pub fn debug_assert_delay_sync(&self) {
+        debug_assert_eq!(
+            self.edge_delay.len(),
+            self.syn.len(),
+            "Engine::edge_delay length diverged from Synapses"
+        );
+        debug_assert!(
+            self.edge_delay
+                .iter()
+                .zip(self.syn.as_slice().iter())
+                .all(|(&d, s)| d > 0 && d == s.delay),
+            "Engine::edge_delay diverged from Synapses::delay or contains delay == 0"
+        );
     }
 
     /// Largest installed synaptic delay, or zero when disconnected.
@@ -726,17 +820,14 @@ impl Engine {
             "synapses must align with CSR"
         );
 
-        // Take both spans as slices once, so the per-edge bounds check and the
-        // `Option` branch from `self.syn.get(edge).expect(..)` collapse into a
-        // single check here. The `assert_eq!` above already guarantees
-        // `end <= syn.len()`.
-        //
-        // Note this still strides the 32-byte AoS `Synapse` to read 12 bytes of
-        // payload (`weight`, `delay`) — 2 synapses per cache line instead of 5.
-        // `edge_w` already holds the weights in SoA form; splitting `delay` out
-        // too would let this loop stream two dense arrays. Left for a measured
-        // pass, see results/PERF_AUDIT_2026-08-02.md §5.
+        // Stream dense SoA `conn.col`, `edge_w`, and `edge_delay` slices when
+        // synchronized so heterogeneous fan-out avoids striding the 32-byte AoS
+        // `Synapse` struct and batches same-delay outgoing events into
+        // `TimingWheel::insert_batch_at` while preserving exact FIFO order.
         let cols = &self.conn.col[start..end];
+        if cols.is_empty() {
+            return;
+        }
         if let Some(d) = self.syn.uniform_delay() {
             let delivery_at = at.checked_add(d).expect("synaptic delay overflow");
             if self.syn.is_edge_w_synced() && self.edge_w.len() == self.syn.len() {
@@ -772,6 +863,149 @@ impl Engine {
                             encode_event(post, branch, syn.weight, false)
                         }),
                 );
+            }
+        } else if self.syn.is_edge_w_synced()
+            && self.syn.is_edge_delay_synced()
+            && self.edge_w.len() == self.syn.len()
+            && self.edge_delay.len() == self.syn.len()
+        {
+            let weights = &self.edge_w[start..end];
+            let delays = &self.edge_delay[start..end];
+            debug_assert!(
+                weights
+                    .iter()
+                    .zip(delays.iter())
+                    .zip(&self.syn.as_slice()[start..end])
+                    .all(|((&w, &d), s)| w.to_bits() == s.weight.to_bits() && d == s.delay),
+                "Engine::edge_w / edge_delay diverged from Synapses while marked synced"
+            );
+
+            let scratch = &mut self.fan_out_scratch;
+            scratch.active_delays.clear();
+
+            let mut n_fast = 0usize;
+            let mut has_slow = false;
+            for (&weight, &delay) in weights.iter().zip(delays.iter()) {
+                if weight == 0.0 {
+                    continue;
+                }
+                debug_assert!(delay > 0, "Synapse delay must be >= 1 (got {delay})");
+                if delay <= FAN_OUT_FAST_MAX_DELAY as Tick {
+                    let d = delay as usize;
+                    if scratch.counts[d] == 0 {
+                        scratch.active_delays.push(delay as u16);
+                    }
+                    scratch.counts[d] += 1;
+                    n_fast += 1;
+                } else {
+                    has_slow = true;
+                }
+            }
+
+            let n_distinct = scratch.active_delays.len();
+            if n_fast == 0 && !has_slow {
+                return;
+            }
+
+            if n_distinct == 1 && !has_slow {
+                let d = scratch.active_delays[0] as usize;
+                scratch.counts[d] = 0;
+                let delivery_at = at.checked_add(d as Tick).expect("synaptic delay overflow");
+                self.queue.insert_batch_at(
+                    delivery_at,
+                    cols.iter()
+                        .zip(weights.iter())
+                        .enumerate()
+                        .filter(|&(_, (_, &weight))| weight != 0.0)
+                        .map(|(offset, (&post, &weight))| {
+                            let branch = ((start + offset) % K) as u8;
+                            encode_event(post, branch, weight, false)
+                        }),
+                );
+            } else if n_distinct == n_fast {
+                for &d_u16 in &scratch.active_delays {
+                    scratch.counts[d_u16 as usize] = 0;
+                }
+                for (offset, ((&post, &weight), &delay)) in cols
+                    .iter()
+                    .zip(weights.iter())
+                    .zip(delays.iter())
+                    .enumerate()
+                {
+                    if weight == 0.0 {
+                        continue;
+                    }
+                    let delivery_at = at.checked_add(delay).expect("synaptic delay overflow");
+                    let branch = ((start + offset) % K) as u8;
+                    self.queue
+                        .insert(delivery_at, encode_event(post, branch, weight, false));
+                }
+            } else {
+                // Counting-sort by delay directly into `scratch.grouped`, preserving
+                // exact CSR offset (FIFO) order within every delay bucket.
+                let mut cursor = 0u32;
+                for &d_u16 in &scratch.active_delays {
+                    let d = d_u16 as usize;
+                    scratch.offsets[d] = cursor;
+                    cursor += scratch.counts[d];
+                }
+                if scratch.grouped.len() < n_fast {
+                    scratch.grouped.resize(n_fast, Event::new(0));
+                }
+                let grouped = &mut scratch.grouped[..n_fast];
+                if !has_slow {
+                    for (offset, ((&post, &weight), &delay)) in cols
+                        .iter()
+                        .zip(weights.iter())
+                        .zip(delays.iter())
+                        .enumerate()
+                    {
+                        if weight == 0.0 {
+                            continue;
+                        }
+                        let branch = ((start + offset) % K) as u8;
+                        let ev = encode_event(post, branch, weight, false);
+                        let d = delay as usize;
+                        let pos = scratch.offsets[d] as usize;
+                        scratch.offsets[d] = (pos + 1) as u32;
+                        grouped[pos] = ev;
+                    }
+                } else {
+                    for (offset, ((&post, &weight), &delay)) in cols
+                        .iter()
+                        .zip(weights.iter())
+                        .zip(delays.iter())
+                        .enumerate()
+                    {
+                        if weight == 0.0 {
+                            continue;
+                        }
+                        let branch = ((start + offset) % K) as u8;
+                        let ev = encode_event(post, branch, weight, false);
+                        if delay <= FAN_OUT_FAST_MAX_DELAY as Tick {
+                            let d = delay as usize;
+                            let pos = scratch.offsets[d] as usize;
+                            scratch.offsets[d] = (pos + 1) as u32;
+                            grouped[pos] = ev;
+                        } else {
+                            let delivery_at =
+                                at.checked_add(delay).expect("synaptic delay overflow");
+                            self.queue.insert(delivery_at, ev);
+                        }
+                    }
+                }
+                let mut start_off = 0usize;
+                for &d_u16 in &scratch.active_delays {
+                    let d = d_u16 as usize;
+                    let count = scratch.counts[d] as usize;
+                    scratch.counts[d] = 0;
+                    let delivery_at = at.checked_add(d as Tick).expect("synaptic delay overflow");
+                    self.queue.insert_batch_at(
+                        delivery_at,
+                        grouped[start_off..start_off + count].iter().copied(),
+                    );
+                    start_off += count;
+                }
             }
         } else {
             let syns = &self.syn.as_slice()[start..end];
@@ -1142,6 +1376,143 @@ mod tests {
         for id in 0..=n as CellId {
             assert_eq!(eng.cell(id).v.to_bits(), fresh.cell(id).v.to_bits());
             assert_eq!(eng.cell(id).theta.to_bits(), fresh.cell(id).theta.to_bits());
+        }
+    }
+
+    #[test]
+    fn soa_edge_delay_set_connectivity_and_set_delay_stay_synced() {
+        let mut eng = Engine::with_cells(4);
+        let conn = Csr::from_adjacency(&[vec![1, 2], vec![3], vec![3], vec![]]);
+        eng.set_connectivity_with_delays(conn, vec![1.0, 1.0, 1.0, 1.0], vec![2, 5, 3, 1]);
+        assert_eq!(eng.edge_delay, vec![2, 5, 3, 1]);
+        assert!(eng.syn.is_edge_delay_synced());
+        assert_eq!(eng.max_synaptic_delay(), 5);
+
+        eng.set_delay(1, 4);
+        assert_eq!(eng.edge_delay[1], 4);
+        assert_eq!(eng.syn.get(1).expect("edge 1").delay, 4);
+        assert!(eng.syn.is_edge_delay_synced());
+        assert_eq!(eng.max_synaptic_delay(), 4);
+
+        // Cell 0 fires at t=1 -> cell 1 at t=3, cell 2 at t=5;
+        // cell 1 fires at t=3 -> cell 3 at t=6 (delay 3);
+        // cell 2 fires at t=5 -> cell 3 at t=6 (delay 1).
+        eng.force_spike(0, 1);
+        let log = eng.step_until(10);
+        let obs: Vec<(Tick, CellId)> = log.iter().map(|s| (s.t, s.cell)).collect();
+        assert_eq!(obs, vec![(1, 0), (3, 1), (5, 2), (6, 3)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "Synapse delay must be >= 1")]
+    fn set_connectivity_with_delays_rejects_zero_delay() {
+        let mut eng = Engine::with_cells(2);
+        let conn = Csr::from_adjacency(&[vec![1], vec![]]);
+        eng.set_connectivity_with_delays(conn, vec![1.0], vec![0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "Synapse delay must be >= 1")]
+    fn set_delay_rejects_zero_delay() {
+        let mut eng = Engine::with_cells(2);
+        let conn = Csr::from_adjacency(&[vec![1], vec![]]);
+        eng.set_connectivity(conn, vec![1.0]);
+        eng.set_delay(0, 0);
+    }
+
+    #[test]
+    fn heterogeneous_soa_batched_fan_out_matches_aos_and_partitioned_bit_for_bit() {
+        let n = 64usize;
+        let mut rng = Rng::new(0xD31A_F1F0_2026);
+        let rows: Vec<Vec<u32>> = (0..n)
+            .map(|r| {
+                let mut cols: Vec<u32> = (0..12)
+                    .map(|_| rng.gen_index(n) as u32)
+                    .filter(|&c| c != r as u32)
+                    .collect();
+                cols.sort_unstable();
+                cols.dedup();
+                cols
+            })
+            .collect();
+        let conn = Csr::from_adjacency(&rows);
+        let weights: Vec<f32> = (0..conn.nnz())
+            .map(|i| {
+                if i % 11 == 0 {
+                    0.0
+                } else {
+                    0.35 + 0.15 * ((i % 5) as f32)
+                }
+            })
+            .collect();
+        // Mix small delays (with heavy sharing across edges) and large (>256) delays.
+        let delays: Vec<Tick> = (0..conn.nnz())
+            .map(|i| {
+                if i % 37 == 0 {
+                    300 + (i % 5) as Tick
+                } else {
+                    1 + (rng.gen_index(8) as Tick)
+                }
+            })
+            .collect();
+        let plan = PartitionPlan::degree_balanced(&conn, 4);
+
+        let mut soa_seq = Engine::with_cells(n);
+        soa_seq.set_connectivity_with_delays(conn.clone(), weights.clone(), delays.clone());
+
+        let mut soa_par = Engine::with_cells(n);
+        soa_par.set_connectivity_with_delays(conn.clone(), weights.clone(), delays.clone());
+
+        let mut soa_par_always = Engine::with_cells(n);
+        soa_par_always.set_connectivity_with_delays(conn.clone(), weights.clone(), delays.clone());
+
+        // Reference engine forced onto the AoS per-synapse `insert` path.
+        let mut aos_ref = Engine::with_cells(n);
+        aos_ref.set_connectivity_with_delays(conn, weights, delays);
+        let _ = aos_ref.syn.as_mut_slice();
+        assert!(!aos_ref.syn.is_edge_delay_synced());
+
+        for cell in 0..16u32 {
+            let t = 1 + (cell as Tick % 4);
+            for eng in [
+                &mut soa_seq,
+                &mut soa_par,
+                &mut soa_par_always,
+                &mut aos_ref,
+            ] {
+                eng.force_spike(cell, t);
+            }
+        }
+
+        let log_soa_seq = soa_seq.step_until(360);
+        let log_soa_par = soa_par.step_until_partitioned(360, &plan);
+        let (log_soa_par_always, _) =
+            soa_par_always.step_until_partitioned_threshold(360, &plan, 1);
+        let log_aos_ref = aos_ref.step_until(360);
+
+        assert!(!log_soa_seq.is_empty());
+        assert_eq!(
+            log_soa_seq, log_aos_ref,
+            "SoA batched fan-out must match AoS FIFO exactly"
+        );
+        assert_eq!(
+            log_soa_par, log_soa_seq,
+            "partitioned stepping must match sequential bit-for-bit"
+        );
+        assert_eq!(
+            log_soa_par_always, log_soa_seq,
+            "always-parallel stepping must match sequential bit-for-bit"
+        );
+        assert_eq!(soa_seq.work(), aos_ref.work());
+        assert_eq!(soa_par.work(), soa_seq.work());
+        assert_eq!(soa_par_always.work(), soa_seq.work());
+        for c in 0..n as CellId {
+            assert_eq!(soa_seq.cell(c).v.to_bits(), aos_ref.cell(c).v.to_bits());
+            assert_eq!(soa_par.cell(c).v.to_bits(), soa_seq.cell(c).v.to_bits());
+            assert_eq!(
+                soa_par_always.cell(c).v.to_bits(),
+                soa_seq.cell(c).v.to_bits()
+            );
         }
     }
 }
