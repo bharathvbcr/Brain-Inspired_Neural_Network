@@ -423,7 +423,8 @@ fn apply_spike_stdp(
                 let syn = &mut items[e];
                 elig.decay_to(syn, t);
                 if let Some(t_post) = last_spike[post] {
-                    syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
+                    let t_arrival = t.saturating_add(syn.delay.saturating_sub(1));
+                    syn.eligibility += eligibility::stdp(t_post as f32 - t_arrival as f32);
                 }
             }
         }
@@ -432,7 +433,8 @@ fn apply_spike_stdp(
                 let syn = &mut items[edge as usize];
                 elig.decay_to(syn, t);
                 if let Some(t_pre) = last_spike[pre as usize] {
-                    syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
+                    let t_arrival = t_pre.saturating_add(syn.delay.saturating_sub(1));
+                    syn.eligibility += eligibility::stdp(t as f32 - t_arrival as f32);
                 }
             }
         }
@@ -449,7 +451,8 @@ fn apply_spike_stdp(
             if let Some(t_post) = last_spike[post] {
                 let syn = syns.touch_elig(e);
                 elig.decay_to(syn, t);
-                syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
+                let t_arrival = t.saturating_add(syn.delay.saturating_sub(1));
+                syn.eligibility += eligibility::stdp(t_post as f32 - t_arrival as f32);
             } else if syns.is_elig_dirty(e) {
                 let syn = syns.touch_elig(e);
                 elig.decay_to(syn, t);
@@ -466,7 +469,8 @@ fn apply_spike_stdp(
             if let Some(t_pre) = last_spike[pre as usize] {
                 let syn = syns.touch_elig(e);
                 elig.decay_to(syn, t);
-                syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
+                let t_arrival = t_pre.saturating_add(syn.delay.saturating_sub(1));
+                syn.eligibility += eligibility::stdp(t as f32 - t_arrival as f32);
             } else if syns.is_elig_dirty(e) {
                 let syn = syns.touch_elig(e);
                 elig.decay_to(syn, t);
@@ -516,7 +520,8 @@ fn apply_candidate_stdp(
             let syn = &mut items[edge as usize];
             elig.decay_to(syn, t);
             if let Some(t_pre) = last_spike[pre as usize] {
-                syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
+                let t_arrival = t_pre.saturating_add(syn.delay.saturating_sub(1));
+                syn.eligibility += scale * eligibility::stdp(t as f32 - t_arrival as f32);
             }
         }
         return;
@@ -526,7 +531,8 @@ fn apply_candidate_stdp(
         if let Some(t_pre) = last_spike[pre as usize] {
             let syn = syns.touch_elig(e);
             elig.decay_to(syn, t);
-            syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
+            let t_arrival = t_pre.saturating_add(syn.delay.saturating_sub(1));
+            syn.eligibility += scale * eligibility::stdp(t as f32 - t_arrival as f32);
         } else if syns.is_elig_dirty(e) {
             let syn = syns.touch_elig(e);
             elig.decay_to(syn, t);
@@ -1253,5 +1259,143 @@ mod tests {
         learner.apply_weights(&mut fast_nan, &nan_mod, 25);
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
+    }
+
+    #[test]
+    fn uniform_one_delay_is_bit_identical_to_set_connectivity_across_three_factor() {
+        let conn = Csr::from_adjacency(&[vec![2, 3], vec![2, 3], vec![4], vec![4], vec![]]);
+        let weights = vec![0.4, 0.25, 0.35, 0.5, 0.6, 0.3];
+
+        let mut base = Engine::with_cells(5);
+        base.set_connectivity(conn.clone(), weights.clone());
+
+        let mut with_delays = Engine::with_cells(5);
+        with_delays.set_connectivity_with_delays(conn, weights, &[1; 6]);
+        assert_eq!(with_delays.syn.uniform_delay(), Some(1));
+
+        let mut l_base = ThreeFactor::new(0.15, 0.01, 25.0);
+        let mut l_del = ThreeFactor::new(0.15, 0.01, 25.0);
+
+        for trial in 0..3u64 {
+            let t0 = 10 + trial * 20;
+            for (eng, learner) in [(&mut base, &mut l_base), (&mut with_delays, &mut l_del)] {
+                eng.inject_weighted(0, 0, t0, 1.5);
+                eng.inject_weighted(1, 0, t0 + 2, 1.5);
+                eng.inject_weighted(2, 0, t0 + 4, 1.5);
+                eng.inject_weighted(4, 0, t0 + 6, 1.5);
+                eng.step_until(t0 + 10);
+                learner.queue_candidate_spikes([CandidateSpike {
+                    cell: 3,
+                    t: t0 + 4,
+                    scale: 0.5,
+                }]);
+                learner.update(
+                    eng,
+                    Modulators::reward(if trial % 2 == 0 { 1.0 } else { -0.5 }),
+                );
+            }
+        }
+
+        assert_eq!(base.spikes(), with_delays.spikes());
+        let w_bits = |e: &Engine| -> Vec<u32> { e.edge_w.iter().map(|w| w.to_bits()).collect() };
+        let e_bits = |e: &Engine| -> Vec<u32> {
+            e.syn
+                .as_slice()
+                .iter()
+                .map(|s| s.eligibility.to_bits())
+                .collect()
+        };
+        assert_eq!(w_bits(&base), w_bits(&with_delays));
+        assert_eq!(e_bits(&base), e_bits(&with_delays));
+        assert_eq!(with_delays.syn.uniform_delay(), Some(1));
+    }
+
+    #[test]
+    fn multi_tap_delay_stdp_selects_arrival_aligned_tap_and_prunes_misaligned() {
+        use crate::pruning::{prune, PruningStrategy};
+
+        // Two parallel edges (0 -> 1) at delays d = 2 and d = 10.
+        let conn = Csr::from_adjacency(&[vec![1, 1], vec![]]);
+        let mut eng = Engine::with_cells(2);
+        // Use sub-threshold initial weights so we can first verify exact delivery ticks
+        // with super-threshold weights, then test STDP selection + pruning cleanly.
+        eng.set_connectivity_with_delays(conn.clone(), vec![1.5, 1.5], &[2, 10]);
+        assert_eq!(eng.syn.uniform_delay(), None);
+        assert_eq!(eng.max_synaptic_delay(), 10);
+
+        // Step 1: verify exact delivery ticks t_pre + 2 and t_pre + 10.
+        eng.force_spike(0, 10);
+        let delivered = eng.step_until(25);
+        let delivered_ticks: Vec<(Tick, CellId)> =
+            delivered.as_slice().iter().map(|s| (s.t, s.cell)).collect();
+        assert_eq!(delivered_ticks, vec![(10, 0), (12, 1), (20, 1)]);
+
+        // Step 2: test delay-aware STDP + pruning when post fires at t_pre + 10.
+        let mut eng_sel = Engine::with_cells(2);
+        eng_sel.set_connectivity_with_delays(conn, vec![0.2, 0.2], &[2, 10]);
+        let mut learner = ThreeFactor::new(0.5, 0.0, 40.0);
+
+        // Pre fires at t = 10; post is driven to fire at t = 20 (aligned with d = 10 tap).
+        eng_sel.force_spike(0, 10);
+        eng_sel.force_spike(1, 20);
+        eng_sel.step_until(22);
+        learner.observe_spikes(&mut eng_sel);
+
+        let e_d2 = eng_sel.syn.get(0).expect("d=2 tap").eligibility;
+        let e_d10 = eng_sel.syn.get(1).expect("d=10 tap").eligibility;
+        assert!(
+            e_d10 > e_d2,
+            "arrival-aligned d=10 tap ({e_d10}) must have higher STDP eligibility than d=2 tap ({e_d2})"
+        );
+        // Apply positive reward so aligned tap grows larger than misaligned tap.
+        learner.update(&mut eng_sel, Modulators::reward(1.0));
+        assert!(eng_sel.edge_w[1] > eng_sel.edge_w[0]);
+
+        // Prune 50% of active taps by magnitude: misaligned d=2 tap is zeroed, d=10 survives.
+        let report = prune(&mut eng_sel, PruningStrategy::Magnitude, 0.5, 42);
+        assert_eq!(report.active_before, 2);
+        assert_eq!(report.pruned, 1);
+        assert_eq!(report.active_after, 1);
+        assert_eq!(eng_sel.edge_w[0], 0.0);
+        assert_eq!(eng_sel.syn.get(0).expect("d=2 tap").weight, 0.0);
+        assert!(eng_sel.edge_w[1] > 0.0);
+        // Pruning must preserve heterogeneous delays and cached_max_delay.
+        assert_eq!(eng_sel.syn.get(0).expect("d=2 tap").delay, 2);
+        assert_eq!(eng_sel.syn.get(1).expect("d=10 tap").delay, 10);
+        assert_eq!(eng_sel.max_synaptic_delay(), 10);
+
+        // Confirm pruned tap (weight == 0.0) is skipped in schedule_fan_out.
+        eng_sel.reset_state();
+        eng_sel.edge_w[1] = 1.5;
+        eng_sel.syn.set_weight_keeping_delay(1, 1.5);
+        eng_sel.force_spike(0, 50);
+        let after = eng_sel.step_until(65);
+        let after_ticks: Vec<(Tick, CellId)> =
+            after.as_slice().iter().map(|s| (s.t, s.cell)).collect();
+        assert_eq!(after_ticks, vec![(50, 0), (60, 1)]);
+    }
+
+    #[test]
+    fn consolidation_preserves_heterogeneous_delays_and_max_delay_cache() {
+        use crate::consolidation::SpikingSleepConsolidator;
+
+        let conn = Csr::from_adjacency(&[vec![1, 1], vec![]]);
+        let mut eng = Engine::with_cells(2);
+        eng.set_connectivity_with_delays(conn, vec![0.3, 0.3], &[3, 12]);
+        let mut learner = ThreeFactor::new(0.2, 0.0, 30.0);
+        let mut consolidator = SpikingSleepConsolidator::new(2, 0.1, 0.05);
+
+        eng.force_spike(0, 10);
+        eng.force_spike(1, 22);
+        eng.step_until(24);
+        let trace =
+            consolidator.capture_wake_episode(&mut eng, &mut learner, &Modulators::reward(1.0), 0);
+        let _ = consolidator.consolidate_sleep_on_engine(&mut eng, std::slice::from_ref(&trace));
+        let _ = consolidator.revoke_episode_on_engine(trace.episode_id, &mut eng);
+
+        assert_eq!(eng.syn.get(0).expect("syn 0").delay, 3);
+        assert_eq!(eng.syn.get(1).expect("syn 1").delay, 12);
+        assert_eq!(eng.syn.uniform_delay(), None);
+        assert_eq!(eng.max_synaptic_delay(), 12);
     }
 }

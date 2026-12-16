@@ -81,5 +81,59 @@ fn resting_nulls(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, engine_step, resting_nulls);
+fn heterogeneous_delay_fan_out(c: &mut Criterion) {
+    let mut group = c.benchmark_group("heterogeneous_delay_fan_out");
+    let n = 1_024usize;
+    let logical_fanout = 16usize;
+    for &(taps, max_delay, label) in &[
+        (5usize, 25u64, "5_tap_bank_n1024"),
+        (25usize, 25u64, "25_tap_bank_n1024"),
+    ] {
+        let mut rng = Rng::new(0xD31A_7000 ^ taps as u64);
+        let mut rows = Vec::with_capacity(n);
+        let mut delays = Vec::with_capacity(n * logical_fanout * taps);
+        for _ in 0..n {
+            let mut base: Vec<u32> = (0..logical_fanout)
+                .map(|_| rng.gen_index(n) as u32)
+                .collect();
+            base.sort_unstable();
+            base.dedup();
+            let mut row = Vec::with_capacity(base.len() * taps);
+            for post in base {
+                for k in 0..taps {
+                    let d = if taps == 1 {
+                        max_delay
+                    } else {
+                        1 + ((k as u64 * (max_delay - 1)) / (taps as u64 - 1))
+                    };
+                    row.push(post);
+                    delays.push(d);
+                }
+            }
+            rows.push(row);
+        }
+        let csr = Csr::from_adjacency(&rows);
+        let weights = vec![0.02f32; csr.nnz()];
+        let mut engine = Engine::with_cells(n);
+        engine.set_connectivity_with_delays(csr, weights, &delays);
+        group.throughput(Throughput::Elements(engine.conn.nnz() as u64));
+        group.bench_function(label, |b| {
+            b.iter(|| {
+                engine.reset_state();
+                for cell in 0..16u32 {
+                    engine.force_spike(cell, 1);
+                }
+                black_box(engine.step_until(max_delay + 2));
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    engine_step,
+    resting_nulls,
+    heterogeneous_delay_fan_out
+);
 criterion_main!(benches);

@@ -163,6 +163,54 @@ impl Engine {
         self.syn.rebuild_from_weights(&self.edge_w, 1);
     }
 
+    /// Install directed connectivity, per-edge weights, and per-edge delays.
+    ///
+    /// When all delays equal `d`, `self.syn.uniform_delay()` is `Some(d)` and
+    /// fan-out uses the uniform fast path; otherwise `self.syn.uniform_delay()`
+    /// is `None` and spikes are scheduled at each synapse's individual delay.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `weights.len() != conn.nnz()`, `delays.len() != conn.nnz()`,
+    /// any delay is `0`, `conn.nrows()` is neither `0` nor `num_cells()`, or
+    /// any column index is out of range.
+    pub fn set_connectivity_with_delays(&mut self, conn: Csr, weights: Vec<f32>, delays: &[Tick]) {
+        assert_eq!(
+            weights.len(),
+            conn.nnz(),
+            "edge weights must align with CSR nnz ({} vs {})",
+            weights.len(),
+            conn.nnz()
+        );
+        assert_eq!(
+            delays.len(),
+            conn.nnz(),
+            "edge delays must align with CSR nnz ({} vs {})",
+            delays.len(),
+            conn.nnz()
+        );
+        let n = self.cells.len();
+        assert!(
+            conn.nrows() == n || (conn.nrows() == 0 && n == 0),
+            "connectivity nrows ({}) must equal num_cells ({n})",
+            conn.nrows()
+        );
+        for &c in &conn.col {
+            assert!(
+                (c as usize) < n,
+                "connectivity column {c} out of range (n={n})"
+            );
+        }
+        for &d in delays {
+            assert!(d > 0, "Synapse delay must be >= 1 (got {d})");
+        }
+        self.conn_rev = Csc::from_csr(&conn);
+        self.conn = conn;
+        self.edge_w = weights;
+        self.syn
+            .rebuild_from_weights_and_delays(&self.edge_w, delays);
+    }
+
     /// Install connectivity with unit weights on every edge.
     pub fn set_connectivity_unit(&mut self, conn: Csr) {
         let w = vec![1.0f32; conn.nnz()];
@@ -1143,5 +1191,64 @@ mod tests {
             assert_eq!(eng.cell(id).v.to_bits(), fresh.cell(id).v.to_bits());
             assert_eq!(eng.cell(id).theta.to_bits(), fresh.cell(id).theta.to_bits());
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "Synapse delay must be >= 1")]
+    fn set_connectivity_with_delays_refuses_zero_delay() {
+        let mut eng = Engine::with_cells(2);
+        let conn = Csr::from_adjacency(&[vec![1, 1], vec![]]);
+        eng.set_connectivity_with_delays(conn, vec![0.5, 0.5], &[2, 0]);
+    }
+
+    #[test]
+    fn set_connectivity_with_uniform_one_delays_matches_set_connectivity() {
+        let conn = Csr::from_adjacency(&[vec![1, 2], vec![2], vec![]]);
+        let weights = vec![1.2, 0.7, 1.1];
+
+        let mut base = Engine::with_cells(3);
+        base.set_connectivity(conn.clone(), weights.clone());
+
+        let mut with_delays = Engine::with_cells(3);
+        with_delays.set_connectivity_with_delays(conn, weights, &[1, 1, 1]);
+
+        assert_eq!(with_delays.syn.uniform_delay(), Some(1));
+        assert_eq!(with_delays.max_synaptic_delay(), 1);
+
+        base.force_spike(0, 5);
+        with_delays.force_spike(0, 5);
+        let s_base = base.step_until(12);
+        let s_del = with_delays.step_until(12);
+        assert_eq!(s_base, s_del);
+    }
+
+    #[test]
+    fn parallel_multi_tap_edges_deliver_at_exact_ticks_and_skip_zeroed_tap() {
+        // Two parallel edges 0 -> 1 with delays d = 2 and d = 10.
+        let conn = Csr::from_adjacency(&[vec![1, 1], vec![]]);
+        let mut eng = Engine::with_cells(2);
+        eng.set_connectivity_with_delays(conn, vec![1.5, 1.5], &[2, 10]);
+
+        assert_eq!(eng.syn.uniform_delay(), None);
+        assert_eq!(eng.max_synaptic_delay(), 10);
+
+        eng.force_spike(0, 5);
+        let spikes = eng.step_until(20);
+        let times: Vec<(Tick, CellId)> = spikes.as_slice().iter().map(|s| (s.t, s.cell)).collect();
+        assert_eq!(times, vec![(5, 0), (7, 1), (15, 1)]);
+
+        // Zeroing tap 0 (d = 2) makes schedule_fan_out skip it on the next spike.
+        eng.reset_state();
+        eng.edge_w[0] = 0.0;
+        eng.syn.set_weight_keeping_delay(0, 0.0);
+        eng.force_spike(0, 30);
+        let after_prune = eng.step_until(45);
+        let times_after: Vec<(Tick, CellId)> = after_prune
+            .as_slice()
+            .iter()
+            .map(|s| (s.t, s.cell))
+            .collect();
+        assert_eq!(times_after, vec![(30, 0), (40, 1)]);
+        assert_eq!(eng.max_synaptic_delay(), 10);
     }
 }

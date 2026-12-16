@@ -403,7 +403,8 @@ impl Synapses {
     }
 
     /// Uniform delay shared by every synapse when guaranteed unchanged since
-    /// [`Self::rebuild_from_weights`] or [`Self::push`].
+    /// [`Self::rebuild_from_weights`], [`Self::rebuild_from_weights_and_delays`],
+    /// or [`Self::push`].
     #[inline]
     pub fn uniform_delay(&self) -> Option<Tick> {
         self.uniform_delay
@@ -443,6 +444,60 @@ impl Synapses {
             self.cached_max_delay.store(delay, Ordering::Relaxed);
             self.uniform_delay = Some(delay);
         }
+    }
+
+    /// Rebuild one synapse per `(weight, delay)` pair (eligibility reset to zero).
+    ///
+    /// Index `i` matches CSR nnz order / `Engine::edge_w[i]`. Computes
+    /// `cached_max_delay` and `uniform_delay` in a single pass.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `weights.len() != delays.len()` or if any delay is `0`.
+    pub fn rebuild_from_weights_and_delays(&mut self, weights: &[f32], delays: &[Tick]) {
+        assert_eq!(
+            weights.len(),
+            delays.len(),
+            "edge delays must align with weights ({} vs {})",
+            delays.len(),
+            weights.len()
+        );
+        self.items.clear();
+        self.items.reserve(weights.len());
+        let mut clean = true;
+        let mut max_delay: Tick = 0;
+        let mut uniform: Option<Tick> = None;
+        let mut all_uniform = !delays.is_empty();
+        for (&weight, &delay) in weights.iter().zip(delays.iter()) {
+            assert!(delay > 0, "Synapse delay must be >= 1 (got {delay})");
+            if !is_clean_finite_weight(weight) {
+                clean = false;
+            }
+            if delay > max_delay {
+                max_delay = delay;
+            }
+            match uniform {
+                None => uniform = Some(delay),
+                Some(first) if first != delay => all_uniform = false,
+                Some(_) => {}
+            }
+            self.items.push(Synapse {
+                weight,
+                delay,
+                eligibility: 0.0,
+                last_elig_update: 0,
+                elig_slow: 0.0,
+            });
+        }
+        self.edge_w_synced = true;
+        self.weights_clean_finite = clean;
+        self.dirty_elig_edges.clear();
+        self.elig_dirty_flag.clear();
+        self.elig_dirty_flag.resize(weights.len(), 0);
+        self.elig_all_dirty = false;
+        self.elig_floor_tick = 0;
+        self.cached_max_delay.store(max_delay, Ordering::Relaxed);
+        self.uniform_delay = if all_uniform { uniform } else { None };
     }
 }
 
@@ -532,5 +587,47 @@ mod tests {
         s.flush_elig_floor_tick();
         assert_eq!(s.get(1).expect("syn 1").last_elig_update, 20);
         assert_eq!(s.get(3).expect("syn 3").last_elig_update, 20);
+    }
+
+    #[test]
+    #[should_panic(expected = "Synapse delay must be >= 1")]
+    fn rebuilding_from_weights_and_delays_refuses_zero_delay() {
+        Synapses::default().rebuild_from_weights_and_delays(&[0.5, 0.25], &[2, 0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "edge delays must align with weights")]
+    fn rebuilding_from_weights_and_delays_refuses_length_mismatch() {
+        Synapses::default().rebuild_from_weights_and_delays(&[0.5, 0.25], &[1]);
+    }
+
+    #[test]
+    fn rebuild_from_weights_and_delays_tracks_uniform_and_heterogeneous_caches() {
+        let mut s = Synapses::new();
+
+        // Empty table.
+        s.rebuild_from_weights_and_delays(&[], &[]);
+        assert_eq!(s.len(), 0);
+        assert_eq!(s.max_delay(), 0);
+        assert_eq!(s.uniform_delay(), None);
+
+        // Uniform delays set `uniform_delay = Some(d)`.
+        s.rebuild_from_weights_and_delays(&[0.1, 0.2, 0.3], &[1, 1, 1]);
+        assert_eq!(s.max_delay(), 1);
+        assert_eq!(s.uniform_delay(), Some(1));
+        assert!(s.is_edge_w_synced());
+        assert!(s.can_sparse_apply_weights());
+
+        s.rebuild_from_weights_and_delays(&[0.4, 0.5], &[4, 4]);
+        assert_eq!(s.max_delay(), 4);
+        assert_eq!(s.uniform_delay(), Some(4));
+
+        // Heterogeneous delays set `uniform_delay = None` and exact `max_delay`.
+        s.rebuild_from_weights_and_delays(&[0.1, 0.2, 0.3], &[2, 10, 5]);
+        assert_eq!(s.uniform_delay(), None);
+        assert_eq!(s.max_delay(), 10);
+        assert_eq!(s.get(0).expect("syn 0").delay, 2);
+        assert_eq!(s.get(1).expect("syn 1").delay, 10);
+        assert_eq!(s.get(2).expect("syn 2").delay, 5);
     }
 }
