@@ -22,5 +22,5 @@ pub use project::{associate, project, project_reference};
 pub use wiring::{intra_area_event_fraction, wire, AreaRole, Pos, WiringPrior};
 pub use wta::{
     boundary_below, k_wta, k_wta_in_place, k_wta_straight_through, k_wta_with_margin, soft_k_wta,
-    WtaAnnealer,
+    soft_k_wta_in_place, WtaAnnealer,
 };

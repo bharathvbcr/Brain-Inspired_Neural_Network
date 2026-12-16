@@ -1,6 +1,6 @@
 use std::hint::black_box;
 
-use binn_areas::{boundary_below, k_wta, k_wta_straight_through, k_wta_with_margin};
+use binn_areas::{boundary_below, k_wta, k_wta_straight_through, k_wta_with_margin, soft_k_wta};
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
 fn kwta(c: &mut Criterion) {
@@ -21,6 +21,9 @@ fn kwta(c: &mut Criterion) {
     });
     group.bench_function("n10000_k100_straight_through_hard", |b| {
         b.iter(|| black_box(k_wta_straight_through(black_box(&scores), 100, 0.0)));
+    });
+    group.bench_function("n10000_k100_soft_t1", |b| {
+        b.iter(|| black_box(soft_k_wta(black_box(&scores), 100, 1.0, 42)));
     });
     group.finish();
 }
