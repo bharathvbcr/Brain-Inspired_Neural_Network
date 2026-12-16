@@ -7,7 +7,8 @@ use binn_learn::{
     shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
     AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
     ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, ThreeFactorDelay,
+    MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -59,6 +60,28 @@ fn plasticity_update(c: &mut Criterion) {
             sparse_learner.update(&mut sparse_engine, Modulators::reward(1.0));
             tick += 5;
             black_box(sparse_engine.edge_w[0]);
+        });
+    });
+
+    // Sparse heterogeneous-delay plasticity step (`ThreeFactorDelay::update`, GC5).
+    let mut delay_engine = build_sparse_engine(1024, 64);
+    let delay_nnz = delay_engine.edge_w.len();
+    let init_delays: Vec<u64> = (0..delay_nnz).map(|i| 1 + (i as u64 % 16)).collect();
+    let delay_conn = delay_engine.conn.clone();
+    let delay_weights = delay_engine.edge_w.clone();
+    delay_engine.set_connectivity_with_delays(delay_conn, delay_weights, &init_delays);
+    let mut delay_learner = ThreeFactorDelay::new(0.05, 1e-4, 30.0, 0.4, 12.0, 16);
+    let mut delay_tick = 10u64;
+    group.bench_function("three_factor_delay_n1024_nnz64k_1pct_active", |b| {
+        b.iter(|| {
+            for k in 0..10u32 {
+                let cell = ((delay_tick as u32).wrapping_mul(37).wrapping_add(k * 97)) & 1023;
+                delay_engine.inject_weighted(cell, 0, delay_tick, 2.0);
+            }
+            delay_engine.step_until(delay_tick + 16);
+            delay_learner.update(&mut delay_engine, Modulators::reward(1.0));
+            delay_tick += 20;
+            black_box(delay_engine.syn.as_slice()[0].delay);
         });
     });
     group.finish();

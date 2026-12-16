@@ -163,6 +163,47 @@ impl Engine {
         self.syn.rebuild_from_weights(&self.edge_w, 1);
     }
 
+    /// Install directed connectivity with per-edge weights and per-edge delays (`>= 1`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `weights.len() != conn.nnz()`, `delays.len() != conn.nnz()`,
+    /// any delay is `0`, `conn.nrows()` is neither `0` nor `num_cells()`, or
+    /// any column index is out of range.
+    pub fn set_connectivity_with_delays(&mut self, conn: Csr, weights: Vec<f32>, delays: &[Tick]) {
+        assert_eq!(
+            weights.len(),
+            conn.nnz(),
+            "edge weights must align with CSR nnz ({} vs {})",
+            weights.len(),
+            conn.nnz()
+        );
+        assert_eq!(
+            delays.len(),
+            conn.nnz(),
+            "edge delays must align with CSR nnz ({} vs {})",
+            delays.len(),
+            conn.nnz()
+        );
+        let n = self.cells.len();
+        assert!(
+            conn.nrows() == n || (conn.nrows() == 0 && n == 0),
+            "connectivity nrows ({}) must equal num_cells ({n})",
+            conn.nrows()
+        );
+        for &c in &conn.col {
+            assert!(
+                (c as usize) < n,
+                "connectivity column {c} out of range (n={n})"
+            );
+        }
+        self.conn_rev = Csc::from_csr(&conn);
+        self.conn = conn;
+        self.edge_w = weights;
+        self.syn
+            .rebuild_from_weights_and_delays(&self.edge_w, delays);
+    }
+
     /// Install connectivity with unit weights on every edge.
     pub fn set_connectivity_unit(&mut self, conn: Csr) {
         let w = vec![1.0f32; conn.nnz()];
@@ -1143,5 +1184,35 @@ mod tests {
             assert_eq!(eng.cell(id).v.to_bits(), fresh.cell(id).v.to_bits());
             assert_eq!(eng.cell(id).theta.to_bits(), fresh.cell(id).theta.to_bits());
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "Synapse delay must be >= 1")]
+    fn set_connectivity_with_delays_rejects_zero_delay() {
+        let mut eng = Engine::with_cells(2);
+        let conn = Csr::from_adjacency(&[vec![1], vec![]]);
+        eng.set_connectivity_with_delays(conn, vec![1.0], &[0]);
+    }
+
+    #[test]
+    fn set_connectivity_with_delays_populates_summaries_and_delivers_at_per_edge_ticks() {
+        let mut eng = Engine::with_cells(3);
+        // Cell 0 fans out to cell 1 (delay 3) and cell 2 (delay 9) with suprathreshold weights.
+        let conn = Csr::from_adjacency(&[vec![1, 2], vec![], vec![]]);
+        eng.set_connectivity_with_delays(conn, vec![2.5, 2.5], &[3, 9]);
+        assert_eq!(eng.max_synaptic_delay(), 9);
+        assert_eq!(eng.syn.uniform_delay(), None);
+        assert!(eng.syn.is_edge_w_synced());
+
+        eng.force_spike(0, 5);
+        let log = eng.step_until(20);
+        let spikes: Vec<(CellId, Tick)> = log.as_slice().iter().map(|s| (s.cell, s.t)).collect();
+        assert_eq!(spikes, vec![(0, 5), (1, 8), (2, 14)]);
+
+        // Uniform delays set `uniform_delay` to `Some(d)`.
+        let conn_u = Csr::from_adjacency(&[vec![1, 2], vec![], vec![]]);
+        eng.set_connectivity_with_delays(conn_u, vec![1.0, 1.0], &[4, 4]);
+        assert_eq!(eng.max_synaptic_delay(), 4);
+        assert_eq!(eng.syn.uniform_delay(), Some(4));
     }
 }
