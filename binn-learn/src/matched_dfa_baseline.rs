@@ -108,6 +108,14 @@ impl MatchedBroadcastErr {
             loss,
         }
     }
+
+    /// Read-only predictions, truths, hidden rate vectors, and mean activity sparsity.
+    pub fn predict_with_rates(
+        &self,
+        test: &[GradientExample],
+    ) -> (Vec<bool>, Vec<bool>, Vec<Vec<f32>>, f32) {
+        self.arch.predict_with_rates(test)
+    }
 }
 
 /// DFA graded-error arm: fixed-random per-neuron feedback × supervised error.
@@ -179,6 +187,14 @@ impl MatchedDfa {
     /// Immutable feedback weights (preregistration / determinism checks).
     pub fn feedback_weights(&self) -> &[f32] {
         &self.feedback
+    }
+
+    /// Read-only predictions, truths, hidden rate vectors, and mean activity sparsity.
+    pub fn predict_with_rates(
+        &self,
+        test: &[GradientExample],
+    ) -> (Vec<bool>, Vec<bool>, Vec<Vec<f32>>, f32) {
+        self.arch.predict_with_rates(test)
     }
 }
 

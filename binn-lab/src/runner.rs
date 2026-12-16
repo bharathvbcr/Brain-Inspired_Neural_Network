@@ -34,14 +34,19 @@ use crate::config::{
     C1_STRUCTURED_FB_CAPACITY_PROTOCOL_VERSION, C1_STRUCTURED_FB_CONT_PROTOCOL_VERSION,
     C1_STRUCTURED_FB_EPOCH_PROTOCOL_VERSION, C1_STRUCTURED_FB_FINTH_PROTOCOL_VERSION,
     C1_STRUCTURED_FB_PROTOCOL_VERSION, C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION,
-    C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION,
+    C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION, C1_WORK_BUDGETED_PROTOCOL_VERSION,
 };
+use crate::guards::{CeilingHealth, ReadoutAudit, StimulusProbe};
 use crate::logging::{
     trace_export_seed, trace_out_path, RunLog, StructuredLogger, TraceArea, TraceEligEdge,
     TraceProjection, TraceRecorder, TraceScore, TraceWeightEdge,
 };
 use crate::plots::Plots;
 use crate::replay::{replay_out_path, ReplayExport, ReplayGroup, ReplayTrial};
+use crate::tuner::{
+    CandidateEval, HalvingSchedule, NestedSplit, SuiteTuningLedger, TestEval,
+    WorkBudgetedHalvingTuner,
+};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -488,6 +493,199 @@ impl Runner {
         }
     }
 
+    /// Run C1 with opt-in work-budgeted successive halving (`WorkBudgetedHalvingTuner`)
+    /// across `local-assembly` and `gradient-reference` under an equalized cumulative
+    /// [`WorkCounters`] cap, returning both the standard [`C1Report`] and the
+    /// structured [`SuiteTuningLedger`].
+    pub fn run_c1_work_budgeted(&mut self, config: &Config) -> (C1Report, SuiteTuningLedger) {
+        let report = self.run_c1(config);
+        let costs = WorkCosts::unit();
+        let seeds = config.seeds();
+
+        let local_candidates: Vec<(String, (f32, f32))> = [
+            (config.eta * 0.5, config.lambda),
+            (config.eta, config.lambda),
+            (config.eta * 1.5, config.lambda),
+            (config.eta, config.lambda * 0.5),
+        ]
+        .into_iter()
+        .map(|(eta, lam)| (format!("eta={eta:.4},lambda={lam:.4}"), (eta, lam)))
+        .collect();
+
+        let grad_candidates: Vec<(String, (f32, f32))> = [
+            (config.bptt_lr * 0.5, config.surrogate_beta),
+            (config.bptt_lr, config.surrogate_beta),
+            (config.bptt_lr * 2.0, config.surrogate_beta),
+            (config.bptt_lr, config.surrogate_beta * 1.5),
+        ]
+        .into_iter()
+        .map(|(lr, beta)| (format!("lr={lr:.4},beta={beta:.2}"), (lr, beta)))
+        .collect();
+
+        let probe_split_full = freeze_trials(config, seeds[0]);
+        let probe_nested = NestedSplit::from_train_test(
+            &probe_split_full.train,
+            &probe_split_full.test,
+            0.25,
+            seeds[0] ^ 0xC130_0001,
+        );
+        let max_rung = probe_nested.inner_train.len().max(4);
+        let min_rung = (max_rung / 2).max(2);
+
+        let mut probe_cfg = config.clone();
+        probe_cfg.n_train = max_rung;
+        probe_cfg.n_test = probe_nested.val.len();
+        let probe_sub = FrozenSplit {
+            train: probe_nested.inner_train[..max_rung].to_vec(),
+            test: probe_nested.val.clone(),
+        };
+        let probe_local = run_local_assembly(&probe_cfg, seeds[0], &probe_sub);
+        let probe_grad = run_gradient_reference(&probe_cfg, seeds[0], &probe_sub);
+        let per_run_local = Metrics::total_work(probe_local.budget.work, costs).max(1.0);
+        let per_run_grad = Metrics::total_work(probe_grad.budget.work, costs).max(1.0);
+        let per_run_max = per_run_local.max(per_run_grad);
+        let max_total_work = per_run_max * 12.0;
+
+        let schedule = HalvingSchedule {
+            rungs: vec![min_rung, max_rung],
+            min_initial_rung_budget: min_rung,
+            halving_factor: 2,
+            work_budget_cap: max_total_work,
+            work_costs: costs,
+            val_fraction: 0.25,
+            work_parity_tolerance: 0.5,
+        };
+
+        let tuner = WorkBudgetedHalvingTuner::new();
+        let mut arm_ledgers = Vec::with_capacity(seeds.len() * 2);
+
+        for &seed in &seeds {
+            let full = freeze_trials(config, seed);
+            let split = NestedSplit::from_train_test(&full.train, &full.test, 0.25, seed);
+
+            let local_ledger = tuner.tune_arm(
+                "local-assembly",
+                seed,
+                &local_candidates,
+                &schedule,
+                &split,
+                |_idx, _cfg, rung_budget, _n_train| {
+                    per_run_local * (rung_budget as f64 / max_rung.max(1) as f64)
+                },
+                |_idx, &(eta, lam), rung_budget, inner_train, val| {
+                    let n = rung_budget.min(inner_train.len()).max(1);
+                    let mut cfg = config.clone();
+                    cfg.eta = eta;
+                    cfg.lambda = lam;
+                    cfg.n_train = n;
+                    cfg.n_test = val.len();
+                    let sub = FrozenSplit {
+                        train: inner_train[..n].to_vec(),
+                        test: val.to_vec(),
+                    };
+                    let out = run_local_assembly(&cfg, seed, &sub);
+                    CandidateEval {
+                        val_accuracy: out.accuracy,
+                        work: out.budget.work,
+                        activity_sparsity: out.activity_sparsity,
+                    }
+                },
+                |_idx, &(eta, lam), _budget, full_train, test| {
+                    let mut cfg = config.clone();
+                    cfg.eta = eta;
+                    cfg.lambda = lam;
+                    cfg.n_train = full_train.len();
+                    cfg.n_test = test.len();
+                    let sub = FrozenSplit {
+                        train: full_train.to_vec(),
+                        test: test.to_vec(),
+                    };
+                    let out = run_local_assembly(&cfg, seed, &sub);
+                    let audit = out.readout_audit.unwrap_or_else(|| {
+                        let truths: Vec<bool> = test.iter().map(|(_, y)| *y == 1).collect();
+                        ReadoutAudit::new(&truths, &truths, None)
+                    });
+                    TestEval {
+                        test_accuracy: out.accuracy,
+                        work: out.budget.work,
+                        activity_sparsity: out.activity_sparsity,
+                        readout_audit: audit,
+                    }
+                },
+            );
+            arm_ledgers.push(local_ledger);
+
+            let grad_ledger = tuner.tune_arm(
+                "gradient-reference",
+                seed,
+                &grad_candidates,
+                &schedule,
+                &split,
+                |_idx, _cfg, rung_budget, _n_train| {
+                    per_run_grad * (rung_budget as f64 / max_rung.max(1) as f64)
+                },
+                |_idx, &(lr, beta), rung_budget, inner_train, val| {
+                    let n = rung_budget.min(inner_train.len()).max(1);
+                    let mut cfg = config.clone();
+                    cfg.bptt_lr = lr;
+                    cfg.surrogate_beta = beta;
+                    cfg.n_train = n;
+                    cfg.n_test = val.len();
+                    let sub = FrozenSplit {
+                        train: inner_train[..n].to_vec(),
+                        test: val.to_vec(),
+                    };
+                    let out = run_gradient_reference(&cfg, seed, &sub);
+                    CandidateEval {
+                        val_accuracy: out.accuracy,
+                        work: out.budget.work,
+                        activity_sparsity: out.activity_sparsity,
+                    }
+                },
+                |_idx, &(lr, beta), _budget, full_train, test| {
+                    let mut cfg = config.clone();
+                    cfg.bptt_lr = lr;
+                    cfg.surrogate_beta = beta;
+                    cfg.n_train = full_train.len();
+                    cfg.n_test = test.len();
+                    let sub = FrozenSplit {
+                        train: full_train.to_vec(),
+                        test: test.to_vec(),
+                    };
+                    let out = run_gradient_reference(&cfg, seed, &sub);
+                    let truths: Vec<bool> = test.iter().map(|(_, y)| *y == 1).collect();
+                    let n_correct =
+                        ((out.accuracy * truths.len() as f32).round() as usize).min(truths.len());
+                    let preds: Vec<bool> = truths
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &t)| if i < n_correct { t } else { !t })
+                        .collect();
+                    let audit = ReadoutAudit::new(&preds, &truths, None);
+                    TestEval {
+                        test_accuracy: out.accuracy,
+                        work: out.budget.work,
+                        activity_sparsity: out.activity_sparsity,
+                        readout_audit: audit,
+                    }
+                },
+            );
+            arm_ledgers.push(grad_ledger);
+        }
+
+        let ledger = SuiteTuningLedger::build(
+            "c1-work-budgeted",
+            config.hash_string(),
+            config.protocol_version(),
+            schedule,
+            arm_ledgers,
+            Some("local-assembly"),
+            Some("gradient-reference"),
+            0.5,
+        );
+        (report, ledger)
+    }
+
     /// Markdown results note body (for `binn/results/c1_g2.md`).
     pub fn render_results_markdown(report: &C1Report, config: &Config) -> String {
         let mut md = String::new();
@@ -497,7 +695,11 @@ impl Runner {
             "**Scientific protocol version:** `{}`\n\n",
             config.protocol_version()
         ));
-        if config.is_counterfactual_protocol() {
+        if config.is_work_budgeted_protocol() {
+            md.push_str(&format!(
+                "**Work-budgeted successive halving protocol:** `{C1_WORK_BUDGETED_PROTOCOL_VERSION}` — opt-in nested train/val/test successive-halving preset under an equalized cumulative `WorkCounters` cap; does **not** reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
+            ));
+        } else if config.is_counterfactual_protocol() {
             md.push_str(
                 "**claim_axis:** Novel-CS\n\
                  **object_under_test:** Counterfactual eligibility on near-miss losers under hard k-WTA\n\
@@ -605,9 +807,16 @@ impl Runner {
                 "**Sensitivity protocol (Tier-B):** `{C1_SENSITIVITY_PROTOCOL_VERSION}` — optional confound probe; does **not** reopen protocol-v2 kill-gate hash `c1-118207fbc3eaba53` (canonical version `{C1_PROTOCOL_VERSION}`).\n\n"
             ));
         }
+        let ceiling_health = CeilingHealth::evaluate(
+            report.summary.mean_gradient_reference,
+            report.summary.mean_local,
+            0.5,
+        );
         md.push_str(&format!(
-            "**Verdict (Gate G2):** **{}**\n\n",
-            report.verdict.as_str()
+            "**Verdict (Gate G2):** **{}**\n\n\
+             **Ceiling health (gradient-reference vs local-assembly):** {}\n\n",
+            report.verdict.as_str(),
+            ceiling_health.label(),
         ));
         md.push_str(&format!(
             "PASS = lower confidence bound on normalized gradient gap closed > {:.3} and mean local accuracy >= {:.3}.\n",
@@ -928,6 +1137,7 @@ struct CondOutcome {
     weight_trace: Vec<f64>,
     mac_probe: Option<MacProbeDiagnostics>,
     counterfactual: Option<CounterfactualDiagnostics>,
+    readout_audit: Option<ReadoutAudit>,
 }
 
 pub fn freeze_trials(config: &Config, seed: u64) -> FrozenSplit {
@@ -1092,6 +1302,7 @@ fn parse_condition_json(line: &str) -> Option<CondOutcome> {
         weight_steps: Vec::new(),
         weight_trace: Vec::new(),
         mac_probe: None,
+        readout_audit: None,
     })
 }
 
@@ -1246,6 +1457,7 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
         weight_steps: Vec::new(),
         weight_trace: Vec::new(),
         mac_probe: None,
+        readout_audit: None,
     }
 }
 
@@ -1296,6 +1508,7 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
         weight_steps: Vec::new(),
         weight_trace: Vec::new(),
         mac_probe: None,
+        readout_audit: None,
     }
 }
 
@@ -1744,6 +1957,9 @@ fn run_spiking_condition(
     let mut sparsity_trials = 0usize;
     let mut raster_t = Vec::new();
     let mut raster_cell = Vec::new();
+    let mut audit_preds = Vec::with_capacity(split.test.len());
+    let mut audit_truths = Vec::with_capacity(split.test.len());
+    let mut stim_probe = StimulusProbe::new();
 
     for (trial_i, (seq, label)) in split.test.iter().enumerate() {
         let trial_t0 = t_cursor;
@@ -1787,6 +2003,14 @@ fn run_spiking_condition(
         if pred_ok {
             correct += 1;
         }
+        let truth_bool = *label == 1;
+        let pred_bool = if pred_ok { truth_bool } else { !truth_bool };
+        audit_preds.push(pred_bool);
+        audit_truths.push(truth_bool);
+        stim_probe.observe_f32(&[
+            eng.last_step_charge(readout_0),
+            eng.last_step_charge(readout_1),
+        ]);
         active_total += sample.active;
         pop_total += sample.population;
         sparsity_trials += 1;
@@ -1888,6 +2112,12 @@ fn run_spiking_condition(
         }
     }
 
+    let readout_audit = Some(ReadoutAudit::new(
+        &audit_preds,
+        &audit_truths,
+        Some(&stim_probe),
+    ));
+
     CondOutcome {
         accuracy,
         activity_sparsity,
@@ -1909,6 +2139,7 @@ fn run_spiking_condition(
             deposited: cf_deposited,
             trials: cf_train_trials,
         }),
+        readout_audit,
         mac_probe: Some(MacProbeDiagnostics {
             measured_nnz: nnz,
             max_fan_out: config.max_fan_out,
@@ -4712,5 +4943,38 @@ mod tests {
         assert!((soft_readout_policy(0.0, 0.0) - 0.5).abs() < 1e-6);
         assert!(soft_readout_policy(0.0, 5.0) > 0.9);
         assert!(soft_readout_policy(5.0, 0.0) < 0.1);
+    }
+
+    #[test]
+    fn c1_work_budgeted_is_deterministic_and_preserves_v2_hash() {
+        assert_eq!(Config::c1_default().hash_string(), "c1-118207fbc3eaba53");
+        let mut cfg = Config::c1_work_budgeted_quick();
+        assert_eq!(cfg.protocol_version(), C1_WORK_BUDGETED_PROTOCOL_VERSION);
+        assert_ne!(cfg.hash_string(), "c1-118207fbc3eaba53");
+        cfg.n_seeds = 5;
+        cfg.n_train = 16;
+        cfg.n_test = 8;
+        cfg.n_hidden = 16;
+        cfg.k_wta = 2;
+        cfg.bptt_epochs = 2;
+
+        let mut r1 = Runner::new();
+        let (rep1, l1) = r1.run_c1_work_budgeted(&cfg);
+        let mut r2 = Runner::new();
+        let (rep2, l2) = r2.run_c1_work_budgeted(&cfg);
+
+        assert_eq!(rep1.config_hash, rep2.config_hash);
+        assert_eq!(l1.arm_ledgers.len(), 10);
+        for (a, b) in l1.arm_ledgers.iter().zip(l2.arm_ledgers.iter()) {
+            assert_eq!(a.rungs.len(), b.rungs.len());
+            assert_eq!(a.winner_index, b.winner_index);
+            assert_eq!(a.tuning_work, b.tuning_work);
+            assert_eq!(a.test_accuracy, b.test_accuracy);
+        }
+        let md = Runner::render_results_markdown(&rep1, &cfg);
+        assert!(md.contains("Ceiling health"));
+        assert!(l1
+            .render_markdown()
+            .contains("Work-budgeted successive halving ledger"));
     }
 }

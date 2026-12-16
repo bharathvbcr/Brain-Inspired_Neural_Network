@@ -12,13 +12,19 @@ use std::collections::BTreeSet;
 use binn_areas::{k_wta, wire, Area, AreaRole, Pos, WiringPrior};
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
-    ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample,
+    ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample, WorkCosts,
+    WorkCounters,
 };
 use binn_engine::{CellId, Engine};
 use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL};
 
 use crate::c2_config::C2Config;
+use crate::guards::{CeilingHealth, ReadoutAudit, StimulusProbe};
 use crate::runner::clear_eligibility;
+use crate::tuner::{
+    CandidateEval, HalvingSchedule, NestedSplit, SuiteTuningLedger, TestEval,
+    WorkBudgetedHalvingTuner,
+};
 
 /// Preregistered overlap interventions (U14): mechanistic, not correlation alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +96,14 @@ pub struct C2SeedResult {
     pub final_accuracy_local: f32,
     /// Final mean accuracy on all classes (baseline).
     pub final_accuracy_baseline: f32,
+    /// Readout health audit on the final all-class evaluation (local).
+    pub readout_local: ReadoutAudit,
+    /// Readout health audit on the final all-class evaluation (baseline).
+    pub readout_baseline: ReadoutAudit,
+    /// Cumulative modeled work counters for the local continual run.
+    pub work_local: WorkCounters,
+    /// Cumulative modeled work counters for the replay baseline run.
+    pub work_baseline: WorkCounters,
 }
 
 /// Aggregated C2 report.
@@ -108,6 +122,12 @@ pub struct C2Report {
     pub intervention_direction_ok: bool,
     pub below_baseline: bool,
     pub verdict: GateG3Verdict,
+    /// Ceiling health comparing baseline vs local final accuracy against `1 / n_classes`.
+    pub ceiling_health: CeilingHealth,
+    /// Whether every seed's local and baseline readouts were non-degenerate.
+    pub readout_healthy_all: bool,
+    /// Structured work-budgeted halving ledger (present when `config.is_work_budgeted()`).
+    pub tuning_ledger: Option<SuiteTuningLedger>,
 }
 
 /// C2 experiment runner.
@@ -144,6 +164,20 @@ impl C2Runner {
         let intervention_direction_ok = mean_forgetting_high > mean_forgetting_low + 1e-6;
         let below_baseline = mean_forgetting_local < mean_forgetting_baseline - 1e-6;
 
+        let mean_final_local = mean_f32(seeds.iter().map(|s| s.final_accuracy_local));
+        let mean_final_baseline = mean_f32(seeds.iter().map(|s| s.final_accuracy_baseline));
+        let chance = 1.0 / config.stream.n_classes.max(2) as f32;
+        let ceiling_health = CeilingHealth::evaluate(mean_final_baseline, mean_final_local, chance);
+        let readout_healthy_all = seeds
+            .iter()
+            .all(|s| !s.readout_local.is_degenerate() && !s.readout_baseline.is_degenerate());
+
+        let tuning_ledger = if config.is_work_budgeted() {
+            Some(run_c2_work_budgeted(config))
+        } else {
+            None
+        };
+
         let verdict = if config.quick || config.n_seeds < config.scientific_n_seeds {
             GateG3Verdict::Pilot
         } else if below_baseline && intervention_direction_ok {
@@ -154,7 +188,7 @@ impl C2Runner {
 
         C2Report {
             config_hash: config.hash_string(),
-            protocol_version: crate::c2_config::C2_PROTOCOL_VERSION,
+            protocol_version: config.protocol_version(),
             kill_gate_override: config.kill_gate_override,
             baseline_label: C2_REPLAY_BASELINE_LABEL,
             seeds,
@@ -166,6 +200,9 @@ impl C2Runner {
             intervention_direction_ok,
             below_baseline,
             verdict,
+            ceiling_health,
+            readout_healthy_all,
+            tuning_ledger,
         }
     }
 
@@ -237,6 +274,16 @@ impl C2Runner {
             ));
         }
         md.push('\n');
+        md.push_str(&format!(
+            "| ceiling health | {} |\n\
+             | readout non-degenerate (all seeds) | {} |\n\n",
+            report.ceiling_health.label(),
+            report.readout_healthy_all,
+        ));
+        if let Some(ledger) = &report.tuning_ledger {
+            md.push_str(&ledger.render_markdown());
+            md.push('\n');
+        }
         md.push_str(
             "## Preregistered interventions\n\n\
              - `force-high` / `force-low`: bias k-WTA toward / away from earlier class assemblies \
@@ -283,6 +330,10 @@ fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
         n_params_baseline: baseline.n_params,
         final_accuracy_local: natural.final_accuracy,
         final_accuracy_baseline: baseline.final_accuracy,
+        readout_local: natural.readout_audit,
+        readout_baseline: baseline.readout_audit,
+        work_local: natural.work,
+        work_baseline: baseline.work,
     }
 }
 
@@ -291,6 +342,8 @@ struct ContinualOutcome {
     mean_overlap: f32,
     final_accuracy: f32,
     n_params: usize,
+    readout_audit: ReadoutAudit,
+    work: WorkCounters,
 }
 
 fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
@@ -309,23 +362,42 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
 
     let mut acc_after_learn = vec![0.0f32; n_classes];
     let mut forgettings = Vec::new();
+    let mut work = WorkCounters::default();
+    let param_ops = (n_classes * n_in) as u64;
 
     while !stream.exhausted() {
         let class = stream.phase();
         let batch = stream.drain_phase_train();
         for ex in &batch {
             baseline.observe(&ex.flat_features(), ex.label);
+            let replay_steps = if config.baseline_replay_capacity == 0 {
+                1u64
+            } else {
+                1 + (baseline.replay_len() / 4).max(1) as u64
+            };
+            work.synaptic_deliveries = work
+                .synaptic_deliveries
+                .saturating_add(param_ops.saturating_mul(replay_steps));
+            work.plasticity_updates = work
+                .plasticity_updates
+                .saturating_add(param_ops.saturating_mul(replay_steps));
         }
         // Probe accuracy right after learning this class.
         let probe = stream.probe_class(class as u32);
         let probe_pairs: Vec<_> = probe.iter().map(|e| (e.flat_features(), e.label)).collect();
         acc_after_learn[class] = baseline.accuracy(&probe_pairs);
+        work.synaptic_deliveries = work
+            .synaptic_deliveries
+            .saturating_add(param_ops.saturating_mul(probe_pairs.len() as u64));
 
         // Forgetting on earlier classes.
         for (earlier, &initial) in acc_after_learn.iter().enumerate().take(class) {
             let p = stream.probe_class(earlier as u32);
             let pairs: Vec<_> = p.iter().map(|e| (e.flat_features(), e.label)).collect();
             let after = baseline.accuracy(&pairs);
+            work.synaptic_deliveries = work
+                .synaptic_deliveries
+                .saturating_add(param_ops.saturating_mul(pairs.len() as u64));
             forgettings.push(Metrics::forgetting(initial as f64, after as f64) as f32);
         }
 
@@ -335,18 +407,30 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
     }
 
     let mut final_acc = 0.0f32;
+    let mut all_preds = Vec::new();
+    let mut all_truths = Vec::new();
     for c in 0..n_classes {
         let p = stream.probe_class(c as u32);
         let pairs: Vec<_> = p.iter().map(|e| (e.flat_features(), e.label)).collect();
+        for (x, y) in &pairs {
+            all_preds.push(baseline.predict(x) as usize);
+            all_truths.push(*y as usize);
+        }
+        work.synaptic_deliveries = work
+            .synaptic_deliveries
+            .saturating_add(param_ops.saturating_mul(pairs.len() as u64));
         final_acc += baseline.accuracy(&pairs);
     }
     final_acc /= n_classes.max(1) as f32;
+    let readout_audit = ReadoutAudit::new_multiclass(&all_preds, &all_truths, None);
 
     ContinualOutcome {
         mean_forgetting: mean_f32(forgettings.into_iter()),
         mean_overlap: 0.0,
         final_accuracy: final_acc,
         n_params: baseline.n_params(),
+        readout_audit,
+        work,
     }
 }
 
@@ -467,9 +551,12 @@ fn run_local_continual(
     }
 
     let mut final_acc = 0.0f32;
+    let mut final_preds = Vec::new();
+    let mut final_truths = Vec::new();
+    let mut stim_probe = StimulusProbe::new();
     for c in 0..n_classes {
         let p = stream.probe_class(c as u32);
-        final_acc += eval_local(
+        let (acc, preds, truths) = eval_local_audited(
             &mut eng,
             &mut learner,
             &mut area,
@@ -478,9 +565,22 @@ fn run_local_continual(
             readout0,
             n_classes,
             &mut t_cursor,
+            &mut stim_probe,
         );
+        final_acc += acc;
+        final_preds.extend(preds);
+        final_truths.extend(truths);
     }
     final_acc /= n_classes.max(1) as f32;
+    let readout_audit =
+        ReadoutAudit::new_multiclass(&final_preds, &final_truths, Some(&stim_probe));
+    let ew = eng.work();
+    let work = WorkCounters {
+        source_spikes: ew.source_spikes,
+        synaptic_deliveries: ew.synaptic_deliveries,
+        cell_updates: ew.cell_updates,
+        plasticity_updates: (config.stream.n_classes * config.stream.train_per_class * nnz) as u64,
+    };
 
     let mut overlaps = Vec::new();
     for i in 0..n_classes {
@@ -496,6 +596,8 @@ fn run_local_continual(
         mean_overlap: mean_f32(overlaps.into_iter()),
         final_accuracy: final_acc,
         n_params: nnz,
+        readout_audit,
+        work,
     }
 }
 
@@ -561,12 +663,41 @@ fn eval_local(
     n_classes: usize,
     t_cursor: &mut Tick,
 ) -> f32 {
+    let mut unused = StimulusProbe::new();
+    eval_local_audited(
+        eng,
+        learner,
+        area,
+        enc,
+        probe,
+        readout0,
+        n_classes,
+        t_cursor,
+        &mut unused,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_local_audited(
+    eng: &mut Engine,
+    learner: &mut ThreeFactor,
+    area: &mut Area,
+    enc: &LatencyEncoder,
+    probe: &[ClassIncExample],
+    readout0: CellId,
+    n_classes: usize,
+    t_cursor: &mut Tick,
+    stim_probe: &mut StimulusProbe,
+) -> (f32, Vec<usize>, Vec<usize>) {
     if probe.is_empty() {
-        return 0.0;
+        return (0.0, Vec::new(), Vec::new());
     }
     let mut ok = 0usize;
+    let mut preds = Vec::with_capacity(probe.len());
+    let mut truths = Vec::with_capacity(probe.len());
     for ex in probe {
-        let (_active, correct) = run_multiclass_trial(
+        let (_active, correct, pred, charges) = run_multiclass_trial_detailed(
             eng,
             learner,
             area,
@@ -579,12 +710,15 @@ fn eval_local(
             false,
             None,
         );
+        stim_probe.observe_f32(&charges);
+        preds.push(pred as usize);
+        truths.push(ex.label as usize);
         if correct {
             ok += 1;
         }
         *t_cursor = eng.time() + 20;
     }
-    ok as f32 / probe.len() as f32
+    (ok as f32 / probe.len() as f32, preds, truths)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -601,6 +735,26 @@ fn run_multiclass_trial(
     train: bool,
     reserved: Option<&ReservedPolicy>,
 ) -> (Vec<CellId>, bool) {
+    let (active, correct, _pred, _charges) = run_multiclass_trial_detailed(
+        eng, learner, area, enc, seq, label, readout0, n_classes, t0, train, reserved,
+    );
+    (active, correct)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_multiclass_trial_detailed(
+    eng: &mut Engine,
+    learner: &mut ThreeFactor,
+    area: &mut Area,
+    enc: &LatencyEncoder,
+    seq: &[Sample],
+    label: u32,
+    readout0: CellId,
+    n_classes: usize,
+    t0: Tick,
+    train: bool,
+    reserved: Option<&ReservedPolicy>,
+) -> (Vec<CellId>, bool, u32, Vec<f32>) {
     let frame_stride = enc.max_delay().saturating_add(1);
     let hidden_cells: Vec<CellId> = area.cells.clone().collect();
     let saved_thresholds: Vec<f32> = hidden_cells
@@ -732,7 +886,153 @@ fn run_multiclass_trial(
     }
     eng.close_inhibited_cycle();
 
-    (active_cells, pred == label)
+    (active_cells, pred == label, pred, charges)
+}
+
+/// Opt-in work-budgeted successive halving across C2 local and replay-baseline
+/// arms under an equalized cumulative [`WorkCounters`] cap.
+fn run_c2_work_budgeted(config: &C2Config) -> SuiteTuningLedger {
+    let costs = WorkCosts::unit();
+    let seeds = config.seeds();
+    let chance = 1.0 / config.stream.n_classes.max(2) as f32;
+
+    let local_candidates: Vec<(String, (f32, f32))> = [
+        (config.eta * 0.5, config.lambda),
+        (config.eta, config.lambda),
+        (config.eta * 1.5, config.lambda),
+        (config.eta, config.lambda * 0.5),
+    ]
+    .into_iter()
+    .map(|(eta, lam)| (format!("eta={eta:.4},lambda={lam:.4}"), (eta, lam)))
+    .collect();
+
+    let baseline_candidates: Vec<(String, (f32, usize))> = [
+        (config.baseline_lr * 0.5, config.baseline_replay_capacity),
+        (config.baseline_lr, config.baseline_replay_capacity),
+        (config.baseline_lr * 2.0, config.baseline_replay_capacity),
+        (
+            config.baseline_lr,
+            (config.baseline_replay_capacity / 2).max(2),
+        ),
+    ]
+    .into_iter()
+    .map(|(lr, cap)| (format!("lr={lr:.4},replay={cap}"), (lr, cap)))
+    .collect();
+
+    let min_train = (config.stream.train_per_class / 2).max(4);
+    let max_train = config.stream.train_per_class.max(min_train);
+
+    // Equalized cumulative work cap sized from a single full-budget local run.
+    let mut cap_probe = config.clone();
+    cap_probe.stream.train_per_class = max_train;
+    let probe_outcome = run_local_continual(&cap_probe, seeds[0], OverlapIntervention::None);
+    let per_run_work = Metrics::total_work(probe_outcome.work, costs).max(1.0);
+    let max_total_work = per_run_work * 12.0;
+
+    let schedule = HalvingSchedule {
+        rungs: vec![min_train, max_train],
+        min_initial_rung_budget: min_train,
+        halving_factor: 2,
+        work_budget_cap: max_total_work,
+        work_costs: costs,
+        val_fraction: 0.25,
+        work_parity_tolerance: 0.5,
+    };
+
+    let tuner = WorkBudgetedHalvingTuner::new();
+    let dummy_train: Vec<usize> = (0..4).collect();
+    let dummy_test: Vec<usize> = (0..2).collect();
+    let mut arm_ledgers = Vec::with_capacity(seeds.len() * 2);
+    let sparsity_local = (config.k_wta as f32 / config.n_hidden.max(1) as f32).clamp(0.0, 1.0);
+
+    for &seed in &seeds {
+        let split = NestedSplit::from_train_test(&dummy_train, &dummy_test, 0.25, seed);
+        let local_ledger = tuner.tune_arm(
+            "c2-local-assembly",
+            seed,
+            &local_candidates,
+            &schedule,
+            &split,
+            |_idx, _cfg, rung_budget, _n_train| {
+                per_run_work * (rung_budget as f64 / max_train.max(1) as f64)
+            },
+            |_idx, &(eta, lam), rung_budget, _train, _val| {
+                let mut cfg = config.clone();
+                cfg.eta = eta;
+                cfg.lambda = lam;
+                cfg.stream.train_per_class = rung_budget.min(config.stream.train_per_class).max(2);
+                // Validation-derived seed offset so rung selection never touches the test seed.
+                let val_seed = seed ^ 0x5641_4C00_C200_0001;
+                let out = run_local_continual(&cfg, val_seed, OverlapIntervention::None);
+                CandidateEval {
+                    val_accuracy: out.final_accuracy,
+                    work: out.work,
+                    activity_sparsity: sparsity_local,
+                }
+            },
+            |_idx, &(eta, lam), _budget, _train, _test| {
+                let mut cfg = config.clone();
+                cfg.eta = eta;
+                cfg.lambda = lam;
+                let out = run_local_continual(&cfg, seed, OverlapIntervention::None);
+                TestEval {
+                    test_accuracy: out.final_accuracy,
+                    work: out.work,
+                    activity_sparsity: sparsity_local,
+                    readout_audit: out.readout_audit,
+                }
+            },
+        );
+        arm_ledgers.push(local_ledger);
+
+        let baseline_ledger = tuner.tune_arm(
+            "c2-replay-baseline",
+            seed,
+            &baseline_candidates,
+            &schedule,
+            &split,
+            |_idx, _cfg, rung_budget, _n_train| {
+                per_run_work * 0.25 * (rung_budget as f64 / max_train.max(1) as f64)
+            },
+            |_idx, &(lr, cap), rung_budget, _train, _val| {
+                let mut cfg = config.clone();
+                cfg.baseline_lr = lr;
+                cfg.baseline_replay_capacity = cap;
+                cfg.stream.train_per_class = rung_budget.min(config.stream.train_per_class).max(2);
+                let val_seed = seed ^ 0x5641_4C00_C200_0001;
+                let out = run_baseline_continual(&cfg, val_seed);
+                CandidateEval {
+                    val_accuracy: out.final_accuracy,
+                    work: out.work,
+                    activity_sparsity: 1.0,
+                }
+            },
+            |_idx, &(lr, cap), _budget, _train, _test| {
+                let mut cfg = config.clone();
+                cfg.baseline_lr = lr;
+                cfg.baseline_replay_capacity = cap;
+                let out = run_baseline_continual(&cfg, seed);
+                TestEval {
+                    test_accuracy: out.final_accuracy,
+                    work: out.work,
+                    activity_sparsity: 1.0,
+                    readout_audit: out.readout_audit,
+                }
+            },
+        );
+        arm_ledgers.push(baseline_ledger);
+    }
+
+    SuiteTuningLedger::build(
+        "c2-tuned",
+        config.hash_string(),
+        config.protocol_version(),
+        schedule,
+        arm_ledgers,
+        Some("c2-local-assembly"),
+        Some("c2-replay-baseline"),
+        chance,
+    )
 }
 
 fn boost_readouts(eng: &mut Engine, readout0: CellId, n_classes: usize, boost: f32) {
@@ -922,5 +1222,45 @@ mod tests {
             OverlapIntervention::ShuffleOverlap.as_str(),
             "shuffle-overlap"
         );
+    }
+
+    #[test]
+    fn c2_work_budgeted_is_deterministic_and_audited() {
+        let mut cfg = C2Config::c2_work_budgeted_quick();
+        cfg.kill_gate_override = true;
+        cfg.stream = ClassIncConfig {
+            seed: 3,
+            n_classes: 3,
+            n_features: 3,
+            train_per_class: 8,
+            test_per_class: 4,
+            sequence_len: 2,
+            difficulty: 0.02,
+        };
+        cfg.n_seeds = 1;
+        cfg.n_hidden = 16;
+        cfg.k_wta = 1;
+        cfg.baseline_replay_capacity = 8;
+
+        let mut r1 = C2Runner::new();
+        let rep1 = r1.run_c2(&cfg);
+        let mut r2 = C2Runner::new();
+        let rep2 = r2.run_c2(&cfg);
+
+        assert_eq!(
+            rep1.protocol_version,
+            crate::c2_config::C2_TUNED_PROTOCOL_VERSION
+        );
+        let l1 = rep1.tuning_ledger.as_ref().expect("tuning ledger");
+        let l2 = rep2.tuning_ledger.as_ref().expect("tuning ledger");
+        assert_eq!(l1.arm_ledgers.len(), 2);
+        for (a, b) in l1.arm_ledgers.iter().zip(l2.arm_ledgers.iter()) {
+            assert_eq!(a.rungs.len(), b.rungs.len());
+            assert_eq!(a.winner_index, b.winner_index);
+            assert_eq!(a.tuning_work, b.tuning_work);
+            assert_eq!(a.test_accuracy, b.test_accuracy);
+        }
+        let md = C2Runner::render_results_markdown(&rep1, &cfg);
+        assert!(md.contains("Work-budgeted successive halving ledger"));
     }
 }

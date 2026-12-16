@@ -238,6 +238,16 @@ pub const C1_K_ANNEAL_EXPERIMENT_PREFIX: &str = "c1-k-anneal";
 /// Experiment-name prefix that marks counterfactual eligibility × margin (v29).
 pub const C1_COUNTERFACTUAL_EXPERIMENT_PREFIX: &str = "c1-sfb-cf";
 
+/// Work-budgeted successive-halving C1 protocol (protocol 30).
+///
+/// Opt-in nested train/val/test successive-halving preset under an equalized
+/// cumulative `WorkCounters` cap across local and gradient-reference arms.
+/// Fresh hash; does **not** reopen protocol-v2 `c1-118207fbc3eaba53`.
+pub const C1_WORK_BUDGETED_PROTOCOL_VERSION: u64 = 30;
+
+/// Experiment-name prefix that marks work-budgeted successive-halving C1 presets (v30).
+pub const C1_WORK_BUDGETED_EXPERIMENT_PREFIX: &str = "c1-work-budgeted";
+
 /// Resolved protocol-29 counterfactual-credit parameters.
 ///
 /// Produced by [`Config::counterfactual_credit`], which returns `None` whenever
@@ -836,6 +846,29 @@ impl Config {
         c
     }
 
+    /// Protocol 30: opt-in work-budgeted successive-halving C1 preset.
+    pub fn c1_work_budgeted() -> Self {
+        let mut c = Self::c1_default();
+        c.experiment = C1_WORK_BUDGETED_EXPERIMENT_PREFIX.into();
+        c.master_seed = 0xC130_5EED_0001;
+        c
+    }
+
+    /// Quick/PILOT for protocol 30 (work-budgeted successive-halving C1).
+    pub fn c1_work_budgeted_quick() -> Self {
+        let mut c = Self::c1_quick();
+        c.experiment = format!("{C1_WORK_BUDGETED_EXPERIMENT_PREFIX}-quick");
+        c.master_seed = 0xC130_5EED_0002;
+        c
+    }
+
+    /// True when this config is an opt-in work-budgeted successive-halving preset (protocol 30).
+    #[inline]
+    pub fn is_work_budgeted_protocol(&self) -> bool {
+        self.experiment
+            .starts_with(C1_WORK_BUDGETED_EXPERIMENT_PREFIX)
+    }
+
     /// True when this config is a Tier-B `c1-sens-*` sensitivity preset.
     #[inline]
     pub fn is_sensitivity_protocol(&self) -> bool {
@@ -1080,7 +1113,9 @@ impl Config {
     /// Protocol version mixed into [`Self::hash`].
     #[inline]
     pub fn protocol_version(&self) -> u64 {
-        if self.is_k_anneal_protocol() {
+        if self.is_work_budgeted_protocol() {
+            C1_WORK_BUDGETED_PROTOCOL_VERSION
+        } else if self.is_k_anneal_protocol() {
             C1_K_ANNEAL_PROTOCOL_VERSION
         } else if self.is_reinforce_fb_learned_protocol() {
             C1_RFB_LEARNED_PROTOCOL_VERSION
@@ -1186,6 +1221,8 @@ impl Config {
             // the one run that could not be reproduced from its own note.
             Self::c1_counterfactual().with_cf_lambda(0.0),
             Self::c1_counterfactual_quick().with_cf_lambda(0.0),
+            Self::c1_work_budgeted(),
+            Self::c1_work_budgeted_quick(),
         ]
     }
 
