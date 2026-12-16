@@ -15,6 +15,12 @@ pub const C2_PROTOCOL_VERSION: u64 = 1;
 /// Experiment name for the default C2 preset.
 pub const C2_EXPERIMENT: &str = "c2";
 
+/// Protocol version for work-budgeted successive-halving C2.
+pub const C2_TUNED_PROTOCOL_VERSION: u64 = 2;
+
+/// Experiment name for work-budgeted C2.
+pub const C2_TUNED_EXPERIMENT: &str = "c2-tuned";
+
 /// Public, hashable C2 configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct C2Config {
@@ -88,9 +94,46 @@ impl C2Config {
         c
     }
 
+    /// Opt-in work-budgeted successive-halving C2 schedule (protocol 2).
+    pub fn c2_work_budgeted() -> Self {
+        let mut c = Self::c2_default();
+        c.experiment = C2_TUNED_EXPERIMENT.into();
+        c.master_seed = 0xC200_7002_0001;
+        c
+    }
+
+    /// Quick/PILOT work-budgeted C2 schedule (protocol 2).
+    pub fn c2_work_budgeted_quick() -> Self {
+        let mut c = Self::c2_quick();
+        c.experiment = format!("{C2_TUNED_EXPERIMENT}-quick");
+        c.master_seed = 0xC200_7002_D3ED;
+        c
+    }
+
+    /// True when this config selects the opt-in work-budgeted halving protocol.
+    #[inline]
+    pub fn is_work_budgeted(&self) -> bool {
+        self.experiment.starts_with(C2_TUNED_EXPERIMENT)
+    }
+
+    /// Protocol version mixed into the config hash (preserves legacy v1 hashes).
+    #[inline]
+    pub fn protocol_version(&self) -> u64 {
+        if self.is_work_budgeted() {
+            C2_TUNED_PROTOCOL_VERSION
+        } else {
+            C2_PROTOCOL_VERSION
+        }
+    }
+
     /// Known presets for hash round-trips.
     pub fn known_presets() -> Vec<Self> {
-        vec![Self::c2_default(), Self::c2_quick()]
+        vec![
+            Self::c2_default(),
+            Self::c2_quick(),
+            Self::c2_work_budgeted(),
+            Self::c2_work_budgeted_quick(),
+        ]
     }
 
     /// Reproduce a run from a previously printed hex hash of a known preset.
@@ -118,7 +161,7 @@ impl C2Config {
             *h ^= word;
             *h = (*h).wrapping_mul(0x100_0000_01b3);
         }
-        mix(&mut h, C2_PROTOCOL_VERSION);
+        mix(&mut h, self.protocol_version());
         for b in self.experiment.as_bytes() {
             mix(&mut h, *b as u64);
         }

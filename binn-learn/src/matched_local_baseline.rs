@@ -283,6 +283,32 @@ impl MatchedArch {
             loss_sum / test.len().max(1) as f32,
         )
     }
+
+    /// Read-only prediction and hidden-rate probe for [`ReadoutAudit`] and GC7 sparsity.
+    ///
+    /// Returns `(predictions, truths, hidden_rates_per_sample, mean_activity_sparsity)`.
+    pub fn predict_with_rates(
+        &self,
+        test: &[GradientExample],
+    ) -> (Vec<bool>, Vec<bool>, Vec<Vec<f32>>, f32) {
+        let mut preds = Vec::with_capacity(test.len());
+        let mut truths = Vec::with_capacity(test.len());
+        let mut states = Vec::with_capacity(test.len());
+        let mut spike_sum = 0.0f64;
+        let denom = (test.len() * self.hidden * T).max(1) as f64;
+        for (x1, x2, y) in test {
+            let cache = self.forward(x1, x2);
+            let p = sigmoid(cache.logit);
+            preds.push(p >= 0.5);
+            truths.push(*y >= 0.5);
+            for &r in &cache.rates {
+                spike_sum += f64::from(r);
+            }
+            states.push(cache.rates);
+        }
+        let activity_sparsity = (spike_sum / denom).clamp(0.0, 1.0) as f32;
+        (preds, truths, states, activity_sparsity)
+    }
 }
 
 /// Matched-gradient ceiling arm: SuperSpike BPTT on the shared forward.
@@ -340,6 +366,14 @@ impl MatchedGradient {
 
     pub fn evaluate(&self, test: &[GradientExample]) -> f32 {
         self.arch.evaluate(test).0
+    }
+
+    /// Read-only predictions, truths, hidden rate vectors, and mean activity sparsity.
+    pub fn predict_with_rates(
+        &self,
+        test: &[GradientExample],
+    ) -> (Vec<bool>, Vec<bool>, Vec<Vec<f32>>, f32) {
+        self.arch.predict_with_rates(test)
     }
 
     fn backward_step(&mut self, cache: &ForwardCache, dlogit: f32) {
@@ -451,6 +485,14 @@ impl MatchedLocal {
             accuracy,
             loss,
         }
+    }
+
+    /// Read-only predictions, truths, hidden rate vectors, and mean activity sparsity.
+    pub fn predict_with_rates(
+        &self,
+        test: &[GradientExample],
+    ) -> (Vec<bool>, Vec<bool>, Vec<Vec<f32>>, f32) {
+        self.arch.predict_with_rates(test)
     }
 
     /// One online three-factor update on a single example.

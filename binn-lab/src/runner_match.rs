@@ -4,13 +4,19 @@
 //! rule differs ([`MatchedLocal`] broadcast three-factor vs [`MatchedGradient`]
 //! SuperSpike BPTT). Canonical C1 protocol v2 is never called or mutated.
 
+use binn_data::{Metrics, WorkCosts};
 use binn_learn::{
     MatchedGradient, MatchedLocal, DEFAULT_MATCHED_BETA, MATCHED_GRADIENT_LABEL,
     MATCHED_LOCAL_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
+use crate::guards::{CeilingHealth, ReadoutAudit};
 use crate::match_config::{MatchConfig, C1_MATCH_CHANCE_BASELINE};
 use crate::runner::{freeze_trials, mean_var, samples_to_gradient_examples, GateG2Verdict};
+use crate::tuner::{
+    audit_from_rates, matched_arch_work_counters, ArmTuningLedger, CandidateEval, HalvingSchedule,
+    NestedSplit, SuiteTuningLedger, TestEval, WorkBudgetedHalvingTuner,
+};
 
 /// Per-seed paired accuracies and gap_closed_matched.
 #[derive(Clone, Debug, PartialEq)]
@@ -19,6 +25,8 @@ pub struct MatchSeedResult {
     pub matched_local: f32,
     pub matched_gradient: f32,
     pub gap_closed_matched: f32,
+    pub local_audit: ReadoutAudit,
+    pub gradient_audit: ReadoutAudit,
 }
 
 /// Aggregated matched-architecture report.
@@ -34,8 +42,10 @@ pub struct MatchReport {
     pub mean_gap_closed_matched: f32,
     pub variance_gap_closed_matched: f32,
     pub gap_closed_matched_lower_95: f32,
+    pub ceiling_health: CeilingHealth,
     pub verdict: GateG2Verdict,
     pub pilot: bool,
+    pub tuning_ledger: Option<SuiteTuningLedger>,
 }
 
 #[derive(Default)]
@@ -60,12 +70,42 @@ impl MatchRunner {
         );
 
         let mut seeds = Vec::with_capacity(config.base.n_seeds);
+        let mut arm_ledgers: Vec<ArmTuningLedger> = Vec::new();
+        let schedule = if config.is_work_budgeted() {
+            Some(default_match_schedule(config))
+        } else {
+            None
+        };
+
         for seed in config.seeds() {
-            seeds.push(run_seed(config, seed));
+            if let Some(ref sched) = schedule {
+                let (seed_res, mut ledgers) = run_seed_work_budgeted(config, seed, sched);
+                seeds.push(seed_res);
+                arm_ledgers.append(&mut ledgers);
+            } else {
+                seeds.push(run_seed(config, seed));
+            }
         }
 
         let summary = summarize(config, &seeds);
         let pilot = config.quick || config.base.n_seeds < config.scientific_n_seeds;
+        let ceiling_health = CeilingHealth::evaluate(
+            summary.mean_gradient,
+            summary.mean_local,
+            config.chance_baseline,
+        );
+        let tuning_ledger = schedule.map(|sched| {
+            SuiteTuningLedger::build(
+                "C1-MATCH",
+                config.hash_string(),
+                config.protocol_version,
+                sched,
+                arm_ledgers,
+                Some(MATCHED_LOCAL_LABEL),
+                Some(MATCHED_GRADIENT_LABEL),
+                config.chance_baseline,
+            )
+        });
         MatchReport {
             config_hash: config.hash_string(),
             protocol_version: config.protocol_version,
@@ -77,8 +117,10 @@ impl MatchRunner {
             mean_gap_closed_matched: summary.mean_gap,
             variance_gap_closed_matched: summary.var_gap,
             gap_closed_matched_lower_95: summary.gap_lcb,
+            ceiling_health,
             verdict: summary.verdict,
             pilot,
+            tuning_ledger,
         }
     }
 
@@ -159,6 +201,7 @@ impl MatchRunner {
         md.push_str(&format!(
             "- `gap_closed_matched` mean: **{:.4}**  (var {:.6})\n\
              - lower 95% CB (z={:.2}): **{:.4}**  (needs > {:.2})\n\
+             - ceiling health: **{}**\n\
              - accuracy floor (matched-local ≥ {:.2}): {}\n\
              - harness validity (matched-gradient ≥ {:.2}): {}\n\
              - **verdict: {}**\n\n",
@@ -167,6 +210,7 @@ impl MatchRunner {
             config.base.g2_confidence_z,
             report.gap_closed_matched_lower_95,
             config.base.g2_min_gap_closed,
+            report.ceiling_health.label(),
             config.base.g2_min_accuracy,
             if report.mean_matched_local >= config.base.g2_min_accuracy {
                 "met"
@@ -181,6 +225,27 @@ impl MatchRunner {
             },
             report.verdict.as_str(),
         ));
+
+        if let Some(ref ledger) = report.tuning_ledger {
+            md.push_str(&ledger.render_markdown());
+        } else {
+            md.push_str("## Readout audit\n\n");
+            md.push_str(ReadoutAudit::markdown_header());
+            md.push('\n');
+            for s in &report.seeds {
+                md.push_str(
+                    &s.local_audit
+                        .markdown_row(&format!("{MATCHED_LOCAL_LABEL} (seed={})", s.seed)),
+                );
+                md.push('\n');
+                md.push_str(
+                    &s.gradient_audit
+                        .markdown_row(&format!("{MATCHED_GRADIENT_LABEL} (seed={})", s.seed)),
+                );
+                md.push('\n');
+            }
+            md.push('\n');
+        }
 
         md.push_str("## Per-seed\n\n");
         md.push_str(
@@ -242,6 +307,8 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
         seed,
     );
     let grad_report = gradient.train_and_evaluate(epochs, &train, &test);
+    let (gp, gt, gs, _) = gradient.predict_with_rates(&test);
+    let gradient_audit = audit_from_rates(&gp, &gt, &gs);
 
     let mut local = MatchedLocal::on(
         config.forward,
@@ -252,6 +319,8 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
         seed,
     );
     let local_report = local.train_and_evaluate(epochs, &train, &test);
+    let (lp, lt, ls, _) = local.predict_with_rates(&test);
+    let local_audit = audit_from_rates(&lp, &lt, &ls);
 
     let gap = gap_closed_matched(
         local_report.accuracy,
@@ -264,7 +333,199 @@ fn run_seed(config: &MatchConfig, seed: u64) -> MatchSeedResult {
         matched_local: local_report.accuracy,
         matched_gradient: grad_report.accuracy,
         gap_closed_matched: gap,
+        local_audit,
+        gradient_audit,
     }
+}
+
+fn default_match_schedule(config: &MatchConfig) -> HalvingSchedule {
+    let rungs = if config.quick {
+        vec![4, 8]
+    } else {
+        vec![20, 40, 80, 160, 320, 640]
+    };
+    let min_initial = rungs[0];
+    let n_inner = ((config.base.n_train as f32) * 0.75).round().max(1.0) as usize;
+    let unit_bptt = Metrics::total_work(
+        matched_arch_work_counters(
+            n_inner,
+            min_initial,
+            config.base.n_hidden,
+            REFERENCE_SEQUENCE_LEN,
+            config.forward.is_recurrent(),
+            true,
+        ),
+        WorkCosts::unit(),
+    );
+    let cap_mult = if config.quick { 6.0 } else { 24.0 };
+    HalvingSchedule {
+        rungs,
+        min_initial_rung_budget: min_initial,
+        halving_factor: 2,
+        work_budget_cap: unit_bptt * cap_mult,
+        work_costs: WorkCosts::unit(),
+        val_fraction: 0.25,
+        work_parity_tolerance: 0.20,
+    }
+}
+
+fn run_seed_work_budgeted(
+    config: &MatchConfig,
+    seed: u64,
+    schedule: &HalvingSchedule,
+) -> (MatchSeedResult, Vec<ArmTuningLedger>) {
+    let split_raw = freeze_trials(&config.base, seed);
+    let train_all = samples_to_gradient_examples(&split_raw.train);
+    let test_all = samples_to_gradient_examples(&split_raw.test);
+    let nested = NestedSplit::from_train_test(&train_all, &test_all, schedule.val_fraction, seed);
+    let beta = if config.base.surrogate_beta > 0.0 {
+        config.base.surrogate_beta
+    } else {
+        DEFAULT_MATCHED_BETA
+    };
+    let hidden = config.base.n_hidden;
+    let forward = config.forward;
+    let tuner = WorkBudgetedHalvingTuner::new();
+
+    let grad_candidates: Vec<(String, (f32, f32))> = vec![
+        ("lr=0.02,beta=5.0".into(), (0.02, beta)),
+        ("lr=0.05,beta=5.0".into(), (0.05, beta)),
+        ("lr=0.10,beta=5.0".into(), (0.10, beta)),
+        ("lr=0.05,beta=10.0".into(), (0.05, 10.0)),
+    ];
+    let grad_ledger = tuner.tune_arm(
+        MATCHED_GRADIENT_LABEL,
+        seed,
+        &grad_candidates,
+        schedule,
+        &nested,
+        |_i, _c, epochs, n_tr| {
+            Metrics::total_work(
+                matched_arch_work_counters(
+                    n_tr,
+                    epochs,
+                    hidden,
+                    REFERENCE_SEQUENCE_LEN,
+                    forward.is_recurrent(),
+                    true,
+                ),
+                schedule.work_costs,
+            )
+        },
+        |_i, &(lr, b), epochs, inner_tr, val| {
+            let mut m = MatchedGradient::on(forward, hidden, lr, b, seed);
+            let rep = m.train_and_evaluate(epochs, inner_tr, val);
+            let (_, _, _, sparsity) = m.predict_with_rates(val);
+            CandidateEval {
+                val_accuracy: rep.accuracy,
+                work: matched_arch_work_counters(
+                    inner_tr.len(),
+                    epochs,
+                    hidden,
+                    REFERENCE_SEQUENCE_LEN,
+                    forward.is_recurrent(),
+                    true,
+                ),
+                activity_sparsity: sparsity,
+            }
+        },
+        |_i, &(lr, b), epochs, full_tr, test| {
+            let mut m = MatchedGradient::on(forward, hidden, lr, b, seed);
+            let rep = m.train_and_evaluate(epochs, full_tr, test);
+            let (p, t, s, sparsity) = m.predict_with_rates(test);
+            TestEval {
+                test_accuracy: rep.accuracy,
+                work: matched_arch_work_counters(
+                    full_tr.len(),
+                    epochs,
+                    hidden,
+                    REFERENCE_SEQUENCE_LEN,
+                    forward.is_recurrent(),
+                    true,
+                ),
+                activity_sparsity: sparsity,
+                readout_audit: audit_from_rates(&p, &t, &s),
+            }
+        },
+    );
+
+    let local_candidates: Vec<(String, (f32, f32, f32))> = vec![
+        ("eta=0.05,lam=0.0".into(), (0.05, 0.0, beta)),
+        ("eta=0.15,lam=0.001".into(), (0.15, 0.001, beta)),
+        ("eta=0.35,lam=0.001".into(), (0.35, 0.001, beta)),
+        ("eta=0.20,lam=0.0,beta=10.0".into(), (0.20, 0.0, 10.0)),
+    ];
+    let local_ledger = tuner.tune_arm(
+        MATCHED_LOCAL_LABEL,
+        seed,
+        &local_candidates,
+        schedule,
+        &nested,
+        |_i, _c, epochs, n_tr| {
+            Metrics::total_work(
+                matched_arch_work_counters(
+                    n_tr,
+                    epochs,
+                    hidden,
+                    REFERENCE_SEQUENCE_LEN,
+                    forward.is_recurrent(),
+                    false,
+                ),
+                schedule.work_costs,
+            )
+        },
+        |_i, &(eta, lam, b), epochs, inner_tr, val| {
+            let mut m = MatchedLocal::on(forward, hidden, eta, lam, b, seed);
+            let rep = m.train_and_evaluate(epochs, inner_tr, val);
+            let (_, _, _, sparsity) = m.predict_with_rates(val);
+            CandidateEval {
+                val_accuracy: rep.accuracy,
+                work: matched_arch_work_counters(
+                    inner_tr.len(),
+                    epochs,
+                    hidden,
+                    REFERENCE_SEQUENCE_LEN,
+                    forward.is_recurrent(),
+                    false,
+                ),
+                activity_sparsity: sparsity,
+            }
+        },
+        |_i, &(eta, lam, b), epochs, full_tr, test| {
+            let mut m = MatchedLocal::on(forward, hidden, eta, lam, b, seed);
+            let rep = m.train_and_evaluate(epochs, full_tr, test);
+            let (p, t, s, sparsity) = m.predict_with_rates(test);
+            TestEval {
+                test_accuracy: rep.accuracy,
+                work: matched_arch_work_counters(
+                    full_tr.len(),
+                    epochs,
+                    hidden,
+                    REFERENCE_SEQUENCE_LEN,
+                    forward.is_recurrent(),
+                    false,
+                ),
+                activity_sparsity: sparsity,
+                readout_audit: audit_from_rates(&p, &t, &s),
+            }
+        },
+    );
+
+    let gap = gap_closed_matched(
+        local_ledger.test_accuracy,
+        grad_ledger.test_accuracy,
+        config.chance_baseline,
+        config.base.g2_min_reference_gap,
+    );
+    let seed_res = MatchSeedResult {
+        seed,
+        matched_local: local_ledger.test_accuracy,
+        matched_gradient: grad_ledger.test_accuracy,
+        gap_closed_matched: gap,
+        local_audit: local_ledger.readout_audit.clone(),
+        gradient_audit: grad_ledger.readout_audit.clone(),
+    };
+    (seed_res, vec![local_ledger, grad_ledger])
 }
 
 /// Preregistered gap metric with chance baseline 0.5.

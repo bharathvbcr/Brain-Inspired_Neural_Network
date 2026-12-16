@@ -27,6 +27,12 @@ pub const C1_MATCH_EXPERIMENT: &str = "c1-match";
 /// Experiment name for matched undertrain (protocol 22).
 pub const C1_MATCH_UNDERTRAIN_EXPERIMENT: &str = "c1-match-ep4";
 
+/// Protocol version for work-budgeted successive-halving matched control.
+pub const C1_MATCH_TUNED_PROTOCOL_VERSION: u64 = 30;
+
+/// Experiment name for work-budgeted matched control (protocol 30).
+pub const C1_MATCH_TUNED_EXPERIMENT: &str = "c1-match-tuned";
+
 /// Prefix for all C1-MATCH config hashes.
 pub const C1_MATCH_HASH_PREFIX: &str = "c1-match-";
 
@@ -131,12 +137,39 @@ impl MatchConfig {
                 .starts_with(C1_MATCH_UNDERTRAIN_EXPERIMENT)
     }
 
+    /// Opt-in work-budgeted successive-halving matched control (protocol 30).
+    pub fn work_budgeted() -> Self {
+        let mut c = Self::scientific();
+        c.base.experiment = C1_MATCH_TUNED_EXPERIMENT.into();
+        c.base.master_seed = 0xC1A4_7030_0001;
+        c.protocol_version = C1_MATCH_TUNED_PROTOCOL_VERSION;
+        c
+    }
+
+    /// Quick/PILOT schedule for work-budgeted matched control (protocol 30).
+    pub fn work_budgeted_quick() -> Self {
+        let mut c = Self::quick();
+        c.base.experiment = format!("{C1_MATCH_TUNED_EXPERIMENT}-quick");
+        c.base.master_seed = 0xC1A4_7030_D3ED;
+        c.protocol_version = C1_MATCH_TUNED_PROTOCOL_VERSION;
+        c
+    }
+
+    /// True when this config selects the opt-in work-budgeted halving protocol.
+    #[inline]
+    pub fn is_work_budgeted(&self) -> bool {
+        self.protocol_version == C1_MATCH_TUNED_PROTOCOL_VERSION
+            || self.base.experiment.starts_with(C1_MATCH_TUNED_EXPERIMENT)
+    }
+
     pub fn known_presets() -> Vec<Self> {
         vec![
             Self::scientific(),
             Self::quick(),
             Self::undertrain_epochs(),
             Self::undertrain_epochs_quick(),
+            Self::work_budgeted(),
+            Self::work_budgeted_quick(),
         ]
     }
 

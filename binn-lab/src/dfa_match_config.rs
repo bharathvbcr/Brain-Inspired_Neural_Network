@@ -16,6 +16,12 @@ pub const C1_DFA_PROTOCOL_VERSION: u64 = 5;
 /// Experiment name hashed into the scientific preset.
 pub const C1_DFA_EXPERIMENT: &str = "c1-dfa";
 
+/// Protocol version for work-budgeted successive-halving matched DFA.
+pub const C1_DFA_TUNED_PROTOCOL_VERSION: u64 = 31;
+
+/// Experiment name for work-budgeted matched DFA (protocol 31).
+pub const C1_DFA_TUNED_EXPERIMENT: &str = "c1-dfa-tuned";
+
 /// Prefix for all C1-DFA config hashes.
 pub const C1_DFA_HASH_PREFIX: &str = "c1-dfa-";
 
@@ -85,8 +91,38 @@ impl DfaMatchConfig {
         c
     }
 
+    /// Opt-in work-budgeted successive-halving matched DFA (protocol 31).
+    pub fn work_budgeted() -> Self {
+        let mut c = Self::scientific();
+        c.base.experiment = C1_DFA_TUNED_EXPERIMENT.into();
+        c.base.master_seed = 0xC1D5_7031_0001;
+        c.protocol_version = C1_DFA_TUNED_PROTOCOL_VERSION;
+        c
+    }
+
+    /// Quick/PILOT schedule for work-budgeted matched DFA (protocol 31).
+    pub fn work_budgeted_quick() -> Self {
+        let mut c = Self::quick();
+        c.base.experiment = format!("{C1_DFA_TUNED_EXPERIMENT}-quick");
+        c.base.master_seed = 0xC1D5_7031_D3ED;
+        c.protocol_version = C1_DFA_TUNED_PROTOCOL_VERSION;
+        c
+    }
+
+    /// True when this config selects the opt-in work-budgeted halving protocol.
+    #[inline]
+    pub fn is_work_budgeted(&self) -> bool {
+        self.protocol_version == C1_DFA_TUNED_PROTOCOL_VERSION
+            || self.base.experiment.starts_with(C1_DFA_TUNED_EXPERIMENT)
+    }
+
     pub fn known_presets() -> Vec<Self> {
-        vec![Self::scientific(), Self::quick()]
+        vec![
+            Self::scientific(),
+            Self::quick(),
+            Self::work_budgeted(),
+            Self::work_budgeted_quick(),
+        ]
     }
 
     /// Stable hash over protocol 5 + all public scientific fields.

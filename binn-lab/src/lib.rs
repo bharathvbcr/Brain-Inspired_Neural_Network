@@ -51,11 +51,17 @@ pub mod shd_dense;
 pub mod shd_sweep_runner;
 pub mod timestamp;
 pub mod transfer_harness;
+pub mod tuner;
 
-pub use c2_config::{C2Config, C2_EXPERIMENT, C2_HASH_PREFIX, C2_PROTOCOL_VERSION};
+pub use c2_config::{
+    C2Config, C2_EXPERIMENT, C2_HASH_PREFIX, C2_PROTOCOL_VERSION, C2_TUNED_EXPERIMENT,
+    C2_TUNED_PROTOCOL_VERSION,
+};
 pub use c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_HASH_PREFIX, C3_BPTT_PROTOCOL_VERSION};
 pub use c3_config::{C3Config, C3_EXPERIMENT, C3_HASH_PREFIX, C3_PROTOCOL_VERSION};
-pub use c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_HASH_PREFIX, C3_V2_PROTOCOL_VERSION};
+pub use c3_v2_config::{
+    C3V2Arm, C3V2Config, C3_V2_HASH_PREFIX, C3_V2_PROTOCOL_VERSION, C3_V2_TUNED_PROTOCOL_VERSION,
+};
 pub use config::{
     n_for_80_percent_power, Config, C1_DEFAULT_HASH_PREFIX, C1_DFA_LIVE_EXPERIMENT_PREFIX,
     C1_DFA_LIVE_PROTOCOL_VERSION, C1_ELIG_RFB_EXPERIMENT_PREFIX, C1_ELIG_RFB_PROTOCOL_VERSION,
@@ -73,7 +79,8 @@ pub use config::{
     C1_STRUCTURED_FB_FINTH_EXPERIMENT_PREFIX, C1_STRUCTURED_FB_FINTH_PROTOCOL_VERSION,
     C1_STRUCTURED_FB_PROTOCOL_VERSION, C1_STRUCTURED_FB_SOFT_EXPERIMENT_PREFIX,
     C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION, C1_STRUCTURED_FB_TEACH_EXPERIMENT_PREFIX,
-    C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION,
+    C1_STRUCTURED_FB_TEACH_PROTOCOL_VERSION, C1_WORK_BUDGETED_EXPERIMENT_PREFIX,
+    C1_WORK_BUDGETED_PROTOCOL_VERSION,
 };
 pub use credit_config::{
     CreditArm, CreditConfig, CREDIT_DFA_PROTOCOL_VERSION, CREDIT_EPROP_PROTOCOL_VERSION,
@@ -87,7 +94,7 @@ pub use credit_depth_dense::{
 };
 pub use dfa_match_config::{
     DfaMatchConfig, C1_DFA_CHANCE_BASELINE, C1_DFA_EXPERIMENT, C1_DFA_HASH_PREFIX,
-    C1_DFA_PROTOCOL_VERSION,
+    C1_DFA_PROTOCOL_VERSION, C1_DFA_TUNED_EXPERIMENT, C1_DFA_TUNED_PROTOCOL_VERSION,
 };
 pub use dfa_spike_config::{
     DfaSpikeArm, DfaSpikeConfig, DFA_SPIKE_CHANCE_BASELINE, DFA_SPIKE_EXPERIMENT,
@@ -128,7 +135,8 @@ pub use mac_probe_config::{
 };
 pub use match_config::{
     MatchConfig, C1_MATCH_CHANCE_BASELINE, C1_MATCH_EXPERIMENT, C1_MATCH_HASH_PREFIX,
-    C1_MATCH_PROTOCOL_VERSION, C1_MATCH_UNDERTRAIN_EPOCH_MULT, C1_MATCH_UNDERTRAIN_EXPERIMENT,
+    C1_MATCH_PROTOCOL_VERSION, C1_MATCH_TUNED_EXPERIMENT, C1_MATCH_TUNED_PROTOCOL_VERSION,
+    C1_MATCH_UNDERTRAIN_EPOCH_MULT, C1_MATCH_UNDERTRAIN_EXPERIMENT,
     C1_MATCH_UNDERTRAIN_PROTOCOL_VERSION,
 };
 pub use mech_config::{
@@ -206,4 +214,10 @@ pub use transfer_harness::{
     MicroTrace, Selection, ThresholdReset, Timing, TraceMode, TransferEval, TransferModel,
     TransferPole, MICRO_TOLERANCE, TRACE_TAU_E, TRANSFER_HASH_PREFIX, TRANSFER_K,
     TRANSFER_PROTOCOL_VERSION,
+};
+pub use tuner::{
+    add_work_counters, audit_from_rates, matched_arch_inference_work, matched_arch_work_counters,
+    measure_peak_rss_bytes, shared_temporal_work_counters, ArmSpread, ArmTuningLedger,
+    CandidateEval, CandidateRungRecord, HalvingSchedule, NestedSplit, RungRecord,
+    SuiteTuningLedger, TestEval, WorkBudgetedHalvingTuner, WorkParityReport,
 };

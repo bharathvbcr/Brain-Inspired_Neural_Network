@@ -9,14 +9,21 @@ use std::collections::BTreeMap;
 
 use binn_areas::k_wta;
 use binn_core::{Csr, Rng, Tick};
-use binn_data::{draw_example, true_transition, CreditDepthExample};
+use binn_data::{
+    draw_example, true_transition, CreditDepthExample, Metrics, WorkCosts, WorkCounters,
+};
 use binn_engine::{Cell, CellId, Engine, K};
 use binn_learn::{
     FixedRandomFeedback, Modulators, PostSynapticCredit, RunningMeanBaseline, ThreeFactor,
 };
 
-use crate::c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_PROTOCOL_VERSION};
+use crate::c3_v2_config::{C3V2Arm, C3V2Config};
+use crate::guards::{CeilingHealth, ReadoutAudit, StimulusProbe};
 use crate::runner::{clear_eligibility, mean_var};
+use crate::tuner::{
+    CandidateEval, HalvingSchedule, NestedSplit, SuiteTuningLedger, TestEval,
+    WorkBudgetedHalvingTuner,
+};
 
 pub const C3_V2_MATCHED_GRADIENT_REFERENCE: &str =
     "C3_V2_MATCHED_FORWARD_ORACLE_SURROGATE_GRADIENT_REFERENCE";
@@ -28,6 +35,7 @@ pub struct C3V2DepthResult {
     pub mean_accuracy: f32,
     pub variance_accuracy: f32,
     pub seed_accuracies: Vec<f32>,
+    pub readout_healthy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +92,12 @@ pub struct C3V2Report {
     pub depth_results: Vec<C3V2DepthResult>,
     pub arm_results: Vec<C3V2ArmResult>,
     pub parity: C3V2ParityEvidence,
+    /// Ceiling health at `max_depth` comparing MatchedGradient vs best local arm against `1 / n_states`.
+    pub ceiling_health: CeilingHealth,
+    /// Whether every depth×arm×seed readout audit was non-degenerate.
+    pub readout_healthy_all: bool,
+    /// Structured work-budgeted halving ledger (present when `config.is_work_budgeted()`).
+    pub tuning_ledger: Option<SuiteTuningLedger>,
 }
 
 impl C3V2Report {
@@ -132,6 +146,10 @@ impl C3V2Runner {
                 .into_iter()
                 .map(|arm| (arm.as_str(), Vec::with_capacity(config.n_seeds)))
                 .collect();
+            let mut per_arm_healthy: BTreeMap<&'static str, bool> = C3V2Arm::ALL
+                .into_iter()
+                .map(|arm| (arm.as_str(), true))
+                .collect();
             for seed in config.seeds() {
                 let frozen = FrozenDepthSplit::new(config, seed, depth);
                 let probe = parity_probe(config, seed, depth, &frozen);
@@ -143,10 +161,14 @@ impl C3V2Runner {
                         .get_mut(arm.as_str())
                         .expect("arm accumulator")
                         .push(outcome.accuracy);
+                    if let Some(h) = per_arm_healthy.get_mut(arm.as_str()) {
+                        *h &= !outcome.readout_audit.is_degenerate();
+                    }
                 }
             }
             for arm in C3V2Arm::ALL {
                 let values = per_arm.remove(arm.as_str()).expect("arm values");
+                let readout_healthy = per_arm_healthy.remove(arm.as_str()).unwrap_or(true);
                 let (mean_accuracy, variance_accuracy) = mean_var(&values);
                 depth_results.push(C3V2DepthResult {
                     arm,
@@ -154,6 +176,7 @@ impl C3V2Runner {
                     mean_accuracy,
                     variance_accuracy,
                     seed_accuracies: values,
+                    readout_healthy,
                 });
             }
         }
@@ -161,6 +184,26 @@ impl C3V2Runner {
             parity.all_pass(),
             "C3 v2 forward-parity contract failed: {parity:?}"
         );
+
+        let chance = 1.0 / config.n_states.max(2) as f32;
+        let max_depth_ref = depth_results
+            .iter()
+            .find(|r| r.depth == config.max_depth && r.arm == C3V2Arm::MatchedGradient)
+            .map(|r| r.mean_accuracy)
+            .unwrap_or(chance);
+        let max_depth_local = depth_results
+            .iter()
+            .filter(|r| r.depth == config.max_depth && r.arm != C3V2Arm::MatchedGradient)
+            .map(|r| r.mean_accuracy)
+            .fold(0.0f32, f32::max);
+        let ceiling_health = CeilingHealth::evaluate(max_depth_ref, max_depth_local, chance);
+        let readout_healthy_all = depth_results.iter().all(|r| r.readout_healthy);
+
+        let tuning_ledger = if config.is_work_budgeted() {
+            Some(run_c3_v2_work_budgeted(config))
+        } else {
+            None
+        };
 
         let arm_results = C3V2Arm::ALL
             .into_iter()
@@ -185,11 +228,14 @@ impl C3V2Runner {
             C3V2Verdict::Measured
         };
         C3V2Report {
-            protocol_version: C3_V2_PROTOCOL_VERSION,
+            protocol_version: config.protocol_version,
             verdict,
             depth_results,
             arm_results,
             parity,
+            ceiling_health,
+            readout_healthy_all,
+            tuning_ledger,
         }
     }
 
@@ -271,6 +317,19 @@ impl C3V2Runner {
             ("no test updates", report.parity.test_updates_absent),
         ] {
             md.push_str(&format!("| {label} | {passed} |\n"));
+        }
+
+        md.push_str(&format!(
+            "\n## Ceiling and readout health\n\n\
+             - ceiling health (depth {}): {}\n\
+             - readout non-degenerate (all arms/depths/seeds): {}\n",
+            config.max_depth,
+            report.ceiling_health.label(),
+            report.readout_healthy_all,
+        ));
+        if let Some(ledger) = &report.tuning_ledger {
+            md.push('\n');
+            md.push_str(&ledger.render_markdown());
         }
 
         md.push_str(
@@ -609,6 +668,54 @@ impl From<&DepthTrace> for DepthSignature {
 struct ArmOutcome {
     accuracy: f32,
     test_weights_unchanged: bool,
+    readout_audit: ReadoutAudit,
+    work: WorkCounters,
+}
+
+fn run_arm_on_slices(
+    config: &C3V2Config,
+    seed: u64,
+    depth: usize,
+    train: &[CreditDepthExample],
+    test: &[CreditDepthExample],
+    arm: C3V2Arm,
+) -> ArmOutcome {
+    let mut graph = C3ProductionGraph::new(config, seed, depth);
+    let mut weight_updates = 0u64;
+    for example in train {
+        let trace = graph.forward(example);
+        weight_updates = weight_updates.saturating_add(graph.learn_and_finish(trace, arm, true));
+    }
+    let before_test = fingerprint_weights(&graph.engine.edge_w);
+    let mut correct = 0usize;
+    let mut preds = Vec::with_capacity(test.len());
+    let mut truths = Vec::with_capacity(test.len());
+    let mut stim_probe = StimulusProbe::new();
+    for example in test {
+        let trace = graph.forward(example);
+        if let Some(last) = trace.layers.last() {
+            stim_probe.observe_f32(&last.scores);
+        }
+        preds.push(trace.prediction);
+        truths.push(example.target);
+        correct += usize::from(trace.prediction == example.target);
+        let _ = graph.learn_and_finish(trace, arm, false);
+    }
+    let after_test = fingerprint_weights(&graph.engine.edge_w);
+    let ew = graph.engine.work();
+    let work = WorkCounters {
+        source_spikes: ew.source_spikes,
+        synaptic_deliveries: ew.synaptic_deliveries,
+        cell_updates: ew.cell_updates,
+        plasticity_updates: weight_updates,
+    };
+    let readout_audit = ReadoutAudit::new_multiclass(&preds, &truths, Some(&stim_probe));
+    ArmOutcome {
+        accuracy: correct as f32 / test.len().max(1) as f32,
+        test_weights_unchanged: before_test == after_test,
+        readout_audit,
+        work,
+    }
 }
 
 fn run_arm(
@@ -618,23 +725,115 @@ fn run_arm(
     split: &FrozenDepthSplit,
     arm: C3V2Arm,
 ) -> ArmOutcome {
-    let mut graph = C3ProductionGraph::new(config, seed, depth);
-    for example in &split.train {
-        let trace = graph.forward(example);
-        let _ = graph.learn_and_finish(trace, arm, true);
+    run_arm_on_slices(config, seed, depth, &split.train, &split.test, arm)
+}
+
+/// Opt-in work-budgeted successive halving across C3 v2 arms at `max_depth`
+/// under an equalized cumulative [`WorkCounters`] cap.
+fn run_c3_v2_work_budgeted(config: &C3V2Config) -> SuiteTuningLedger {
+    let costs = WorkCosts::unit();
+    let seeds = config.seeds();
+    let depth = config.max_depth;
+    let chance = 1.0 / config.n_states.max(2) as f32;
+
+    let candidates: Vec<(String, (f32, f32))> = [
+        (config.eta * 0.5, config.lambda),
+        (config.eta, config.lambda),
+        (config.eta * 1.5, config.lambda),
+        (config.eta, config.lambda * 0.5),
+    ]
+    .into_iter()
+    .map(|(eta, lam)| (format!("eta={eta:.4},lambda={lam:.4}"), (eta, lam)))
+    .collect();
+
+    let probe_frozen = FrozenDepthSplit::new(config, seeds[0], depth);
+    let probe_split = NestedSplit::from_train_test(
+        &probe_frozen.train,
+        &probe_frozen.test,
+        0.25,
+        seeds[0] ^ 0x5011_C302,
+    );
+    let max_rung = probe_split.inner_train.len().max(4);
+    let min_rung = (max_rung / 2).max(2);
+
+    let probe_out = run_arm_on_slices(
+        config,
+        seeds[0],
+        depth,
+        &probe_split.inner_train[..max_rung.min(probe_split.inner_train.len())],
+        &probe_split.val,
+        C3V2Arm::MatchedGradient,
+    );
+    let per_run_work = Metrics::total_work(probe_out.work, costs).max(1.0);
+    let max_total_work = per_run_work * 12.0;
+
+    let schedule = HalvingSchedule {
+        rungs: vec![min_rung, max_rung],
+        min_initial_rung_budget: min_rung,
+        halving_factor: 2,
+        work_budget_cap: max_total_work,
+        work_costs: costs,
+        val_fraction: 0.25,
+        work_parity_tolerance: 0.25,
+    };
+
+    let tuner = WorkBudgetedHalvingTuner::new();
+    let arms_to_tune = [C3V2Arm::Dfa, C3V2Arm::Eprop, C3V2Arm::MatchedGradient];
+    let mut arm_ledgers = Vec::with_capacity(seeds.len() * arms_to_tune.len());
+    let sparsity = 1.0 / config.n_states.max(1) as f32;
+
+    for &seed in &seeds {
+        let frozen = FrozenDepthSplit::new(config, seed, depth);
+        let split = NestedSplit::from_train_test(&frozen.train, &frozen.test, 0.25, seed);
+        for arm in arms_to_tune {
+            let ledger = tuner.tune_arm(
+                arm.as_str(),
+                seed,
+                &candidates,
+                &schedule,
+                &split,
+                |_idx, _cfg, rung_budget, _n_train| {
+                    per_run_work * (rung_budget as f64 / max_rung.max(1) as f64)
+                },
+                |_idx, &(eta, lam), rung_budget, inner_train, val| {
+                    let mut cfg = config.clone();
+                    cfg.eta = eta;
+                    cfg.lambda = lam;
+                    let n = rung_budget.min(inner_train.len()).max(1);
+                    let out = run_arm_on_slices(&cfg, seed, depth, &inner_train[..n], val, arm);
+                    CandidateEval {
+                        val_accuracy: out.accuracy,
+                        work: out.work,
+                        activity_sparsity: sparsity,
+                    }
+                },
+                |_idx, &(eta, lam), _budget, full_train, test| {
+                    let mut cfg = config.clone();
+                    cfg.eta = eta;
+                    cfg.lambda = lam;
+                    let out = run_arm_on_slices(&cfg, seed, depth, full_train, test, arm);
+                    TestEval {
+                        test_accuracy: out.accuracy,
+                        work: out.work,
+                        activity_sparsity: sparsity,
+                        readout_audit: out.readout_audit,
+                    }
+                },
+            );
+            arm_ledgers.push(ledger);
+        }
     }
-    let before_test = fingerprint_weights(&graph.engine.edge_w);
-    let mut correct = 0usize;
-    for example in &split.test {
-        let trace = graph.forward(example);
-        correct += usize::from(trace.prediction == example.target);
-        let _ = graph.learn_and_finish(trace, arm, false);
-    }
-    let after_test = fingerprint_weights(&graph.engine.edge_w);
-    ArmOutcome {
-        accuracy: correct as f32 / split.test.len().max(1) as f32,
-        test_weights_unchanged: before_test == after_test,
-    }
+
+    SuiteTuningLedger::build(
+        "c3-v2-tuned",
+        config.hash_string_for_arm(C3V2Arm::Dfa),
+        config.protocol_version,
+        schedule,
+        arm_ledgers,
+        Some(C3V2Arm::Dfa.as_str()),
+        Some(C3V2Arm::MatchedGradient.as_str()),
+        chance,
+    )
 }
 
 fn parity_probe(
@@ -814,5 +1013,37 @@ mod tests {
         let seed = config.seeds()[0];
         let split = FrozenDepthSplit::new(&config, seed, 2);
         assert!(parity_probe(&config, seed, 2, &split).target_independent_forward);
+    }
+
+    #[test]
+    fn c3_v2_work_budgeted_is_deterministic_and_audited() {
+        let mut config = C3V2Config::work_budgeted_quick();
+        config.kill_gate_override = true;
+        config.n_seeds = 1;
+        config.min_depth = 1;
+        config.max_depth = 2;
+        config.n_train = 16;
+        config.n_test = 8;
+
+        let mut r1 = C3V2Runner::new();
+        let rep1 = r1.run(&config);
+        let mut r2 = C3V2Runner::new();
+        let rep2 = r2.run(&config);
+
+        assert_eq!(
+            rep1.protocol_version,
+            crate::c3_v2_config::C3_V2_TUNED_PROTOCOL_VERSION
+        );
+        let l1 = rep1.tuning_ledger.as_ref().expect("C3 v2 tuning ledger");
+        let l2 = rep2.tuning_ledger.as_ref().expect("C3 v2 tuning ledger");
+        assert_eq!(l1.arm_ledgers.len(), 3);
+        for (a, b) in l1.arm_ledgers.iter().zip(l2.arm_ledgers.iter()) {
+            assert_eq!(a.rungs.len(), b.rungs.len());
+            assert_eq!(a.winner_index, b.winner_index);
+            assert_eq!(a.tuning_work, b.tuning_work);
+            assert_eq!(a.test_accuracy, b.test_accuracy);
+        }
+        let md = C3V2Runner::render_markdown(&rep1, &config);
+        assert!(md.contains("Work-budgeted successive halving ledger"));
     }
 }

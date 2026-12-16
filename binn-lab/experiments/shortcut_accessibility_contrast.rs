@@ -5,6 +5,11 @@
 //! reference, seed, and schedule. The sole intervention is whether class
 //! identity is available in the per-channel count vector.
 
+use binn_lab::guards::{CeilingHealth, ReadoutAudit, StimulusProbe};
+use binn_lab::tuner::{
+    shared_temporal_work_counters, CandidateEval, HalvingSchedule, NestedSplit, SuiteTuningLedger,
+    TestEval, WorkBudgetedHalvingTuner,
+};
 use binn_lab::{
     mean as mean_of, temporal_order_to_dense_examples, temporal_order_to_shd_examples, write_report,
 };
@@ -13,8 +18,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use binn_data::{
-    RateAccessibility, TemporalDifficulty, TemporalOrderSplit, RATE_ACCESSIBLE_MARKER_EVENTS,
-    TEMPORAL_DIFFICULTIES, TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
+    Metrics, RateAccessibility, TemporalDifficulty, TemporalOrderSplit, WorkCosts,
+    RATE_ACCESSIBLE_MARKER_EVENTS, TEMPORAL_DIFFICULTIES, TEMPORAL_ORDER_N_CLASSES,
+    TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
 use binn_learn::{
     random_feedback, train_bptt, train_feedback, DenseTemporalExample, InputRateClassifier,
@@ -22,6 +28,7 @@ use binn_learn::{
 };
 
 const PROTOCOL_VERSION: u64 = 148;
+const WORK_BUDGETED_PROTOCOL_VERSION: u64 = 149;
 const MASTER_SEED: u64 = 0x7E4A_5148_0000_0001;
 const N_SEEDS: usize = 3;
 const N_TRAIN: usize = 200;
@@ -66,6 +73,7 @@ struct PredictionHealth {
     accuracy: f32,
     classes: usize,
     majority: f32,
+    degenerate: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -107,34 +115,42 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let expected_hash = config_hash();
-    let mut out = PathBuf::from("results/shortcut_accessibility_contrast_v148.md");
+    let mut work_budgeted = false;
+    let mut quick = false;
+    let mut out: Option<PathBuf> = None;
+    let mut requested_hash: Option<String> = None;
     let args: Vec<String> = env::args().skip(1).collect();
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--out" => {
                 index += 1;
-                out = PathBuf::from(
+                out = Some(PathBuf::from(
                     args.get(index)
                         .ok_or_else(|| "--out requires a path".to_string())?,
-                );
+                ));
             }
             "--config-hash" => {
                 index += 1;
-                let requested = args
-                    .get(index)
-                    .ok_or_else(|| "--config-hash requires a value".to_string())?;
-                if requested != &expected_hash {
-                    return Err(format!(
-                        "config hash mismatch: requested {requested}, expected {expected_hash}"
-                    ));
-                }
+                requested_hash = Some(
+                    args.get(index)
+                        .ok_or_else(|| "--config-hash requires a value".to_string())?
+                        .clone(),
+                );
+            }
+            "--work-budgeted" => {
+                work_budgeted = true;
+            }
+            "--quick" => {
+                quick = true;
             }
             "-h" | "--help" => {
+                let expected_hash = config_hash();
+                let wb_hash = work_budgeted_config_hash();
                 println!(
                     "Usage: shortcut-accessibility-contrast \
-                     [--config-hash {expected_hash}] [--out PATH]"
+                     [--work-budgeted] [--quick] \
+                     [--config-hash {expected_hash}|{wb_hash}] [--out PATH]"
                 );
                 return Ok(());
             }
@@ -143,7 +159,46 @@ fn run() -> Result<(), String> {
         index += 1;
     }
 
+    let expected_hash = if work_budgeted {
+        work_budgeted_config_hash()
+    } else {
+        config_hash()
+    };
+    if let Some(requested) = requested_hash {
+        if requested != expected_hash {
+            return Err(format!(
+                "config hash mismatch: requested {requested}, expected {expected_hash}"
+            ));
+        }
+    }
+    let out = out.unwrap_or_else(|| {
+        PathBuf::from(if work_budgeted {
+            "results/shortcut_accessibility_contrast_v149_work_budgeted.md"
+        } else {
+            "results/shortcut_accessibility_contrast_v148.md"
+        })
+    });
+
     let difficulty = easiest_difficulty();
+    if work_budgeted {
+        let n_seeds = if quick { 1 } else { N_SEEDS };
+        let n_train = if quick { 32 } else { N_TRAIN };
+        let n_test = if quick { 16 } else { N_TEST };
+        let max_epochs = if quick { 4 } else { EPOCHS };
+        let ledger = run_work_budgeted_contrast(difficulty, n_seeds, n_train, n_test, max_epochs)?;
+        let report = format!(
+            "# Protocol-v{WORK_BUDGETED_PROTOCOL_VERSION} work-budgeted shortcut-accessibility contrast\n\n\
+             - config hash: `{expected_hash}`\n\
+             - base v148 hash (preserved): `{}`\n\
+             - quick/PILOT: {quick}\n\n\
+             {}\n",
+            config_hash(),
+            ledger.render_markdown(),
+        );
+        write_report(&out, &report)?;
+        println!("{report}");
+        return Ok(());
+    }
     let mut results = Vec::with_capacity(N_SEEDS * Variant::ALL.len());
     for seed_index in 0..N_SEEDS {
         let seed = MASTER_SEED ^ (seed_index as u64).wrapping_mul(0x1000_00EF);
@@ -280,6 +335,30 @@ fn run() -> Result<(), String> {
         yes_no(results.iter().all(|result| result.no_test_update)),
         yes_no(results.iter().all(|result| result.pair_contract)),
     );
+    let chance = 1.0 / TEMPORAL_ORDER_N_CLASSES as f32;
+    let accessible_ceiling = CeilingHealth::evaluate(
+        accessible.bptt_test.accuracy,
+        accessible.local_test.accuracy,
+        chance,
+    );
+    let immune_ceiling = CeilingHealth::evaluate(
+        immune.bptt_test.accuracy,
+        immune.local_test.accuracy,
+        chance,
+    );
+    let report = format!(
+        "{report}\n## Ceiling and readout health\n\n\
+         - rate-accessible ceiling health: {}\n\
+         - rate-immune ceiling health: {}\n\
+         - local readout degenerate (accessible / immune): {} / {}\n\
+         - BPTT readout degenerate (accessible / immune): {} / {}\n",
+        accessible_ceiling.label(),
+        immune_ceiling.label(),
+        yes_no(accessible.local_test.degenerate),
+        yes_no(immune.local_test.degenerate),
+        yes_no(accessible.bptt_test.degenerate),
+        yes_no(immune.bptt_test.degenerate),
+    );
     write_report(&out, &report)?;
     println!("{report}");
     Ok(())
@@ -317,6 +396,7 @@ fn run_variant(
         accuracy: raw_rate_report.accuracy,
         classes: raw_rate_report.n_distinct_predicted,
         majority: raw_rate_report.majority_pred_frac,
+        degenerate: raw_rate_report.n_distinct_predicted < 2,
     };
 
     let initial = new_model(seed);
@@ -402,6 +482,7 @@ fn aggregate_health(values: impl Iterator<Item = PredictionHealth>) -> Predictio
         accuracy: mean(values.iter().map(|value| value.accuracy)),
         classes: values.iter().map(|value| value.classes).min().unwrap_or(0),
         majority: mean(values.iter().map(|value| value.majority)),
+        degenerate: values.iter().any(|value| value.degenerate),
     }
 }
 
@@ -461,20 +542,260 @@ fn prediction_health(
     model: &SharedTemporalNet,
     examples: &[DenseTemporalExample],
 ) -> PredictionHealth {
+    prediction_health_audited(model, examples).0
+}
+
+fn prediction_health_audited(
+    model: &SharedTemporalNet,
+    examples: &[DenseTemporalExample],
+) -> (PredictionHealth, ReadoutAudit) {
     let before = model.parameter_fingerprint();
     let mut counts = [0usize; TEMPORAL_ORDER_N_CLASSES];
     let mut correct = 0usize;
+    let mut preds = Vec::with_capacity(examples.len());
+    let mut truths = Vec::with_capacity(examples.len());
+    let mut probe = StimulusProbe::new();
     for example in examples {
-        let prediction = model.forward(example).prediction as usize;
+        let fwd = model.forward(example);
+        let prediction = fwd.prediction as usize;
+        probe.observe_f32(&fwd.final_rates);
+        preds.push(prediction);
+        truths.push(example.label as usize);
         counts[prediction] += 1;
         correct += usize::from(prediction == example.label as usize);
     }
     assert_eq!(before, model.parameter_fingerprint());
-    PredictionHealth {
-        accuracy: correct as f32 / examples.len() as f32,
+    let audit = ReadoutAudit::new_multiclass(&preds, &truths, Some(&probe));
+    let health = PredictionHealth {
+        accuracy: correct as f32 / examples.len().max(1) as f32,
         classes: counts.iter().filter(|&&count| count > 0).count(),
-        majority: counts.iter().copied().max().unwrap_or(0) as f32 / examples.len() as f32,
+        majority: counts.iter().copied().max().unwrap_or(0) as f32 / examples.len().max(1) as f32,
+        degenerate: audit.is_degenerate(),
+    };
+    (health, audit)
+}
+
+fn run_work_budgeted_contrast(
+    difficulty: TemporalDifficulty,
+    n_seeds: usize,
+    n_train: usize,
+    n_test: usize,
+    max_epochs: usize,
+) -> Result<SuiteTuningLedger, String> {
+    let costs = WorkCosts::unit();
+    let chance = 1.0 / TEMPORAL_ORDER_N_CLASSES as f32;
+    let min_epochs = (max_epochs / 2).max(2);
+    let max_epochs = max_epochs.max(min_epochs);
+
+    let local_candidates: Vec<(String, f32)> =
+        [LOCAL_LR * 0.5, LOCAL_LR, LOCAL_LR * 2.0, LOCAL_LR * 4.0]
+            .into_iter()
+            .map(|lr| (format!("local_lr={lr:.5}"), lr))
+            .collect();
+
+    let bptt_candidates: Vec<(String, usize)> = [0usize, 1, 2, 3]
+        .into_iter()
+        .map(|k| (format!("bptt_seed_offset={k}"), k))
+        .collect();
+
+    let n_inner = ((n_train as f32 * 0.75).round() as usize).max(1);
+    let per_run_work = Metrics::total_work(
+        shared_temporal_work_counters(
+            n_inner,
+            max_epochs,
+            TEMPORAL_ORDER_N_IN,
+            HIDDEN,
+            TEMPORAL_ORDER_N_CLASSES,
+            TEMPORAL_ORDER_T,
+            true,
+        ),
+        costs,
+    )
+    .max(1.0);
+    let max_total_work = per_run_work * 12.0;
+
+    let schedule = HalvingSchedule {
+        rungs: vec![min_epochs, max_epochs],
+        min_initial_rung_budget: min_epochs,
+        halving_factor: 2,
+        work_budget_cap: max_total_work,
+        work_costs: costs,
+        val_fraction: 0.25,
+        work_parity_tolerance: 0.25,
+    };
+
+    let tuner = WorkBudgetedHalvingTuner::new();
+    let mut arm_ledgers = Vec::with_capacity(n_seeds * 2);
+
+    for seed_index in 0..n_seeds {
+        let seed = MASTER_SEED ^ (seed_index as u64).wrapping_mul(0x1000_00EF);
+        let split_raw = TemporalOrderSplit::generate_with_rate_accessibility(
+            n_train,
+            n_test,
+            difficulty,
+            seed,
+            RateAccessibility::Accessible,
+        )?;
+        let train = temporal_order_to_dense_examples(&split_raw.train);
+        let test = temporal_order_to_dense_examples(&split_raw.test);
+        let split = NestedSplit::from_train_test(&train, &test, 0.25, seed);
+
+        let local_ledger = tuner.tune_arm(
+            "temporal-local-feedback",
+            seed,
+            &local_candidates,
+            &schedule,
+            &split,
+            |_idx, _lr, epochs, n_tr| {
+                Metrics::total_work(
+                    shared_temporal_work_counters(
+                        n_tr,
+                        epochs,
+                        TEMPORAL_ORDER_N_IN,
+                        HIDDEN,
+                        TEMPORAL_ORDER_N_CLASSES,
+                        TEMPORAL_ORDER_T,
+                        false,
+                    ),
+                    costs,
+                )
+            },
+            |_idx, &lr, epochs, inner_train, val| {
+                let mut model = new_model(seed);
+                let fb = random_feedback(&model, seed);
+                let _ = train_feedback(&mut model, &fb, inner_train, epochs, lr);
+                let (h, _audit) = prediction_health_audited(&model, val);
+                let act = activity_summary(&model, val);
+                CandidateEval {
+                    val_accuracy: h.accuracy,
+                    work: shared_temporal_work_counters(
+                        inner_train.len(),
+                        epochs,
+                        TEMPORAL_ORDER_N_IN,
+                        HIDDEN,
+                        TEMPORAL_ORDER_N_CLASSES,
+                        TEMPORAL_ORDER_T,
+                        false,
+                    ),
+                    activity_sparsity: act.active_fraction,
+                }
+            },
+            |_idx, &lr, epochs, full_train, test_set| {
+                let mut model = new_model(seed);
+                let fb = random_feedback(&model, seed);
+                let _ = train_feedback(&mut model, &fb, full_train, epochs, lr);
+                let (h, audit) = prediction_health_audited(&model, test_set);
+                let act = activity_summary(&model, test_set);
+                TestEval {
+                    test_accuracy: h.accuracy,
+                    work: shared_temporal_work_counters(
+                        full_train.len(),
+                        epochs,
+                        TEMPORAL_ORDER_N_IN,
+                        HIDDEN,
+                        TEMPORAL_ORDER_N_CLASSES,
+                        TEMPORAL_ORDER_T,
+                        false,
+                    ),
+                    activity_sparsity: act.active_fraction,
+                    readout_audit: audit,
+                }
+            },
+        );
+        arm_ledgers.push(local_ledger);
+
+        let bptt_ledger = tuner.tune_arm(
+            "temporal-bptt-reference",
+            seed,
+            &bptt_candidates,
+            &schedule,
+            &split,
+            |_idx, _k, epochs, n_tr| {
+                Metrics::total_work(
+                    shared_temporal_work_counters(
+                        n_tr,
+                        epochs,
+                        TEMPORAL_ORDER_N_IN,
+                        HIDDEN,
+                        TEMPORAL_ORDER_N_CLASSES,
+                        TEMPORAL_ORDER_T,
+                        true,
+                    ),
+                    costs,
+                )
+            },
+            |_idx, &offset, epochs, inner_train, val| {
+                let mut model = new_model(seed ^ (offset as u64).wrapping_mul(0x9E37_79B9));
+                let _ = train_bptt(&mut model, inner_train, epochs);
+                let (h, _audit) = prediction_health_audited(&model, val);
+                let act = activity_summary(&model, val);
+                CandidateEval {
+                    val_accuracy: h.accuracy,
+                    work: shared_temporal_work_counters(
+                        inner_train.len(),
+                        epochs,
+                        TEMPORAL_ORDER_N_IN,
+                        HIDDEN,
+                        TEMPORAL_ORDER_N_CLASSES,
+                        TEMPORAL_ORDER_T,
+                        true,
+                    ),
+                    activity_sparsity: act.active_fraction,
+                }
+            },
+            |_idx, &offset, epochs, full_train, test_set| {
+                let mut model = new_model(seed ^ (offset as u64).wrapping_mul(0x9E37_79B9));
+                let _ = train_bptt(&mut model, full_train, epochs);
+                let (h, audit) = prediction_health_audited(&model, test_set);
+                let act = activity_summary(&model, test_set);
+                TestEval {
+                    test_accuracy: h.accuracy,
+                    work: shared_temporal_work_counters(
+                        full_train.len(),
+                        epochs,
+                        TEMPORAL_ORDER_N_IN,
+                        HIDDEN,
+                        TEMPORAL_ORDER_N_CLASSES,
+                        TEMPORAL_ORDER_T,
+                        true,
+                    ),
+                    activity_sparsity: act.active_fraction,
+                    readout_audit: audit,
+                }
+            },
+        );
+        arm_ledgers.push(bptt_ledger);
     }
+
+    Ok(SuiteTuningLedger::build(
+        "shortcut-accessibility-v149-tuned",
+        work_budgeted_config_hash(),
+        WORK_BUDGETED_PROTOCOL_VERSION,
+        schedule,
+        arm_ledgers,
+        Some("temporal-local-feedback"),
+        Some("temporal-bptt-reference"),
+        chance,
+    ))
+}
+
+fn work_budgeted_config_hash() -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for value in [
+        WORK_BUDGETED_PROTOCOL_VERSION,
+        MASTER_SEED,
+        N_SEEDS as u64,
+        N_TRAIN as u64,
+        N_TEST as u64,
+        EPOCHS as u64,
+        HIDDEN as u64,
+        LOCAL_LR.to_bits() as u64,
+        0x574F_524B_4255_4447,
+    ] {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    format!("shortcut-access-v{WORK_BUDGETED_PROTOCOL_VERSION}-{hash:016x}")
 }
 
 fn activity_summary(
@@ -625,5 +946,24 @@ mod tests {
     #[test]
     fn protocol_hash_is_stable() {
         assert_eq!(config_hash(), "shortcut-access-v148-953d6f24133cafb6");
+        assert!(work_budgeted_config_hash().starts_with("shortcut-access-v149-"));
+        assert_ne!(work_budgeted_config_hash(), config_hash());
+    }
+
+    #[test]
+    fn work_budgeted_contrast_is_deterministic_and_audited() {
+        let diff = easiest_difficulty();
+        let l1 = run_work_budgeted_contrast(diff, 1, 24, 12, 2).expect("run 1");
+        let l2 = run_work_budgeted_contrast(diff, 1, 24, 12, 2).expect("run 2");
+        assert_eq!(l1.arm_ledgers.len(), 2);
+        for (a, b) in l1.arm_ledgers.iter().zip(l2.arm_ledgers.iter()) {
+            assert_eq!(a.rungs.len(), b.rungs.len());
+            assert_eq!(a.winner_index, b.winner_index);
+            assert_eq!(a.tuning_work, b.tuning_work);
+            assert_eq!(a.test_accuracy, b.test_accuracy);
+        }
+        assert!(l1
+            .render_markdown()
+            .contains("Work-budgeted successive halving ledger"));
     }
 }

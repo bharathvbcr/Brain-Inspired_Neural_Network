@@ -5,6 +5,7 @@
 
 pub const C3_V2_HASH_PREFIX: &str = "c3v2-";
 pub const C3_V2_PROTOCOL_VERSION: u64 = 2;
+pub const C3_V2_TUNED_PROTOCOL_VERSION: u64 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum C3V2Arm {
@@ -53,6 +54,7 @@ pub struct C3V2Config {
     pub scientific_n_seeds: usize,
     pub quick: bool,
     pub kill_gate_override: bool,
+    pub protocol_version: u64,
 }
 
 impl C3V2Config {
@@ -74,6 +76,7 @@ impl C3V2Config {
             scientific_n_seeds: 20,
             quick: false,
             kill_gate_override: false,
+            protocol_version: C3_V2_PROTOCOL_VERSION,
         }
     }
 
@@ -88,8 +91,35 @@ impl C3V2Config {
         c
     }
 
+    /// Opt-in work-budgeted successive-halving C3 v2 schedule (protocol 3).
+    pub fn work_budgeted() -> Self {
+        let mut c = Self::scientific();
+        c.master_seed = 0xC3F2_7003_0001;
+        c.protocol_version = C3_V2_TUNED_PROTOCOL_VERSION;
+        c
+    }
+
+    /// Quick/PILOT work-budgeted C3 v2 schedule (protocol 3).
+    pub fn work_budgeted_quick() -> Self {
+        let mut c = Self::quick();
+        c.master_seed = 0xC3D2_7003_D3ED;
+        c.protocol_version = C3_V2_TUNED_PROTOCOL_VERSION;
+        c
+    }
+
+    /// True when this config selects the opt-in work-budgeted halving protocol.
+    #[inline]
+    pub fn is_work_budgeted(&self) -> bool {
+        self.protocol_version == C3_V2_TUNED_PROTOCOL_VERSION
+    }
+
     pub fn known_presets() -> Vec<Self> {
-        vec![Self::scientific(), Self::quick()]
+        vec![
+            Self::scientific(),
+            Self::quick(),
+            Self::work_budgeted(),
+            Self::work_budgeted_quick(),
+        ]
     }
 
     pub fn seeds(&self) -> Vec<u64> {
@@ -105,7 +135,7 @@ impl C3V2Config {
             *h ^= word;
             *h = (*h).wrapping_mul(0x100_0000_01b3);
         }
-        mix(&mut h, C3_V2_PROTOCOL_VERSION);
+        mix(&mut h, self.protocol_version);
         for byte in arm.as_str().as_bytes() {
             mix(&mut h, u64::from(*byte));
         }
