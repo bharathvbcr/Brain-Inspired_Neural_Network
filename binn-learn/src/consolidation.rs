@@ -762,6 +762,7 @@ pub struct SpikingSleepConsolidator {
     pub eta_wake: f32,
     pub eta_sleep: f32,
     next_episode_id: u64,
+    spike_cursor: u64,
 }
 
 impl SpikingSleepConsolidator {
@@ -773,6 +774,7 @@ impl SpikingSleepConsolidator {
             eta_wake,
             eta_sleep,
             next_episode_id: 1,
+            spike_cursor: 0,
         }
     }
 
@@ -791,7 +793,15 @@ impl SpikingSleepConsolidator {
         let ep_id = self.next_episode_id;
         self.next_episode_id = self.next_episode_id.wrapping_add(1);
 
-        let mut fired_cells: Vec<u32> = engine.spikes().as_slice().iter().map(|s| s.cell).collect();
+        let spike_log = engine.spikes();
+        if self.spike_cursor > spike_log.total_count() {
+            self.spike_cursor = spike_log.base_index();
+        }
+        let (episode_spikes, next_cursor) = spike_log
+            .since_cursor(self.spike_cursor)
+            .expect("SpikingSleepConsolidator spike cursor fell behind evicted SpikeLog window");
+        self.spike_cursor = next_cursor;
+        let mut fired_cells: Vec<u32> = episode_spikes.iter().map(|s| s.cell).collect();
         fired_cells.sort_unstable();
         fired_cells.dedup();
         for &cell in &fired_cells {
@@ -1116,11 +1126,10 @@ mod tests {
         let summary = learner.revoke_task(0);
         assert!(summary.episodes_revoked > 0);
         assert!(summary.synapses_modified > 0);
-        for row_col in 0..n_features {
+        for (row_col, &weight) in learner.slow_weights.iter().enumerate().take(n_features) {
             assert!(
-                learner.slow_weights[row_col].abs() < 1e-5,
-                "revoked class 0 synapse {row_col} not rolled back: {}",
-                learner.slow_weights[row_col]
+                weight.abs() < 1e-5,
+                "revoked class 0 synapse {row_col} not rolled back: {weight}"
             );
         }
         for class in 1..n_classes {

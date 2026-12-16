@@ -368,7 +368,7 @@ impl DfaSpikeGraph {
         let selection_until = latest_input_at
             .checked_add(self.engine.max_synaptic_delay().max(1))
             .expect("selection overflow");
-        let _ = self.engine.step_until(selection_until);
+        let _ = self.engine.step_until_in_place(selection_until);
         let scores: Vec<(CellId, f32)> = hidden_cells
             .iter()
             .map(|&cell| {
@@ -389,15 +389,9 @@ impl DfaSpikeGraph {
         let readout_until = winner_at
             .checked_add(self.engine.max_synaptic_delay().max(1) + 4)
             .expect("readout overflow");
-        let produced = self.engine.step_until(readout_until);
-        let fired_0 = produced
-            .as_slice()
-            .iter()
-            .any(|spike| spike.cell == self.readout_0);
-        let fired_1 = produced
-            .as_slice()
-            .iter()
-            .any(|spike| spike.cell == self.readout_1);
+        let produced = self.engine.step_until_in_place(readout_until);
+        let fired_0 = produced.iter().any(|spike| spike.cell == self.readout_0);
+        let fired_1 = produced.iter().any(|spike| spike.cell == self.readout_1);
         let charge_0 = self.engine.last_step_charge(self.readout_0);
         let charge_1 = self.engine.last_step_charge(self.readout_1);
         let prediction = match (fired_0, fired_1) {
@@ -441,7 +435,7 @@ impl DfaSpikeGraph {
         let delay = self.engine.max_synaptic_delay().max(1) + 4;
         self.engine.force_spike(selected, action_at);
         let until_selected = action_at.checked_add(delay).expect("selected overflow");
-        let _ = self.engine.step_until(until_selected);
+        let _ = self.engine.step_until_in_place(until_selected);
 
         let mut applications = 0u64;
         if train {
@@ -469,7 +463,7 @@ impl DfaSpikeGraph {
             let until_target = target_at
                 .checked_add(delay)
                 .expect("target horizon overflow");
-            let _ = self.engine.step_until(until_target);
+            let _ = self.engine.step_until_in_place(until_target);
             if train && arm == DfaSpikeArm::HybridStdpDfa {
                 self.learner.observe_spikes(&mut self.engine);
                 self.stdp_absorb_used = true;

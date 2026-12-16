@@ -11,7 +11,9 @@ use rayon::prelude::*;
 use crate::cell::{Cell, CellId, INJECT_WEIGHT, K};
 use crate::parallel::{ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
 use crate::queue::{Event, TimingWheel};
-use crate::spikelog::SpikeLog;
+use crate::spikelog::{
+    SpikeArchiveSink, SpikeLog, SpikeRetentionPolicy, SpikeSpan, DEFAULT_RING_CAPACITY,
+};
 use crate::synapse::Synapses;
 
 /// Disjoint event-work counters for U12 / U13 efficiency disclosure.
@@ -73,6 +75,8 @@ pub struct Engine {
     /// Current simulation time (last processed event tick, or `step_until` target).
     t: Tick,
     spikes: SpikeLog,
+    /// Optional archival sink that receives spikes evicted from a bounded `SpikeLog`.
+    spike_archive_sink: Option<Box<dyn SpikeArchiveSink>>,
     /// Charge delivered to each cell during the most recent bounded step.
     last_step_charge: Vec<f32>,
     /// Cells whose `last_step_charge` became non-zero during the current step,
@@ -108,7 +112,8 @@ impl Engine {
             edge_w: Vec::new(),
             queue: TimingWheel::new(),
             t: 0,
-            spikes: SpikeLog::new(),
+            spikes: SpikeLog::with_policy(SpikeRetentionPolicy::Bounded(DEFAULT_RING_CAPACITY)),
+            spike_archive_sink: None,
             last_step_charge: Vec::new(),
             dirty_charge_cells: Vec::new(),
             dirty_cells: Vec::new(),
@@ -315,19 +320,77 @@ impl Engine {
         self.queue.insert(at, encode_event(cell, 0, 0.0, true));
     }
 
-    /// Advance simulation until tick `until` (inclusive upper bound on events).
+    /// Configure the spike-log retention policy (builder style).
+    pub fn with_spike_retention(mut self, policy: SpikeRetentionPolicy) -> Self {
+        self.set_spike_retention(policy);
+        self
+    }
+
+    /// Update the spike-log retention policy, flushing any evicted excess spikes
+    /// into the attached archival sink if shrinking.
+    pub fn set_spike_retention(&mut self, policy: SpikeRetentionPolicy) {
+        let sink = self
+            .spike_archive_sink
+            .as_mut()
+            .map(|s| s.as_mut() as &mut dyn SpikeArchiveSink);
+        self.spikes.set_policy_with_sink(policy, sink);
+    }
+
+    /// Active spike-log retention policy.
+    #[inline]
+    pub fn spike_retention(&self) -> SpikeRetentionPolicy {
+        self.spikes.policy()
+    }
+
+    /// Attach an archival drain sink that receives spikes evicted from a bounded
+    /// [`SpikeLog`] before ring slots are overwritten. Returns any previously
+    /// attached sink.
+    pub fn set_spike_archive_sink(
+        &mut self,
+        sink: Box<dyn SpikeArchiveSink>,
+    ) -> Option<Box<dyn SpikeArchiveSink>> {
+        self.spike_archive_sink.replace(sink)
+    }
+
+    /// Detach and return the currently attached archival drain sink, if any.
+    pub fn take_spike_archive_sink(&mut self) -> Option<Box<dyn SpikeArchiveSink>> {
+        self.spike_archive_sink.take()
+    }
+
+    #[inline]
+    fn record_spike(&mut self, at: Tick, cell: CellId) {
+        let sink = self
+            .spike_archive_sink
+            .as_mut()
+            .map(|s| s.as_mut() as &mut dyn SpikeArchiveSink);
+        self.spikes.push_with_sink(at, cell, sink);
+    }
+
+    #[inline]
+    fn step_span_since(&self, start_cursor: u64) -> SpikeSpan<'_> {
+        match self.spikes.since_cursor(start_cursor) {
+            Ok((span, _)) => span,
+            Err(_) => self.spikes.as_span(),
+        }
+    }
+
+    /// Advance simulation until tick `until` (inclusive upper bound on events)
+    /// without allocating a temporary [`SpikeLog`].
     ///
     /// Processes every queued event with `at <= until` in tick order (insertion
-    /// order for ties). Returns the spikes produced during this call; the full
-    /// train is available via [`spikes`](Self::spikes).
-    pub fn step_until(&mut self, until: Tick) -> SpikeLog {
+    /// order for ties) and returns a zero-copy [`SpikeSpan`] over the spikes
+    /// emitted during this call. If the ring buffer capacity is smaller than
+    /// the spikes emitted in this single call, evicted spikes are forwarded to
+    /// the attached [`SpikeArchiveSink`] (if any) and the returned span covers
+    /// the retained tail.
+    pub fn step_until_in_place(&mut self, until: Tick) -> SpikeSpan<'_> {
         assert!(
             until >= self.t,
             "step_until requires until >= engine time (until={until}, t={})",
             self.t
         );
 
-        let mut produced = SpikeLog::new();
+        let start_cursor = self.spikes.total_count();
         self.clear_last_step_charge();
 
         while self
@@ -345,44 +408,46 @@ impl Engine {
             if !forced {
                 self.work.synaptic_deliveries = self.work.synaptic_deliveries.saturating_add(1);
             }
-            self.deliver(cell, branch, amount, forced, at, &mut produced);
+            self.deliver(cell, branch, amount, forced, at);
         }
 
         self.t = until;
-        produced
+        self.step_span_since(start_cursor)
     }
 
-    /// Deterministic graph-partitioned delta stepping (U18 / F1).
+    /// Advance simulation until tick `until` (inclusive upper bound on events).
     ///
-    /// All events at the same tick are drained as one delta bucket, grouped by
-    /// target cell. Wide buckets (`>= PARALLEL_CELL_THRESHOLD` distinct cells)
-    /// integrate in parallel; thin buckets stay sequential in-place to avoid
-    /// rayon overhead. Spike logging and fan-out remain FIFO-ordered so the
-    /// observable result matches [`Self::step_until`].
-    pub fn step_until_partitioned(&mut self, until: Tick, plan: &PartitionPlan) -> SpikeLog {
-        self.step_until_partitioned_profiled(until, plan).0
+    /// Compatibility wrapper around [`Self::step_until_in_place`] that copies
+    /// the emitted [`SpikeSpan`] into an owned [`SpikeLog`].
+    pub fn step_until(&mut self, until: Tick) -> SpikeLog {
+        self.step_until_in_place(until).to_spike_log()
     }
 
-    /// Same as [`Self::step_until_partitioned`], plus an F1 [`ParallelismProfile`].
-    pub fn step_until_partitioned_profiled(
+    /// Zero-allocation deterministic graph-partitioned delta stepping (U18 / F1).
+    pub fn step_until_partitioned_in_place(
         &mut self,
         until: Tick,
         plan: &PartitionPlan,
-    ) -> (SpikeLog, ParallelismProfile) {
-        self.step_until_partitioned_threshold(until, plan, PARALLEL_CELL_THRESHOLD)
+    ) -> SpikeSpan<'_> {
+        self.step_until_partitioned_profiled_in_place(until, plan).0
     }
 
-    /// Partitioned step with an explicit parallel-width threshold (F1 benches).
-    ///
-    /// Pass `threshold = 0` or `1` to force the rayon path on every non-empty
-    /// bucket (legacy always-parallel behavior). Observables still match
-    /// [`Self::step_until`] when the plan covers all cells.
-    pub fn step_until_partitioned_threshold(
+    /// Same as [`Self::step_until_partitioned_in_place`], plus an F1 [`ParallelismProfile`].
+    pub fn step_until_partitioned_profiled_in_place(
+        &mut self,
+        until: Tick,
+        plan: &PartitionPlan,
+    ) -> (SpikeSpan<'_>, ParallelismProfile) {
+        self.step_until_partitioned_threshold_in_place(until, plan, PARALLEL_CELL_THRESHOLD)
+    }
+
+    /// Zero-allocation partitioned step with an explicit parallel-width threshold.
+    pub fn step_until_partitioned_threshold_in_place(
         &mut self,
         until: Tick,
         plan: &PartitionPlan,
         parallel_threshold: usize,
-    ) -> (SpikeLog, ParallelismProfile) {
+    ) -> (SpikeSpan<'_>, ParallelismProfile) {
         assert!(
             until >= self.t,
             "step_until_partitioned requires until >= engine time"
@@ -400,7 +465,7 @@ impl Engine {
             charge: f32,
         }
 
-        let mut produced = SpikeLog::new();
+        let start_cursor = self.spikes.total_count();
         let mut profile = ParallelismProfile::default();
         self.clear_last_step_charge();
 
@@ -429,7 +494,7 @@ impl Engine {
                 if !forced {
                     self.work.synaptic_deliveries = self.work.synaptic_deliveries.saturating_add(1);
                 }
-                self.deliver(cell, branch, amount, forced, tick, &mut produced);
+                self.deliver(cell, branch, amount, forced, tick);
                 continue;
             }
 
@@ -609,14 +674,43 @@ impl Engine {
 
             for &(_, cell) in &scratch.fired {
                 self.work.source_spikes = self.work.source_spikes.saturating_add(1);
-                self.spikes.push(tick, cell);
-                produced.push(tick, cell);
+                self.record_spike(tick, cell);
                 self.schedule_fan_out(cell, tick);
             }
         }
         self.scratch = scratch;
         self.t = until;
-        (produced, profile)
+        (self.step_span_since(start_cursor), profile)
+    }
+
+    /// Deterministic graph-partitioned delta stepping (U18 / F1).
+    ///
+    /// Compatibility wrapper around [`Self::step_until_partitioned_in_place`].
+    pub fn step_until_partitioned(&mut self, until: Tick, plan: &PartitionPlan) -> SpikeLog {
+        self.step_until_partitioned_profiled(until, plan).0
+    }
+
+    /// Same as [`Self::step_until_partitioned`], plus an F1 [`ParallelismProfile`].
+    pub fn step_until_partitioned_profiled(
+        &mut self,
+        until: Tick,
+        plan: &PartitionPlan,
+    ) -> (SpikeLog, ParallelismProfile) {
+        self.step_until_partitioned_threshold(until, plan, PARALLEL_CELL_THRESHOLD)
+    }
+
+    /// Partitioned step with an explicit parallel-width threshold (F1 benches).
+    ///
+    /// Compatibility wrapper around [`Self::step_until_partitioned_threshold_in_place`].
+    pub fn step_until_partitioned_threshold(
+        &mut self,
+        until: Tick,
+        plan: &PartitionPlan,
+        parallel_threshold: usize,
+    ) -> (SpikeLog, ParallelismProfile) {
+        let (span, profile) =
+            self.step_until_partitioned_threshold_in_place(until, plan, parallel_threshold);
+        (span.to_spike_log(), profile)
     }
 
     /// Full recorded spike train.
@@ -682,15 +776,7 @@ impl Engine {
         self.last_step_charge[cell as usize]
     }
 
-    fn deliver(
-        &mut self,
-        cell: CellId,
-        branch: u8,
-        amount: f32,
-        forced: bool,
-        at: Tick,
-        produced: &mut SpikeLog,
-    ) {
+    fn deliver(&mut self, cell: CellId, branch: u8, amount: f32, forced: bool, at: Tick) {
         self.mark_cell_dirty(cell);
         let fired = {
             let c = &mut self.cells[cell as usize];
@@ -707,8 +793,7 @@ impl Engine {
 
         if fired {
             self.work.source_spikes = self.work.source_spikes.saturating_add(1);
-            self.spikes.push(at, cell);
-            produced.push(at, cell);
+            self.record_spike(at, cell);
             self.schedule_fan_out(cell, at);
         }
     }
@@ -836,8 +921,8 @@ mod tests {
         eng.inject(0, 0, 5);
         let produced = eng.step_until(10);
         assert_eq!(produced.len(), 1);
-        assert_eq!(produced.as_slice()[0].t, 5);
-        assert_eq!(produced.as_slice()[0].cell, 0);
+        assert_eq!(produced.get(0).unwrap().t, 5);
+        assert_eq!(produced.get(0).unwrap().cell, 0);
         assert_eq!(eng.spikes().len(), 1);
         assert!(eng.cell(0).theta > THETA_REST);
         assert_eq!(eng.time(), 10);
@@ -854,7 +939,7 @@ mod tests {
         let p2 = eng.step_until(60);
         assert_eq!(p2.len(), 1);
         assert_eq!(eng.spikes().len(), 2);
-        assert_eq!(eng.spikes().as_slice()[1].t, 50);
+        assert_eq!(eng.spikes().get(1).unwrap().t, 50);
     }
 
     #[test]
@@ -865,7 +950,7 @@ mod tests {
         assert!(eng.step_until(50).is_empty());
         eng.inject(0, 0, 75);
         let produced = eng.step_until(80);
-        assert_eq!(produced.as_slice()[0].t, 75);
+        assert_eq!(produced.get(0).unwrap().t, 75);
     }
 
     #[test]
@@ -1143,5 +1228,97 @@ mod tests {
             assert_eq!(eng.cell(id).v.to_bits(), fresh.cell(id).v.to_bits());
             assert_eq!(eng.cell(id).theta.to_bits(), fresh.cell(id).theta.to_bits());
         }
+    }
+
+    #[test]
+    fn bounded_ring_buffer_with_archival_drain_matches_unbounded_bit_for_bit() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::resting::{simulate_resting, RestingConfig};
+        use crate::spikelog::Spike;
+
+        // 1. Multi-trial workload (sequential + partitioned) with tight ring cap = 16.
+        let n = 24usize;
+        let adj: Vec<Vec<u32>> = (0..n)
+            .map(|r| vec![((r + 1) % n) as u32, ((r + 5) % n) as u32])
+            .collect();
+        let conn = Csr::from_adjacency(&adj);
+        let weights = vec![0.45f32; conn.nnz()];
+        let plan = PartitionPlan::degree_balanced(&conn, 4);
+
+        let mut unbounded =
+            Engine::with_cells(n).with_spike_retention(SpikeRetentionPolicy::Unbounded);
+        unbounded.set_connectivity(conn.clone(), weights.clone());
+
+        let seq_archive = Arc::new(Mutex::new(Vec::<Spike>::new()));
+        let mut bounded_seq =
+            Engine::with_cells(n).with_spike_retention(SpikeRetentionPolicy::Bounded(16));
+        bounded_seq.set_connectivity(conn.clone(), weights.clone());
+        bounded_seq.set_spike_archive_sink(Box::new(Arc::clone(&seq_archive)));
+
+        let par_archive = Arc::new(Mutex::new(Vec::<Spike>::new()));
+        let mut bounded_par =
+            Engine::with_cells(n).with_spike_retention(SpikeRetentionPolicy::Bounded(16));
+        bounded_par.set_connectivity(conn, weights);
+        bounded_par.set_spike_archive_sink(Box::new(Arc::clone(&par_archive)));
+
+        let mut rng = Rng::new(0xB00D_ED01_CAFE_BABE);
+        for trial in 0..20u64 {
+            let base = trial * 15;
+            for _ in 0..8 {
+                let cell = rng.gen_index(n) as CellId;
+                let branch = rng.gen_index(K) as u8;
+                let at = base + 1 + rng.gen_index(4) as Tick;
+                unbounded.inject_weighted(cell, branch, at, 1.15);
+                bounded_seq.inject_weighted(cell, branch, at, 1.15);
+                bounded_par.inject_weighted(cell, branch, at, 1.15);
+            }
+            let until = base + 12;
+            let _ = unbounded.step_until(until);
+            let _ = bounded_seq.step_until_in_place(until);
+            let _ = bounded_par.step_until_partitioned_threshold_in_place(until, &plan, 1);
+            assert!(bounded_seq.spikes().len() <= 16);
+            assert!(bounded_par.spikes().len() <= 16);
+        }
+
+        assert!(
+            bounded_seq.spikes().base_index() > 0,
+            "expected evictions to occur in multi-trial parity test"
+        );
+        let expected_all: Vec<Spike> = unbounded.spikes().iter().copied().collect();
+        let mut got_seq = seq_archive.lock().unwrap().clone();
+        got_seq.extend(bounded_seq.spikes().iter().copied());
+        let mut got_par = par_archive.lock().unwrap().clone();
+        got_par.extend(bounded_par.spikes().iter().copied());
+        assert_eq!(got_seq, expected_all);
+        assert_eq!(got_par, expected_all);
+        assert_eq!(bounded_seq.work(), unbounded.work());
+        assert_eq!(bounded_par.work(), unbounded.work());
+
+        // 2. Resting-state workload parity with tight ring cap = 32.
+        let cfg = RestingConfig {
+            seed: 42,
+            ticks: 200,
+            background_probability: 0.25,
+            background_drive: 1.2,
+            reactivation_overlap: 0.5,
+        };
+        let mut rest_unbounded =
+            Engine::with_cells(16).with_spike_retention(SpikeRetentionPolicy::Unbounded);
+        let rest_archive = Arc::new(Mutex::new(Vec::<Spike>::new()));
+        let mut rest_bounded =
+            Engine::with_cells(16).with_spike_retention(SpikeRetentionPolicy::Bounded(32));
+        rest_bounded.set_spike_archive_sink(Box::new(Arc::clone(&rest_archive)));
+
+        let r_unbounded = simulate_resting(&mut rest_unbounded, cfg);
+        let r_bounded = simulate_resting(&mut rest_bounded, cfg);
+        assert_eq!(r_bounded, r_unbounded);
+        assert!(rest_bounded.spikes().len() <= 32);
+        assert!(rest_bounded.spikes().base_index() > 0);
+
+        let mut got_rest = rest_archive.lock().unwrap().clone();
+        got_rest.extend(rest_bounded.spikes().iter().copied());
+        let exp_rest: Vec<Spike> = rest_unbounded.spikes().iter().copied().collect();
+        assert_eq!(got_rest, exp_rest);
     }
 }

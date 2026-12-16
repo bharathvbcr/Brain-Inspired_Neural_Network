@@ -33,7 +33,7 @@ pub fn project(engine: &mut Engine, src: &Assembly, dst: &mut Area) -> Assembly 
     let settle_until = fire_at
         .checked_add(engine.max_synaptic_delay().max(1))
         .expect("projection settle time overflow");
-    let _ = engine.step_until(settle_until);
+    let _ = engine.step_until_in_place(settle_until);
 
     let mut scores: Vec<(CellId, f32)> = dst
         .cells
@@ -108,8 +108,8 @@ fn potentiate_existing(engine: &mut Engine, pre_set: &Assembly, post_set: &Assem
         }
         let start = engine.conn.row_ptr[row] as usize;
         let end = engine.conn.row_ptr[row + 1] as usize;
-        for edge in start..end {
-            if post_set.contains(engine.conn.col[edge]) {
+        for (edge, &post) in engine.conn.col.iter().enumerate().take(end).skip(start) {
+            if post_set.contains(post) {
                 selected.push(edge);
             }
         }

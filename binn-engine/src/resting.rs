@@ -47,7 +47,6 @@ pub fn simulate_resting(engine: &mut Engine, config: RestingConfig) -> RestingRa
     let n_cells = engine.num_cells();
     let mut rng = Rng::new(config.seed ^ 0xAE57_1A6E_0000_0001);
     let mut spikes_by_tick = Vec::with_capacity(config.ticks);
-    let mut previous_spike_len = engine.spikes().len();
     for _ in 0..config.ticks {
         let tick = engine.time() + 1;
         for cell in 0..n_cells as CellId {
@@ -55,16 +54,11 @@ pub fn simulate_resting(engine: &mut Engine, config: RestingConfig) -> RestingRa
                 engine.inject_weighted(cell, 0, tick, config.background_drive);
             }
         }
-        engine.step_until(tick);
-        let all = engine.spikes().as_slice();
-        let mut tick_spikes: Vec<CellId> = all[previous_spike_len..]
-            .iter()
-            .map(|spike| spike.cell)
-            .collect();
+        let span = engine.step_until_in_place(tick);
+        let mut tick_spikes: Vec<CellId> = span.iter().map(|spike| spike.cell).collect();
         tick_spikes.sort_unstable();
         tick_spikes.dedup();
         spikes_by_tick.push(tick_spikes);
-        previous_spike_len = all.len();
     }
     RestingRaster {
         n_cells,
@@ -349,6 +343,39 @@ mod tests {
         assert_eq!(
             simulate_resting(&mut a, config),
             simulate_resting(&mut b, config)
+        );
+    }
+
+    #[test]
+    fn ten_thousand_tick_resting_keeps_spikelog_bounded_and_exact() {
+        use crate::SpikeRetentionPolicy;
+
+        let config = RestingConfig {
+            seed: 17,
+            ticks: 10_000,
+            background_probability: 0.15,
+            background_drive: 1.15,
+            reactivation_overlap: 0.5,
+        };
+        let cap = 256usize;
+        let mut bounded =
+            Engine::with_cells(16).with_spike_retention(SpikeRetentionPolicy::Bounded(cap));
+        let mut unbounded =
+            Engine::with_cells(16).with_spike_retention(SpikeRetentionPolicy::Unbounded);
+
+        let raster_bounded = simulate_resting(&mut bounded, config);
+        let raster_unbounded = simulate_resting(&mut unbounded, config);
+
+        assert_eq!(raster_bounded, raster_unbounded);
+        assert!(bounded.spikes().len() <= cap);
+        assert!(
+            bounded.spikes().base_index() > 10_000,
+            "expected substantial ring-buffer evictions over 10,000 ticks, got base_index={}",
+            bounded.spikes().base_index()
+        );
+        assert_eq!(
+            bounded.spikes().total_count(),
+            unbounded.spikes().total_count()
         );
     }
 

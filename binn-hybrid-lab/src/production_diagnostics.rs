@@ -677,7 +677,7 @@ impl ProductionGraph {
             let score_at = at + self.engine.max_synaptic_delay().max(1);
             self.engine
                 .inject_weighted(self.output(state), 0, score_at, 1.0);
-            let _ = self.engine.step_until(score_at);
+            let _ = self.engine.step_until_in_place(score_at);
             let scores = outputs
                 .iter()
                 .map(|&output| {
@@ -698,7 +698,7 @@ impl ProductionGraph {
             }
             let winner_at = score_at + 1;
             self.engine.force_spike(winner, winner_at);
-            let _ = self.engine.step_until(winner_at + 1);
+            let _ = self.engine.step_until_in_place(winner_at + 1);
             layers.push(EventLayerTrace {
                 source,
                 scores,

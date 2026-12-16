@@ -19,5 +19,8 @@ pub use resting::{
     characterize, matched_null, simulate_resting, RestingConfig, RestingMetrics, RestingNull,
     RestingRaster,
 };
-pub use spikelog::{Spike, SpikeLog};
+pub use spikelog::{
+    Spike, SpikeArchiveSink, SpikeEvictionError, SpikeLog, SpikeRetentionPolicy, SpikeSpan,
+    SpikeSpanIter, DEFAULT_RING_CAPACITY,
+};
 pub use synapse::{Synapse, Synapses};
