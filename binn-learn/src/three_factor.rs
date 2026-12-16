@@ -414,25 +414,57 @@ fn apply_spike_stdp(
     assert!(c < last_spike.len());
 
     if syns.is_all_elig_dirty() {
-        let items = syns.as_mut_slice_for_all_dirty_elig();
-        if c < conn.nrows() {
-            let start = conn.row_ptr[c] as usize;
-            let end = conn.row_ptr[c + 1] as usize;
-            for e in start..end {
-                let post = conn.col[e] as usize;
-                let syn = &mut items[e];
-                elig.decay_to(syn, t);
-                if let Some(t_post) = last_spike[post] {
-                    syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
+        if !syns.has_pruned() {
+            let items = syns.as_mut_slice_for_all_dirty_elig();
+            if c < conn.nrows() {
+                let start = conn.row_ptr[c] as usize;
+                let end = conn.row_ptr[c + 1] as usize;
+                for e in start..end {
+                    let post = conn.col[e] as usize;
+                    let syn = &mut items[e];
+                    elig.decay_to(syn, t);
+                    if let Some(t_post) = last_spike[post] {
+                        syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
+                    }
                 }
             }
-        }
-        if c < conn_rev.ncols() {
-            for (pre, edge) in conn_rev.incoming(c) {
-                let syn = &mut items[edge as usize];
-                elig.decay_to(syn, t);
-                if let Some(t_pre) = last_spike[pre as usize] {
-                    syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
+            if c < conn_rev.ncols() {
+                for (pre, edge) in conn_rev.incoming(c) {
+                    let syn = &mut items[edge as usize];
+                    elig.decay_to(syn, t);
+                    if let Some(t_pre) = last_spike[pre as usize] {
+                        syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
+                    }
+                }
+            }
+        } else {
+            let (items, pruned) = syns.as_mut_slice_for_all_dirty_elig_with_pruned();
+            if c < conn.nrows() {
+                let start = conn.row_ptr[c] as usize;
+                let end = conn.row_ptr[c + 1] as usize;
+                for e in start..end {
+                    if binn_engine::Synapses::is_pruned_in_mask(pruned, e) {
+                        continue;
+                    }
+                    let post = conn.col[e] as usize;
+                    let syn = &mut items[e];
+                    elig.decay_to(syn, t);
+                    if let Some(t_post) = last_spike[post] {
+                        syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
+                    }
+                }
+            }
+            if c < conn_rev.ncols() {
+                for (pre, edge) in conn_rev.incoming(c) {
+                    let e = edge as usize;
+                    if binn_engine::Synapses::is_pruned_in_mask(pruned, e) {
+                        continue;
+                    }
+                    let syn = &mut items[e];
+                    elig.decay_to(syn, t);
+                    if let Some(t_pre) = last_spike[pre as usize] {
+                        syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
+                    }
                 }
             }
         }
@@ -440,38 +472,82 @@ fn apply_spike_stdp(
         return;
     }
 
-    // Presynaptic spike: STDP on outgoing CSR edges (pre → post).
-    if c < conn.nrows() {
-        let start = conn.row_ptr[c] as usize;
-        let end = conn.row_ptr[c + 1] as usize;
-        for e in start..end {
-            let post = conn.col[e] as usize;
-            if let Some(t_post) = last_spike[post] {
-                let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
-                syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
-            } else if syns.is_elig_dirty(e) {
-                let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
-            } else {
-                syns.stamp_clean_elig_time(e, t);
+    if !syns.has_pruned() {
+        // Presynaptic spike: STDP on outgoing CSR edges (pre → post).
+        if c < conn.nrows() {
+            let start = conn.row_ptr[c] as usize;
+            let end = conn.row_ptr[c + 1] as usize;
+            for e in start..end {
+                let post = conn.col[e] as usize;
+                if let Some(t_post) = last_spike[post] {
+                    let syn = syns.touch_elig(e);
+                    elig.decay_to(syn, t);
+                    syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
+                } else if syns.is_elig_dirty(e) {
+                    let syn = syns.touch_elig(e);
+                    elig.decay_to(syn, t);
+                } else {
+                    syns.stamp_clean_elig_time(e, t);
+                }
             }
         }
-    }
 
-    // Postsynaptic spike: STDP on incoming CSC edges (pre → cell).
-    if c < conn_rev.ncols() {
-        for (pre, edge) in conn_rev.incoming(c) {
-            let e = edge as usize;
-            if let Some(t_pre) = last_spike[pre as usize] {
-                let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
-                syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
-            } else if syns.is_elig_dirty(e) {
-                let syn = syns.touch_elig(e);
-                elig.decay_to(syn, t);
-            } else {
-                syns.stamp_clean_elig_time(e, t);
+        // Postsynaptic spike: STDP on incoming CSC edges (pre → cell).
+        if c < conn_rev.ncols() {
+            for (pre, edge) in conn_rev.incoming(c) {
+                let e = edge as usize;
+                if let Some(t_pre) = last_spike[pre as usize] {
+                    let syn = syns.touch_elig(e);
+                    elig.decay_to(syn, t);
+                    syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
+                } else if syns.is_elig_dirty(e) {
+                    let syn = syns.touch_elig(e);
+                    elig.decay_to(syn, t);
+                } else {
+                    syns.stamp_clean_elig_time(e, t);
+                }
+            }
+        }
+    } else {
+        // Presynaptic spike: skip pruned outgoing CSR edges.
+        if c < conn.nrows() {
+            let start = conn.row_ptr[c] as usize;
+            let end = conn.row_ptr[c + 1] as usize;
+            for e in start..end {
+                if syns.is_pruned(e) {
+                    continue;
+                }
+                let post = conn.col[e] as usize;
+                if let Some(t_post) = last_spike[post] {
+                    let syn = syns.touch_elig(e);
+                    elig.decay_to(syn, t);
+                    syn.eligibility += eligibility::stdp(t_post as f32 - t as f32);
+                } else if syns.is_elig_dirty(e) {
+                    let syn = syns.touch_elig(e);
+                    elig.decay_to(syn, t);
+                } else {
+                    syns.stamp_clean_elig_time(e, t);
+                }
+            }
+        }
+
+        // Postsynaptic spike: skip pruned incoming CSC edges.
+        if c < conn_rev.ncols() {
+            for (pre, edge) in conn_rev.incoming(c) {
+                let e = edge as usize;
+                if syns.is_pruned(e) {
+                    continue;
+                }
+                if let Some(t_pre) = last_spike[pre as usize] {
+                    let syn = syns.touch_elig(e);
+                    elig.decay_to(syn, t);
+                    syn.eligibility += eligibility::stdp(t as f32 - t_pre as f32);
+                } else if syns.is_elig_dirty(e) {
+                    let syn = syns.touch_elig(e);
+                    elig.decay_to(syn, t);
+                } else {
+                    syns.stamp_clean_elig_time(e, t);
+                }
             }
         }
     }
@@ -511,27 +587,61 @@ fn apply_candidate_stdp(
         return;
     }
     if syns.is_all_elig_dirty() {
-        let items = syns.as_mut_slice_for_all_dirty_elig();
-        for (pre, edge) in conn_rev.incoming(c) {
-            let syn = &mut items[edge as usize];
-            elig.decay_to(syn, t);
-            if let Some(t_pre) = last_spike[pre as usize] {
-                syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
+        if !syns.has_pruned() {
+            let items = syns.as_mut_slice_for_all_dirty_elig();
+            for (pre, edge) in conn_rev.incoming(c) {
+                let syn = &mut items[edge as usize];
+                elig.decay_to(syn, t);
+                if let Some(t_pre) = last_spike[pre as usize] {
+                    syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
+                }
+            }
+        } else {
+            let (items, pruned) = syns.as_mut_slice_for_all_dirty_elig_with_pruned();
+            for (pre, edge) in conn_rev.incoming(c) {
+                let e = edge as usize;
+                if binn_engine::Synapses::is_pruned_in_mask(pruned, e) {
+                    continue;
+                }
+                let syn = &mut items[e];
+                elig.decay_to(syn, t);
+                if let Some(t_pre) = last_spike[pre as usize] {
+                    syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
+                }
             }
         }
         return;
     }
-    for (pre, edge) in conn_rev.incoming(c) {
-        let e = edge as usize;
-        if let Some(t_pre) = last_spike[pre as usize] {
-            let syn = syns.touch_elig(e);
-            elig.decay_to(syn, t);
-            syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
-        } else if syns.is_elig_dirty(e) {
-            let syn = syns.touch_elig(e);
-            elig.decay_to(syn, t);
-        } else {
-            syns.stamp_clean_elig_time(e, t);
+    if !syns.has_pruned() {
+        for (pre, edge) in conn_rev.incoming(c) {
+            let e = edge as usize;
+            if let Some(t_pre) = last_spike[pre as usize] {
+                let syn = syns.touch_elig(e);
+                elig.decay_to(syn, t);
+                syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
+            } else if syns.is_elig_dirty(e) {
+                let syn = syns.touch_elig(e);
+                elig.decay_to(syn, t);
+            } else {
+                syns.stamp_clean_elig_time(e, t);
+            }
+        }
+    } else {
+        for (pre, edge) in conn_rev.incoming(c) {
+            let e = edge as usize;
+            if syns.is_pruned(e) {
+                continue;
+            }
+            if let Some(t_pre) = last_spike[pre as usize] {
+                let syn = syns.touch_elig(e);
+                elig.decay_to(syn, t);
+                syn.eligibility += scale * eligibility::stdp(t as f32 - t_pre as f32);
+            } else if syns.is_elig_dirty(e) {
+                let syn = syns.touch_elig(e);
+                elig.decay_to(syn, t);
+            } else {
+                syns.stamp_clean_elig_time(e, t);
+            }
         }
     }
 }
@@ -1253,5 +1363,131 @@ mod tests {
         learner.apply_weights(&mut fast_nan, &nan_mod, 25);
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
+    }
+
+    #[test]
+    fn pruned_edges_never_regrow_under_stdp_candidates_weights_or_potentiation() {
+        use crate::pruning::{prune, PruningStrategy};
+
+        const E_0_2: usize = 0;
+        const E_0_3: usize = 1;
+        const E_1_2: usize = 2;
+        const E_1_3: usize = 3;
+        const WINNER: CellId = 2;
+        const LOSER: CellId = 3;
+
+        let make_engine = || {
+            let mut eng = Engine::with_cells(5);
+            let row_ptr = vec![0u32, 2, 4, 5, 6, 6];
+            let col = vec![2u32, 3, 2, 3, 4, 4];
+            let conn = Csr::from_parts(row_ptr, col).expect("competition CSR");
+            eng.set_connectivity(conn, vec![0.1; 6]);
+            eng
+        };
+
+        // Test both sparse dirty tracking and all-dirty (`elig_all_dirty`) paths.
+        for force_all_dirty in [false, true] {
+            let mut eng = make_engine();
+            if force_all_dirty {
+                let _ = eng.syn.as_mut_slice_keeping_delays();
+                eng.syn.mark_edge_w_synced();
+            }
+            // Give E_0_2 and E_0_3 the smallest weights so Magnitude prunes them.
+            eng.edge_w[E_0_2] = 0.01;
+            eng.edge_w[E_0_3] = 0.02;
+            eng.syn.set_weight_keeping_delay(E_0_2, 0.01);
+            eng.syn.set_weight_keeping_delay(E_0_3, 0.02);
+
+            let report = prune(&mut eng, PruningStrategy::Magnitude, 2.0 / 6.0, 0, None);
+            assert_eq!(report.pruned, 2);
+            assert!(eng.syn.is_pruned(E_0_2));
+            assert!(eng.syn.is_pruned(E_0_3));
+            if !force_all_dirty {
+                assert!(eng.syn.can_sparse_apply_weights());
+            }
+
+            let mut learner = ThreeFactor::new(0.25, 0.01, 30.0);
+            for trial in 0..5u64 {
+                let t0 = 10 + trial * 20;
+                eng.inject(0, 0, t0);
+                eng.inject(1, 0, t0 + 1);
+                eng.inject(WINNER, 0, t0 + 3);
+                eng.step_until(t0 + 6);
+                learner.queue_candidate_spikes([CandidateSpike {
+                    cell: LOSER,
+                    t: t0 + 3,
+                    scale: 0.8,
+                }]);
+                learner.update(&mut eng, Modulators::reward(1.0));
+                // Also try direct potentiation on pruned edges.
+                eng.potentiate_edge(E_0_2, 0.5);
+                eng.potentiate_edge(E_0_3, 0.5);
+            }
+
+            // Pruned edges must stay exactly zero with zero eligibility and not dirty.
+            for pruned_edge in [E_0_2, E_0_3] {
+                assert_eq!(eng.edge_w[pruned_edge].to_bits(), 0.0f32.to_bits());
+                let syn = eng.syn.get(pruned_edge).expect("pruned edge");
+                assert_eq!(syn.weight.to_bits(), 0.0f32.to_bits());
+                assert_eq!(syn.eligibility.to_bits(), 0.0f32.to_bits());
+                if !force_all_dirty {
+                    assert!(!eng.syn.is_elig_dirty(pruned_edge));
+                }
+            }
+            // Surviving active edges must still learn normally.
+            assert!(
+                eng.edge_w[E_1_2] > 0.1,
+                "surviving winner edge must potentiate (got {})",
+                eng.edge_w[E_1_2]
+            );
+            assert!(
+                eng.edge_w[E_1_3] > 0.1,
+                "surviving candidate edge must potentiate (got {})",
+                eng.edge_w[E_1_3]
+            );
+        }
+    }
+
+    #[test]
+    fn pruned_three_factor_is_bit_deterministic() {
+        use crate::pruning::{prune, PruningStrategy};
+
+        const WINNER: CellId = 2;
+
+        let run = |seed: u64| -> (Vec<u32>, Vec<u32>) {
+            let mut eng = Engine::with_cells(5);
+            let row_ptr = vec![0u32, 2, 4, 5, 6, 6];
+            let col = vec![2u32, 3, 2, 3, 4, 4];
+            let conn = Csr::from_parts(row_ptr, col).expect("competition CSR");
+            eng.set_connectivity(conn, vec![0.1; 6]);
+            let mut learner = ThreeFactor::new(0.2, 0.005, 25.0);
+            for trial in 0..3u64 {
+                let t0 = 5 + trial * 15;
+                eng.inject(0, 0, t0);
+                eng.inject(1, 0, t0 + 1);
+                eng.inject(WINNER, 0, t0 + 3);
+                eng.step_until(t0 + 6);
+                learner.update(&mut eng, Modulators::reward(1.0));
+            }
+            let _ = prune(&mut eng, PruningStrategy::Random, 0.5, seed, Some(25.0));
+            for trial in 3..6u64 {
+                let t0 = 5 + trial * 15;
+                eng.inject(0, 0, t0);
+                eng.inject(1, 0, t0 + 1);
+                eng.inject(WINNER, 0, t0 + 3);
+                eng.step_until(t0 + 6);
+                learner.update(&mut eng, Modulators::reward(1.0));
+            }
+            let w_bits = eng.edge_w.iter().map(|w| w.to_bits()).collect();
+            let e_bits = eng
+                .syn
+                .as_slice()
+                .iter()
+                .map(|s| s.eligibility.to_bits())
+                .collect();
+            (w_bits, e_bits)
+        };
+
+        assert_eq!(run(0xCAFE), run(0xCAFE));
     }
 }
