@@ -25,11 +25,37 @@
 //! the trace the credit signal multiplies gets richer.
 
 use binn_core::{Csc, Csr, Tick};
-use binn_engine::{CellId, Engine};
+use binn_engine::{Cell, CellId, Engine, K, PLATEAU_THRESHOLD, THETA_REST};
 
-use crate::eligibility::{self, Eligibility};
+use crate::eligibility::{
+    self, DualEligibility, Eligibility, PlateauGatedEligibility, SurrogateEligibility,
+};
 use crate::modulators::Modulators;
 use crate::CreditSignal;
+
+/// Opt-in eligibility trace dynamics for [`ThreeFactor`].
+///
+/// Defaults to [`EligibilityMode::Standard`] so all legacy presets keep
+/// bit-identical eligibility and weight traces.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum EligibilityMode {
+    /// Classic single-timescale exponential STDP eligibility (legacy default).
+    #[default]
+    Standard,
+    /// Dual-timescale eligibility combining fast and slow traces:
+    /// `e = alpha * e_fast + (1 - alpha) * e_slow`.
+    Dual {
+        tau_fast: f32,
+        tau_slow: f32,
+        alpha: f32,
+    },
+    /// Surrogate-weighted eligibility modulated by pre-reset postsynaptic
+    /// somatic proximity to threshold: `STDP(dt) / (1 + beta * |v - theta|)^2`.
+    Surrogate { beta: f32 },
+    /// Dendritic plateau-gated eligibility requiring target branch voltage
+    /// `v_dend[(edge_index % K)] >= plateau_threshold`.
+    PlateauGated { plateau_threshold: f32 },
+}
 
 /// A near-miss postsynaptic event: credit for a spike that competition prevented.
 ///
@@ -67,6 +93,7 @@ pub struct ThreeFactor {
     pub lambda: f32,
     /// Eligibility decay constant `τ_e`.
     pub tau_e: f32,
+    eligibility_mode: EligibilityMode,
     use_eligibility: bool,
     use_modulator: bool,
     last_update: Tick,
@@ -74,22 +101,98 @@ pub struct ThreeFactor {
     last_spike: Vec<Option<Tick>>,
     /// Near-miss events to fold into the next absorb, then drained.
     pending_candidates: Vec<CandidateSpike>,
+    /// Pre-reset `(v, theta)` captured before runner soma zeroing for `Surrogate` mode.
+    pre_reset_soma: Vec<Option<(f32, f32)>>,
 }
 
 impl ThreeFactor {
-    /// Construct the production learner.
+    /// Construct the production learner (defaults to [`EligibilityMode::Standard`]).
     pub fn new(eta: f32, lambda: f32, tau_e: f32) -> Self {
         assert!(tau_e > 0.0, "tau_e must be positive");
         Self {
             eta,
             lambda,
             tau_e,
+            eligibility_mode: EligibilityMode::Standard,
             use_eligibility: true,
             use_modulator: true,
             last_update: 0,
             spike_cursor: 0,
             last_spike: Vec::new(),
             pending_candidates: Vec::new(),
+            pre_reset_soma: Vec::new(),
+        }
+    }
+
+    /// Select an opt-in [`EligibilityMode`].
+    pub fn with_eligibility_mode(mut self, mode: EligibilityMode) -> Self {
+        match mode {
+            EligibilityMode::Standard => {}
+            EligibilityMode::Dual {
+                tau_fast,
+                tau_slow,
+                alpha,
+            } => {
+                let _ = DualEligibility::new(tau_fast, tau_slow, alpha);
+            }
+            EligibilityMode::Surrogate { beta } => {
+                let _ = SurrogateEligibility::new(self.tau_e, beta);
+            }
+            EligibilityMode::PlateauGated { plateau_threshold } => {
+                let _ = PlateauGatedEligibility::new(self.tau_e, plateau_threshold);
+            }
+        }
+        self.eligibility_mode = mode;
+        self
+    }
+
+    /// Currently active [`EligibilityMode`].
+    #[inline]
+    pub fn eligibility_mode(&self) -> EligibilityMode {
+        self.eligibility_mode
+    }
+
+    /// Record a pre-reset postsynaptic `(v, theta)` pair for [`EligibilityMode::Surrogate`].
+    ///
+    /// No-op unless `Surrogate` mode is active. Call before zeroing hidden soma
+    /// voltages so surrogate eligibility sees the pre-competition membrane state.
+    pub fn record_pre_reset_soma(&mut self, cell: CellId, v: f32, theta: f32) {
+        if !matches!(self.eligibility_mode, EligibilityMode::Surrogate { .. }) {
+            return;
+        }
+        let idx = cell as usize;
+        if self.pre_reset_soma.len() <= idx {
+            self.pre_reset_soma.resize(idx + 1, None);
+        }
+        let finite_theta = if theta.is_finite() { theta } else { THETA_REST };
+        self.pre_reset_soma[idx] = Some((v, finite_theta));
+    }
+
+    /// Capture pre-reset `(v, theta)` from the engine for `cells` when
+    /// [`EligibilityMode::Surrogate`] is active. No-op for all other modes.
+    pub fn capture_pre_reset_state(
+        &mut self,
+        engine: &Engine,
+        cells: impl IntoIterator<Item = CellId>,
+    ) {
+        if !matches!(self.eligibility_mode, EligibilityMode::Surrogate { .. }) {
+            return;
+        }
+        let n = engine.num_cells();
+        if self.pre_reset_soma.len() < n {
+            self.pre_reset_soma.resize(n, None);
+        }
+        for cell_id in cells {
+            let idx = cell_id as usize;
+            if idx < n {
+                let c = engine.cell(cell_id);
+                let finite_theta = if c.theta.is_finite() {
+                    c.theta
+                } else {
+                    THETA_REST
+                };
+                self.pre_reset_soma[idx] = Some((c.v, finite_theta));
+            }
         }
     }
 
@@ -112,6 +215,7 @@ impl ThreeFactor {
         std::mem::size_of::<Self>()
             + self.last_spike.capacity() * std::mem::size_of::<Option<Tick>>()
             + self.pending_candidates.capacity() * std::mem::size_of::<CandidateSpike>()
+            + self.pre_reset_soma.capacity() * std::mem::size_of::<Option<(f32, f32)>>()
     }
 
     /// Number of cells tracked by the last-spike table.
@@ -135,6 +239,7 @@ impl ThreeFactor {
         // the trial ended without an absorb, it must not leak into the next one
         // and credit a cell for losing a competition that is already over.
         self.pending_candidates.clear();
+        self.pre_reset_soma.fill(None);
     }
 
     /// Fully reset pairing state and spike cursor for clean trial boundaries.
@@ -189,6 +294,10 @@ impl ThreeFactor {
     fn absorb_spikes(&mut self, engine: &mut Engine) {
         let n = engine.num_cells();
         self.ensure_cells(n);
+        if self.eligibility_mode != EligibilityMode::Standard {
+            self.absorb_spikes_mode(engine);
+            return;
+        }
         let elig = Eligibility::new(self.tau_e);
 
         if self.pending_candidates.is_empty() {
@@ -267,7 +376,120 @@ impl ThreeFactor {
         self.pending_candidates.clear();
     }
 
+    fn absorb_spikes_mode(&mut self, engine: &mut Engine) {
+        let mode = self.eligibility_mode;
+        let tau_e = self.tau_e;
+
+        if self.pending_candidates.is_empty() {
+            let (spike_log, cells, conn, conn_rev, syn) =
+                engine.spikes_cells_and_topology_with_syn_mut();
+            let spikes = spike_log.as_slice();
+            if self.spike_cursor > spikes.len() {
+                self.spike_cursor = 0;
+            }
+            let tail = &spikes[self.spike_cursor..];
+            self.spike_cursor = spikes.len();
+            if tail.windows(2).all(|w| w[0].t <= w[1].t) {
+                for sp in tail {
+                    apply_spike_stdp_mode(
+                        syn,
+                        cells,
+                        conn,
+                        conn_rev,
+                        &mut self.last_spike,
+                        &self.pre_reset_soma,
+                        mode,
+                        tau_e,
+                        sp.cell,
+                        sp.t,
+                    );
+                }
+                return;
+            }
+            let mut new_spikes: Vec<(CellId, Tick)> =
+                tail.iter().map(|sp| (sp.cell, sp.t)).collect();
+            new_spikes.sort_by_key(|&(_, t)| t);
+            for (cell, t) in new_spikes {
+                apply_spike_stdp_mode(
+                    syn,
+                    cells,
+                    conn,
+                    conn_rev,
+                    &mut self.last_spike,
+                    &self.pre_reset_soma,
+                    mode,
+                    tau_e,
+                    cell,
+                    t,
+                );
+            }
+            return;
+        }
+
+        let spikes = engine.spikes().as_slice();
+        if self.spike_cursor > spikes.len() {
+            self.spike_cursor = 0;
+        }
+        let mut new_spikes: Vec<(CellId, Tick)> = spikes[self.spike_cursor..]
+            .iter()
+            .map(|sp| (sp.cell, sp.t))
+            .collect();
+        new_spikes.sort_by_key(|&(_, t)| t);
+        self.spike_cursor = spikes.len();
+        let (_, cells, conn, conn_rev, syn) = engine.spikes_cells_and_topology_with_syn_mut();
+
+        let mut events: Vec<(Tick, u8, CellId, f32)> = new_spikes
+            .into_iter()
+            .map(|(cell, t)| (t, 0u8, cell, 0.0))
+            .collect();
+        events.extend(
+            self.pending_candidates
+                .iter()
+                .map(|c| (c.t, 1u8, c.cell, c.scale)),
+        );
+        events.sort_by_key(|&(t, is_candidate, _, _)| (t, is_candidate));
+
+        for (t, is_candidate, cell, scale) in events {
+            if is_candidate == 0 {
+                apply_spike_stdp_mode(
+                    syn,
+                    cells,
+                    conn,
+                    conn_rev,
+                    &mut self.last_spike,
+                    &self.pre_reset_soma,
+                    mode,
+                    tau_e,
+                    cell,
+                    t,
+                );
+            } else {
+                apply_candidate_stdp_mode(
+                    syn,
+                    cells,
+                    conn_rev,
+                    &self.last_spike,
+                    &self.pre_reset_soma,
+                    mode,
+                    tau_e,
+                    cell,
+                    t,
+                    scale,
+                );
+            }
+        }
+        self.pending_candidates.clear();
+    }
+
     fn apply_weights<S: CreditSignal>(&self, engine: &mut Engine, signal: &S, now: Tick) -> u64 {
+        if let EligibilityMode::Dual {
+            tau_fast,
+            tau_slow,
+            alpha,
+        } = self.eligibility_mode
+        {
+            return self.apply_weights_dual(engine, signal, now, tau_fast, tau_slow, alpha);
+        }
         let elig = Eligibility::new(self.tau_e);
         let posts = &engine.conn.col;
         let edge_w = &mut engine.edge_w;
@@ -346,6 +568,112 @@ impl ThreeFactor {
             }
             // Decay only synapses with nonzero eligibility so idle readout edges
             // are not bled to zero between sparse credit events (BUILD_AUDIT_v10 A3).
+            let decay_term = if e.abs() > 1e-8 {
+                self.lambda * syn.weight
+            } else {
+                0.0
+            };
+            let gate = if self.use_modulator {
+                signal.for_post(posts[i])
+            } else {
+                0.0
+            };
+            let dw = self.eta * e * gate - decay_term;
+            syn.weight += dw;
+            if edge_w[i].to_bits() != syn.weight.to_bits() {
+                edge_w[i] = syn.weight;
+            }
+        });
+        n
+    }
+
+    fn apply_weights_dual<S: CreditSignal>(
+        &self,
+        engine: &mut Engine,
+        signal: &S,
+        now: Tick,
+        tau_fast: f32,
+        tau_slow: f32,
+        alpha: f32,
+    ) -> u64 {
+        let dual = DualEligibility::new(tau_fast, tau_slow, alpha);
+        let posts = &engine.conn.col;
+        let edge_w = &mut engine.edge_w;
+        assert_eq!(engine.syn.len(), edge_w.len());
+        assert_eq!(posts.len(), edge_w.len());
+        let n = edge_w.len() as u64;
+        let zero_elig_noop =
+            self.eta.is_finite() && (!self.use_modulator || signal.is_guaranteed_finite());
+
+        if zero_elig_noop && engine.syn.can_sparse_apply_weights() {
+            engine.syn.apply_dirty_elig_weights(now, |i, syn| {
+                dual.decay_to(syn, now);
+                let e = if self.use_eligibility {
+                    syn.eligibility
+                } else {
+                    0.0
+                };
+                if e.to_bits() == 0
+                    && syn.elig_slow.to_bits() == 0
+                    && syn.weight.is_finite()
+                    && syn.weight.to_bits() != (-0.0f32).to_bits()
+                {
+                    if edge_w[i].to_bits() != syn.weight.to_bits() {
+                        edge_w[i] = syn.weight;
+                    }
+                    return;
+                }
+                let decay_term = if e.abs() > 1e-8 {
+                    self.lambda * syn.weight
+                } else {
+                    0.0
+                };
+                let gate = if self.use_modulator {
+                    signal.for_post(posts[i])
+                } else {
+                    0.0
+                };
+                let dw = self.eta * e * gate - decay_term;
+                syn.weight += dw;
+                if edge_w[i].to_bits() != syn.weight.to_bits() {
+                    edge_w[i] = syn.weight;
+                }
+            });
+            return n;
+        }
+
+        engine.syn.apply_all_weights(|i, syn| {
+            if zero_elig_noop
+                && syn.eligibility.to_bits() == 0
+                && syn.elig_slow.to_bits() == 0
+                && syn.weight.is_finite()
+                && syn.weight.to_bits() != (-0.0f32).to_bits()
+            {
+                if syn.last_elig_update != now {
+                    syn.last_elig_update = now;
+                }
+                if edge_w[i].to_bits() != syn.weight.to_bits() {
+                    edge_w[i] = syn.weight;
+                }
+                return;
+            }
+            dual.decay_to(syn, now);
+            let e = if self.use_eligibility {
+                syn.eligibility
+            } else {
+                0.0
+            };
+            if zero_elig_noop
+                && e.to_bits() == 0
+                && syn.elig_slow.to_bits() == 0
+                && syn.weight.is_finite()
+                && syn.weight.to_bits() != (-0.0f32).to_bits()
+            {
+                if edge_w[i].to_bits() != syn.weight.to_bits() {
+                    edge_w[i] = syn.weight;
+                }
+                return;
+            }
             let decay_term = if e.abs() > 1e-8 {
                 self.lambda * syn.weight
             } else {
@@ -530,6 +858,288 @@ fn apply_candidate_stdp(
         } else if syns.is_elig_dirty(e) {
             let syn = syns.touch_elig(e);
             elig.decay_to(syn, t);
+        } else {
+            syns.stamp_clean_elig_time(e, t);
+        }
+    }
+}
+
+#[inline]
+fn decay_synapse_for_mode(
+    syn: &mut binn_engine::Synapse,
+    t: Tick,
+    mode: EligibilityMode,
+    tau_e: f32,
+) {
+    match mode {
+        EligibilityMode::Dual {
+            tau_fast,
+            tau_slow,
+            alpha,
+        } => {
+            DualEligibility::new(tau_fast, tau_slow, alpha).decay_to(syn, t);
+        }
+        EligibilityMode::Standard
+        | EligibilityMode::Surrogate { .. }
+        | EligibilityMode::PlateauGated { .. } => {
+            Eligibility::new(tau_e).decay_to(syn, t);
+        }
+    }
+}
+
+#[inline]
+fn surrogate_soma_state(
+    cells: &[Cell],
+    pre_reset_soma: &[Option<(f32, f32)>],
+    post: usize,
+) -> (f32, f32) {
+    if let Some((v, theta)) = pre_reset_soma.get(post).copied().flatten() {
+        return (v, theta);
+    }
+    let c = &cells[post];
+    let theta = if c.theta.is_finite() {
+        c.theta
+    } else {
+        THETA_REST
+    };
+    (c.v, theta)
+}
+
+#[inline]
+fn branch_plateau_active(cell: &Cell, edge_index: usize, plateau_threshold: f32) -> (bool, f32) {
+    let branch = (edge_index % K) as u8;
+    let branch_v = cell.v_dend[branch as usize];
+    let active = if (plateau_threshold - PLATEAU_THRESHOLD).abs() == 0.0 {
+        cell.branch_plateau(branch)
+    } else {
+        branch_v >= plateau_threshold
+    };
+    (active, branch_v)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn add_stdp_for_mode(
+    syn: &mut binn_engine::Synapse,
+    edge_index: usize,
+    post: usize,
+    t_pre: Tick,
+    t_post: Tick,
+    scale: f32,
+    cells: &[Cell],
+    pre_reset_soma: &[Option<(f32, f32)>],
+    mode: EligibilityMode,
+    tau_e: f32,
+) {
+    match mode {
+        EligibilityMode::Standard => {
+            let dt = t_post as f32 - t_pre as f32;
+            syn.eligibility += scale * eligibility::stdp(dt);
+        }
+        EligibilityMode::Dual {
+            tau_fast,
+            tau_slow,
+            alpha,
+        } => {
+            if scale == 1.0 {
+                DualEligibility::new(tau_fast, tau_slow, alpha).add_stdp(syn, t_pre, t_post);
+            } else {
+                let val = scale * eligibility::stdp(t_post as f32 - t_pre as f32);
+                syn.eligibility += val;
+                syn.elig_slow += val;
+            }
+        }
+        EligibilityMode::Surrogate { beta } => {
+            let (v_post, theta_post) = surrogate_soma_state(cells, pre_reset_soma, post);
+            if scale == 1.0 {
+                SurrogateEligibility::new(tau_e, beta)
+                    .add_stdp(syn, t_pre, t_post, v_post, theta_post);
+            } else {
+                let dt = t_post as f32 - t_pre as f32;
+                syn.eligibility +=
+                    scale * eligibility::stdp_surrogate(dt, v_post, theta_post, beta);
+            }
+        }
+        EligibilityMode::PlateauGated { plateau_threshold } => {
+            let (active, branch_v) =
+                branch_plateau_active(&cells[post], edge_index, plateau_threshold);
+            if active {
+                if scale == 1.0 {
+                    PlateauGatedEligibility::new(tau_e, plateau_threshold)
+                        .add_stdp_gated(syn, t_pre, t_post, branch_v);
+                } else {
+                    let dt = t_post as f32 - t_pre as f32;
+                    syn.eligibility += scale * eligibility::stdp(dt);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+fn apply_spike_stdp_mode(
+    syns: &mut binn_engine::Synapses,
+    cells: &[Cell],
+    conn: &Csr,
+    conn_rev: &Csc,
+    last_spike: &mut [Option<Tick>],
+    pre_reset_soma: &[Option<(f32, f32)>],
+    mode: EligibilityMode,
+    tau_e: f32,
+    cell: CellId,
+    t: Tick,
+) {
+    let c = cell as usize;
+    assert!(c < last_spike.len());
+
+    if syns.is_all_elig_dirty() {
+        let items = syns.as_mut_slice_for_all_dirty_elig();
+        if c < conn.nrows() {
+            let start = conn.row_ptr[c] as usize;
+            let end = conn.row_ptr[c + 1] as usize;
+            for e in start..end {
+                let post = conn.col[e] as usize;
+                let syn = &mut items[e];
+                decay_synapse_for_mode(syn, t, mode, tau_e);
+                if let Some(t_post) = last_spike[post] {
+                    add_stdp_for_mode(
+                        syn,
+                        e,
+                        post,
+                        t,
+                        t_post,
+                        1.0,
+                        cells,
+                        pre_reset_soma,
+                        mode,
+                        tau_e,
+                    );
+                }
+            }
+        }
+        if c < conn_rev.ncols() {
+            for (pre, edge) in conn_rev.incoming(c) {
+                let e = edge as usize;
+                let syn = &mut items[e];
+                decay_synapse_for_mode(syn, t, mode, tau_e);
+                if let Some(t_pre) = last_spike[pre as usize] {
+                    add_stdp_for_mode(syn, e, c, t_pre, t, 1.0, cells, pre_reset_soma, mode, tau_e);
+                }
+            }
+        }
+        last_spike[c] = Some(t);
+        return;
+    }
+
+    if c < conn.nrows() {
+        let start = conn.row_ptr[c] as usize;
+        let end = conn.row_ptr[c + 1] as usize;
+        for e in start..end {
+            let post = conn.col[e] as usize;
+            if let Some(t_post) = last_spike[post] {
+                let syn = syns.touch_elig(e);
+                decay_synapse_for_mode(syn, t, mode, tau_e);
+                add_stdp_for_mode(
+                    syn,
+                    e,
+                    post,
+                    t,
+                    t_post,
+                    1.0,
+                    cells,
+                    pre_reset_soma,
+                    mode,
+                    tau_e,
+                );
+            } else if syns.is_elig_dirty(e) {
+                let syn = syns.touch_elig(e);
+                decay_synapse_for_mode(syn, t, mode, tau_e);
+            } else {
+                syns.stamp_clean_elig_time(e, t);
+            }
+        }
+    }
+
+    if c < conn_rev.ncols() {
+        for (pre, edge) in conn_rev.incoming(c) {
+            let e = edge as usize;
+            if let Some(t_pre) = last_spike[pre as usize] {
+                let syn = syns.touch_elig(e);
+                decay_synapse_for_mode(syn, t, mode, tau_e);
+                add_stdp_for_mode(syn, e, c, t_pre, t, 1.0, cells, pre_reset_soma, mode, tau_e);
+            } else if syns.is_elig_dirty(e) {
+                let syn = syns.touch_elig(e);
+                decay_synapse_for_mode(syn, t, mode, tau_e);
+            } else {
+                syns.stamp_clean_elig_time(e, t);
+            }
+        }
+    }
+
+    last_spike[c] = Some(t);
+}
+
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+fn apply_candidate_stdp_mode(
+    syns: &mut binn_engine::Synapses,
+    cells: &[Cell],
+    conn_rev: &Csc,
+    last_spike: &[Option<Tick>],
+    pre_reset_soma: &[Option<(f32, f32)>],
+    mode: EligibilityMode,
+    tau_e: f32,
+    cell: CellId,
+    t: Tick,
+    scale: f32,
+) {
+    debug_assert!(scale.is_finite() && scale > 0.0, "scale must be positive");
+    let c = cell as usize;
+    if c >= conn_rev.ncols() {
+        return;
+    }
+    if syns.is_all_elig_dirty() {
+        let items = syns.as_mut_slice_for_all_dirty_elig();
+        for (pre, edge) in conn_rev.incoming(c) {
+            let e = edge as usize;
+            let syn = &mut items[e];
+            decay_synapse_for_mode(syn, t, mode, tau_e);
+            if let Some(t_pre) = last_spike[pre as usize] {
+                add_stdp_for_mode(
+                    syn,
+                    e,
+                    c,
+                    t_pre,
+                    t,
+                    scale,
+                    cells,
+                    pre_reset_soma,
+                    mode,
+                    tau_e,
+                );
+            }
+        }
+        return;
+    }
+    for (pre, edge) in conn_rev.incoming(c) {
+        let e = edge as usize;
+        if let Some(t_pre) = last_spike[pre as usize] {
+            let syn = syns.touch_elig(e);
+            decay_synapse_for_mode(syn, t, mode, tau_e);
+            add_stdp_for_mode(
+                syn,
+                e,
+                c,
+                t_pre,
+                t,
+                scale,
+                cells,
+                pre_reset_soma,
+                mode,
+                tau_e,
+            );
+        } else if syns.is_elig_dirty(e) {
+            let syn = syns.touch_elig(e);
+            decay_synapse_for_mode(syn, t, mode, tau_e);
         } else {
             syns.stamp_clean_elig_time(e, t);
         }
@@ -1253,5 +1863,175 @@ mod tests {
         learner.apply_weights(&mut fast_nan, &nan_mod, 25);
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
+    }
+
+    #[test]
+    fn standard_mode_is_bit_identical_to_default_three_factor() {
+        let mut eng_default = coincidence_engine(0.2);
+        let mut eng_explicit = coincidence_engine(0.2);
+        let mut l_default = ThreeFactor::new(0.15, 0.01, 30.0);
+        let mut l_explicit =
+            ThreeFactor::new(0.15, 0.01, 30.0).with_eligibility_mode(EligibilityMode::Standard);
+
+        run_coincidence_trial(
+            &mut eng_default,
+            &mut l_default,
+            Modulators::reward(1.0),
+            10,
+        );
+        run_coincidence_trial(
+            &mut eng_explicit,
+            &mut l_explicit,
+            Modulators::reward(1.0),
+            10,
+        );
+
+        let w_def: Vec<u32> = eng_default.edge_w.iter().map(|w| w.to_bits()).collect();
+        let w_exp: Vec<u32> = eng_explicit.edge_w.iter().map(|w| w.to_bits()).collect();
+        assert_eq!(w_def, w_exp);
+
+        let e_def: Vec<u32> = eng_default
+            .syn
+            .as_slice()
+            .iter()
+            .map(|s| s.eligibility.to_bits())
+            .collect();
+        let e_exp: Vec<u32> = eng_explicit
+            .syn
+            .as_slice()
+            .iter()
+            .map(|s| s.eligibility.to_bits())
+            .collect();
+        assert_eq!(e_def, e_exp);
+    }
+
+    #[test]
+    fn dual_mode_updates_both_traces_and_preserves_slow_trace_in_sparse_path() {
+        let mut eng_std = coincidence_engine(0.2);
+        let mut eng_dual = coincidence_engine(0.2);
+        let mut l_std = ThreeFactor::new(0.15, 0.0, 10.0);
+        let mut l_dual =
+            ThreeFactor::new(0.15, 0.0, 10.0).with_eligibility_mode(EligibilityMode::Dual {
+                tau_fast: 10.0,
+                tau_slow: 80.0,
+                alpha: 0.5,
+            });
+
+        // Pre at 10, post at 12, then delayed reward at 35 so fast and slow diverge.
+        eng_std.force_spike(0, 10);
+        eng_std.force_spike(2, 12);
+        eng_std.step_until(35);
+        l_std.update(&mut eng_std, Modulators::reward(1.0));
+
+        eng_dual.force_spike(0, 10);
+        eng_dual.force_spike(2, 12);
+        eng_dual.step_until(35);
+        l_dual.update(&mut eng_dual, Modulators::reward(1.0));
+
+        assert!(
+            eng_dual.syn.as_slice()[EDGE_A].elig_slow > 0.0,
+            "dual mode must populate syn.elig_slow"
+        );
+        assert_eq!(
+            eng_std.syn.as_slice()[EDGE_A].elig_slow,
+            0.0,
+            "standard mode must never touch syn.elig_slow"
+        );
+        assert!(
+            eng_dual.edge_w[EDGE_A] > eng_std.edge_w[EDGE_A],
+            "slower dual trace should retain more eligibility across delay: dual={} std={}",
+            eng_dual.edge_w[EDGE_A],
+            eng_std.edge_w[EDGE_A]
+        );
+
+        // Sparse dirty-eligibility shortcut must stay active while elig_slow > 0
+        // even if fast eligibility is forced to 0.0.
+        eng_dual.syn.touch_elig(EDGE_A).eligibility = 0.0;
+        let w_before = eng_dual.edge_w[EDGE_A];
+        eng_dual.step_until(45);
+        l_dual.update(&mut eng_dual, Modulators::reward(1.0));
+        assert!(
+            eng_dual.edge_w[EDGE_A] > w_before,
+            "non-zero elig_slow must continue to drive updates through sparse dirty-elig path"
+        );
+    }
+
+    #[test]
+    fn surrogate_mode_uses_captured_pre_reset_membrane_proximity() {
+        let mut eng_near = coincidence_engine(0.2);
+        let mut eng_far = coincidence_engine(0.2);
+        let mut l_near = ThreeFactor::new(0.2, 0.0, 30.0)
+            .with_eligibility_mode(EligibilityMode::Surrogate { beta: 4.0 });
+        let mut l_far = ThreeFactor::new(0.2, 0.0, 30.0)
+            .with_eligibility_mode(EligibilityMode::Surrogate { beta: 4.0 });
+
+        // Capture pre-reset state before soma is zeroed (near threshold vs far from threshold).
+        l_near.record_pre_reset_soma(2, 0.95, 1.0);
+        l_far.record_pre_reset_soma(2, 0.1, 1.0);
+
+        eng_near.cell_mut(2).v = 0.0;
+        eng_far.cell_mut(2).v = 0.0;
+
+        eng_near.force_spike(0, 10);
+        eng_near.force_spike(2, 12);
+        eng_near.step_until(15);
+        l_near.update(&mut eng_near, Modulators::reward(1.0));
+
+        eng_far.force_spike(0, 10);
+        eng_far.force_spike(2, 12);
+        eng_far.step_until(15);
+        l_far.update(&mut eng_far, Modulators::reward(1.0));
+
+        assert!(
+            eng_near.edge_w[EDGE_A] > eng_far.edge_w[EDGE_A] && eng_far.edge_w[EDGE_A] > 0.2,
+            "surrogate eligibility must weight near-threshold post more strongly than far-from-threshold: near={} far={}",
+            eng_near.edge_w[EDGE_A],
+            eng_far.edge_w[EDGE_A]
+        );
+    }
+
+    #[test]
+    fn plateau_gated_mode_gates_on_cell_branch_plateau() {
+        let mut eng_above = coincidence_engine(0.2);
+        let mut eng_below = coincidence_engine(0.2);
+        let mut l_above =
+            ThreeFactor::new(0.2, 0.0, 30.0).with_eligibility_mode(EligibilityMode::PlateauGated {
+                plateau_threshold: PLATEAU_THRESHOLD,
+            });
+        let mut l_below =
+            ThreeFactor::new(0.2, 0.0, 30.0).with_eligibility_mode(EligibilityMode::PlateauGated {
+                plateau_threshold: PLATEAU_THRESHOLD,
+            });
+
+        // EDGE_A = 0 maps to branch (0 % K) = 0 on postsynaptic cell 2.
+        let branch_a = EDGE_A % K;
+        eng_above.cell_mut(2).v_dend[branch_a] = PLATEAU_THRESHOLD + 0.1;
+        eng_below.cell_mut(2).v_dend[branch_a] = PLATEAU_THRESHOLD - 0.1;
+        assert!(eng_above.cell(2).branch_plateau(branch_a as u8));
+        assert!(!eng_below.cell(2).branch_plateau(branch_a as u8));
+
+        eng_above.force_spike(0, 10);
+        eng_above.force_spike(2, 12);
+        eng_above.step_until(15);
+        // Keep dendritic voltage above threshold as runners do until plasticity finishes.
+        eng_above.cell_mut(2).v_dend[branch_a] = PLATEAU_THRESHOLD + 0.1;
+        l_above.update(&mut eng_above, Modulators::reward(1.0));
+
+        eng_below.force_spike(0, 10);
+        eng_below.force_spike(2, 12);
+        eng_below.step_until(15);
+        eng_below.cell_mut(2).v_dend[branch_a] = PLATEAU_THRESHOLD - 0.1;
+        l_below.update(&mut eng_below, Modulators::reward(1.0));
+
+        assert!(
+            eng_above.edge_w[EDGE_A] > 0.2,
+            "branch above PLATEAU_THRESHOLD must admit eligibility update, got {}",
+            eng_above.edge_w[EDGE_A]
+        );
+        assert_eq!(
+            eng_below.edge_w[EDGE_A].to_bits(),
+            0.2f32.to_bits(),
+            "branch below PLATEAU_THRESHOLD must block eligibility update"
+        );
     }
 }

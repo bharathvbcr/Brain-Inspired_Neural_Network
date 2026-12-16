@@ -7,15 +7,17 @@
 
 use std::collections::BTreeMap;
 
-use binn_areas::k_wta;
+use binn_areas::{boundary_below, k_wta, k_wta_straight_through};
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{draw_example, true_transition, CreditDepthExample};
-use binn_engine::{Cell, CellId, Engine, K};
+use binn_engine::{Cell, CellId, Engine, K, PLATEAU_THRESHOLD};
 use binn_learn::{
-    FixedRandomFeedback, Modulators, PostSynapticCredit, RunningMeanBaseline, ThreeFactor,
+    margin_weight, CandidateSpike, CreditSignal, EligibilityMode, FixedRandomFeedback,
+    MarginScaledCredit, Modulators, PostSynapticCredit, RunningMeanBaseline, ThreeFactor,
 };
 
 use crate::c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_PROTOCOL_VERSION};
+use crate::guards::ReadoutAudit;
 use crate::runner::{clear_eligibility, mean_var};
 
 pub const C3_V2_MATCHED_GRADIENT_REFERENCE: &str =
@@ -127,16 +129,18 @@ impl C3V2Runner {
             test_updates_absent: true,
         };
 
+        let active_arms = config.active_arms();
         for depth in config.min_depth..=config.max_depth {
-            let mut per_arm: BTreeMap<&'static str, Vec<f32>> = C3V2Arm::ALL
-                .into_iter()
+            let mut per_arm: BTreeMap<&'static str, Vec<f32>> = active_arms
+                .iter()
+                .copied()
                 .map(|arm| (arm.as_str(), Vec::with_capacity(config.n_seeds)))
                 .collect();
             for seed in config.seeds() {
                 let frozen = FrozenDepthSplit::new(config, seed, depth);
                 let probe = parity_probe(config, seed, depth, &frozen);
                 parity = and_parity(parity, probe);
-                for arm in C3V2Arm::ALL {
+                for &arm in active_arms {
                     let outcome = run_arm(config, seed, depth, &frozen, arm);
                     parity.test_updates_absent &= outcome.test_weights_unchanged;
                     per_arm
@@ -145,7 +149,7 @@ impl C3V2Runner {
                         .push(outcome.accuracy);
                 }
             }
-            for arm in C3V2Arm::ALL {
+            for &arm in active_arms {
                 let values = per_arm.remove(arm.as_str()).expect("arm values");
                 let (mean_accuracy, variance_accuracy) = mean_var(&values);
                 depth_results.push(C3V2DepthResult {
@@ -162,8 +166,9 @@ impl C3V2Runner {
             "C3 v2 forward-parity contract failed: {parity:?}"
         );
 
-        let arm_results = C3V2Arm::ALL
-            .into_iter()
+        let arm_results = active_arms
+            .iter()
+            .copied()
             .map(|arm| {
                 let d_star = depth_results
                     .iter()
@@ -335,6 +340,10 @@ struct C3ProductionGraph {
 
 impl C3ProductionGraph {
     fn new(config: &C3V2Config, seed: u64, depth: usize) -> Self {
+        Self::new_for_arm(config, seed, depth, C3V2Arm::Dfa)
+    }
+
+    fn new_for_arm(config: &C3V2Config, seed: u64, depth: usize, arm: C3V2Arm) -> Self {
         let n_sources_per_layer = config.n_states * config.n_operations;
         let layer_stride = n_sources_per_layer + config.n_states;
         let n_cells = depth * layer_stride;
@@ -359,8 +368,21 @@ impl C3ProductionGraph {
         let initial_weight_fingerprint = fingerprint_weights(&weights);
         let mut engine = Engine::with_cells(n_cells);
         engine.set_connectivity(conn, weights);
+        let elig_mode = match arm {
+            C3V2Arm::DfaDualElig => EligibilityMode::Dual {
+                tau_fast: 10.0,
+                tau_slow: 80.0,
+                alpha: 0.5,
+            },
+            C3V2Arm::DfaSurrogateElig => EligibilityMode::Surrogate { beta: 2.0 },
+            C3V2Arm::DfaPlateauElig => EligibilityMode::PlateauGated {
+                plateau_threshold: PLATEAU_THRESHOLD,
+            },
+            _ => EligibilityMode::Standard,
+        };
         Self {
-            learner: ThreeFactor::new(config.eta, config.lambda, config.tau_e),
+            learner: ThreeFactor::new(config.eta, config.lambda, config.tau_e)
+                .with_eligibility_mode(elig_mode),
             feedback: FixedRandomFeedback::new(n_cells, config.n_states, seed ^ 0xDFA0_C3F2),
             baseline: RunningMeanBaseline::new(),
             engine,
@@ -383,10 +405,20 @@ impl C3ProductionGraph {
     }
 
     fn forward(&mut self, example: &CreditDepthExample) -> DepthTrace {
+        self.forward_for_arm(example, C3V2Arm::Dfa, false)
+    }
+
+    fn forward_for_arm(
+        &mut self,
+        example: &CreditDepthExample,
+        arm: C3V2Arm,
+        train: bool,
+    ) -> DepthTrace {
         let saved: Vec<Cell> = self.engine.cells().to_vec();
         let mut state = example.start;
         let mut layers = Vec::with_capacity(self.depth);
         let mut at = self.t_cursor;
+        let mut credited_losers = 0u64;
         for (layer, &operation) in example.operations.iter().enumerate() {
             let source = self.source(layer, state, operation);
             let outputs: Vec<_> = (0..self.n_states)
@@ -405,21 +437,80 @@ impl C3ProductionGraph {
                     (output, self.engine.cell(output).v)
                 })
                 .collect();
-            let winner = k_wta(&scores, 1)[0];
+            let (winner, st_soft_weights) = if arm == C3V2Arm::DfaStraightThrough {
+                let (hard, soft_w) = k_wta_straight_through(&scores, 1, 1.0);
+                (hard[0], Some(soft_w))
+            } else {
+                (k_wta(&scores, 1)[0], None)
+            };
             let predicted_next =
                 (winner as usize) - (layer * self.layer_stride + self.n_states * self.n_operations);
             let true_next = true_transition(state, operation, self.n_states);
+            if matches!(
+                self.learner.eligibility_mode(),
+                EligibilityMode::Surrogate { .. }
+            ) {
+                for &output in &outputs {
+                    let v = self.engine.cell(output).v;
+                    let theta = saved[output as usize].theta;
+                    self.learner.record_pre_reset_soma(output, v, theta);
+                }
+            }
             for &output in &outputs {
                 self.engine.cell_mut(output).v = 0.0;
             }
             let winner_at = score_at + 1;
             self.engine.force_spike(winner, winner_at);
+            if train {
+                if arm == C3V2Arm::DfaMarginCredit {
+                    let v_boundary = boundary_below(&scores, &[winner]);
+                    let v_top = scores
+                        .iter()
+                        .map(|&(_, v)| v)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let sigma = 0.5 * (v_top - v_boundary);
+                    let candidates: Vec<CandidateSpike> = scores
+                        .iter()
+                        .copied()
+                        .filter(|&(cell, _)| cell != winner)
+                        .filter_map(|(cell, v)| {
+                            let scale = if sigma.is_finite() && sigma > 0.0 {
+                                margin_weight(v, v_boundary, sigma)
+                            } else {
+                                1.0
+                            };
+                            (scale.is_finite() && scale > 0.0).then_some(CandidateSpike {
+                                cell,
+                                t: winner_at,
+                                scale,
+                            })
+                        })
+                        .collect();
+                    credited_losers = credited_losers
+                        .saturating_add(self.learner.queue_candidate_spikes(candidates) as u64);
+                } else if let Some(ref soft_w) = st_soft_weights {
+                    let candidates = soft_w
+                        .iter()
+                        .copied()
+                        .filter(|&(cell, w)| cell != winner && w.is_finite() && w > 0.0)
+                        .map(|(cell, scale)| CandidateSpike {
+                            cell,
+                            t: winner_at,
+                            scale,
+                        });
+                    credited_losers = credited_losers
+                        .saturating_add(self.learner.queue_candidate_spikes(candidates) as u64);
+                }
+            }
             let _ = self.engine.step_until(winner_at + 1);
             layers.push(LayerTrace {
                 layer,
                 operation,
                 source,
                 scores: scores.iter().map(|(_, score)| *score).collect(),
+                cell_scores: scores,
+                winner,
+                st_soft_weights,
                 predicted_next,
                 true_next,
             });
@@ -431,6 +522,7 @@ impl C3ProductionGraph {
             prediction: state,
             layers,
             saved_cells: saved,
+            credited_losers,
         }
     }
 
@@ -460,11 +552,52 @@ impl C3ProductionGraph {
                         .learner
                         .update_with_credit_counted(&mut self.engine, &signal);
                 }
-                C3V2Arm::Dfa => {
+                C3V2Arm::Dfa
+                | C3V2Arm::DfaDualElig
+                | C3V2Arm::DfaSurrogateElig
+                | C3V2Arm::DfaPlateauElig => {
                     let signal = self.dfa_credit(&trace);
                     applications = self
                         .learner
                         .update_with_credit_counted(&mut self.engine, &signal);
+                }
+                C3V2Arm::DfaMarginCredit => {
+                    let base = self.dfa_credit(&trace);
+                    let mut margin = MarginScaledCredit::new(base, self.engine.num_cells());
+                    let mut all_scores = Vec::new();
+                    let mut all_winners = Vec::new();
+                    for layer in &trace.layers {
+                        all_scores.extend_from_slice(&layer.cell_scores);
+                        all_winners.push(layer.winner);
+                    }
+                    let v_boundary = boundary_below(&all_scores, &all_winners);
+                    let v_top = all_scores
+                        .iter()
+                        .map(|&(_, v)| v)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let sigma = 0.5 * (v_top - v_boundary);
+                    margin.update_margins_for(&all_scores, v_boundary, sigma);
+                    applications = self
+                        .learner
+                        .update_with_credit_counted(&mut self.engine, &margin);
+                }
+                C3V2Arm::DfaStraightThrough => {
+                    let base = self.dfa_credit(&trace);
+                    let n_cells = self.engine.num_cells();
+                    let mut scaled = PostSynapticCredit::zeros(n_cells);
+                    for cell in 0..n_cells as CellId {
+                        scaled.set(cell, base.for_post(cell));
+                    }
+                    for layer in &trace.layers {
+                        if let Some(ref soft_w) = layer.st_soft_weights {
+                            for &(cell, w) in soft_w {
+                                scaled.set(cell, base.for_post(cell) * w);
+                            }
+                        }
+                    }
+                    applications = self
+                        .learner
+                        .update_with_credit_counted(&mut self.engine, &scaled);
                 }
                 C3V2Arm::MatchedGradient => {
                     // Consume the shared forward spikes. Supervised target
@@ -569,6 +702,9 @@ struct LayerTrace {
     operation: usize,
     source: CellId,
     scores: Vec<f32>,
+    cell_scores: Vec<(CellId, f32)>,
+    winner: CellId,
+    st_soft_weights: Option<Vec<(CellId, f32)>>,
     predicted_next: usize,
     true_next: usize,
 }
@@ -579,6 +715,7 @@ struct DepthTrace {
     prediction: usize,
     layers: Vec<LayerTrace>,
     saved_cells: Vec<Cell>,
+    credited_losers: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -609,6 +746,12 @@ impl From<&DepthTrace> for DepthSignature {
 struct ArmOutcome {
     accuracy: f32,
     test_weights_unchanged: bool,
+    #[allow(dead_code)]
+    activity_sparsity: f32,
+    #[allow(dead_code)]
+    readout_audit: ReadoutAudit,
+    #[allow(dead_code)]
+    credited_losers: u64,
 }
 
 fn run_arm(
@@ -618,22 +761,45 @@ fn run_arm(
     split: &FrozenDepthSplit,
     arm: C3V2Arm,
 ) -> ArmOutcome {
-    let mut graph = C3ProductionGraph::new(config, seed, depth);
+    let mut graph = C3ProductionGraph::new_for_arm(config, seed, depth, arm);
+    let mut credited_losers = 0u64;
     for example in &split.train {
-        let trace = graph.forward(example);
+        let trace = graph.forward_for_arm(example, arm, true);
+        credited_losers = credited_losers.saturating_add(trace.credited_losers);
         let _ = graph.learn_and_finish(trace, arm, true);
+    }
+    if matches!(arm, C3V2Arm::DfaMarginCredit | C3V2Arm::DfaStraightThrough)
+        && !split.train.is_empty()
+    {
+        assert!(
+            credited_losers > 0,
+            "C3 v2 arm {} refused silent zero-update run (credited_losers == 0)",
+            arm.as_str()
+        );
     }
     let before_test = fingerprint_weights(&graph.engine.edge_w);
     let mut correct = 0usize;
+    let mut predictions = Vec::with_capacity(split.test.len());
+    let mut labels = Vec::with_capacity(split.test.len());
     for example in &split.test {
-        let trace = graph.forward(example);
+        let trace = graph.forward_for_arm(example, arm, false);
         correct += usize::from(trace.prediction == example.target);
+        predictions.push(trace.prediction);
+        labels.push(example.target);
         let _ = graph.learn_and_finish(trace, arm, false);
     }
     let after_test = fingerprint_weights(&graph.engine.edge_w);
+    let half = (config.n_states / 2).max(1);
+    let pred_bits: Vec<bool> = predictions.iter().map(|&p| p >= half).collect();
+    let label_bits: Vec<bool> = labels.iter().map(|&l| l >= half).collect();
+    let readout_audit = ReadoutAudit::new(&pred_bits, &label_bits, None);
+    let activity_sparsity = 1.0 / config.n_states.max(1) as f32;
     ArmOutcome {
         accuracy: correct as f32 / split.test.len().max(1) as f32,
         test_weights_unchanged: before_test == after_test,
+        activity_sparsity,
+        readout_audit,
+        credited_losers,
     }
 }
 
@@ -814,5 +980,26 @@ mod tests {
         let seed = config.seeds()[0];
         let split = FrozenDepthSplit::new(&config, seed, 2);
         assert!(parity_probe(&config, seed, 2, &split).target_independent_forward);
+    }
+
+    #[test]
+    fn ablation_matrix_executes_all_arms_with_parity_and_nonzero_loser_credit() {
+        let mut config = C3V2Config::ablation_quick();
+        config.kill_gate_override = true;
+        config.n_seeds = 1;
+        config.max_depth = 2;
+        config.n_train = 16;
+        config.n_test = 8;
+        let mut runner = C3V2Runner::new();
+        let report = runner.run(&config);
+        assert!(report.parity.all_pass());
+        assert_eq!(
+            report.depth_results.len(),
+            2 * C3V2Arm::ALL_WITH_ABLATIONS.len()
+        );
+        for arm in C3V2Arm::ABLATION_ARMS {
+            let res = report.arm_result(arm);
+            assert!(res.config_hash.contains(arm.as_str()));
+        }
     }
 }

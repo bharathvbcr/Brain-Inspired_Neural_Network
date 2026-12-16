@@ -1,11 +1,18 @@
-//! Track B — Low-Cost Rescue Experiments binary.
+//! Track B — Low-Cost Rescue Experiments binary (dense matched substrate).
 //!
-//! Preregistered evaluation of Track B low-cost rescue arms:
+//! Preregistered evaluation of Track B dense-matched low-cost rescue arms:
 //! - E1.1: Continuous RPE Critic broadcast (`MatchedRlRpe`)
 //! - E1.3: Online Learned Feedback alignment matrix (`MatchedRlLearnedFb`)
-//! - E4.2: Surrogate-weighted eligibility trace evaluation (`SurrogateEligibility`)
 //!
-//! Contrasts: Matched RL-Flat (baseline ±1 broadcast), Matched REINFORCE×B_i, Matched Gradient ceiling.
+//! Note on E4.2 (`SurrogateEligibility`): `SurrogateEligibility` operates on
+//! event-driven spike timing and pre-reset somatic membrane proximity on the
+//! live spiking `Engine` + `ThreeFactor` substrate, so E4.2 is evaluated in the
+//! spiking ablation matrix (`binn-lab --bin eligibility-ablation-matrix`, plus
+//! C1 `--elig-surrogate` and C3-v2 `dfa-surrogate-eligibility`) rather than on
+//! this dense matched harness.
+//!
+//! Contrasts: Matched RL-Flat (baseline ±1 broadcast), Matched RL-Graded,
+//! Matched REINFORCE×B_i, Matched Gradient ceiling.
 //! Isolated from canonical kill-gates.
 
 use std::env;

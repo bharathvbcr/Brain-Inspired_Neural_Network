@@ -46,6 +46,7 @@ pub mod runner_r2;
 pub mod runner_r2_credit;
 pub mod runner_rl_match;
 pub mod runner_shd_cal;
+pub mod runner_temporal_ablation;
 pub mod shd_cal_config;
 pub mod shd_dense;
 pub mod shd_sweep_runner;
@@ -190,6 +191,11 @@ pub use runner_r2_credit::{
 };
 pub use runner_rl_match::{RlMatchReport, RlMatchRunner, RlMatchSeedResult};
 pub use runner_shd_cal::{ShdCalReport, ShdCalRunner, ShdCalSeedResult};
+pub use runner_temporal_ablation::{
+    run_temporal_ablation_matrix, TemporalAblationArm, TemporalAblationArmReport,
+    TemporalAblationConfig, TemporalAblationReport, TEMPORAL_ABLATION_HASH_PREFIX,
+    TEMPORAL_ABLATION_PROTOCOL_VERSION,
+};
 pub use shd_cal_config::{
     ShdCalConfig, C1_SHD_CAL_CHANCE, C1_SHD_CAL_EXPERIMENT, C1_SHD_CAL_HASH_PREFIX,
     C1_SHD_CAL_HIDDEN256_SCIENTIFIC_HASH, C1_SHD_CAL_PROTOCOL_VERSION,
