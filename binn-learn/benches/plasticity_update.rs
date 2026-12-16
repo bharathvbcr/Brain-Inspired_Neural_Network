@@ -5,9 +5,10 @@ use binn_engine::Engine;
 use binn_learn::three_factor::{coincidence_engine, run_coincidence_trial};
 use binn_learn::{
     shd_matched_forward_arm_tau, shd_matched_loss_only_and_gradient_arm_tau_with_workspace,
-    AttentionConfig, AttentionParams, Learner, MatchedArm, MatchedShdSample, Modulators,
-    ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights, ShdArmWorkspace,
-    ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor, MATCHED_PHYSICAL_TAU_MS,
+    AttentionConfig, AttentionParams, CandidateSpike, Learner, MatchedArm, MatchedShdSample,
+    Modulators, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdArmWeightLayout, ShdArmWeights,
+    ShdArmWorkspace, ShdDfa, ShdExample, ShdMatchedWeights, ShdTrainConfig, ThreeFactor,
+    MATCHED_PHYSICAL_TAU_MS,
 };
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
@@ -59,6 +60,44 @@ fn plasticity_update(c: &mut Criterion) {
             sparse_learner.update(&mut sparse_engine, Modulators::reward(1.0));
             tick += 5;
             black_box(sparse_engine.edge_w[0]);
+        });
+    });
+
+    let mut bounded_engine = build_sparse_engine(1024, 64);
+    let mut bounded_learner = ThreeFactor::new(0.05, 1e-2, 40.0).with_weight_bounds(0.01, 0.50);
+    let mut bounded_tick = 10u64;
+    group.bench_function("n1024_nnz64k_1pct_active_bounded", |b| {
+        b.iter(|| {
+            for k in 0..10u32 {
+                let cell = ((bounded_tick as u32).wrapping_mul(37).wrapping_add(k * 97)) & 1023;
+                bounded_engine.inject_weighted(cell, 0, bounded_tick, 2.0);
+            }
+            bounded_engine.step_until(bounded_tick + 2);
+            bounded_learner.update(&mut bounded_engine, Modulators::reward(1.0));
+            bounded_tick += 5;
+            black_box(bounded_engine.edge_w[0]);
+        });
+    });
+
+    let mut cf_engine = build_sparse_engine(1024, 64);
+    let mut cf_learner = ThreeFactor::new(0.05, 1e-2, 40.0).with_weight_bounds(0.01, 0.50);
+    let mut cf_tick = 10u64;
+    group.bench_function("n1024_nnz64k_1pct_active_bounded_counterfactual", |b| {
+        b.iter(|| {
+            for k in 0..10u32 {
+                let cell = ((cf_tick as u32).wrapping_mul(37).wrapping_add(k * 97)) & 1023;
+                cf_engine.inject_weighted(cell, 0, cf_tick, 2.0);
+            }
+            cf_engine.step_until(cf_tick + 2);
+            let candidates = (0..4u32).map(|k| CandidateSpike {
+                cell: ((cf_tick as u32).wrapping_mul(53).wrapping_add(k * 29)) & 1023,
+                t: cf_tick + 2,
+                scale: 0.25,
+            });
+            let _ = cf_learner.queue_candidate_spikes(candidates);
+            cf_learner.update(&mut cf_engine, Modulators::reward(1.0));
+            cf_tick += 5;
+            black_box(cf_engine.edge_w[0]);
         });
     });
     group.finish();

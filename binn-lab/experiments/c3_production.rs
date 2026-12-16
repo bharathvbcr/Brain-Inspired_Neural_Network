@@ -10,6 +10,7 @@ use binn_lab::{C3BpttArm, C3BpttConfig, C3BpttRunner, C3V2Arm, C3V2Config, C3V2R
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut quick = false;
+    let mut stabilized = false;
     let mut enabled = false;
     let mut bptt_reference = false;
     let mut hash: Option<String> = None;
@@ -19,6 +20,7 @@ fn main() -> ExitCode {
     while i < args.len() {
         match args[i].as_str() {
             "--quick" => quick = true,
+            "--stabilized" => stabilized = true,
             "--list-hashes" => list_hashes = true,
             "--enable-c3-v2" => enabled = true,
             "--bptt-reference" => bptt_reference = true,
@@ -81,13 +83,19 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         for preset in C3V2Config::known_presets() {
+            let family = if preset.is_stabilized() {
+                " [stabilized]"
+            } else {
+                ""
+            };
             println!(
-                "{}",
+                "{}{}",
                 if preset.quick {
                     "PILOT/development"
                 } else {
                     "SCIENTIFIC/held-out"
-                }
+                },
+                family
             );
             for arm in C3V2Arm::ALL {
                 println!("  {} {}", arm.as_str(), preset.hash_string_for_arm(arm));
@@ -123,6 +131,10 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    } else if stabilized && quick {
+        (C3V2Config::stabilized_quick(), None)
+    } else if stabilized {
+        (C3V2Config::stabilized_scientific(), None)
     } else if quick {
         (C3V2Config::quick(), None)
     } else {
@@ -155,10 +167,11 @@ fn main() -> ExitCode {
     let report = runner.run(&config);
     let markdown = C3V2Runner::render_markdown(&report, &config);
     let out_path = out.unwrap_or_else(|| {
-        PathBuf::from(if config.quick {
-            "results/c3_v2_production_quick.md"
-        } else {
-            "results/c3_v2_production.md"
+        PathBuf::from(match (config.is_stabilized(), config.quick) {
+            (true, true) => "results/c3_v2_stabilized_quick.md",
+            (true, false) => "results/c3_v2_stabilized.md",
+            (false, true) => "results/c3_v2_production_quick.md",
+            (false, false) => "results/c3_v2_production.md",
         })
     });
     if let Some(parent) = out_path.parent() {
@@ -285,10 +298,12 @@ fn env_override() -> bool {
 
 fn print_help() {
     eprintln!(
-        "Usage: c3-production --enable-c3-v2 [--quick] [--bptt-reference] [--config-hash HASH] [--out PATH]\n\
+        "Usage: c3-production --enable-c3-v2 [--stabilized] [--quick] [--bptt-reference] [--config-hash HASH] [--out PATH]\n\
          c3-production --list-hashes\n\
          \n\
          Runs C3 v2 on the production event engine and ThreeFactor eligibility.\n\
+         `--stabilized` selects the stabilized three-factor preset (centered RPE,\n\
+         bounded weights, depth-scaled tau_e, and counterfactual candidate spikes).\n\
          `--bptt-reference` selects the separate real SuperSpike BPTT family\n\
          (`c3-bptt-*`). C3 v1 remains a separate tabular proxy. `--quick` is PILOT only."
     );

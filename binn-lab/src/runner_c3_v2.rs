@@ -7,15 +7,17 @@
 
 use std::collections::BTreeMap;
 
-use binn_areas::k_wta;
+use binn_areas::{boundary_below, k_wta};
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{draw_example, true_transition, CreditDepthExample};
 use binn_engine::{Cell, CellId, Engine, K};
 use binn_learn::{
-    FixedRandomFeedback, Modulators, PostSynapticCredit, RunningMeanBaseline, ThreeFactor,
+    margin_weight, CandidateSpike, FixedRandomFeedback, Modulators, PostSynapticCredit,
+    RunningMeanBaseline, ThreeFactor,
 };
 
 use crate::c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_PROTOCOL_VERSION};
+use crate::config::CounterfactualCredit;
 use crate::runner::{clear_eligibility, mean_var};
 
 pub const C3_V2_MATCHED_GRADIENT_REFERENCE: &str =
@@ -27,7 +29,12 @@ pub struct C3V2DepthResult {
     pub depth: usize,
     pub mean_accuracy: f32,
     pub variance_accuracy: f32,
+    pub min_accuracy: f32,
+    pub max_accuracy: f32,
+    pub mean_activity_sparsity: f32,
+    pub layer_activity_sparsity: Vec<f32>,
     pub seed_accuracies: Vec<f32>,
+    pub seed_weight_fingerprints: Vec<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -128,7 +135,7 @@ impl C3V2Runner {
         };
 
         for depth in config.min_depth..=config.max_depth {
-            let mut per_arm: BTreeMap<&'static str, Vec<f32>> = C3V2Arm::ALL
+            let mut per_arm: BTreeMap<&'static str, Vec<ArmOutcome>> = C3V2Arm::ALL
                 .into_iter()
                 .map(|arm| (arm.as_str(), Vec::with_capacity(config.n_seeds)))
                 .collect();
@@ -142,18 +149,42 @@ impl C3V2Runner {
                     per_arm
                         .get_mut(arm.as_str())
                         .expect("arm accumulator")
-                        .push(outcome.accuracy);
+                        .push(outcome);
                 }
             }
             for arm in C3V2Arm::ALL {
-                let values = per_arm.remove(arm.as_str()).expect("arm values");
+                let outcomes = per_arm.remove(arm.as_str()).expect("arm outcomes");
+                let values: Vec<f32> = outcomes.iter().map(|o| o.accuracy).collect();
                 let (mean_accuracy, variance_accuracy) = mean_var(&values);
+                let min_accuracy = values.iter().copied().fold(f32::INFINITY, f32::min);
+                let max_accuracy = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut layer_activity_sparsity = vec![0.0f32; depth];
+                for o in &outcomes {
+                    for (layer, &frac) in o.layer_activity_sparsity.iter().enumerate() {
+                        layer_activity_sparsity[layer] += frac;
+                    }
+                }
+                let n_outcomes = outcomes.len().max(1) as f32;
+                for frac in &mut layer_activity_sparsity {
+                    *frac /= n_outcomes;
+                }
+                let mean_activity_sparsity = layer_activity_sparsity.iter().sum::<f32>()
+                    / layer_activity_sparsity.len().max(1) as f32;
+                let seed_weight_fingerprints = outcomes
+                    .iter()
+                    .map(|o| o.final_weight_fingerprint)
+                    .collect();
                 depth_results.push(C3V2DepthResult {
                     arm,
                     depth,
                     mean_accuracy,
                     variance_accuracy,
+                    min_accuracy,
+                    max_accuracy,
+                    mean_activity_sparsity,
+                    layer_activity_sparsity,
                     seed_accuracies: values,
+                    seed_weight_fingerprints,
                 });
             }
         }
@@ -238,14 +269,22 @@ impl C3V2Runner {
         }
 
         md.push_str("\n## Accuracy by depth\n\n");
-        md.push_str("| depth | arm | mean | variance |\n|---:|---|---:|---:|\n");
+        md.push_str(
+            "| depth | arm | mean | variance | min | max | spread | activity_sparsity |\n\
+             |---:|---|---:|---:|---:|---:|---:|---:|\n",
+        );
         for result in &report.depth_results {
+            let spread = result.max_accuracy - result.min_accuracy;
             md.push_str(&format!(
-                "| {} | `{}` | {:.4} | {:.6} |\n",
+                "| {} | `{}` | {:.4} | {:.6} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
                 result.depth,
                 result.arm.as_str(),
                 result.mean_accuracy,
-                result.variance_accuracy
+                result.variance_accuracy,
+                result.min_accuracy,
+                result.max_accuracy,
+                spread,
+                result.mean_activity_sparsity
             ));
         }
 
@@ -324,6 +363,7 @@ struct C3ProductionGraph {
     learner: ThreeFactor,
     feedback: FixedRandomFeedback,
     baseline: RunningMeanBaseline,
+    counterfactual: Option<CounterfactualCredit>,
     depth: usize,
     n_states: usize,
     n_operations: usize,
@@ -334,7 +374,7 @@ struct C3ProductionGraph {
 }
 
 impl C3ProductionGraph {
-    fn new(config: &C3V2Config, seed: u64, depth: usize) -> Self {
+    fn new(config: &C3V2Config, seed: u64, depth: usize, arm: C3V2Arm) -> Self {
         let n_sources_per_layer = config.n_states * config.n_operations;
         let layer_stride = n_sources_per_layer + config.n_states;
         let n_cells = depth * layer_stride;
@@ -359,10 +399,32 @@ impl C3ProductionGraph {
         let initial_weight_fingerprint = fingerprint_weights(&weights);
         let mut engine = Engine::with_cells(n_cells);
         engine.set_connectivity(conn, weights);
+        let is_stabilized_arm = arm == C3V2Arm::StabilizedThreeFactor && config.is_stabilized();
+        let effective_tau_e = if is_stabilized_arm {
+            config.effective_tau_e(depth)
+        } else {
+            config.tau_e
+        };
+        let effective_lambda = if is_stabilized_arm || !config.is_stabilized() {
+            config.lambda
+        } else {
+            0.0
+        };
+        let mut learner = ThreeFactor::new(config.eta, effective_lambda, effective_tau_e);
+        if is_stabilized_arm {
+            if let Some((w_min, w_max)) = config.weight_bounds {
+                learner = learner.with_weight_bounds(w_min, w_max);
+            }
+        }
         Self {
-            learner: ThreeFactor::new(config.eta, config.lambda, config.tau_e),
+            learner,
             feedback: FixedRandomFeedback::new(n_cells, config.n_states, seed ^ 0xDFA0_C3F2),
             baseline: RunningMeanBaseline::new(),
+            counterfactual: if is_stabilized_arm {
+                config.counterfactual
+            } else {
+                None
+            },
             engine,
             depth,
             n_states: config.n_states,
@@ -382,7 +444,7 @@ impl C3ProductionGraph {
         (layer * self.layer_stride + self.n_states * self.n_operations + state) as CellId
     }
 
-    fn forward(&mut self, example: &CreditDepthExample) -> DepthTrace {
+    fn forward(&mut self, example: &CreditDepthExample, queue_candidates: bool) -> DepthTrace {
         let saved: Vec<Cell> = self.engine.cells().to_vec();
         let mut state = example.start;
         let mut layers = Vec::with_capacity(self.depth);
@@ -405,7 +467,8 @@ impl C3ProductionGraph {
                     (output, self.engine.cell(output).v)
                 })
                 .collect();
-            let winner = k_wta(&scores, 1)[0];
+            let winners = k_wta(&scores, 1);
+            let winner = winners[0];
             let predicted_next =
                 (winner as usize) - (layer * self.layer_stride + self.n_states * self.n_operations);
             let true_next = true_transition(state, operation, self.n_states);
@@ -414,6 +477,12 @@ impl C3ProductionGraph {
             }
             let winner_at = score_at + 1;
             self.engine.force_spike(winner, winner_at);
+            if queue_candidates {
+                if let Some(cf) = self.counterfactual {
+                    let candidates = counterfactual_candidates(&scores, &winners, winner_at, cf);
+                    let _ = self.learner.queue_candidate_spikes(candidates);
+                }
+            }
             let _ = self.engine.step_until(winner_at + 1);
             layers.push(LayerTrace {
                 layer,
@@ -422,6 +491,7 @@ impl C3ProductionGraph {
                 scores: scores.iter().map(|(_, score)| *score).collect(),
                 predicted_next,
                 true_next,
+                active_winner_fraction: winners.len() as f32 / outputs.len().max(1) as f32,
             });
             state = predicted_next;
             at = winner_at + 3;
@@ -448,7 +518,7 @@ impl C3ProductionGraph {
                         .learner
                         .update_counted(&mut self.engine, Modulators::reward(reward));
                 }
-                C3V2Arm::Rpe => {
+                C3V2Arm::Rpe | C3V2Arm::StabilizedThreeFactor => {
                     let advantage = self.baseline.advantage_and_observe(reward);
                     applications = self
                         .learner
@@ -497,6 +567,9 @@ impl C3ProductionGraph {
                 self.learner.observe_spikes(&mut self.engine);
             }
             clear_eligibility(&mut self.engine);
+            if arm == C3V2Arm::StabilizedThreeFactor {
+                self.learner.reset_pairing_state();
+            }
         }
 
         self.reset_dynamic_state(&trace.saved_cells);
@@ -571,6 +644,7 @@ struct LayerTrace {
     scores: Vec<f32>,
     predicted_next: usize,
     true_next: usize,
+    active_winner_fraction: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -609,6 +683,53 @@ impl From<&DepthTrace> for DepthSignature {
 struct ArmOutcome {
     accuracy: f32,
     test_weights_unchanged: bool,
+    layer_activity_sparsity: Vec<f32>,
+    final_weight_fingerprint: u64,
+}
+
+fn counterfactual_candidates(
+    scores: &[(CellId, f32)],
+    winners: &[CellId],
+    winner_at: Tick,
+    cf: CounterfactualCredit,
+) -> Vec<CandidateSpike> {
+    let v_boundary = boundary_below(scores, winners);
+    if !v_boundary.is_finite() {
+        return Vec::new();
+    }
+    let v_top = scores
+        .iter()
+        .filter(|(_, v)| v.is_finite())
+        .map(|&(_, v)| v)
+        .fold(f32::NEG_INFINITY, f32::max);
+
+    let sigma = cf.sigma_frac * (v_top - v_boundary);
+    if !sigma.is_finite() || sigma <= 0.0 {
+        return Vec::new();
+    }
+
+    let mut losers: Vec<(CellId, f32)> = scores
+        .iter()
+        .copied()
+        .filter(|(id, v)| v.is_finite() && !winners.contains(id))
+        .collect();
+    losers.sort_by(|a, b| match b.1.partial_cmp(&a.1) {
+        Some(ord) => ord.then_with(|| a.0.cmp(&b.0)),
+        None => a.0.cmp(&b.0),
+    });
+    losers.truncate(cf.max_candidates);
+
+    losers
+        .into_iter()
+        .filter_map(|(cell, v)| {
+            let scale = cf.lambda * margin_weight(v, v_boundary, sigma);
+            (scale.is_finite() && scale > 0.0).then_some(CandidateSpike {
+                cell,
+                t: winner_at,
+                scale,
+            })
+        })
+        .collect()
 }
 
 fn run_arm(
@@ -618,22 +739,34 @@ fn run_arm(
     split: &FrozenDepthSplit,
     arm: C3V2Arm,
 ) -> ArmOutcome {
-    let mut graph = C3ProductionGraph::new(config, seed, depth);
+    let mut graph = C3ProductionGraph::new(config, seed, depth, arm);
+    let queue_candidates = arm == C3V2Arm::StabilizedThreeFactor;
     for example in &split.train {
-        let trace = graph.forward(example);
+        let trace = graph.forward(example, queue_candidates);
         let _ = graph.learn_and_finish(trace, arm, true);
     }
     let before_test = fingerprint_weights(&graph.engine.edge_w);
     let mut correct = 0usize;
+    let mut layer_sparsity_sum = vec![0.0f32; depth];
     for example in &split.test {
-        let trace = graph.forward(example);
+        let trace = graph.forward(example, false);
+        for (layer, layer_trace) in trace.layers.iter().enumerate() {
+            layer_sparsity_sum[layer] += layer_trace.active_winner_fraction;
+        }
         correct += usize::from(trace.prediction == example.target);
         let _ = graph.learn_and_finish(trace, arm, false);
     }
     let after_test = fingerprint_weights(&graph.engine.edge_w);
+    let n_test = split.test.len().max(1) as f32;
+    let layer_activity_sparsity = layer_sparsity_sum
+        .into_iter()
+        .map(|sum| sum / n_test)
+        .collect();
     ArmOutcome {
-        accuracy: correct as f32 / split.test.len().max(1) as f32,
+        accuracy: correct as f32 / n_test,
         test_weights_unchanged: before_test == after_test,
+        layer_activity_sparsity,
+        final_weight_fingerprint: after_test,
     }
 }
 
@@ -646,18 +779,24 @@ fn parity_probe(
     let mut topologies = Vec::new();
     let mut weights = Vec::new();
     let mut signatures = Vec::new();
-    for _arm in C3V2Arm::ALL {
-        let mut graph = C3ProductionGraph::new(config, seed, depth);
+    for arm in C3V2Arm::ALL {
+        let mut graph = C3ProductionGraph::new(config, seed, depth, arm);
         topologies.push(graph.topology_fingerprint);
         weights.push(graph.initial_weight_fingerprint);
-        signatures.push(DepthSignature::from(&graph.forward(&split.train[0])));
+        let queue_candidates = arm == C3V2Arm::StabilizedThreeFactor;
+        signatures.push(DepthSignature::from(
+            &graph.forward(&split.train[0], queue_candidates),
+        ));
     }
     let mut alternate_target = split.train[0].clone();
     alternate_target.target = (alternate_target.target + 1) % config.n_states;
-    let mut original_graph = C3ProductionGraph::new(config, seed, depth);
-    let original_signature = DepthSignature::from(&original_graph.forward(&split.train[0]));
-    let mut alternate_graph = C3ProductionGraph::new(config, seed, depth);
-    let alternate_signature = DepthSignature::from(&alternate_graph.forward(&alternate_target));
+    let mut original_graph =
+        C3ProductionGraph::new(config, seed, depth, C3V2Arm::StabilizedThreeFactor);
+    let original_signature = DepthSignature::from(&original_graph.forward(&split.train[0], true));
+    let mut alternate_graph =
+        C3ProductionGraph::new(config, seed, depth, C3V2Arm::StabilizedThreeFactor);
+    let alternate_signature =
+        DepthSignature::from(&alternate_graph.forward(&alternate_target, true));
     C3V2ParityEvidence {
         topology_equal: all_equal(topologies),
         initialization_equal: all_equal(weights),
@@ -803,7 +942,7 @@ mod tests {
     #[test]
     fn output_mapping_is_layer_local() {
         let config = C3V2Config::quick();
-        let graph = C3ProductionGraph::new(&config, 7, 3);
+        let graph = C3ProductionGraph::new(&config, 7, 3, C3V2Arm::StabilizedThreeFactor);
         assert_ne!(graph.output(0, 0), graph.output(1, 0));
         assert_ne!(graph.source(0, 0, 0), graph.source(0, 0, 1));
     }
@@ -814,5 +953,54 @@ mod tests {
         let seed = config.seeds()[0];
         let split = FrozenDepthSplit::new(&config, seed, 2);
         assert!(parity_probe(&config, seed, 2, &split).target_independent_forward);
+    }
+
+    #[test]
+    fn stabilized_quick_passes_parity_and_logs_sparsity() {
+        let mut config = C3V2Config::stabilized_quick();
+        config.kill_gate_override = true;
+        config.n_seeds = 2;
+        config.max_depth = 2;
+        config.n_train = 24;
+        config.n_test = 12;
+        let mut runner = C3V2Runner::new();
+        let report = runner.run(&config);
+        assert_eq!(report.verdict, C3V2Verdict::Pilot);
+        assert!(report.parity.all_pass());
+        for result in &report.depth_results {
+            assert_eq!(result.layer_activity_sparsity.len(), result.depth);
+            assert!(result.mean_activity_sparsity > 0.0 && result.mean_activity_sparsity <= 0.25);
+            assert!(result.min_accuracy <= result.max_accuracy);
+        }
+        let md = C3V2Runner::render_markdown(&report, &config);
+        assert!(md.contains("activity_sparsity"));
+        assert!(md.contains("spread"));
+        assert!(md.contains("stabilized-three-factor"));
+    }
+
+    #[test]
+    fn stabilized_run_is_bit_deterministic() {
+        let mut config = C3V2Config::stabilized_quick();
+        config.kill_gate_override = true;
+        config.n_seeds = 2;
+        config.max_depth = 2;
+        config.n_train = 20;
+        config.n_test = 10;
+
+        let mut runner_a = C3V2Runner::new();
+        let mut runner_b = C3V2Runner::new();
+        let report_a = runner_a.run(&config);
+        let report_b = runner_b.run(&config);
+        assert_eq!(report_a, report_b);
+        for (a, b) in report_a
+            .depth_results
+            .iter()
+            .zip(report_b.depth_results.iter())
+        {
+            assert_eq!(a.seed_weight_fingerprints, b.seed_weight_fingerprints);
+            let bits_a: Vec<u32> = a.seed_accuracies.iter().map(|v| v.to_bits()).collect();
+            let bits_b: Vec<u32> = b.seed_accuracies.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(bits_a, bits_b);
+        }
     }
 }
