@@ -1116,11 +1116,10 @@ mod tests {
         let summary = learner.revoke_task(0);
         assert!(summary.episodes_revoked > 0);
         assert!(summary.synapses_modified > 0);
-        for row_col in 0..n_features {
+        for (row_col, &weight) in learner.slow_weights[..n_features].iter().enumerate() {
             assert!(
-                learner.slow_weights[row_col].abs() < 1e-5,
-                "revoked class 0 synapse {row_col} not rolled back: {}",
-                learner.slow_weights[row_col]
+                weight.abs() < 1e-5,
+                "revoked class 0 synapse {row_col} not rolled back: {weight}",
             );
         }
         for class in 1..n_classes {
