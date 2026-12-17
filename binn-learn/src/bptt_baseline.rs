@@ -131,6 +131,13 @@ impl BpttBaseline {
         }
     }
 
+    /// Read-only binary prediction and output probability for degeneracy auditing.
+    pub fn predict(&self, x1: &[f32; T], x2: &[f32; T]) -> (bool, f32) {
+        let (logit, _) = self.forward(x1, x2);
+        let p = sigmoid(logit);
+        (p >= 0.5, p)
+    }
+
     fn forward(&self, x1: &[f32; T], x2: &[f32; T]) -> (f32, ForwardCache) {
         let mut h = [0.0f32; H];
         let mut hs = [[0.0f32; H]; T];

@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use binn_data::WorkCounters;
+use binn_lab::guards::{ReadoutAudit, StimulusProbe};
 use binn_lab::runner::{freeze_trials, C1Report};
 use binn_lab::{C2Config, C2Runner, ConditionLabel, Config, Runner};
 use binn_learn::{BpttBaseline, GradientExample, MatchedGradient, REFERENCE_SEQUENCE_LEN};
@@ -350,6 +351,11 @@ fn main() -> ExitCode {
     // exact same 20 seeds and frozen splits as SoftHebb.
     let mut bptt_accs = Vec::with_capacity(c1_softhebb_cfg.n_seeds);
     let mut matched_grad_accs = Vec::with_capacity(c1_softhebb_cfg.n_seeds);
+    let mut bptt_preds = Vec::new();
+    let mut mg_preds = Vec::new();
+    let mut ref_truths = Vec::new();
+    let mut bptt_probe = StimulusProbe::new();
+    let mut mg_probe = StimulusProbe::new();
     // Match total exposure: warmup_epochs + 1 supervised epoch for local arm vs
     // equivalent compute budget on BPTT / MatchedGradient (capped at bptt_epochs).
     let mg_hidden = c1_softhebb_cfg.n_hidden;
@@ -371,7 +377,19 @@ fn main() -> ExitCode {
         );
         let mg_rep = mg.train_and_evaluate(mg_epochs, &train_ex, &test_ex);
         matched_grad_accs.push(mg_rep.accuracy);
+
+        for (x1, x2, y) in &test_ex {
+            let (bp_pred, bp_prob) = bptt.predict(x1, x2);
+            bptt_preds.push(bp_pred);
+            bptt_probe.observe_f32(&[bp_prob]);
+            let (mg_pred, mg_prob) = mg.predict(x1, x2);
+            mg_preds.push(mg_pred);
+            mg_probe.observe_f32(&[mg_prob]);
+            ref_truths.push(*y >= 0.5);
+        }
     }
+    let bptt_audit = ReadoutAudit::new(&bptt_preds, &ref_truths, Some(&bptt_probe));
+    let mg_audit = ReadoutAudit::new(&mg_preds, &ref_truths, Some(&mg_probe));
 
     println!("=== Phase 3: Full 10-seed C2 evaluation ===");
     let mut c2_softhebb_cfg = C2Config::c2_softhebb();
@@ -549,6 +567,11 @@ fn main() -> ExitCode {
         "| `MatchedGradient` (dense LIF BPTT) | {} | {mg_mean:.4} | {mg_std:.4} | {mg_lcb:.4} | — | — | 0 | — | — | — |\n\n",
         mg_hidden * mg_hidden + mg_hidden * 3 + 1
     ));
+
+    md.push_str("### Readout Degeneracy Audit (Gradient References, 20 Seeds Pooled)\n\n");
+    md.push_str(&format!("{}\n", ReadoutAudit::markdown_header()));
+    md.push_str(&format!("{}\n", bptt_audit.markdown_row("BpttBaseline")));
+    md.push_str(&format!("{}\n\n", mg_audit.markdown_row("MatchedGradient")));
 
     md.push_str("### C1 Per-Seed Results (20 Seeds)\n\n");
     md.push_str("| Seed | SoftHebb Acc | Hard k-WTA Acc | Soft k-WTA Acc | BpttBaseline | MatchedGradient | Activity Sparsity |\n");
