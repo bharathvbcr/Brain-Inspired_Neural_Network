@@ -160,6 +160,23 @@ pub const C1_K_ANNEAL_PROTOCOL_VERSION: u64 = 28;
 /// rung rather than a separate arm. Fresh hash; does **not** remassage v15.
 pub const C1_COUNTERFACTUAL_PROTOCOL_VERSION: u64 = 29;
 
+/// Dale's-law E/I interneurons + Vogels-Sprekeler iSTDP + slow homeostasis (protocol 30).
+///
+/// Replaces external `k_wta` / `soft_k_wta` sorting with local plastic inhibitory
+/// interneuron competition, Dale's-law sign clamping on `Engine` / `Synapses`,
+/// slow homeostatic threshold adaptation on `Cell`, and slow multiplicative
+/// afferent scaling on `ThreeFactor`. Fresh hash; does **not** alter v2–v29.
+pub const C1_EI_ISTDP_PROTOCOL_VERSION: u64 = 30;
+
+/// Default Vogels-Sprekeler iSTDP learning rate `η_i` for protocol 30.
+pub const C1_EI_DEFAULT_ETA_I: f32 = 0.02;
+/// Default target firing rate `ρ_0` / `target_rate` for protocol 30.
+pub const C1_EI_DEFAULT_TARGET_RATE: f32 = 0.025;
+/// Default slow homeostatic threshold time constant `τ_homeo` for protocol 30.
+pub const C1_EI_DEFAULT_TAU_HOMEO: f32 = 400.0;
+/// Default slow multiplicative afferent scaling rate `α_h` for protocol 30.
+pub const C1_EI_DEFAULT_ALPHA_H: f32 = 0.05;
+
 /// Anchor `λ_c` for protocol 29: a loser *at* the boundary is credited with the
 /// full eligibility a real spike would have written. Values above 1 would credit
 /// a cell that lost more than one that won, which the arm does not test.
@@ -237,6 +254,9 @@ pub const C1_K_ANNEAL_EXPERIMENT_PREFIX: &str = "c1-k-anneal";
 
 /// Experiment-name prefix that marks counterfactual eligibility × margin (v29).
 pub const C1_COUNTERFACTUAL_EXPERIMENT_PREFIX: &str = "c1-sfb-cf";
+
+/// Experiment-name prefix that marks Dale's-law E/I + iSTDP + homeostasis (v30).
+pub const C1_EI_ISTDP_EXPERIMENT_PREFIX: &str = "c1-ei-istdp";
 
 /// Resolved protocol-29 counterfactual-credit parameters.
 ///
@@ -339,6 +359,14 @@ pub struct Config {
     pub cf_sigma_frac: f32,
     /// Protocol 29 candidate budget as a multiple of `k_wta`.
     pub cf_candidate_multiple: usize,
+    /// Protocol 30 Vogels-Sprekeler iSTDP learning rate `η_i` (`0.0` when disabled).
+    pub ei_eta_i: f32,
+    /// Protocol 30 target firing rate `ρ_0` / `target_rate` (`0.0` when disabled).
+    pub ei_target_rate: f32,
+    /// Protocol 30 slow homeostatic time constant `τ_homeo` (`0.0` when disabled).
+    pub ei_tau_homeo: f32,
+    /// Protocol 30 slow multiplicative afferent scaling rate `α_h` (`0.0` when disabled).
+    pub ei_alpha_h: f32,
 }
 
 impl Config {
@@ -381,6 +409,10 @@ impl Config {
             cf_lambda: 0.0,
             cf_sigma_frac: 0.0,
             cf_candidate_multiple: 0,
+            ei_eta_i: 0.0,
+            ei_target_rate: 0.0,
+            ei_tau_homeo: 0.0,
+            ei_alpha_h: 0.0,
         }
     }
 
@@ -836,6 +868,34 @@ impl Config {
         c
     }
 
+    /// Protocol 30: Dale's-law E/I interneurons + Vogels-Sprekeler iSTDP + homeostasis (scientific).
+    pub fn c1_ei_istdp() -> Self {
+        let mut c = Self::c1_default();
+        c.experiment = C1_EI_ISTDP_EXPERIMENT_PREFIX.into();
+        c.ei_eta_i = C1_EI_DEFAULT_ETA_I;
+        c.ei_target_rate = C1_EI_DEFAULT_TARGET_RATE;
+        c.ei_tau_homeo = C1_EI_DEFAULT_TAU_HOMEO;
+        c.ei_alpha_h = C1_EI_DEFAULT_ALPHA_H;
+        c
+    }
+
+    /// Quick/PILOT for protocol 30.
+    pub fn c1_ei_istdp_quick() -> Self {
+        let mut c = Self::c1_quick();
+        c.experiment = C1_EI_ISTDP_EXPERIMENT_PREFIX.into();
+        c.ei_eta_i = C1_EI_DEFAULT_ETA_I;
+        c.ei_target_rate = C1_EI_DEFAULT_TARGET_RATE;
+        c.ei_tau_homeo = C1_EI_DEFAULT_TAU_HOMEO;
+        c.ei_alpha_h = C1_EI_DEFAULT_ALPHA_H;
+        c
+    }
+
+    /// True when this config selects the Dale's-law E/I + iSTDP + homeostasis arm (protocol 30).
+    #[inline]
+    pub fn is_ei_istdp_protocol(&self) -> bool {
+        self.experiment.starts_with(C1_EI_ISTDP_EXPERIMENT_PREFIX)
+    }
+
     /// True when this config is a Tier-B `c1-sens-*` sensitivity preset.
     #[inline]
     pub fn is_sensitivity_protocol(&self) -> bool {
@@ -1080,7 +1140,9 @@ impl Config {
     /// Protocol version mixed into [`Self::hash`].
     #[inline]
     pub fn protocol_version(&self) -> u64 {
-        if self.is_k_anneal_protocol() {
+        if self.is_ei_istdp_protocol() {
+            C1_EI_ISTDP_PROTOCOL_VERSION
+        } else if self.is_k_anneal_protocol() {
             C1_K_ANNEAL_PROTOCOL_VERSION
         } else if self.is_reinforce_fb_learned_protocol() {
             C1_RFB_LEARNED_PROTOCOL_VERSION
@@ -1186,6 +1248,8 @@ impl Config {
             // the one run that could not be reproduced from its own note.
             Self::c1_counterfactual().with_cf_lambda(0.0),
             Self::c1_counterfactual_quick().with_cf_lambda(0.0),
+            Self::c1_ei_istdp(),
+            Self::c1_ei_istdp_quick(),
         ]
     }
 
@@ -1255,6 +1319,14 @@ impl Config {
             mix(&mut h, self.cf_lambda.to_bits() as u64);
             mix(&mut h, self.cf_sigma_frac.to_bits() as u64);
             mix(&mut h, self.cf_candidate_multiple as u64);
+        }
+        // Protocol 30 E/I + iSTDP + homeostasis knobs: mix only when active so
+        // frozen v2–v29 hashes remain byte-for-byte identical.
+        if self.is_ei_istdp_protocol() {
+            mix(&mut h, self.ei_eta_i.to_bits() as u64);
+            mix(&mut h, self.ei_target_rate.to_bits() as u64);
+            mix(&mut h, self.ei_tau_homeo.to_bits() as u64);
+            mix(&mut h, self.ei_alpha_h.to_bits() as u64);
         }
         // Mac-probe geometry knobs: mix only when active so frozen C1 hashes stay.
         if self.is_mac_probe_geometry() {

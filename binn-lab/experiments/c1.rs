@@ -100,6 +100,7 @@ fn main() -> ExitCode {
     let mut structured_fb_cont = false;
     let mut counterfactual = false;
     let mut cf_lambda: Option<f32> = None;
+    let mut ei_istdp = false;
     let mut match_undertrain = false;
     let mut export_trace: Option<PathBuf> = None;
     let mut mac_probe = false;
@@ -177,6 +178,7 @@ fn main() -> ExitCode {
             }
             "--structured-fb-cont" | "--sfb-cont" | "--continuous-sfb" => structured_fb_cont = true,
             "--counterfactual" | "--sfb-cf" | "--cf" => counterfactual = true,
+            "--ei-istdp" | "--ei" => ei_istdp = true,
             "--cf-lambda" | "--lambda-c" => {
                 i += 1;
                 counterfactual = true;
@@ -1037,6 +1039,7 @@ fn main() -> ExitCode {
                     structured_fb_finth,
                     structured_fb_cont,
                     counterfactual,
+                    ei_istdp,
                     project,
                     spike_s,
                     spike,
@@ -1096,6 +1099,12 @@ fn main() -> ExitCode {
             Config::c1_structured_fb_epoch_quick()
         } else {
             Config::c1_structured_fb_epoch()
+        }
+    } else if ei_istdp {
+        if quick {
+            Config::c1_ei_istdp_quick()
+        } else {
+            Config::c1_ei_istdp()
         }
     } else if counterfactual {
         let base = if quick {
@@ -2406,6 +2415,7 @@ struct ProtocolFlags<'a> {
     structured_fb_finth: bool,
     structured_fb_cont: bool,
     counterfactual: bool,
+    ei_istdp: bool,
     project: bool,
     spike_s: bool,
     spike: bool,
@@ -2488,6 +2498,12 @@ fn validate_protocol_flag_hash(
         return Err(format!(
             "--counterfactual refuses non-c1-sfb-cf config-hash `{h}` — \
              use a counterfactual hash or omit --config-hash"
+        ));
+    }
+    if flags.ei_istdp && !c.is_ei_istdp_protocol() {
+        return Err(format!(
+            "--ei-istdp refuses non-c1-ei-istdp config-hash `{h}` — \
+             use an E/I iSTDP hash or omit --config-hash"
         ));
     }
     if flags.project && !c.is_project_protocol() {

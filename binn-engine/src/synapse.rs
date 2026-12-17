@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use binn_core::time::Tick;
 
+use crate::cell::CellSign;
+
 const DIRTY_MAX_DELAY: u64 = u64::MAX;
 
 /// Synaptic parameters (storage only; `Δw` is owned by L5).
@@ -75,6 +77,8 @@ pub struct Synapses {
     elig_floor_tick: Tick,
     cached_max_delay: AtomicU64,
     uniform_delay: Option<Tick>,
+    dales_law: bool,
+    pre_signs: Vec<CellSign>,
 }
 
 impl Default for Synapses {
@@ -90,6 +94,8 @@ impl Default for Synapses {
             elig_floor_tick: 0,
             cached_max_delay: AtomicU64::new(0),
             uniform_delay: None,
+            dales_law: false,
+            pre_signs: Vec::new(),
         }
     }
 }
@@ -106,6 +112,8 @@ impl Clone for Synapses {
             elig_floor_tick: self.elig_floor_tick,
             cached_max_delay: AtomicU64::new(self.cached_max_delay.load(Ordering::Relaxed)),
             uniform_delay: self.uniform_delay,
+            dales_law: self.dales_law,
+            pre_signs: self.pre_signs.clone(),
         }
     }
 }
@@ -337,10 +345,60 @@ impl Synapses {
     /// preserving cached delay summaries and `edge_w_synced`.
     #[inline]
     pub fn set_weight_keeping_delay(&mut self, id: usize, weight: f32) {
-        self.items.get_mut(id).expect("aligned synapse").weight = weight;
-        if !is_clean_finite_weight(weight) {
+        let clamped = self.clamp_weight_for_edge(id, weight);
+        self.items.get_mut(id).expect("aligned synapse").weight = clamped;
+        if !is_clean_finite_weight(clamped) {
             self.weights_clean_finite = false;
         }
+    }
+
+    /// Enable Dale's-law sign enforcement with one presynaptic [`CellSign`] per edge,
+    /// immediately clamping any existing stored weights to their sign bounds.
+    pub fn set_dales_signs(&mut self, pre_signs: Vec<CellSign>) {
+        assert_eq!(
+            pre_signs.len(),
+            self.items.len(),
+            "Dale's-law sign table ({}) must match synapse count ({})",
+            pre_signs.len(),
+            self.items.len()
+        );
+        let mut clean = true;
+        for (syn, &sign) in self.items.iter_mut().zip(&pre_signs) {
+            syn.weight = sign.clamp_weight(syn.weight);
+            if !is_clean_finite_weight(syn.weight) {
+                clean = false;
+            }
+        }
+        self.pre_signs = pre_signs;
+        self.dales_law = true;
+        self.weights_clean_finite = clean;
+    }
+
+    /// Disable Dale's-law sign enforcement and release the sign table.
+    pub fn clear_dales_law(&mut self) {
+        self.dales_law = false;
+        self.pre_signs.clear();
+    }
+
+    /// True when Dale's-law sign clamping is active on this table.
+    #[inline]
+    pub fn is_dales_law_enabled(&self) -> bool {
+        self.dales_law
+    }
+
+    /// Per-edge presynaptic signs (empty when Dale's law is disabled).
+    #[inline]
+    pub fn pre_signs(&self) -> &[CellSign] {
+        &self.pre_signs
+    }
+
+    /// Clamp `weight` according to edge `id`'s presynaptic sign when Dale's law is enabled.
+    #[inline]
+    pub fn clamp_weight_for_edge(&self, id: usize, weight: f32) -> f32 {
+        if !self.dales_law {
+            return weight;
+        }
+        self.pre_signs[id].clamp_weight(weight)
     }
 
     /// True when [`Synapse::weight`] has not been mutated through an unmirrored
@@ -436,6 +494,8 @@ impl Synapses {
         self.elig_dirty_flag.resize(weights.len(), 0);
         self.elig_all_dirty = false;
         self.elig_floor_tick = 0;
+        self.dales_law = false;
+        self.pre_signs.clear();
         if weights.is_empty() {
             self.cached_max_delay.store(0, Ordering::Relaxed);
             self.uniform_delay = None;
@@ -532,5 +592,31 @@ mod tests {
         s.flush_elig_floor_tick();
         assert_eq!(s.get(1).expect("syn 1").last_elig_update, 20);
         assert_eq!(s.get(3).expect("syn 3").last_elig_update, 20);
+    }
+
+    #[test]
+    fn dales_law_clamping_enforces_presynaptic_signs_and_preserves_disabled_fast_path() {
+        let mut s = Synapses::new();
+        s.rebuild_from_weights(&[-0.5, 0.4, 0.8, -0.2], 1);
+        assert!(!s.is_dales_law_enabled());
+        assert_eq!(s.clamp_weight_for_edge(0, -0.5), -0.5);
+        assert!(s.can_sparse_apply_weights());
+
+        s.set_dales_signs(vec![
+            CellSign::Excitatory,
+            CellSign::Inhibitory,
+            CellSign::Excitatory,
+            CellSign::Inhibitory,
+        ]);
+        assert!(s.is_dales_law_enabled());
+        assert_eq!(s.get(0).unwrap().weight, 0.0);
+        assert_eq!(s.get(1).unwrap().weight, 0.0);
+        assert_eq!(s.get(2).unwrap().weight, 0.8);
+        assert_eq!(s.get(3).unwrap().weight, -0.2);
+
+        s.set_weight_keeping_delay(2, -1.0);
+        s.set_weight_keeping_delay(3, 1.0);
+        assert_eq!(s.get(2).unwrap().weight, 0.0);
+        assert_eq!(s.get(3).unwrap().weight, 0.0);
     }
 }

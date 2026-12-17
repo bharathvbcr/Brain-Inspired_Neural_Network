@@ -58,7 +58,50 @@ pub trait Learner {
     fn update(&mut self, engine: &mut Engine, m: Modulators);
 }
 
-/// Online three-factor learner: eligibility × modulator − weight decay.
+/// Configuration for slow multiplicative afferent homeostatic synaptic scaling.
+///
+/// Applied on each plasticity update:
+/// ```text
+/// w_ij *= clamp(1.0 + alpha_h * (target_rate - rate_ema[j]), min_scale, max_scale)
+/// ```
+/// while respecting Dale's-law sign bounds when enabled on the engine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HomeostaticConfig {
+    /// Target postsynaptic firing rate `r_target` (spikes/tick).
+    pub target_rate: f32,
+    /// Homeostatic scaling rate `α_h` (small positive constant).
+    pub alpha_h: f32,
+    /// Lower clamp on multiplicative step factor (prevents sign flip or collapse).
+    pub min_scale: f32,
+    /// Upper clamp on multiplicative step factor (prevents single-step blowup).
+    pub max_scale: f32,
+    /// Upper bound on weight magnitude `|w_ij|`.
+    pub max_weight: f32,
+}
+
+impl HomeostaticConfig {
+    /// Construct a homeostatic scaling configuration with safe step bounds.
+    pub fn new(target_rate: f32, alpha_h: f32) -> Self {
+        assert!(
+            target_rate.is_finite() && target_rate >= 0.0,
+            "target_rate must be finite and non-negative (got {target_rate})"
+        );
+        assert!(
+            alpha_h.is_finite() && alpha_h >= 0.0,
+            "alpha_h must be finite and non-negative (got {alpha_h})"
+        );
+        Self {
+            target_rate,
+            alpha_h,
+            min_scale: 0.5,
+            max_scale: 1.5,
+            max_weight: 5.0,
+        }
+    }
+}
+
+/// Online three-factor learner: eligibility × modulator − weight decay, with
+/// optional slow multiplicative afferent homeostatic scaling.
 #[derive(Clone, Debug)]
 pub struct ThreeFactor {
     /// Learning rate `η`.
@@ -69,6 +112,7 @@ pub struct ThreeFactor {
     pub tau_e: f32,
     use_eligibility: bool,
     use_modulator: bool,
+    homeostasis: Option<HomeostaticConfig>,
     last_update: Tick,
     spike_cursor: usize,
     last_spike: Vec<Option<Tick>>,
@@ -86,11 +130,25 @@ impl ThreeFactor {
             tau_e,
             use_eligibility: true,
             use_modulator: true,
+            homeostasis: None,
             last_update: 0,
             spike_cursor: 0,
             last_spike: Vec::new(),
             pending_candidates: Vec::new(),
         }
+    }
+
+    /// Enable slow multiplicative afferent homeostatic synaptic scaling.
+    #[inline]
+    pub fn with_homeostasis(mut self, cfg: HomeostaticConfig) -> Self {
+        self.homeostasis = Some(cfg);
+        self
+    }
+
+    /// Borrow the active homeostatic scaling config, if any.
+    #[inline]
+    pub fn homeostasis(&self) -> Option<HomeostaticConfig> {
+        self.homeostasis
     }
 
     /// Ablation: ignore eligibility (`e ≡ 0`).
@@ -269,23 +327,77 @@ impl ThreeFactor {
 
     fn apply_weights<S: CreditSignal>(&self, engine: &mut Engine, signal: &S, now: Tick) -> u64 {
         let elig = Eligibility::new(self.tau_e);
-        let posts = &engine.conn.col;
-        let edge_w = &mut engine.edge_w;
-        assert_eq!(engine.syn.len(), edge_w.len());
-        assert_eq!(posts.len(), edge_w.len());
-        let n = edge_w.len() as u64;
-        let zero_elig_noop =
-            self.eta.is_finite() && (!self.use_modulator || signal.is_guaranteed_finite());
+        let dales_enabled = engine.is_dales_law_enabled();
+        let homeo = self.homeostasis;
 
-        if zero_elig_noop && engine.syn.can_sparse_apply_weights() {
-            engine.syn.apply_dirty_elig_weights(now, |i, syn| {
+        if homeo.is_none() && !dales_enabled {
+            let posts = &engine.conn.col;
+            let edge_w = &mut engine.edge_w;
+            assert_eq!(engine.syn.len(), edge_w.len());
+            assert_eq!(posts.len(), edge_w.len());
+            let n = edge_w.len() as u64;
+            let zero_elig_noop =
+                self.eta.is_finite() && (!self.use_modulator || signal.is_guaranteed_finite());
+
+            if zero_elig_noop && engine.syn.can_sparse_apply_weights() {
+                engine.syn.apply_dirty_elig_weights(now, |i, syn| {
+                    elig.decay_to(syn, now);
+                    let e = if self.use_eligibility {
+                        syn.eligibility
+                    } else {
+                        0.0
+                    };
+                    if e.to_bits() == 0
+                        && syn.weight.is_finite()
+                        && syn.weight.to_bits() != (-0.0f32).to_bits()
+                    {
+                        if edge_w[i].to_bits() != syn.weight.to_bits() {
+                            edge_w[i] = syn.weight;
+                        }
+                        return;
+                    }
+                    let decay_term = if e.abs() > 1e-8 {
+                        self.lambda * syn.weight
+                    } else {
+                        0.0
+                    };
+                    let gate = if self.use_modulator {
+                        signal.for_post(posts[i])
+                    } else {
+                        0.0
+                    };
+                    let dw = self.eta * e * gate - decay_term;
+                    syn.weight += dw;
+                    if edge_w[i].to_bits() != syn.weight.to_bits() {
+                        edge_w[i] = syn.weight;
+                    }
+                });
+                return n;
+            }
+
+            engine.syn.apply_all_weights(|i, syn| {
+                if zero_elig_noop
+                    && syn.eligibility.to_bits() == 0
+                    && syn.weight.is_finite()
+                    && syn.weight.to_bits() != (-0.0f32).to_bits()
+                {
+                    if syn.last_elig_update != now {
+                        syn.last_elig_update = now;
+                    }
+                    if edge_w[i].to_bits() != syn.weight.to_bits() {
+                        edge_w[i] = syn.weight;
+                    }
+                    return;
+                }
+                // Decay to weight-apply time from last STDP/touch.
                 elig.decay_to(syn, now);
                 let e = if self.use_eligibility {
                     syn.eligibility
                 } else {
                     0.0
                 };
-                if e.to_bits() == 0
+                if zero_elig_noop
+                    && e.to_bits() == 0
                     && syn.weight.is_finite()
                     && syn.weight.to_bits() != (-0.0f32).to_bits()
                 {
@@ -294,6 +406,8 @@ impl ThreeFactor {
                     }
                     return;
                 }
+                // Decay only synapses with nonzero eligibility so idle readout edges
+                // are not bled to zero between sparse credit events (BUILD_AUDIT_v10 A3).
                 let decay_term = if e.abs() > 1e-8 {
                     self.lambda * syn.weight
                 } else {
@@ -313,53 +427,50 @@ impl ThreeFactor {
             return n;
         }
 
-        engine.syn.apply_all_weights(|i, syn| {
-            if zero_elig_noop
-                && syn.eligibility.to_bits() == 0
-                && syn.weight.is_finite()
-                && syn.weight.to_bits() != (-0.0f32).to_bits()
-            {
-                if syn.last_elig_update != now {
-                    syn.last_elig_update = now;
-                }
-                if edge_w[i].to_bits() != syn.weight.to_bits() {
-                    edge_w[i] = syn.weight;
-                }
-                return;
-            }
-            // Decay to weight-apply time from last STDP/touch.
+        // Dale's-law and/or slow multiplicative afferent homeostatic scaling path.
+        let (cells, conn, syn_table, edge_w) = engine.plasticity_views_mut();
+        let posts = &conn.col;
+        assert_eq!(syn_table.len(), edge_w.len());
+        assert_eq!(posts.len(), edge_w.len());
+        let n = edge_w.len() as u64;
+        let pre_signs: Vec<binn_engine::CellSign> = if dales_enabled {
+            syn_table.pre_signs().to_vec()
+        } else {
+            Vec::new()
+        };
+
+        syn_table.apply_all_weights(|i, syn| {
             elig.decay_to(syn, now);
             let e = if self.use_eligibility {
                 syn.eligibility
             } else {
                 0.0
             };
-            if zero_elig_noop
-                && e.to_bits() == 0
-                && syn.weight.is_finite()
-                && syn.weight.to_bits() != (-0.0f32).to_bits()
-            {
-                if edge_w[i].to_bits() != syn.weight.to_bits() {
-                    edge_w[i] = syn.weight;
-                }
-                return;
-            }
-            // Decay only synapses with nonzero eligibility so idle readout edges
-            // are not bled to zero between sparse credit events (BUILD_AUDIT_v10 A3).
             let decay_term = if e.abs() > 1e-8 {
                 self.lambda * syn.weight
             } else {
                 0.0
             };
+            let post = posts[i];
             let gate = if self.use_modulator {
-                signal.for_post(posts[i])
+                signal.for_post(post)
             } else {
                 0.0
             };
             let dw = self.eta * e * gate - decay_term;
-            syn.weight += dw;
-            if edge_w[i].to_bits() != syn.weight.to_bits() {
-                edge_w[i] = syn.weight;
+            let mut w = syn.weight + dw;
+            if let Some(h) = homeo {
+                let rate_j = cells[post as usize].rate_ema;
+                let scale =
+                    (1.0 + h.alpha_h * (h.target_rate - rate_j)).clamp(h.min_scale, h.max_scale);
+                w = (w * scale).clamp(-h.max_weight, h.max_weight);
+            }
+            if dales_enabled {
+                w = pre_signs[i].clamp_weight(w);
+            }
+            syn.weight = w;
+            if edge_w[i].to_bits() != w.to_bits() {
+                edge_w[i] = w;
             }
         });
         n
@@ -1253,5 +1364,63 @@ mod tests {
         learner.apply_weights(&mut fast_nan, &nan_mod, 25);
         reference_apply(&mut slow_nan, &learner, &nan_mod, 25);
         assert!(fast_nan.edge_w[0].is_nan() && slow_nan.edge_w[0].is_nan());
+    }
+
+    #[test]
+    fn homeostatic_afferent_scaling_respects_dales_law_and_scales_toward_target_rate() {
+        let mut eng = Engine::with_cells(3);
+        eng.set_cell_sign(0, binn_engine::CellSign::Excitatory);
+        eng.set_cell_sign(1, binn_engine::CellSign::Inhibitory);
+        eng.set_cell_sign(2, binn_engine::CellSign::Excitatory);
+        eng.enable_dales_law();
+        // Cell 0 (E) -> 2, Cell 1 (I) -> 2
+        let conn = Csr::from_adjacency(&[vec![2], vec![2], vec![]]);
+        eng.set_connectivity(conn, vec![0.4, -0.3]);
+
+        // Case 1: silent post cell (rate_ema = 0 < target_rate = 0.05) -> weights scale up in magnitude.
+        eng.cell_mut(2).enable_homeostasis(0.05, 200.0);
+        eng.cell_mut(2).rate_ema = 0.0;
+        let learner =
+            ThreeFactor::new(0.2, 0.0, 40.0).with_homeostasis(HomeostaticConfig::new(0.05, 2.0));
+        learner.apply_weights(&mut eng, &Modulators::reward(0.0), 10);
+        assert!(
+            eng.edge_w[0] > 0.4,
+            "silent post should scale excitatory afferent up, got {}",
+            eng.edge_w[0]
+        );
+        assert!(
+            eng.edge_w[1] < -0.3,
+            "inhibitory afferent stays negative and scales, got {}",
+            eng.edge_w[1]
+        );
+        assert_eq!(
+            eng.edge_w[0].to_bits(),
+            eng.syn.get(0).unwrap().weight.to_bits()
+        );
+        assert_eq!(
+            eng.edge_w[1].to_bits(),
+            eng.syn.get(1).unwrap().weight.to_bits()
+        );
+
+        // Case 2: saturating post cell (rate_ema = 0.5 > target_rate = 0.05) -> weights scale down.
+        let prev_e = eng.edge_w[0];
+        let prev_i = eng.edge_w[1];
+        eng.cell_mut(2).rate_ema = 0.5;
+        learner.apply_weights(&mut eng, &Modulators::reward(0.0), 20);
+        assert!(
+            eng.edge_w[0] < prev_e && eng.edge_w[0] >= 0.0,
+            "saturating post should scale excitatory afferent down while >= 0"
+        );
+        assert!(
+            eng.edge_w[1] > prev_i && eng.edge_w[1] <= 0.0,
+            "saturating post should scale inhibitory afferent magnitude down while <= 0"
+        );
+
+        // Case 3: negative reward pushes excitatory edge below 0 -> Dale's law clamps to 0.
+        eng.syn.touch_elig(0).eligibility = 1.0;
+        eng.syn.touch_elig(1).eligibility = 1.0;
+        learner.apply_weights(&mut eng, &Modulators::reward(-10.0), 30);
+        assert!(eng.edge_w[0] >= 0.0, "excitatory edge violated Dale's law");
+        assert!(eng.edge_w[1] <= 0.0, "inhibitory edge violated Dale's law");
     }
 }

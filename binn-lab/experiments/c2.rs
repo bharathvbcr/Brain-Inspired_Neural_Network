@@ -28,11 +28,13 @@ fn main() -> ExitCode {
     let mut hash: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut enable_c2 = false;
+    let mut ei_istdp = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--quick" => quick = true,
             "--enable-c2" => enable_c2 = true,
+            "--ei-istdp" | "--ei" => ei_istdp = true,
             "--override-g2-for" => {
                 i += 1;
                 if i >= args.len() {
@@ -109,6 +111,12 @@ fn main() -> ExitCode {
                 }
                 return ExitCode::from(2);
             }
+        }
+    } else if ei_istdp {
+        if quick {
+            C2Config::c2_ei_istdp_quick()
+        } else {
+            C2Config::c2_ei_istdp()
         }
     } else if quick {
         C2Config::c2_quick()

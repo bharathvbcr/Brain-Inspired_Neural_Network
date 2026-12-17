@@ -9,8 +9,9 @@ pub mod spikelog;
 pub mod synapse;
 
 pub use cell::{
-    analytic_lif, batch_advance_euler, Cell, CellId, DEFAULT_G_C, DEFAULT_TAU_D, DEFAULT_TAU_M,
-    DELTA_THETA, INJECT_WEIGHT, K, TAU_THETA, THETA_REST, V_RESET,
+    analytic_lif, batch_advance_euler, Cell, CellId, CellSign, DEFAULT_G_C, DEFAULT_TAU_D,
+    DEFAULT_TAU_M, DELTA_THETA, INJECT_WEIGHT, K, MIN_EFFECTIVE_THETA, TAU_THETA, THETA_HOMEO_MAX,
+    THETA_HOMEO_MIN, THETA_REST, V_RESET,
 };
 pub use engine::{Engine, EngineWorkCounters};
 pub use parallel::{ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
