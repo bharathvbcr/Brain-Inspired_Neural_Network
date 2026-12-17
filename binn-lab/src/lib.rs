@@ -23,6 +23,7 @@ pub mod match_config;
 pub mod mech_config;
 #[cfg(feature = "plots")]
 pub mod paper_figures;
+pub mod parity;
 pub mod plots;
 pub mod r1_config;
 pub mod r2_config;
@@ -46,6 +47,7 @@ pub mod runner_r2;
 pub mod runner_r2_credit;
 pub mod runner_rl_match;
 pub mod runner_shd_cal;
+pub mod runner_shd_native;
 pub mod shd_cal_config;
 pub mod shd_dense;
 pub mod shd_sweep_runner;
@@ -134,6 +136,12 @@ pub use match_config::{
 pub use mech_config::{
     MechConfig, C1_MECH_EXPERIMENT, C1_MECH_HASH_PREFIX, C1_MECH_PROTOCOL_VERSION,
 };
+pub use parity::{
+    fingerprint_sample_trials, fingerprint_spike_schedule, fingerprint_topology,
+    fingerprint_weights, probe_two_layer_parity, reset_local_dynamic_state,
+    run_local_two_layer_forward, to_engine_input_spikes, LocalForwardOutcome, ParityEvidence,
+    SpikeEncoderKind,
+};
 pub use plots::{PlotKind, PlotRequest, PlotResult, Plots};
 pub use r1_config::{R1Config, R1_EXPERIMENT, R1_HASH_PREFIX, R1_PROTOCOL_VERSION};
 pub use r2_config::{R2Config, R2_EXPERIMENT, R2_HASH_PREFIX, R2_PROTOCOL_VERSION};
@@ -149,10 +157,14 @@ pub use rl_match_config::{
 pub use runner::{
     freeze_trials, mean, mean_or_nan, mean_var, samples_to_dense_temporal_examples,
     samples_to_gradient_examples, std_error, temporal_order_to_dense_examples,
-    temporal_order_to_shd_examples, BudgetDisclosure, C1Report, ConditionLabel, FrozenSplit,
-    GateG2Verdict, MacProbeDiagnostics, PairedSummary, RunRecord, Runner, SeedResult,
+    temporal_order_to_shd_examples, BudgetDisclosure, C1NativeParityReport,
+    C1NativeParitySeedResult, C1Report, ConditionLabel, FrozenSplit, GateG2Verdict,
+    MacProbeDiagnostics, PairedSummary, RunRecord, Runner, SeedResult,
 };
-pub use runner_c2::{C2Report, C2Runner, C2SeedResult, GateG3Verdict, OverlapIntervention};
+pub use runner_c2::{
+    C2NativeParityReport, C2NativeParitySeedResult, C2Report, C2Runner, C2SeedResult,
+    GateG3Verdict, OverlapIntervention,
+};
 pub use runner_c3::{
     C3Report, C3Runner, C3Verdict, DepthResult, C3_GRADIENT_CREDIT_REFERENCE,
     C3_ORACLE_TEACHER_FORCED_REFERENCE,
@@ -190,6 +202,10 @@ pub use runner_r2_credit::{
 };
 pub use runner_rl_match::{RlMatchReport, RlMatchRunner, RlMatchSeedResult};
 pub use runner_shd_cal::{ShdCalReport, ShdCalRunner, ShdCalSeedResult};
+pub use runner_shd_native::{
+    shd_events_to_spike_schedule, ShdNativeConfig, ShdNativeReport, ShdNativeRunner,
+    ShdNativeSeedResult,
+};
 pub use shd_cal_config::{
     ShdCalConfig, C1_SHD_CAL_CHANCE, C1_SHD_CAL_EXPERIMENT, C1_SHD_CAL_HASH_PREFIX,
     C1_SHD_CAL_HIDDEN256_SCIENTIFIC_HASH, C1_SHD_CAL_PROTOCOL_VERSION,
