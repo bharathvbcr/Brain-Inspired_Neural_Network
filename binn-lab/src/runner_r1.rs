@@ -8,24 +8,41 @@
 //! without hub interaction. Composition *compounds* when
 //! `acc_composed > acc_additive + margin`.
 
-use binn_areas::Hub;
-use binn_core::Rng;
+use binn_areas::{k_wta, Hub, MultiAreaNetwork};
+use binn_core::{Csr, Rng};
+use binn_learn::{IpcHyperparams, MultiAreaLearner, IPC_DEFAULT_WEIGHT_BOUND};
 
+use crate::c3_v2_config::{IPC_ETA_GRID, IPC_GAMMA_GRID, IPC_LAMBDA_GRID};
+use crate::guards::Z_95;
 use crate::logging::{TraceArea, TraceProjection, TraceRecorder};
 use crate::r1_config::R1Config;
-use crate::runner::mean;
+use crate::runner::{mean, mean_var};
+
+/// Validation-tuned hyperparameters for R1 iPC and matched backprop.
+#[derive(Clone, Debug, PartialEq)]
+pub struct R1TunedHyperparams {
+    pub ipc: IpcHyperparams,
+    pub backprop_eta: f32,
+    pub backprop_lambda: f32,
+}
 
 /// Per-`n_areas` outcome (mean over seeds).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AreaSweepPoint {
     pub n_areas: usize,
     pub mean_composed: f32,
+    pub var_composed: f32,
     pub mean_additive: f32,
+    pub var_additive: f32,
+    pub mean_backprop: f32,
+    pub var_backprop: f32,
     pub mean_nnz: f32,
     pub mean_locality: f32,
+    pub mean_sparsity: f32,
     pub compounds: bool,
     pub seed_composed: Vec<f32>,
     pub seed_additive: Vec<f32>,
+    pub seed_backprop: Vec<f32>,
 }
 
 /// Aggregated R1 report.
@@ -42,6 +59,7 @@ pub struct R1Report {
     pub cells_per_area: usize,
     pub train_per_point: usize,
     pub test_per_point: usize,
+    pub tuned: R1TunedHyperparams,
 }
 
 /// R1 reporting verdict.
@@ -84,31 +102,45 @@ impl R1Runner {
         assert!(config.min_areas >= 2);
         assert!(config.max_areas >= config.min_areas);
 
+        let tuned = tune_r1_hyperparams(config);
+
         let mut points = Vec::new();
         for n_areas in config.min_areas..=config.max_areas {
             let mut seed_composed = Vec::with_capacity(config.n_seeds);
             let mut seed_additive = Vec::with_capacity(config.n_seeds);
+            let mut seed_backprop = Vec::with_capacity(config.n_seeds);
             let mut nnz_acc = 0.0f32;
             let mut loc_acc = 0.0f32;
+            let mut sparsity_acc = 0.0f32;
             for seed in config.seeds() {
-                let outcome = run_r1_point(config, seed, n_areas);
+                let outcome = run_r1_point(config, seed, n_areas, &tuned);
                 seed_composed.push(outcome.composed);
                 seed_additive.push(outcome.additive);
+                seed_backprop.push(outcome.backprop);
                 nnz_acc += outcome.nnz as f32;
                 loc_acc += outcome.locality;
+                sparsity_acc += outcome.sparsity;
             }
-            let mean_composed = mean(&seed_composed);
-            let mean_additive = mean(&seed_additive);
+            let (mean_composed, var_composed) = mean_var(&seed_composed);
+            let (mean_additive, var_additive) = mean_var(&seed_additive);
+            let (mean_backprop, var_backprop) = mean_var(&seed_backprop);
             let compounds = mean_composed > mean_additive + config.compound_margin;
+            let denom = config.n_seeds.max(1) as f32;
             points.push(AreaSweepPoint {
                 n_areas,
                 mean_composed,
+                var_composed,
                 mean_additive,
-                mean_nnz: nnz_acc / config.n_seeds.max(1) as f32,
-                mean_locality: loc_acc / config.n_seeds.max(1) as f32,
+                var_additive,
+                mean_backprop,
+                var_backprop,
+                mean_nnz: nnz_acc / denom,
+                mean_locality: loc_acc / denom,
+                mean_sparsity: sparsity_acc / denom,
                 compounds,
                 seed_composed,
                 seed_additive,
+                seed_backprop,
             });
         }
 
@@ -136,6 +168,7 @@ impl R1Runner {
             cells_per_area: config.cells_per_area,
             train_per_point: config.n_train,
             test_per_point: config.n_test,
+            tuned,
         }
     }
 
@@ -211,37 +244,89 @@ impl R1Runner {
             "- compound fraction: {:.3}\n",
             report.compound_fraction
         ));
-        md.push_str(&format!("- verdict: **{}**\n\n", report.verdict.as_str()));
+        md.push_str(&format!("- verdict: **{}**\n", report.verdict.as_str()));
+        md.push_str(&format!(
+            "- validation-tuned `ipc-hub-composed`: `eta_ff={:.2}, eta_td={:.2}, gamma={:.2}, lambda={:.4}`\n",
+            report.tuned.ipc.eta_ff,
+            report.tuned.ipc.eta_td,
+            report.tuned.ipc.gamma,
+            report.tuned.ipc.lambda,
+        ));
+        md.push_str(&format!(
+            "- validation-tuned `matched-backprop`: `eta={:.2}, lambda={:.4}`\n\n",
+            report.tuned.backprop_eta, report.tuned.backprop_lambda,
+        ));
         if config.quick {
             md.push_str(
                 "> PILOT only: the quick schedule validates the harness and cannot \
                  alone license a scientific composition claim.\n\n",
             );
         }
-        md.push_str("## Composition vs additive\n\n");
+        md.push_str("## Composition vs additive and matched backprop\n\n");
         md.push_str(
-            "| n_areas | composed | additive | compounds | mean nnz | locality |\n\
-             |---:|---:|---:|---|---:|---:|\n",
+            "| n_areas | ipc-hub-composed (mean ± 95% CI) | seed min..max | additive | matched-backprop | compounds | mean nnz | locality | sparsity |\n\
+             |---:|---|---|---:|---:|---|---:|---:|---:|\n",
         );
         for p in &report.points {
+            let (clo, chi) = r1_ci95_bounds(p.mean_composed, p.var_composed, p.seed_composed.len());
+            let cmin = p
+                .seed_composed
+                .iter()
+                .copied()
+                .fold(f32::INFINITY, f32::min);
+            let cmax = p
+                .seed_composed
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
             md.push_str(&format!(
-                "| {} | {:.4} | {:.4} | {} | {:.0} | {:.3} |\n",
+                "| {} | {:.4} [{:.4}, {:.4}] | {:.4}..{:.4} | {:.4} | {:.4} | {} | {:.0} | {:.3} | {:.3} |\n",
                 p.n_areas,
                 p.mean_composed,
+                clo,
+                chi,
+                cmin,
+                cmax,
                 p.mean_additive,
+                p.mean_backprop,
                 p.compounds,
                 p.mean_nnz,
-                p.mean_locality
+                p.mean_locality,
+                p.mean_sparsity,
             ));
         }
+
+        md.push_str("\n## Matched-backprop gap (`ipc-hub-composed` minus `matched-backprop`)\n\n");
+        md.push_str(
+            "| n_areas | iPC mean | backprop mean | gap mean | gap variance | gap 95% CI |\n\
+             |---:|---:|---:|---:|---:|---|\n",
+        );
+        for p in &report.points {
+            let diffs: Vec<f32> = p
+                .seed_composed
+                .iter()
+                .zip(p.seed_backprop.iter())
+                .map(|(a, b)| a - b)
+                .collect();
+            let (gap_mean, gap_var) = mean_var(&diffs);
+            let (glo, ghi) = r1_ci95_bounds(gap_mean, gap_var, diffs.len());
+            md.push_str(&format!(
+                "| {} | {:.4} | {:.4} | {:+.4} | {:.6} | [{:+.4}, {:+.4}] |\n",
+                p.n_areas, p.mean_composed, p.mean_backprop, gap_mean, gap_var, glo, ghi
+            ));
+        }
+
         md.push_str(
             "\n## Protocol\n\n\
              Task: noisy majority of `n_areas` latent bits (compositional pooling). \
-             **Composed** path: hub-routed linear readout (coupling from hub CSR). \
-             **Additive** path: identical learner with uniform coupling (no hub \
-             structure; matched train/test and learning rates).\n\n\
+             **`ipc-hub-composed`** path: `MultiAreaNetwork` with sparse spoke k-WTA \
+             populations, spoke→hub feedforward CSR projections, top-down hub→spoke \
+             `PredictiveAreaProjection`s, and strictly local single-step iPC plasticity. \
+             **`additive`** path: uniform flat linear late-fusion baseline on identical splits. \
+             **`matched-backprop`** path: parameter- and compute-matched hub baseline trained \
+             with exact gradient backprop on identical splits and shared validation grid.\n\n\
              Budgets disclosed: cells = `n_areas × cells_per_area`, nnz from hub CSR, \
-             train/test counts above.\n\n",
+             event-driven sparsity = `1 - k_wta / cells_per_area`, train/test counts above.\n\n",
         );
         md.push_str(
             "## Full scientific schedule\n\n\
@@ -257,22 +342,32 @@ impl R1Runner {
 struct PointOutcome {
     composed: f32,
     additive: f32,
+    backprop: f32,
     nnz: usize,
     locality: f32,
+    sparsity: f32,
 }
 
-fn run_r1_point(config: &R1Config, seed: u64, n_areas: usize) -> PointOutcome {
+fn run_r1_point(
+    config: &R1Config,
+    seed: u64,
+    n_areas: usize,
+    tuned: &R1TunedHyperparams,
+) -> PointOutcome {
     let hub = Hub::with_central_hub(n_areas, config.cells_per_area, config.k_wta);
     let csr = hub.compose_csr(seed ^ 0xA0EA_0001, config.p_intra, config.p_inter);
     let locality = hub.event_locality(&csr, seed ^ 0xA0EA_0001, config.p_intra, config.p_inter);
     let nnz = csr.nnz();
 
-    // Hub routing weights: for each spoke→hub edge count a soft coupling score.
-    let coupling = hub_coupling_scores(&hub, &csr);
+    let mut ipc_hub = IpcHubComposed::new(&hub, seed ^ 0x1BC0_0001, tuned.ipc);
+    let mut backprop_hub = MatchedHubBackprop::new(
+        &hub,
+        seed ^ 0x1BC0_0001,
+        tuned.backprop_eta,
+        tuned.backprop_lambda,
+    );
 
-    let mut composed = ComposedMajority::new(n_areas, config.lr, seed ^ 0xC0A9_0001, &coupling);
-    // Additive: same architecture but uniform coupling (no hub structure) +
-    // matched lr/train — tests whether hub routing compounds over flat fusion.
+    // Additive: uniform flat linear fusion (no hub structure) on identical splits.
     let flat = vec![1.0f32; n_areas];
     let mut additive =
         ComposedMajority::new(n_areas, config.additive_lr, seed ^ 0xADD1_0001, &flat);
@@ -280,28 +375,462 @@ fn run_r1_point(config: &R1Config, seed: u64, n_areas: usize) -> PointOutcome {
     let mut train_rng = Rng::new(seed ^ 0x71A1_0001);
     for _ in 0..config.n_train {
         let (bits, label) = draw_majority(&mut train_rng, n_areas);
-        composed.observe(&bits, label);
+        ipc_hub.observe(&bits, label);
         additive.observe(&bits, label);
+        backprop_hub.observe(&bits, label);
     }
 
     let mut test_rng = Rng::new(seed ^ 0x7E57_0001);
     let mut ok_c = 0usize;
     let mut ok_a = 0usize;
+    let mut ok_b = 0usize;
     for _ in 0..config.n_test {
         let (bits, label) = draw_majority(&mut test_rng, n_areas);
-        if composed.predict(&bits) == label {
+        if ipc_hub.predict(&bits) == label {
             ok_c += 1;
         }
         if additive.predict(&bits) == label {
             ok_a += 1;
         }
+        if backprop_hub.predict(&bits) == label {
+            ok_b += 1;
+        }
     }
     let n = config.n_test.max(1) as f32;
+    let sparsity = 1.0 - (config.k_wta as f32 / config.cells_per_area.max(1) as f32);
     PointOutcome {
         composed: ok_c as f32 / n,
         additive: ok_a as f32 / n,
+        backprop: ok_b as f32 / n,
         nnz,
         locality,
+        sparsity,
+    }
+}
+
+/// Tune R1 `ipc-hub-composed` and `matched-backprop` on the shared preregistered grid
+/// using validation splits completely disjoint from the locked scientific seeds.
+fn tune_r1_hyperparams(config: &R1Config) -> R1TunedHyperparams {
+    let mut val_cfg = config.clone();
+    val_cfg.master_seed = 0xA100_7A1D_0001;
+    val_cfg.n_seeds = if config.quick { 1 } else { 2 };
+    val_cfg.n_train = config.n_train.min(500);
+    val_cfg.n_test = config.n_test.min(150);
+    let val_areas = config.max_areas.min(8).max(config.min_areas);
+    let val_seeds = val_cfg.seeds();
+
+    let mut best_ipc = IpcHyperparams::default();
+    let mut best_ipc_acc = -1.0f32;
+    for &eta in &IPC_ETA_GRID {
+        for &gamma in &IPC_GAMMA_GRID {
+            for &lambda in &IPC_LAMBDA_GRID {
+                let hp = IpcHyperparams {
+                    eta_ff: eta,
+                    eta_td: eta,
+                    gamma,
+                    lambda,
+                    w_bound: IPC_DEFAULT_WEIGHT_BOUND,
+                };
+                let mut accs = Vec::with_capacity(val_seeds.len());
+                for &seed in &val_seeds {
+                    let hub =
+                        Hub::with_central_hub(val_areas, val_cfg.cells_per_area, val_cfg.k_wta);
+                    let mut model = IpcHubComposed::new(&hub, seed ^ 0x1BC0_0001, hp);
+                    let mut tr = Rng::new(seed ^ 0x71A1_0001);
+                    for _ in 0..val_cfg.n_train {
+                        let (bits, label) = draw_majority(&mut tr, val_areas);
+                        model.observe(&bits, label);
+                    }
+                    let mut te = Rng::new(seed ^ 0x7E57_0001);
+                    let mut ok = 0usize;
+                    for _ in 0..val_cfg.n_test {
+                        let (bits, label) = draw_majority(&mut te, val_areas);
+                        if model.predict(&bits) == label {
+                            ok += 1;
+                        }
+                    }
+                    accs.push(ok as f32 / val_cfg.n_test.max(1) as f32);
+                }
+                let score = mean(&accs);
+                if score > best_ipc_acc {
+                    best_ipc_acc = score;
+                    best_ipc = hp;
+                }
+            }
+        }
+    }
+
+    let mut best_bp_eta = config.lr;
+    let mut best_bp_lambda = 0.0f32;
+    let mut best_bp_acc = -1.0f32;
+    for &eta in &IPC_ETA_GRID {
+        for &lambda in &IPC_LAMBDA_GRID {
+            let mut accs = Vec::with_capacity(val_seeds.len());
+            for &seed in &val_seeds {
+                let hub = Hub::with_central_hub(val_areas, val_cfg.cells_per_area, val_cfg.k_wta);
+                let mut model = MatchedHubBackprop::new(&hub, seed ^ 0x1BC0_0001, eta, lambda);
+                let mut tr = Rng::new(seed ^ 0x71A1_0001);
+                for _ in 0..val_cfg.n_train {
+                    let (bits, label) = draw_majority(&mut tr, val_areas);
+                    model.observe(&bits, label);
+                }
+                let mut te = Rng::new(seed ^ 0x7E57_0001);
+                let mut ok = 0usize;
+                for _ in 0..val_cfg.n_test {
+                    let (bits, label) = draw_majority(&mut te, val_areas);
+                    if model.predict(&bits) == label {
+                        ok += 1;
+                    }
+                }
+                accs.push(ok as f32 / val_cfg.n_test.max(1) as f32);
+            }
+            let score = mean(&accs);
+            if score > best_bp_acc {
+                best_bp_acc = score;
+                best_bp_eta = eta;
+                best_bp_lambda = lambda;
+            }
+        }
+    }
+
+    R1TunedHyperparams {
+        ipc: best_ipc,
+        backprop_eta: best_bp_eta,
+        backprop_lambda: best_bp_lambda,
+    }
+}
+
+fn r1_ci95_bounds(mean_val: f32, variance: f32, n: usize) -> (f32, f32) {
+    if n <= 1 {
+        return (mean_val, mean_val);
+    }
+    let se = (variance.max(0.0) / n as f32).sqrt();
+    let half = Z_95 * se;
+    (mean_val - half, mean_val + half)
+}
+
+/// Encode a single area's noisy local scalar into a sparse k-WTA assembly
+/// (`k_wta` active cells out of `cells_per_area`), strictly local to that area.
+fn encode_area_kwta(bit_val: f32, cells_per_area: usize, k: usize) -> Vec<f32> {
+    let half = cells_per_area / 2;
+    let scores: Vec<(u32, f32)> = (0..cells_per_area)
+        .map(|c| {
+            let pref = if c < half { 0.0f32 } else { 1.0f32 };
+            let jitter = ((c % half.max(1)) as f32) * 1e-4;
+            let drive = -(bit_val - pref).abs() - jitter;
+            (c as u32, drive)
+        })
+        .collect();
+    let winners = k_wta(&scores, k);
+    let mut act = vec![0.0f32; cells_per_area];
+    for w in winners {
+        act[w as usize] = 1.0;
+    }
+    act
+}
+
+/// Build sparse spoke↔hub CSR connectivity (`cells_per_area × cells_per_area`).
+fn build_hub_projection_csr(cells_per_area: usize, seed: u64) -> (Csr, Vec<f32>) {
+    let mut rng = Rng::new(seed);
+    let mut adj = vec![Vec::<u32>::new(); cells_per_area];
+    for (r, row) in adj.iter_mut().enumerate() {
+        for c in 0..cells_per_area {
+            if rng.next_f32() < 0.35 || c == r {
+                row.push(c as u32);
+            }
+        }
+    }
+    let csr = Csr::from_adjacency(&adj);
+    let scale = 0.25 / (cells_per_area as f32).sqrt();
+    let weights: Vec<f32> = (0..csr.nnz())
+        .map(|_| (rng.next_f32() * 2.0 - 1.0) * scale)
+        .collect();
+    (csr, weights)
+}
+
+/// Bidirectional predictive hub-composed network (`ipc-hub-composed`).
+///
+/// Uses [`MultiAreaNetwork`] with spoke→hub feedforward CSR projections and
+/// hub→spoke [`binn_areas::PredictiveAreaProjection`]s trained with strictly
+/// local single-step iPC updates via [`MultiAreaLearner`].
+struct IpcHubComposed {
+    net: MultiAreaNetwork,
+    learner: MultiAreaLearner,
+    hub_index: usize,
+    cells_per_area: usize,
+    k_wta: usize,
+    w_readout: Vec<f32>,
+    bias: f32,
+    hp: IpcHyperparams,
+}
+
+impl IpcHubComposed {
+    fn new(hub: &Hub, seed: u64, hp: IpcHyperparams) -> Self {
+        let n_areas = hub.n_areas();
+        let cpa = hub.cells_per_area;
+        let k = hub.areas[0].k;
+        let mut net = MultiAreaNetwork::new(n_areas, cpa, k);
+        for a in 0..n_areas {
+            if a == hub.hub_index {
+                continue;
+            }
+            let (csr, w_ff) =
+                build_hub_projection_csr(cpa, seed ^ ((a as u64 + 1).wrapping_mul(0x9E37_79B9)));
+            net.add_projection(a, hub.hub_index, csr.clone(), w_ff.clone());
+            net.add_predictive_projection(hub.hub_index, a, csr, w_ff);
+        }
+        let mut rng = Rng::new(seed ^ 0x5EAD_0001);
+        let w_readout: Vec<f32> = (0..cpa)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.2)
+            .collect();
+        Self {
+            net,
+            learner: MultiAreaLearner::new(hp.eta_ff, hp.eta_td, hp.lambda, 20.0, seed),
+            hub_index: hub.hub_index,
+            cells_per_area: cpa,
+            k_wta: k,
+            w_readout,
+            bias: 0.0,
+            hp,
+        }
+    }
+
+    fn forward_states(&self, bits: &[f32]) -> (Vec<Vec<f32>>, Vec<f32>, f32) {
+        let n_areas = self.net.areas.len();
+        let cpa = self.cells_per_area;
+        let mut spoke_acts: Vec<Vec<f32>> = (0..n_areas)
+            .map(|a| encode_area_kwta(bits[a], cpa, self.k_wta))
+            .collect();
+
+        // Bottom-up sparse CSR SpMV from all spokes into the hub + hub's own local input
+        let mut hub_charge = spoke_acts[self.hub_index].clone();
+        let mut proj_i = 0usize;
+        for (a, act) in spoke_acts.iter().enumerate() {
+            if a == self.hub_index {
+                continue;
+            }
+            let proj = &self.net.projections[proj_i];
+            proj_i += 1;
+            for (row, &x_pre) in act.iter().enumerate() {
+                if x_pre == 0.0 {
+                    continue;
+                }
+                let start = proj.conn.row_ptr[row] as usize;
+                let end = proj.conn.row_ptr[row + 1] as usize;
+                for edge in start..end {
+                    let col = proj.conn.col[edge] as usize;
+                    hub_charge[col] += proj.weights[edge] * x_pre;
+                }
+            }
+        }
+        let scale = 1.0 / (n_areas as f32).sqrt();
+        for v in &mut hub_charge {
+            *v = (*v * scale).tanh();
+        }
+        spoke_acts[self.hub_index] = hub_charge.clone();
+
+        let mut logit = self.bias;
+        for (w, &h) in self.w_readout.iter().zip(hub_charge.iter()) {
+            logit += w * h;
+        }
+        (spoke_acts, hub_charge, logit)
+    }
+
+    fn observe(&mut self, bits: &[f32], label: u32) {
+        let (spoke_acts, hub_state, logit) = self.forward_states(bits);
+        let p = sigmoid(logit);
+        let err_out = label as f32 - p;
+        let cpa = self.cells_per_area;
+
+        // 1. Single top-down predictive coding pass from hub to all spokes
+        let mut delta_bu_hub = vec![0.0f32; cpa];
+        let mut spoke_errors = Vec::with_capacity(self.net.predictive_projections.len());
+        for pred_proj in &self.net.predictive_projections {
+            let lower = pred_proj.lower_idx;
+            let e_l = pred_proj.prediction_error(&spoke_acts[lower], &hub_state);
+            pred_proj.accumulate_error_bottom_up(&e_l, &mut delta_bu_hub);
+            spoke_errors.push(e_l);
+        }
+
+        // 2. One-step hub state correction combining readout error & bottom-up error
+        let mut e_hub = vec![0.0f32; cpa];
+        for j in 0..cpa {
+            let local_target_err = err_out * self.w_readout[j];
+            let d_tanh = 1.0 - hub_state[j] * hub_state[j];
+            e_hub[j] = (local_target_err + self.hp.gamma * delta_bu_hub[j]) * d_tanh;
+        }
+
+        // 3. Strictly local iPC updates on W_td (hub -> spoke) and W_ff (spoke -> hub)
+        for (proj_i, pred_proj) in self.net.predictive_projections.iter_mut().enumerate() {
+            self.learner.update_ipc_top_down_weights(
+                &pred_proj.feedback_conn,
+                &mut pred_proj.weights,
+                &spoke_errors[proj_i],
+                &hub_state,
+                self.hp.eta_td,
+                self.hp.lambda,
+                self.hp.w_bound,
+            );
+        }
+        let mut proj_i = 0usize;
+        for (a, act) in spoke_acts.iter().enumerate() {
+            if a == self.hub_index {
+                continue;
+            }
+            let ff_proj = &mut self.net.projections[proj_i];
+            proj_i += 1;
+            self.learner.update_ipc_feedforward_weights(
+                &ff_proj.conn,
+                &mut ff_proj.weights,
+                act,
+                &e_hub,
+                self.hp.eta_ff,
+                self.hp.lambda,
+                self.hp.w_bound,
+            );
+        }
+
+        // 4. Local readout update
+        for (w, &h) in self.w_readout.iter_mut().zip(hub_state.iter()) {
+            *w = (*w + self.hp.eta_ff * err_out * h - self.hp.lambda * *w)
+                .clamp(-self.hp.w_bound, self.hp.w_bound);
+        }
+        self.bias = (self.bias + self.hp.eta_ff * err_out).clamp(-self.hp.w_bound, self.hp.w_bound);
+    }
+
+    fn predict(&self, bits: &[f32]) -> u32 {
+        let (_, _, logit) = self.forward_states(bits);
+        u32::from(sigmoid(logit) >= 0.5)
+    }
+}
+
+/// Parameter- and compute-matched backprop baseline on the identical hub CSR topology.
+struct MatchedHubBackprop {
+    net: MultiAreaNetwork,
+    hub_index: usize,
+    cells_per_area: usize,
+    k_wta: usize,
+    w_readout: Vec<f32>,
+    bias: f32,
+    eta: f32,
+    lambda: f32,
+}
+
+impl MatchedHubBackprop {
+    fn new(hub: &Hub, seed: u64, eta: f32, lambda: f32) -> Self {
+        let n_areas = hub.n_areas();
+        let cpa = hub.cells_per_area;
+        let k = hub.areas[0].k;
+        let mut net = MultiAreaNetwork::new(n_areas, cpa, k);
+        for a in 0..n_areas {
+            if a == hub.hub_index {
+                continue;
+            }
+            let (csr, w_ff) =
+                build_hub_projection_csr(cpa, seed ^ ((a as u64 + 1).wrapping_mul(0x9E37_79B9)));
+            net.add_projection(a, hub.hub_index, csr, w_ff);
+        }
+        let mut rng = Rng::new(seed ^ 0x5EAD_0001);
+        let w_readout: Vec<f32> = (0..cpa)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.2)
+            .collect();
+        Self {
+            net,
+            hub_index: hub.hub_index,
+            cells_per_area: cpa,
+            k_wta: k,
+            w_readout,
+            bias: 0.0,
+            eta,
+            lambda,
+        }
+    }
+
+    fn forward_states(&self, bits: &[f32]) -> (Vec<Vec<f32>>, Vec<f32>, f32) {
+        let n_areas = self.net.areas.len();
+        let cpa = self.cells_per_area;
+        let mut spoke_acts: Vec<Vec<f32>> = (0..n_areas)
+            .map(|a| encode_area_kwta(bits[a], cpa, self.k_wta))
+            .collect();
+        let mut hub_charge = spoke_acts[self.hub_index].clone();
+        let mut proj_i = 0usize;
+        for (a, act) in spoke_acts.iter().enumerate() {
+            if a == self.hub_index {
+                continue;
+            }
+            let proj = &self.net.projections[proj_i];
+            proj_i += 1;
+            for (row, &x_pre) in act.iter().enumerate() {
+                if x_pre == 0.0 {
+                    continue;
+                }
+                let start = proj.conn.row_ptr[row] as usize;
+                let end = proj.conn.row_ptr[row + 1] as usize;
+                for edge in start..end {
+                    let col = proj.conn.col[edge] as usize;
+                    hub_charge[col] += proj.weights[edge] * x_pre;
+                }
+            }
+        }
+        let scale = 1.0 / (n_areas as f32).sqrt();
+        for v in &mut hub_charge {
+            *v = (*v * scale).tanh();
+        }
+        spoke_acts[self.hub_index] = hub_charge.clone();
+        let mut logit = self.bias;
+        for (w, &h) in self.w_readout.iter().zip(hub_charge.iter()) {
+            logit += w * h;
+        }
+        (spoke_acts, hub_charge, logit)
+    }
+
+    fn observe(&mut self, bits: &[f32], label: u32) {
+        let (spoke_acts, hub_state, logit) = self.forward_states(bits);
+        let p = sigmoid(logit);
+        let err_out = label as f32 - p;
+        let scale = 1.0 / (self.net.areas.len() as f32).sqrt();
+        let cpa = self.cells_per_area;
+
+        let mut delta_hub = vec![0.0f32; cpa];
+        for j in 0..cpa {
+            let d_tanh = 1.0 - hub_state[j] * hub_state[j];
+            delta_hub[j] = err_out * self.w_readout[j] * d_tanh * scale;
+        }
+
+        let mut proj_i = 0usize;
+        for (a, act) in spoke_acts.iter().enumerate() {
+            if a == self.hub_index {
+                continue;
+            }
+            let ff_proj = &mut self.net.projections[proj_i];
+            proj_i += 1;
+            for (row, &x_pre) in act.iter().enumerate() {
+                if x_pre == 0.0 {
+                    continue;
+                }
+                let start = ff_proj.conn.row_ptr[row] as usize;
+                let end = ff_proj.conn.row_ptr[row + 1] as usize;
+                for edge in start..end {
+                    let col = ff_proj.conn.col[edge] as usize;
+                    let w = ff_proj.weights[edge];
+                    ff_proj.weights[edge] = (w + self.eta * delta_hub[col] * x_pre
+                        - self.lambda * w)
+                        .clamp(-IPC_DEFAULT_WEIGHT_BOUND, IPC_DEFAULT_WEIGHT_BOUND);
+                }
+            }
+        }
+
+        for (w, &h) in self.w_readout.iter_mut().zip(hub_state.iter()) {
+            *w = (*w + self.eta * err_out * h - self.lambda * *w)
+                .clamp(-IPC_DEFAULT_WEIGHT_BOUND, IPC_DEFAULT_WEIGHT_BOUND);
+        }
+        self.bias = (self.bias + self.eta * err_out)
+            .clamp(-IPC_DEFAULT_WEIGHT_BOUND, IPC_DEFAULT_WEIGHT_BOUND);
+    }
+
+    fn predict(&self, bits: &[f32]) -> u32 {
+        let (_, _, logit) = self.forward_states(bits);
+        u32::from(sigmoid(logit) >= 0.5)
     }
 }
 

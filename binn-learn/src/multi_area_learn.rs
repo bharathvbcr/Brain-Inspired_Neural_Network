@@ -16,6 +16,31 @@
 use binn_core::sparse::Csr;
 use binn_core::Rng;
 
+/// Default finite weight bound for single-step iPC local plasticity.
+pub const IPC_DEFAULT_WEIGHT_BOUND: f32 = 5.0;
+
+/// Hyperparameters for single-step incremental predictive coding (iPC).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IpcHyperparams {
+    pub eta_ff: f32,
+    pub eta_td: f32,
+    pub gamma: f32,
+    pub lambda: f32,
+    pub w_bound: f32,
+}
+
+impl Default for IpcHyperparams {
+    fn default() -> Self {
+        Self {
+            eta_ff: 0.08,
+            eta_td: 0.08,
+            gamma: 0.3,
+            lambda: 0.0,
+            w_bound: IPC_DEFAULT_WEIGHT_BOUND,
+        }
+    }
+}
+
 /// Multi-area credit alignment learner.
 #[derive(Clone, Debug)]
 pub struct MultiAreaLearner {
@@ -161,6 +186,118 @@ impl MultiAreaLearner {
             }
         }
     }
+
+    /// Strictly local single-step iPC top-down weight update:
+    ///
+    /// `W_td[l][i, j] <- clamp(W_td[l][i, j] + eta_td * e_l[i] * x_{l+1}[j] - lambda * W_td[l][i, j], -w_bound, w_bound)`
+    ///
+    /// `conn` has `n_lower` rows (`i`) and `n_upper` columns (`j`).
+    /// Silent presynaptic entries (`upper_activity[j] == 0.0`) are skipped so zero
+    /// presynaptic activity stays IEEE-754 bit-identical.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_ipc_top_down_weights(
+        &self,
+        conn: &Csr,
+        weights: &mut [f32],
+        lower_error: &[f32],
+        upper_activity: &[f32],
+        eta_td: f32,
+        lambda: f32,
+        w_bound: f32,
+    ) {
+        assert_eq!(weights.len(), conn.nnz(), "weights must align with CSR nnz");
+        assert!(
+            lower_error.len() >= conn.nrows(),
+            "lower_error ({}) shorter than lower population ({})",
+            lower_error.len(),
+            conn.nrows()
+        );
+        assert!(eta_td.is_finite(), "eta_td must be finite");
+        assert!(
+            lambda.is_finite() && lambda >= 0.0,
+            "lambda must be finite and >= 0"
+        );
+        assert!(
+            w_bound.is_finite() && w_bound > 0.0,
+            "w_bound must be finite and > 0"
+        );
+
+        for row in 0..conn.nrows() {
+            let e_i = lower_error[row];
+            let start = conn.row_ptr[row] as usize;
+            let end = conn.row_ptr[row + 1] as usize;
+            for edge in start..end {
+                let col = conn.col[edge] as usize;
+                let x_upper = if col < upper_activity.len() {
+                    upper_activity[col]
+                } else {
+                    0.0
+                };
+                if x_upper == 0.0 {
+                    continue;
+                }
+                let w = weights[edge];
+                let updated = w + eta_td * e_i * x_upper - lambda * w;
+                weights[edge] = updated.clamp(-w_bound, w_bound);
+            }
+        }
+    }
+
+    /// Strictly local single-step iPC feedforward weight update:
+    ///
+    /// `W_ff[l][j, i] <- clamp(W_ff[l][j, i] + eta_ff * e_{l+1}[j] * x_l[i] - lambda * W_ff[l][j, i], -w_bound, w_bound)`
+    ///
+    /// `conn` has `n_lower` rows (`i`, presynaptic) and `n_upper` columns (`j`, postsynaptic).
+    /// Silent presynaptic rows (`pre_activity[i] == 0.0`) are skipped so zero
+    /// presynaptic activity stays IEEE-754 bit-identical.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_ipc_feedforward_weights(
+        &self,
+        conn: &Csr,
+        weights: &mut [f32],
+        pre_activity: &[f32],
+        post_error: &[f32],
+        eta_ff: f32,
+        lambda: f32,
+        w_bound: f32,
+    ) {
+        assert_eq!(weights.len(), conn.nnz(), "weights must align with CSR nnz");
+        assert!(
+            pre_activity.len() >= conn.nrows(),
+            "pre_activity ({}) shorter than presynaptic population ({})",
+            pre_activity.len(),
+            conn.nrows()
+        );
+        assert!(eta_ff.is_finite(), "eta_ff must be finite");
+        assert!(
+            lambda.is_finite() && lambda >= 0.0,
+            "lambda must be finite and >= 0"
+        );
+        assert!(
+            w_bound.is_finite() && w_bound > 0.0,
+            "w_bound must be finite and > 0"
+        );
+
+        for row in 0..conn.nrows() {
+            let x_pre = pre_activity[row];
+            if x_pre == 0.0 {
+                continue;
+            }
+            let start = conn.row_ptr[row] as usize;
+            let end = conn.row_ptr[row + 1] as usize;
+            for edge in start..end {
+                let col = conn.col[edge] as usize;
+                let e_post = if col < post_error.len() {
+                    post_error[col]
+                } else {
+                    0.0
+                };
+                let w = weights[edge];
+                let updated = w + eta_ff * e_post * x_pre - lambda * w;
+                weights[edge] = updated.clamp(-w_bound, w_bound);
+            }
+        }
+    }
 }
 
 /// Build a `{0,1}` activity vector for a population from its winner set.
@@ -291,5 +428,106 @@ mod tests {
                 assert_eq!(fast_bits, ref_bits);
             }
         }
+    }
+
+    #[test]
+    fn ipc_updates_clamp_finite_and_keep_silent_rows_bit_identical() {
+        let adj = vec![vec![0, 1], vec![0, 1], vec![1]];
+        let csr = Csr::from_adjacency(&adj);
+        let lnr = MultiAreaLearner::new(0.05, 0.01, 0.0, 20.0, 42);
+
+        // Feedforward: row 0 silent, row 1 active, row 2 silent
+        let init_ff = vec![0.5f32, -0.0, 4.95, -4.95, 0.25];
+        let mut w_ff = init_ff.clone();
+        lnr.update_ipc_feedforward_weights(
+            &csr,
+            &mut w_ff,
+            &[0.0, 1.0, 0.0],
+            &[10.0, -10.0],
+            0.15,
+            1e-4,
+            5.0,
+        );
+        // Silent rows 0 and 2 must be IEEE-754 bit-identical
+        assert_eq!(w_ff[0].to_bits(), init_ff[0].to_bits());
+        assert_eq!(w_ff[1].to_bits(), init_ff[1].to_bits());
+        assert_eq!(w_ff[4].to_bits(), init_ff[4].to_bits());
+        // Active row 1 clamped to [-5.0, 5.0]
+        assert_eq!(w_ff[2], 5.0);
+        assert_eq!(w_ff[3], -5.0);
+        assert!(w_ff.iter().all(|w| w.is_finite()));
+
+        // Top-down: col 0 silent, col 1 active
+        let init_td = vec![0.3f32, 0.4, -0.2, 4.9, -0.1];
+        let mut w_td = init_td.clone();
+        lnr.update_ipc_top_down_weights(
+            &csr,
+            &mut w_td,
+            &[1.0, 2.0, -1.0],
+            &[0.0, 1.0],
+            0.15,
+            1e-4,
+            5.0,
+        );
+        // Edges with col == 0 (indices 0 and 2) must stay bit-identical
+        assert_eq!(w_td[0].to_bits(), init_td[0].to_bits());
+        assert_eq!(w_td[2].to_bits(), init_td[2].to_bits());
+        // Edges with col == 1 (indices 1, 3, 4) moved and stay finite & clamped
+        assert!(w_td[1] > init_td[1]);
+        assert_eq!(w_td[3], 5.0);
+        assert!(w_td[4] < init_td[4]);
+        assert!(w_td.iter().all(|w| w.is_finite()));
+    }
+
+    #[test]
+    fn ipc_updates_are_strictly_local_to_adjacent_error_and_activity() {
+        let adj = vec![vec![0, 1], vec![1]];
+        let csr = Csr::from_adjacency(&adj);
+        let lnr = MultiAreaLearner::new(0.05, 0.01, 0.0, 20.0, 42);
+
+        // Changing non-adjacent indices beyond the connected columns/rows has zero effect
+        let mut w_ff_a = vec![0.2, 0.3, 0.4];
+        let mut w_ff_b = w_ff_a.clone();
+        lnr.update_ipc_feedforward_weights(
+            &csr,
+            &mut w_ff_a,
+            &[1.0, 0.5],
+            &[0.4, -0.3],
+            0.08,
+            0.0,
+            5.0,
+        );
+        lnr.update_ipc_feedforward_weights(
+            &csr,
+            &mut w_ff_b,
+            &[1.0, 0.5, 99.0],
+            &[0.4, -0.3, -99.0],
+            0.08,
+            0.0,
+            5.0,
+        );
+        assert_eq!(w_ff_a, w_ff_b);
+
+        let mut w_td_a = vec![0.2, 0.3, 0.4];
+        let mut w_td_b = w_td_a.clone();
+        lnr.update_ipc_top_down_weights(
+            &csr,
+            &mut w_td_a,
+            &[0.4, -0.3],
+            &[1.0, 0.5],
+            0.08,
+            0.0,
+            5.0,
+        );
+        lnr.update_ipc_top_down_weights(
+            &csr,
+            &mut w_td_b,
+            &[0.4, -0.3, 99.0],
+            &[1.0, 0.5, -99.0],
+            0.08,
+            0.0,
+            5.0,
+        );
+        assert_eq!(w_td_a, w_td_b);
     }
 }

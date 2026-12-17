@@ -7,15 +7,19 @@
 
 use std::collections::BTreeMap;
 
-use binn_areas::k_wta;
+use binn_areas::{k_wta, PredictiveAreaProjection};
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{draw_example, true_transition, CreditDepthExample};
 use binn_engine::{Cell, CellId, Engine, K};
 use binn_learn::{
-    FixedRandomFeedback, Modulators, PostSynapticCredit, RunningMeanBaseline, ThreeFactor,
+    FixedRandomFeedback, IpcHyperparams, Modulators, MultiAreaLearner, PostSynapticCredit,
+    RunningMeanBaseline, ThreeFactor, IPC_DEFAULT_WEIGHT_BOUND,
 };
 
-use crate::c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_PROTOCOL_VERSION};
+use crate::c3_v2_config::{
+    C3V2Arm, C3V2Config, C3_V2_PROTOCOL_VERSION, IPC_ETA_GRID, IPC_GAMMA_GRID, IPC_LAMBDA_GRID,
+};
+use crate::guards::Z_95;
 use crate::runner::{clear_eligibility, mean_var};
 
 pub const C3_V2_MATCHED_GRADIENT_REFERENCE: &str =
@@ -78,12 +82,20 @@ impl C3V2ParityEvidence {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct C3V2TunedHyperparams {
+    pub ipc: IpcHyperparams,
+    pub backprop_eta: f32,
+    pub backprop_lambda: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct C3V2Report {
     pub protocol_version: u64,
     pub verdict: C3V2Verdict,
     pub depth_results: Vec<C3V2DepthResult>,
     pub arm_results: Vec<C3V2ArmResult>,
     pub parity: C3V2ParityEvidence,
+    pub tuned: C3V2TunedHyperparams,
 }
 
 impl C3V2Report {
@@ -127,6 +139,8 @@ impl C3V2Runner {
             test_updates_absent: true,
         };
 
+        let tuned = tune_c3_v2_hyperparams(config);
+
         for depth in config.min_depth..=config.max_depth {
             let mut per_arm: BTreeMap<&'static str, Vec<f32>> = C3V2Arm::ALL
                 .into_iter()
@@ -137,7 +151,7 @@ impl C3V2Runner {
                 let probe = parity_probe(config, seed, depth, &frozen);
                 parity = and_parity(parity, probe);
                 for arm in C3V2Arm::ALL {
-                    let outcome = run_arm(config, seed, depth, &frozen, arm);
+                    let outcome = run_arm(config, seed, depth, &frozen, arm, &tuned);
                     parity.test_updates_absent &= outcome.test_weights_unchanged;
                     per_arm
                         .get_mut(arm.as_str())
@@ -190,6 +204,7 @@ impl C3V2Runner {
             depth_results,
             arm_results,
             parity,
+            tuned,
         }
     }
 
@@ -226,6 +241,17 @@ impl C3V2Runner {
             );
         }
 
+        md.push_str(&format!(
+            "- validation-tuned iPC: `eta_ff={:.2}, eta_td={:.2}, gamma={:.2}, lambda={:.4}`\n\
+             - validation-tuned matched-backprop: `eta={:.2}, lambda={:.4}`\n\n",
+            report.tuned.ipc.eta_ff,
+            report.tuned.ipc.eta_td,
+            report.tuned.ipc.gamma,
+            report.tuned.ipc.lambda,
+            report.tuned.backprop_eta,
+            report.tuned.backprop_lambda,
+        ));
+
         md.push_str("## Arm hashes and D*\n\n");
         md.push_str("| arm | hash | D* |\n|---|---|---:|\n");
         for result in &report.arm_results {
@@ -238,15 +264,69 @@ impl C3V2Runner {
         }
 
         md.push_str("\n## Accuracy by depth\n\n");
-        md.push_str("| depth | arm | mean | variance |\n|---:|---|---:|---:|\n");
+        md.push_str(
+            "| depth | arm | mean | variance | 95% CI | seed min..max |\n\
+             |---:|---|---:|---:|---|---|\n",
+        );
         for result in &report.depth_results {
+            let (lo, hi) = ci95_bounds(
+                result.mean_accuracy,
+                result.variance_accuracy,
+                result.seed_accuracies.len(),
+            );
+            let smin = result
+                .seed_accuracies
+                .iter()
+                .copied()
+                .fold(f32::INFINITY, f32::min);
+            let smax = result
+                .seed_accuracies
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
             md.push_str(&format!(
-                "| {} | `{}` | {:.4} | {:.6} |\n",
+                "| {} | `{}` | {:.4} | {:.6} | [{:.4}, {:.4}] | {:.4}..{:.4} |\n",
                 result.depth,
                 result.arm.as_str(),
                 result.mean_accuracy,
-                result.variance_accuracy
+                result.variance_accuracy,
+                lo,
+                hi,
+                smin,
+                smax,
             ));
+        }
+
+        md.push_str(
+            "\n## Matched-backprop gap (`incremental-pc` minus `matched-backprop-baseline`)\n\n",
+        );
+        md.push_str(
+            "| depth | iPC mean | backprop mean | gap mean | gap variance | gap 95% CI |\n\
+             |---:|---:|---:|---:|---:|---|\n",
+        );
+        for depth in config.min_depth..=config.max_depth {
+            let ipc = report
+                .depth_results
+                .iter()
+                .find(|r| r.depth == depth && r.arm == C3V2Arm::IncrementalPc);
+            let bp = report
+                .depth_results
+                .iter()
+                .find(|r| r.depth == depth && r.arm == C3V2Arm::MatchedBackprop);
+            if let (Some(ipc), Some(bp)) = (ipc, bp) {
+                let diffs: Vec<f32> = ipc
+                    .seed_accuracies
+                    .iter()
+                    .zip(bp.seed_accuracies.iter())
+                    .map(|(a, b)| a - b)
+                    .collect();
+                let (gap_mean, gap_var) = mean_var(&diffs);
+                let (glo, ghi) = ci95_bounds(gap_mean, gap_var, diffs.len());
+                md.push_str(&format!(
+                    "| {} | {:.4} | {:.4} | {:+.4} | {:.6} | [{:+.4}, {:+.4}] |\n",
+                    depth, ipc.mean_accuracy, bp.mean_accuracy, gap_mean, gap_var, glo, ghi
+                ));
+            }
         }
 
         md.push_str(
@@ -322,6 +402,8 @@ impl FrozenDepthSplit {
 struct C3ProductionGraph {
     engine: Engine,
     learner: ThreeFactor,
+    ipc_learner: MultiAreaLearner,
+    td_projs: Vec<Vec<PredictiveAreaProjection>>,
     feedback: FixedRandomFeedback,
     baseline: RunningMeanBaseline,
     depth: usize,
@@ -359,8 +441,50 @@ impl C3ProductionGraph {
         let initial_weight_fingerprint = fingerprint_weights(&weights);
         let mut engine = Engine::with_cells(n_cells);
         engine.set_connectivity(conn, weights);
+
+        // Top-down predictive projections between adjacent layers (l + 1 -> l),
+        // one sparse CSR per operation. Not used in the forward pass so forward
+        // parity at initialization is exact.
+        let mut td_rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0x1BC0_5EED));
+        let full_adj: Vec<Vec<u32>> = (0..config.n_states)
+            .map(|_| (0..config.n_states as u32).collect())
+            .collect();
+        let mut td_projs = Vec::with_capacity(depth.saturating_sub(1));
+        for layer in 0..depth.saturating_sub(1) {
+            let mut per_op = Vec::with_capacity(config.n_operations);
+            for _op in 0..config.n_operations {
+                let td_conn = Csr::from_adjacency(&full_adj);
+                let td_w: Vec<f32> = (0..td_conn.nnz())
+                    .map(|idx| {
+                        let r = idx / config.n_states;
+                        let c = idx % config.n_states;
+                        let base = if r == c { 0.5 } else { 0.0 };
+                        base + (td_rng.next_f32() - 0.5) * 0.1
+                    })
+                    .collect();
+                per_op.push(
+                    PredictiveAreaProjection::from_weights(
+                        config.n_states,
+                        config.n_states,
+                        td_conn,
+                        td_w,
+                    )
+                    .with_area_indices(layer + 1, layer),
+                );
+            }
+            td_projs.push(per_op);
+        }
+
         Self {
             learner: ThreeFactor::new(config.eta, config.lambda, config.tau_e),
+            ipc_learner: MultiAreaLearner::new(
+                config.eta,
+                config.eta,
+                config.lambda,
+                config.tau_e,
+                seed,
+            ),
+            td_projs,
             feedback: FixedRandomFeedback::new(n_cells, config.n_states, seed ^ 0xDFA0_C3F2),
             baseline: RunningMeanBaseline::new(),
             engine,
@@ -434,7 +558,13 @@ impl C3ProductionGraph {
         }
     }
 
-    fn learn_and_finish(&mut self, trace: DepthTrace, arm: C3V2Arm, train: bool) -> u64 {
+    fn learn_and_finish(
+        &mut self,
+        trace: DepthTrace,
+        arm: C3V2Arm,
+        train: bool,
+        tuned: &C3V2TunedHyperparams,
+    ) -> u64 {
         let mut applications = 0u64;
         if train {
             let reward = if trace.prediction == trace.target {
@@ -465,6 +595,18 @@ impl C3ProductionGraph {
                     applications = self
                         .learner
                         .update_with_credit_counted(&mut self.engine, &signal);
+                }
+                C3V2Arm::IncrementalPc => {
+                    self.learner.observe_spikes(&mut self.engine);
+                    applications = self.apply_incremental_pc(&trace, tuned.ipc);
+                }
+                C3V2Arm::MatchedBackprop => {
+                    self.learner.observe_spikes(&mut self.engine);
+                    applications = self.apply_matched_backprop_update(
+                        &trace,
+                        tuned.backprop_eta,
+                        tuned.backprop_lambda,
+                    );
                 }
                 C3V2Arm::MatchedGradient => {
                     // Consume the shared forward spikes. Supervised target
@@ -561,6 +703,179 @@ impl C3ProductionGraph {
         }
         signal
     }
+
+    /// Single-step incremental predictive coding (iPC) update.
+    ///
+    /// Strictly local:
+    /// - Uses ONLY `trace.target` at the terminal layer (`depth - 1`), never
+    ///   oracle per-layer `true_next` targets.
+    /// - Executes a single top-down pass over adjacent `PredictiveAreaProjection`s
+    ///   (`mu_l = W_td[l] * x_{l+1}`, `e_l = x_l - mu_l`, `delta_bu = W_td[l]^T * e_l`,
+    ///   `x_l <- x_l + gamma * (-e_l + delta_bu[l])`).
+    /// - Updates `W_td[l]` and `W_ff[l]` using only presynaptic activity and the
+    ///   immediate area prediction error, keeping silent rows bit-identical.
+    fn apply_incremental_pc(&mut self, trace: &DepthTrace, hp: IpcHyperparams) -> u64 {
+        let depth = self.depth;
+        let n_states = self.n_states;
+
+        // Per-layer forward sparse k-WTA winner activities and softmax probabilities
+        let x_win: Vec<Vec<f32>> = trace
+            .layers
+            .iter()
+            .map(|lt| {
+                let mut v = vec![0.0f32; n_states];
+                v[lt.predicted_next] = 1.0;
+                v
+            })
+            .collect();
+        let x_prob: Vec<Vec<f32>> = trace.layers.iter().map(|lt| softmax(&lt.scores)).collect();
+
+        // 1. Compute pre-correction local errors & bottom-up error projections
+        //    across all adjacent pairs (l + 1 -> l) using current winner states.
+        let mut e_pre = vec![vec![0.0f32; n_states]; depth];
+        let mut delta_bu = vec![vec![0.0f32; n_states]; depth];
+        let top = depth - 1;
+        for l in 0..top {
+            let op_next = trace.layers[l + 1].operation;
+            let proj = &self.td_projs[l][op_next];
+            proj.prediction_error_into(&x_win[l], &x_win[l + 1], &mut e_pre[l]);
+            proj.accumulate_error_bottom_up(&e_pre[l], &mut delta_bu[l + 1]);
+        }
+
+        // 2. Clamp terminal layer to target y_target and run a single top-down
+        //    state-correction pass from depth - 2 down to 0.
+        let mut x_corr = x_win.clone();
+        let mut local_ff_err = vec![vec![0.0f32; n_states]; depth];
+        for s in 0..n_states {
+            let y_s = f32::from(s == trace.target);
+            x_corr[top][s] = y_s;
+            local_ff_err[top][s] = y_s - x_prob[top][s];
+        }
+
+        for l in (0..top).rev() {
+            let op_next = trace.layers[l + 1].operation;
+            let proj = &self.td_projs[l][op_next];
+            // Top-down prediction of layer l from upper corrected state x_corr[l+1]
+            let mu_l = proj.predict(&x_corr[l + 1]);
+            // Local prediction error e_l = x_l - mu_l
+            let mut e_l = vec![0.0f32; n_states];
+            for s in 0..n_states {
+                e_l[s] = x_prob[l][s] - mu_l[s];
+            }
+            // One-step state correction: x_l <- x_l + gamma * (-e_l + delta_bu[l])
+            let mut mean_d = 0.0f32;
+            let mut d_vec = vec![0.0f32; n_states];
+            for s in 0..n_states {
+                let d = -e_l[s] + delta_bu[l][s];
+                d_vec[s] = d;
+                mean_d += d;
+                x_corr[l][s] = (x_prob[l][s] + hp.gamma * d).clamp(0.0, 1.0);
+            }
+            mean_d /= n_states as f32;
+            for s in 0..n_states {
+                local_ff_err[l][s] = d_vec[s] - mean_d;
+            }
+        }
+
+        // 3. Strictly local top-down weight update on each adjacent pair using
+        //    local pre-correction error e_pre[l] and upper sparse activity x_win[l+1].
+        for l in 0..top {
+            let op_next = trace.layers[l + 1].operation;
+            let proj = &mut self.td_projs[l][op_next];
+            self.ipc_learner.update_ipc_top_down_weights(
+                &proj.feedback_conn,
+                &mut proj.weights,
+                &e_pre[l],
+                &x_win[l + 1],
+                hp.eta_td,
+                hp.lambda,
+                hp.w_bound,
+            );
+        }
+
+        // 4. Strictly local feedforward weight update: only the active source row
+        //    per layer has presynaptic activity 1.0; silent rows stay bit-identical.
+        let mut changed = 0u64;
+        for (layer_idx, layer_trace) in trace.layers.iter().enumerate() {
+            let source = layer_trace.source;
+            for (s, &err_s) in local_ff_err[layer_idx].iter().enumerate().take(n_states) {
+                if let Some(edge) =
+                    edge_index_local(&self.engine.conn, source, self.output(layer_idx, s))
+                {
+                    let w = self.engine.edge_w[edge];
+                    let updated =
+                        (w + hp.eta_ff * err_s - hp.lambda * w).clamp(-hp.w_bound, hp.w_bound);
+                    if updated.to_bits() != w.to_bits() {
+                        self.engine.edge_w[edge] = updated;
+                        self.engine.syn.set_weight_keeping_delay(edge, updated);
+                        changed = changed.saturating_add(1);
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Matched-parameter, matched-compute backprop baseline from terminal target only.
+    ///
+    /// Uses the exact same forward pass and `engine.edge_w` parameters as iPC,
+    /// transporting terminal cross-entropy error through `engine.edge_w` with
+    /// per-layer RMS normalization (`matched_deep_gradient` scale-parity pattern).
+    fn apply_matched_backprop_update(&mut self, trace: &DepthTrace, eta: f32, lambda: f32) -> u64 {
+        let mut layer_signal = vec![vec![0.0f32; self.n_states]; self.depth];
+        let term = self.terminal_error(trace);
+        let term_rms = (term.iter().map(|v| v * v).sum::<f32>() / self.n_states as f32).sqrt();
+        layer_signal[self.depth - 1] = term;
+        for layer_idx in (0..self.depth - 1).rev() {
+            let next_op = trace.layers[layer_idx + 1].operation;
+            for state in 0..self.n_states {
+                let source = self.source(layer_idx + 1, state, next_op);
+                for next in 0..self.n_states {
+                    if let Some(edge) = edge_index_local(
+                        &self.engine.conn,
+                        source,
+                        self.output(layer_idx + 1, next),
+                    ) {
+                        layer_signal[layer_idx][state] +=
+                            self.engine.edge_w[edge] * layer_signal[layer_idx + 1][next];
+                    }
+                }
+            }
+            // Scale-parity RMS normalization (matching matched_deep_gradient.rs)
+            let ss: f32 = layer_signal[layer_idx].iter().map(|v| v * v).sum();
+            let rms = (ss / self.n_states as f32).sqrt();
+            if rms > 1e-12 {
+                let scale = term_rms / rms;
+                for v in &mut layer_signal[layer_idx] {
+                    *v *= scale;
+                }
+            }
+        }
+
+        let mut changed = 0u64;
+        for (layer_idx, layer_trace) in trace.layers.iter().enumerate() {
+            let source = layer_trace.source;
+            for (state, &signal) in layer_signal[layer_idx]
+                .iter()
+                .enumerate()
+                .take(self.n_states)
+            {
+                if let Some(edge) =
+                    edge_index_local(&self.engine.conn, source, self.output(layer_idx, state))
+                {
+                    let w = self.engine.edge_w[edge];
+                    let updated = (w + eta * signal - lambda * w)
+                        .clamp(-IPC_DEFAULT_WEIGHT_BOUND, IPC_DEFAULT_WEIGHT_BOUND);
+                    if updated.to_bits() != w.to_bits() {
+                        self.engine.edge_w[edge] = updated;
+                        self.engine.syn.set_weight_keeping_delay(edge, updated);
+                        changed = changed.saturating_add(1);
+                    }
+                }
+            }
+        }
+        changed
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -617,24 +932,125 @@ fn run_arm(
     depth: usize,
     split: &FrozenDepthSplit,
     arm: C3V2Arm,
+    tuned: &C3V2TunedHyperparams,
 ) -> ArmOutcome {
     let mut graph = C3ProductionGraph::new(config, seed, depth);
     for example in &split.train {
         let trace = graph.forward(example);
-        let _ = graph.learn_and_finish(trace, arm, true);
+        let _ = graph.learn_and_finish(trace, arm, true, tuned);
     }
     let before_test = fingerprint_weights(&graph.engine.edge_w);
     let mut correct = 0usize;
     for example in &split.test {
         let trace = graph.forward(example);
         correct += usize::from(trace.prediction == example.target);
-        let _ = graph.learn_and_finish(trace, arm, false);
+        let _ = graph.learn_and_finish(trace, arm, false, tuned);
     }
     let after_test = fingerprint_weights(&graph.engine.edge_w);
     ArmOutcome {
         accuracy: correct as f32 / split.test.len().max(1) as f32,
         test_weights_unchanged: before_test == after_test,
     }
+}
+
+/// Tune iPC (`eta_ff`, `eta_td`, `gamma`, `lambda`) and matched backprop (`eta`, `lambda`)
+/// on the shared preregistered grid using validation splits completely disjoint from
+/// the locked scientific seeds.
+fn tune_c3_v2_hyperparams(config: &C3V2Config) -> C3V2TunedHyperparams {
+    let mut val_cfg = config.clone();
+    val_cfg.master_seed = 0xC3F2_7A1D_0001;
+    val_cfg.n_seeds = if config.quick { 1 } else { 2 };
+    val_cfg.n_train = config.n_train.min(400);
+    val_cfg.n_test = config.n_test.min(120);
+    let val_depth = config.max_depth.min(6).max(config.min_depth);
+    let val_splits: Vec<(u64, FrozenDepthSplit)> = val_cfg
+        .seeds()
+        .into_iter()
+        .map(|s| (s, FrozenDepthSplit::new(&val_cfg, s, val_depth)))
+        .collect();
+
+    let mut best_ipc = IpcHyperparams::default();
+    let mut best_ipc_acc = -1.0f32;
+    for &eta in &IPC_ETA_GRID {
+        for &gamma in &IPC_GAMMA_GRID {
+            for &lambda in &IPC_LAMBDA_GRID {
+                let candidate = C3V2TunedHyperparams {
+                    ipc: IpcHyperparams {
+                        eta_ff: eta,
+                        eta_td: eta,
+                        gamma,
+                        lambda,
+                        w_bound: IPC_DEFAULT_WEIGHT_BOUND,
+                    },
+                    backprop_eta: eta,
+                    backprop_lambda: lambda,
+                };
+                let mut acc_sum = 0.0f32;
+                for (seed, split) in &val_splits {
+                    acc_sum += run_arm(
+                        &val_cfg,
+                        *seed,
+                        val_depth,
+                        split,
+                        C3V2Arm::IncrementalPc,
+                        &candidate,
+                    )
+                    .accuracy;
+                }
+                let mean_acc = acc_sum / val_splits.len().max(1) as f32;
+                if mean_acc > best_ipc_acc {
+                    best_ipc_acc = mean_acc;
+                    best_ipc = candidate.ipc;
+                }
+            }
+        }
+    }
+
+    let mut best_bp_eta = config.eta;
+    let mut best_bp_lambda = config.lambda;
+    let mut best_bp_acc = -1.0f32;
+    for &eta in &IPC_ETA_GRID {
+        for &lambda in &IPC_LAMBDA_GRID {
+            let candidate = C3V2TunedHyperparams {
+                ipc: best_ipc,
+                backprop_eta: eta,
+                backprop_lambda: lambda,
+            };
+            let mut acc_sum = 0.0f32;
+            for (seed, split) in &val_splits {
+                acc_sum += run_arm(
+                    &val_cfg,
+                    *seed,
+                    val_depth,
+                    split,
+                    C3V2Arm::MatchedBackprop,
+                    &candidate,
+                )
+                .accuracy;
+            }
+            let mean_acc = acc_sum / val_splits.len().max(1) as f32;
+            if mean_acc > best_bp_acc {
+                best_bp_acc = mean_acc;
+                best_bp_eta = eta;
+                best_bp_lambda = lambda;
+            }
+        }
+    }
+
+    C3V2TunedHyperparams {
+        ipc: best_ipc,
+        backprop_eta: best_bp_eta,
+        backprop_lambda: best_bp_lambda,
+    }
+}
+
+fn ci95_bounds(mean: f32, variance: f32, n: usize) -> (f32, f32) {
+    if n <= 1 {
+        return (mean, mean);
+    }
+    let se = (variance.max(0.0) / n as f32).sqrt();
+    let half = Z_95 * se;
+    (mean - half, mean + half)
 }
 
 fn parity_probe(
