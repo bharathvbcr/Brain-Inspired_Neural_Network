@@ -540,7 +540,7 @@ mod tests {
             }
         }
         // Exact delta_1 = W_1^T * err_out, -dL/dW_0[j, i] = delta_1[j] * input[i]
-        let mut delta_1 = vec![0.0f32; 5];
+        let mut delta_1 = [0.0f32; 5];
         for row in 0..h.ff_conn[1].nrows() {
             let start = h.ff_conn[1].row_ptr[row] as usize;
             let end = h.ff_conn[1].row_ptr[row + 1] as usize;
