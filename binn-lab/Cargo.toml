@@ -128,6 +128,10 @@ name = "ei-inhibition-sweep"
 path = "experiments/ei_inhibition_sweep.rs"
 
 [[bin]]
+name = "ei-istdp-study"
+path = "experiments/ei_istdp_study.rs"
+
+[[bin]]
 name = "a6-ceiling-health"
 path = "experiments/a6_ceiling_health.rs"
 

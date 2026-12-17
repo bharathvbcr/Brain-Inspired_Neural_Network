@@ -8,7 +8,7 @@ use binn_core::sparse::{Csc, Csr};
 use binn_core::time::Tick;
 use rayon::prelude::*;
 
-use crate::cell::{Cell, CellId, INJECT_WEIGHT, K};
+use crate::cell::{Cell, CellId, CellSign, INJECT_WEIGHT, K};
 use crate::parallel::{ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
 use crate::queue::{Event, TimingWheel};
 use crate::spikelog::SpikeLog;
@@ -89,6 +89,8 @@ pub struct Engine {
     scratch: PartitionScratch,
     /// Cumulative work counters since construction / [`Self::reset_work`].
     work: EngineWorkCounters,
+    /// When true, outgoing edge weights are clamped to their presynaptic cell's Dale's-law sign.
+    dales_law: bool,
 }
 
 impl Default for Engine {
@@ -116,6 +118,7 @@ impl Engine {
             dirty_cells_armed: false,
             scratch: PartitionScratch::default(),
             work: EngineWorkCounters::default(),
+            dales_law: false,
         }
     }
 
@@ -132,11 +135,15 @@ impl Engine {
 
     /// Install directed connectivity and per-edge weights.
     ///
+    /// When Dale's law is enabled (`Self::enable_dales_law`), weights are clamped
+    /// to each presynaptic cell's [`CellSign`] and both `edge_w` and `syn` are
+    /// kept synchronized.
+    ///
     /// # Panics
     ///
     /// Panics if `weights.len() != conn.nnz()`, if `conn.nrows()` is neither `0`
     /// nor `num_cells()`, or if any column index is out of range.
-    pub fn set_connectivity(&mut self, conn: Csr, weights: Vec<f32>) {
+    pub fn set_connectivity(&mut self, conn: Csr, mut weights: Vec<f32>) {
         assert_eq!(
             weights.len(),
             conn.nnz(),
@@ -156,11 +163,29 @@ impl Engine {
                 "connectivity column {c} out of range (n={n})"
             );
         }
+        let pre_signs = if self.dales_law {
+            let mut signs = Vec::with_capacity(weights.len());
+            for row in 0..conn.nrows() {
+                let sign = self.cells[row].sign;
+                let start = conn.row_ptr[row] as usize;
+                let end = conn.row_ptr[row + 1] as usize;
+                for w in &mut weights[start..end] {
+                    *w = sign.clamp_weight(*w);
+                    signs.push(sign);
+                }
+            }
+            Some(signs)
+        } else {
+            None
+        };
         self.conn_rev = Csc::from_csr(&conn);
         self.conn = conn;
         self.edge_w = weights;
         // Keep synapse table (eligibility storage) aligned with CSR nnz order.
         self.syn.rebuild_from_weights(&self.edge_w, 1);
+        if let Some(signs) = pre_signs {
+            self.syn.set_dales_signs(signs);
+        }
     }
 
     /// Install connectivity with unit weights on every edge.
@@ -169,12 +194,74 @@ impl Engine {
         self.set_connectivity(conn, w);
     }
 
-    /// Potentiate one existing CSR edge while keeping both weight views aligned.
+    /// Enable Dale's-law sign enforcement on all outgoing synapses and immediately
+    /// clamp existing `edge_w` and `syn` entries to their presynaptic cell signs.
+    pub fn enable_dales_law(&mut self) {
+        self.set_dales_law(true);
+    }
+
+    /// Toggle Dale's-law sign enforcement on the engine.
+    pub fn set_dales_law(&mut self, enabled: bool) {
+        self.dales_law = enabled;
+        if !enabled {
+            self.syn.clear_dales_law();
+            return;
+        }
+        self.enforce_dales_law();
+    }
+
+    /// True when Dale's-law sign clamping is enabled.
+    #[inline]
+    pub fn is_dales_law_enabled(&self) -> bool {
+        self.dales_law
+    }
+
+    /// Set the Dale's-law polarity of `cell`.
+    #[inline]
+    pub fn set_cell_sign(&mut self, cell: CellId, sign: CellSign) {
+        self.cells[cell as usize].sign = sign;
+    }
+
+    /// Rebuild the per-edge presynaptic sign table from `self.cells` and clamp
+    /// both `edge_w` and `syn` to respect Dale's law.
+    pub fn enforce_dales_law(&mut self) {
+        if !self.dales_law || self.edge_w.is_empty() {
+            return;
+        }
+        let mut pre_signs = Vec::with_capacity(self.edge_w.len());
+        for row in 0..self.conn.nrows() {
+            let sign = self.cells[row].sign;
+            let start = self.conn.row_ptr[row] as usize;
+            let end = self.conn.row_ptr[row + 1] as usize;
+            for w in &mut self.edge_w[start..end] {
+                *w = sign.clamp_weight(*w);
+                pre_signs.push(sign);
+            }
+        }
+        self.syn.set_dales_signs(pre_signs);
+        for (edge, &w) in self.edge_w.iter().enumerate() {
+            self.syn.set_weight_keeping_delay(edge, w);
+        }
+        self.syn.mark_edge_w_synced();
+    }
+
+    /// Split-borrow cells, connectivity, synapses, and `edge_w` simultaneously for
+    /// L5 plasticity and homeostatic updates without cloning.
+    #[inline]
+    pub fn plasticity_views_mut(&mut self) -> (&[Cell], &Csr, &mut Synapses, &mut [f32]) {
+        (&self.cells, &self.conn, &mut self.syn, &mut self.edge_w)
+    }
+
+    /// Potentiate one existing CSR edge while keeping both weight views aligned
+    /// (and clamped to Dale's-law sign bounds when enabled).
     pub fn potentiate_edge(&mut self, edge: usize, delta: f32) {
         assert!(edge < self.edge_w.len(), "edge index out of range");
         assert!(delta.is_finite(), "weight delta must be finite");
-        self.edge_w[edge] += delta;
-        self.syn.set_weight_keeping_delay(edge, self.edge_w[edge]);
+        let next = self
+            .syn
+            .clamp_weight_for_edge(edge, self.edge_w[edge] + delta);
+        self.edge_w[edge] = next;
+        self.syn.set_weight_keeping_delay(edge, next);
     }
 
     /// Largest installed synaptic delay, or zero when disconnected.
@@ -1143,5 +1230,44 @@ mod tests {
             assert_eq!(eng.cell(id).v.to_bits(), fresh.cell(id).v.to_bits());
             assert_eq!(eng.cell(id).theta.to_bits(), fresh.cell(id).theta.to_bits());
         }
+    }
+
+    #[test]
+    fn engine_dales_law_keeps_edge_w_and_syn_clamped_and_synced() {
+        let mut eng = Engine::with_cells(3);
+        eng.set_cell_sign(0, CellSign::Excitatory);
+        eng.set_cell_sign(1, CellSign::Inhibitory);
+        eng.set_cell_sign(2, CellSign::Excitatory);
+        eng.enable_dales_law();
+
+        // Cell 0 (E) -> 2, Cell 1 (I) -> 2.
+        let conn = Csr::from_adjacency(&[vec![2], vec![2], vec![]]);
+        eng.set_connectivity(conn, vec![-0.5, 0.7]);
+
+        assert_eq!(eng.edge_w[0], 0.0);
+        assert_eq!(eng.edge_w[1], 0.0);
+        assert_eq!(eng.syn.get(0).unwrap().weight, 0.0);
+        assert_eq!(eng.syn.get(1).unwrap().weight, 0.0);
+
+        eng.potentiate_edge(0, 0.6);
+        eng.potentiate_edge(1, -0.4);
+        assert!((eng.edge_w[0] - 0.6).abs() < 1e-6);
+        assert!((eng.edge_w[1] + 0.4).abs() < 1e-6);
+        assert_eq!(
+            eng.syn.get(0).unwrap().weight.to_bits(),
+            eng.edge_w[0].to_bits()
+        );
+        assert_eq!(
+            eng.syn.get(1).unwrap().weight.to_bits(),
+            eng.edge_w[1].to_bits()
+        );
+
+        // Attempt to flip signs: must clamp to 0.0 in both views.
+        eng.potentiate_edge(0, -2.0);
+        eng.potentiate_edge(1, 2.0);
+        assert_eq!(eng.edge_w[0], 0.0);
+        assert_eq!(eng.edge_w[1], 0.0);
+        assert_eq!(eng.syn.get(0).unwrap().weight, 0.0);
+        assert_eq!(eng.syn.get(1).unwrap().weight, 0.0);
     }
 }

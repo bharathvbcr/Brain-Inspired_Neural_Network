@@ -15,6 +15,9 @@ pub const C2_PROTOCOL_VERSION: u64 = 1;
 /// Experiment name for the default C2 preset.
 pub const C2_EXPERIMENT: &str = "c2";
 
+/// Experiment name for the Dale's-law E/I + iSTDP + homeostasis C2 preset.
+pub const C2_EI_ISTDP_EXPERIMENT: &str = "c2-ei-istdp";
+
 /// Public, hashable C2 configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct C2Config {
@@ -50,6 +53,14 @@ pub struct C2Config {
     pub quick: bool,
     /// Explicit acknowledgment that this run overrides the v8 G2 kill-gate.
     pub kill_gate_override: bool,
+    /// Vogels-Sprekeler iSTDP learning rate `η_i` (`0.0` when disabled).
+    pub ei_eta_i: f32,
+    /// Target firing rate `ρ_0` / `target_rate` (`0.0` when disabled).
+    pub ei_target_rate: f32,
+    /// Slow homeostatic time constant `τ_homeo` (`0.0` when disabled).
+    pub ei_tau_homeo: f32,
+    /// Slow multiplicative afferent scaling rate `α_h` (`0.0` when disabled).
+    pub ei_alpha_h: f32,
 }
 
 impl C2Config {
@@ -72,6 +83,10 @@ impl C2Config {
             scientific_n_seeds: 10,
             quick: false,
             kill_gate_override: false,
+            ei_eta_i: 0.0,
+            ei_target_rate: 0.0,
+            ei_tau_homeo: 0.0,
+            ei_alpha_h: 0.0,
         }
     }
 
@@ -88,9 +103,42 @@ impl C2Config {
         c
     }
 
+    /// Dale's-law E/I + Vogels-Sprekeler iSTDP + homeostasis scientific C2 preset.
+    pub fn c2_ei_istdp() -> Self {
+        let mut c = Self::c2_default();
+        c.experiment = C2_EI_ISTDP_EXPERIMENT.into();
+        c.ei_eta_i = 0.02;
+        c.ei_target_rate = 0.04;
+        c.ei_tau_homeo = 400.0;
+        c.ei_alpha_h = 0.05;
+        c
+    }
+
+    /// Quick/PILOT C2 E/I + iSTDP + homeostasis preset.
+    pub fn c2_ei_istdp_quick() -> Self {
+        let mut c = Self::c2_quick();
+        c.experiment = C2_EI_ISTDP_EXPERIMENT.into();
+        c.ei_eta_i = 0.02;
+        c.ei_target_rate = 0.04;
+        c.ei_tau_homeo = 400.0;
+        c.ei_alpha_h = 0.05;
+        c
+    }
+
+    /// True when this config selects the plastic E/I + iSTDP + homeostasis mode.
+    #[inline]
+    pub fn is_ei_istdp_protocol(&self) -> bool {
+        self.experiment.starts_with(C2_EI_ISTDP_EXPERIMENT)
+    }
+
     /// Known presets for hash round-trips.
     pub fn known_presets() -> Vec<Self> {
-        vec![Self::c2_default(), Self::c2_quick()]
+        vec![
+            Self::c2_default(),
+            Self::c2_quick(),
+            Self::c2_ei_istdp(),
+            Self::c2_ei_istdp_quick(),
+        ]
     }
 
     /// Reproduce a run from a previously printed hex hash of a known preset.
@@ -136,6 +184,12 @@ impl C2Config {
         mix(&mut h, self.baseline_lr.to_bits() as u64);
         mix(&mut h, self.scientific_n_seeds as u64);
         mix(&mut h, u64::from(self.quick));
+        if self.is_ei_istdp_protocol() {
+            mix(&mut h, self.ei_eta_i.to_bits() as u64);
+            mix(&mut h, self.ei_target_rate.to_bits() as u64);
+            mix(&mut h, self.ei_tau_homeo.to_bits() as u64);
+            mix(&mut h, self.ei_alpha_h.to_bits() as u64);
+        }
         h
     }
 

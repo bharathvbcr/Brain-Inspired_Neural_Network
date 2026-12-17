@@ -36,6 +36,48 @@ pub const DEFAULT_G_C: f32 = 1.0;
 pub const INJECT_WEIGHT: f32 = 1.0;
 /// Voltage threshold for dendritic plateau detection.
 pub const PLATEAU_THRESHOLD: f32 = 0.8;
+/// Lower bound on slow homeostatic threshold offset (`theta + theta_homeo >= 0.15`).
+pub const THETA_HOMEO_MIN: f32 = -0.85;
+/// Upper bound on slow homeostatic threshold offset.
+pub const THETA_HOMEO_MAX: f32 = 4.0;
+/// Minimum effective spike threshold when slow homeostasis is active.
+pub const MIN_EFFECTIVE_THETA: f32 = 0.05;
+
+/// Dale's-law cell polarity (excitatory or inhibitory presynaptic sign).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CellSign {
+    /// Excitatory neuron: all outgoing synaptic weights stay non-negative (`w >= 0`).
+    #[default]
+    Excitatory,
+    /// Inhibitory neuron: all outgoing synaptic weights stay non-positive (`w <= 0`).
+    Inhibitory,
+}
+
+impl CellSign {
+    /// Clamp a synaptic weight to respect Dale's law for this presynaptic sign.
+    ///
+    /// Normalizes `-0.0` to `+0.0` so sparse eligibility clean-weight invariants
+    /// stay intact.
+    #[inline]
+    pub fn clamp_weight(self, w: f32) -> f32 {
+        match self {
+            CellSign::Excitatory => {
+                if w <= 0.0 {
+                    0.0
+                } else {
+                    w
+                }
+            }
+            CellSign::Inhibitory => {
+                if w >= 0.0 {
+                    0.0
+                } else {
+                    w
+                }
+            }
+        }
+    }
+}
 
 /// Multi-compartment dendritic LIF cell with adaptive somatic threshold.
 ///
@@ -49,7 +91,9 @@ pub const PLATEAU_THRESHOLD: f32 = 0.8;
 /// Synaptic events are voltage impulses into a dendritic compartment via
 /// [`Cell::deposit`] (not a routing tag onto the soma). Tonic drive is set with
 /// [`Cell::set_branch_current`]. Adaptive threshold relaxes toward
-/// [`THETA_REST`] with time constant [`TAU_THETA`].
+/// [`THETA_REST`] with time constant [`TAU_THETA`]. When slow rate homeostasis
+/// is enabled (`tau_homeo > 0.0`), `theta_homeo` tracks firing-rate deviation
+/// from `target_rate` on the slow timescale `tau_homeo >> TAU_THETA`.
 #[derive(Clone, Debug)]
 pub struct Cell {
     /// Somatic membrane potential.
@@ -68,12 +112,24 @@ pub struct Cell {
     pub branches: [f32; K],
     /// Tick of the last state update.
     pub last: Tick,
+    /// Dale's-law cell polarity (excitatory or inhibitory).
+    pub sign: CellSign,
+    /// Slow exponential moving average of firing rate (spikes/tick).
+    pub rate_ema: f32,
+    /// Slow homeostatic threshold offset added to `theta` when `tau_homeo > 0.0`.
+    pub theta_homeo: f32,
+    /// Target firing rate (spikes/tick) for slow homeostatic regulation.
+    pub target_rate: f32,
+    /// Slow homeostatic time constant (ticks; `0.0` disables homeostasis).
+    pub tau_homeo: f32,
 }
 
 impl Cell {
     /// Resting cell at tick 0 with the given soma membrane time constant.
     ///
     /// Dendritic `τ_d` defaults to [`DEFAULT_TAU_D`]; coupling to [`DEFAULT_G_C`].
+    /// Dale's-law sign defaults to [`CellSign::Excitatory`] and slow homeostasis
+    /// is disabled (`tau_homeo = 0.0`) so existing fast paths stay bit-identical.
     #[inline]
     pub fn new(tau_m: f32) -> Self {
         Self {
@@ -85,6 +141,11 @@ impl Cell {
             g_c: DEFAULT_G_C,
             branches: [0.0; K],
             last: 0,
+            sign: CellSign::Excitatory,
+            rate_ema: 0.0,
+            theta_homeo: 0.0,
+            target_rate: 0.0,
+            tau_homeo: 0.0,
         }
     }
 
@@ -92,6 +153,53 @@ impl Cell {
     #[inline]
     pub fn default_params() -> Self {
         Self::new(DEFAULT_TAU_M)
+    }
+
+    /// Builder: set Dale's-law polarity for this cell.
+    #[inline]
+    pub fn with_sign(mut self, sign: CellSign) -> Self {
+        self.sign = sign;
+        self
+    }
+
+    /// Builder: enable slow homeostatic threshold regulation toward `target_rate`
+    /// with timescale `tau_homeo` (`tau_homeo >> TAU_THETA`).
+    #[inline]
+    pub fn with_homeostasis(mut self, target_rate: f32, tau_homeo: f32) -> Self {
+        self.enable_homeostasis(target_rate, tau_homeo);
+        self
+    }
+
+    /// Enable slow homeostatic threshold regulation on an existing cell.
+    #[inline]
+    pub fn enable_homeostasis(&mut self, target_rate: f32, tau_homeo: f32) {
+        assert!(
+            target_rate.is_finite() && target_rate >= 0.0,
+            "target_rate must be finite and non-negative (got {target_rate})"
+        );
+        assert!(
+            tau_homeo.is_finite() && tau_homeo > 0.0,
+            "tau_homeo must be finite and positive (got {tau_homeo})"
+        );
+        self.target_rate = target_rate;
+        self.tau_homeo = tau_homeo;
+    }
+
+    /// True when slow homeostatic rate regulation is enabled.
+    #[inline]
+    pub fn homeostasis_enabled(&self) -> bool {
+        self.tau_homeo > 0.0
+    }
+
+    /// Effective somatic firing threshold (`theta` when homeostasis is disabled;
+    /// `(theta + theta_homeo).max(MIN_EFFECTIVE_THETA)` when enabled, preserving `+INF`).
+    #[inline]
+    pub fn effective_threshold(&self) -> f32 {
+        if self.tau_homeo <= 0.0 || self.theta.is_infinite() {
+            self.theta
+        } else {
+            (self.theta + self.theta_homeo).max(MIN_EFFECTIVE_THETA)
+        }
     }
 
     /// Instantaneous somatic coupling drive `Σ g_c · (v_dend[i] − v)`.
@@ -233,6 +341,17 @@ impl Cell {
             }
         }
 
+        // Slow homeostatic rate EMA and threshold offset (zero-cost skip when disabled).
+        if self.tau_homeo > 0.0 {
+            let decay_h = (-dtf / self.tau_homeo).exp();
+            let r0 = self.rate_ema;
+            self.rate_ema = r0 * decay_h;
+            // Exact integral of (r0 * exp(-s/tau_homeo) - target_rate) / tau_homeo over [0, dt].
+            let delta_homeo = r0 * (1.0 - decay_h) - self.target_rate * (dtf / self.tau_homeo);
+            self.theta_homeo =
+                (self.theta_homeo + delta_homeo).clamp(THETA_HOMEO_MIN, THETA_HOMEO_MAX);
+        }
+
         self.last = t;
     }
 
@@ -254,25 +373,40 @@ impl Cell {
         self.try_fire()
     }
 
-    /// Spike if soma `v >= theta`: reset soma membrane, raise threshold.
+    /// Spike if soma `v >= effective_threshold`: reset soma membrane, raise threshold.
     /// Dendritic voltages are left unchanged. Returns whether a spike was emitted.
     #[inline]
     pub fn try_fire(&mut self) -> bool {
-        if self.v < self.theta {
+        if self.tau_homeo <= 0.0 {
+            if self.v < self.theta {
+                return false;
+            }
+            self.v = V_RESET;
+            self.theta += DELTA_THETA;
+            return true;
+        }
+        let eff_theta = self.effective_threshold();
+        if self.v < eff_theta {
             return false;
         }
         self.v = V_RESET;
         self.theta += DELTA_THETA;
+        self.rate_ema += 1.0 / self.tau_homeo;
         true
     }
 
     /// Complete reset of cell state to resting parameters at tick 0.
+    ///
+    /// Preserves structural configuration (`tau_m`, `tau_d`, `g_c`, `sign`,
+    /// `target_rate`, `tau_homeo`).
     pub fn reset(&mut self) {
         self.v = V_RESET;
         self.v_dend = [0.0; K];
         self.theta = THETA_REST;
         self.branches = [0.0; K];
         self.last = 0;
+        self.rate_ema = 0.0;
+        self.theta_homeo = 0.0;
     }
 
     /// True iff every dynamic state field already holds the exact IEEE-754 bit
@@ -291,6 +425,8 @@ impl Cell {
                 == 0
             && self.theta.to_bits() == THETA_REST.to_bits()
             && self.last == 0
+            && self.rate_ema.to_bits() == 0
+            && self.theta_homeo.to_bits() == 0
     }
 
     /// Nonlinear sub-compartment dendritic coincidence score.
@@ -658,5 +794,65 @@ mod tests {
             }
         }
         assert_eq!(checked, templates.len() * dts.len());
+    }
+
+    #[test]
+    fn cell_sign_clamps_dales_law_and_normalizes_neg_zero() {
+        assert_eq!(CellSign::Excitatory.clamp_weight(0.5), 0.5);
+        assert_eq!(
+            CellSign::Excitatory.clamp_weight(-0.3).to_bits(),
+            0.0f32.to_bits()
+        );
+        assert_eq!(
+            CellSign::Excitatory.clamp_weight(-0.0).to_bits(),
+            0.0f32.to_bits()
+        );
+        assert_eq!(CellSign::Inhibitory.clamp_weight(-0.5), -0.5);
+        assert_eq!(
+            CellSign::Inhibitory.clamp_weight(0.3).to_bits(),
+            0.0f32.to_bits()
+        );
+        assert_eq!(
+            CellSign::Inhibitory.clamp_weight(-0.0).to_bits(),
+            0.0f32.to_bits()
+        );
+    }
+
+    #[test]
+    fn slow_homeostasis_rescues_silent_cells_and_curbs_saturation() {
+        // Silent sub-threshold cell: theta_homeo drops so effective threshold lowers.
+        let mut silent = Cell::default_params().with_homeostasis(0.05, 200.0);
+        silent.advance_to(200);
+        assert!(
+            silent.theta_homeo < 0.0,
+            "silent cell should lower theta_homeo, got {}",
+            silent.theta_homeo
+        );
+        assert!(silent.effective_threshold() < THETA_REST);
+        // Sub-threshold impulse (0.97 < 1.0) now fires once homeostasis lowers threshold.
+        silent.advance_to(2000);
+        assert!(
+            silent.deposit(0, 0.97),
+            "homeostasis must rescue sub-threshold 0.97 impulse"
+        );
+
+        // Over-driven cell: repeated spiking raises rate_ema > target_rate and increases theta_homeo.
+        let mut hyper = Cell::default_params().with_homeostasis(0.05, 200.0);
+        for t in 1..=400u64 {
+            hyper.advance_to(t);
+            let _ = hyper.deposit(0, 3.0);
+        }
+        assert!(
+            hyper.rate_ema > hyper.target_rate,
+            "hyperactive cell rate_ema {} should exceed target {}",
+            hyper.rate_ema,
+            hyper.target_rate
+        );
+        assert!(
+            hyper.theta_homeo > 0.0,
+            "hyperactive cell should raise theta_homeo, got {}",
+            hyper.theta_homeo
+        );
+        assert!(hyper.effective_threshold() > THETA_REST);
     }
 }

@@ -11,7 +11,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use binn_areas::{
-    boundary_below, k_wta, project, soft_k_wta, wire, Area, AreaRole, Assembly, Pos, WiringPrior,
+    boundary_below, k_wta, project, soft_k_wta, wire, Area, AreaRole, Assembly,
+    InhibitoryInterneuronArea, Pos, WiringPrior,
 };
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
@@ -21,8 +22,9 @@ use binn_data::{
 use binn_engine::{CellId, Engine, K};
 use binn_learn::{
     margin_weight, reinforce_term, BpttBaseline, CandidateSpike, DenseTemporalExample,
-    EpropReference, FixedRandomFeedback, GradientExample, LearnedReinforceFeedback, Modulators,
-    ReinforceFeedback, ShdExample, SurrogateLifReference, ThreeFactor, REFERENCE_SEQUENCE_LEN,
+    EpropReference, FixedRandomFeedback, GradientExample, HomeostaticConfig,
+    LearnedReinforceFeedback, Modulators, ReinforceFeedback, ShdExample, SurrogateLifReference,
+    ThreeFactor, REFERENCE_SEQUENCE_LEN,
 };
 
 use crate::config::{
@@ -1505,6 +1507,29 @@ fn run_spiking_condition(
 
     let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, config.k_wta);
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
+    let mut ei_area = if config.is_ei_istdp_protocol() {
+        eng.enable_dales_law();
+        let target_rate = config.ei_target_rate.max(1e-4);
+        let tau_homeo = config.ei_tau_homeo.max(20.0);
+        for cell in area.cells.clone() {
+            eng.cell_mut(cell)
+                .enable_homeostasis(target_rate, tau_homeo);
+        }
+        if config.ei_alpha_h > 0.0 {
+            learner =
+                learner.with_homeostasis(HomeostaticConfig::new(target_rate, config.ei_alpha_h));
+        }
+        let n_inh = (n_hidden / 4).max(1);
+        Some(
+            InhibitoryInterneuronArea::new(n_hidden, n_inh, 0.25, 0.35).with_istdp(
+                config.ei_eta_i,
+                target_rate,
+                20.0,
+            ),
+        )
+    } else {
+        None
+    };
     // Spike / project protocols also isolate trial boundaries so new mechanisms
     // are not confounded by sticky last_spike / dendrite residue.
     let trial_isolation = config.is_isolation_protocol()
@@ -1702,6 +1727,7 @@ fn run_spiking_condition(
                 soft_wta_temp,
                 seed ^ (global_step as u64),
                 counterfactual,
+                ei_area.as_mut(),
                 trial_trace.as_mut(),
             );
             plasticity_updates = plasticity_updates.saturating_add(trial_work.plasticity_apps);
@@ -1782,6 +1808,7 @@ fn run_spiking_condition(
             soft_wta_temp,
             seed ^ 0x7E57_0000,
             counterfactual,
+            ei_area.as_mut(),
             trial_trace.as_mut(),
         );
         if pred_ok {
@@ -2076,6 +2103,7 @@ fn run_trial(
     soft_wta_temp: Option<f32>,
     soft_wta_seed: u64,
     counterfactual: Option<CounterfactualCredit>,
+    mut ei_area: Option<&mut InhibitoryInterneuronArea>,
     mut trace: Option<&mut TraceTrialHook<'_>>,
 ) -> (bool, SparsitySample, TrialWork) {
     // True temporal input: encode every frame (no peak collapse).
@@ -2148,57 +2176,102 @@ fn run_trial(
             .expect("selection window overflow");
         let _ = eng.step_until(selection_until);
 
-        let scores: Vec<(CellId, f32)> = if spike_count_wta {
-            // Calibrated natural-spiking: LIF reset zeroes residual membrane of
-            // cells that actually spiked, so membrane-score k-WTA collapses.
-            // Score integrate-window spike counts (tie-break: residual v).
-            let mut counts = vec![0u32; hidden_range.len()];
+        let (scores, active_cells) = if let Some(ei) = ei_area.as_mut() {
+            // Plastic Dale's-law E/I interneuron competition (strictly local, zero sorting).
             let hidden_lo = hidden_range.start;
-            let hidden_hi = hidden_range.end;
-            for sp in eng.spikes().as_slice() {
-                if sp.t > t0
-                    && sp.t <= selection_until
-                    && sp.cell >= hidden_lo
-                    && sp.cell < hidden_hi
-                {
-                    let offset = (sp.cell - hidden_lo) as usize;
-                    if offset < counts.len() {
-                        counts[offset] = counts[offset].saturating_add(1);
-                    }
+            let n_h = hidden_range.len();
+            let mut e_acts = Vec::with_capacity(n_h);
+            let mut eff_thresholds = Vec::with_capacity(n_h);
+            for cell in hidden_range.clone() {
+                eng.cell_mut(cell).advance_to(selection_until);
+                let c = eng.cell(cell);
+                e_acts.push(if c.v.is_finite() && c.v > 0.0 {
+                    c.v
+                } else {
+                    0.0
+                });
+                // Homeostatic threshold offset modulates each cell's local firing threshold.
+                let local_th = (0.15 + 0.25 * c.theta_homeo).max(0.02);
+                eff_thresholds.push(local_th);
+            }
+            let inhibition = ei.compute_inhibition(&e_acts);
+            let mut scores_out = Vec::with_capacity(n_h);
+            let mut winners = Vec::new();
+            let mut post_spikes = vec![0.0f32; n_h];
+            for idx in 0..n_h {
+                let net = e_acts[idx] - inhibition[idx];
+                let cell = hidden_lo + idx as CellId;
+                if net.is_finite() && net > 0.0 {
+                    scores_out.push((cell, net));
+                }
+                if net >= eff_thresholds[idx] {
+                    winners.push(cell);
+                    post_spikes[idx] = 1.0;
                 }
             }
-            let any_spikes = counts.iter().any(|&c| c > 0);
-            hidden_range
-                .clone()
-                .enumerate()
-                .map(|(i, cell)| {
-                    eng.cell_mut(cell).advance_to(selection_until);
-                    let v = eng.cell(cell).v;
-                    let score = if any_spikes {
-                        counts[i] as f32 + (v.max(0.0) * 1e-3)
-                    } else {
-                        // Subthreshold fallback: same membrane score as mute path.
-                        v
-                    };
-                    (cell, score)
-                })
-                .filter(|(_, v)| v.is_finite() && *v > 0.0)
-                .collect()
+            if train && ei.eta_i > 0.0 {
+                let pre_spikes: Vec<f32> = ei
+                    .i_membranes
+                    .iter()
+                    .map(|&m| if m >= 0.05 { 1.0 } else { 0.0 })
+                    .collect();
+                ei.update_istdp(&pre_spikes, &post_spikes, 1.0);
+            }
+            (scores_out, winners)
         } else {
-            // Membrane-state k-WTA: score Cell::v at decision time (preserves timing).
-            hidden_range
-                .clone()
-                .filter_map(|cell| {
-                    eng.cell_mut(cell).advance_to(selection_until);
-                    let v = eng.cell(cell).v;
-                    (v.is_finite() && v > 0.0).then_some((cell, v))
-                })
-                .collect()
-        };
-        let active_cells = if let Some(temp) = soft_wta_temp {
-            soft_k_wta(&scores, area.effective_k(), temp, soft_wta_seed ^ t0)
-        } else {
-            k_wta(&scores, area.effective_k())
+            let scores: Vec<(CellId, f32)> = if spike_count_wta {
+                // Calibrated natural-spiking: LIF reset zeroes residual membrane of
+                // cells that actually spiked, so membrane-score k-WTA collapses.
+                // Score integrate-window spike counts (tie-break: residual v).
+                let mut counts = vec![0u32; hidden_range.len()];
+                let hidden_lo = hidden_range.start;
+                let hidden_hi = hidden_range.end;
+                for sp in eng.spikes().as_slice() {
+                    if sp.t > t0
+                        && sp.t <= selection_until
+                        && sp.cell >= hidden_lo
+                        && sp.cell < hidden_hi
+                    {
+                        let offset = (sp.cell - hidden_lo) as usize;
+                        if offset < counts.len() {
+                            counts[offset] = counts[offset].saturating_add(1);
+                        }
+                    }
+                }
+                let any_spikes = counts.iter().any(|&c| c > 0);
+                hidden_range
+                    .clone()
+                    .enumerate()
+                    .map(|(i, cell)| {
+                        eng.cell_mut(cell).advance_to(selection_until);
+                        let v = eng.cell(cell).v;
+                        let score = if any_spikes {
+                            counts[i] as f32 + (v.max(0.0) * 1e-3)
+                        } else {
+                            // Subthreshold fallback: same membrane score as mute path.
+                            v
+                        };
+                        (cell, score)
+                    })
+                    .filter(|(_, v)| v.is_finite() && *v > 0.0)
+                    .collect()
+            } else {
+                // Membrane-state k-WTA: score Cell::v at decision time (preserves timing).
+                hidden_range
+                    .clone()
+                    .filter_map(|cell| {
+                        eng.cell_mut(cell).advance_to(selection_until);
+                        let v = eng.cell(cell).v;
+                        (v.is_finite() && v > 0.0).then_some((cell, v))
+                    })
+                    .collect()
+            };
+            let active_cells = if let Some(temp) = soft_wta_temp {
+                soft_k_wta(&scores, area.effective_k(), temp, soft_wta_seed ^ t0)
+            } else {
+                k_wta(&scores, area.effective_k())
+            };
+            (scores, active_cells)
         };
         (scores, active_cells, selection_until)
     };
@@ -3967,6 +4040,7 @@ mod tests {
                 None,
                 None,
                 0,
+                None,
                 None,
                 None,
             );

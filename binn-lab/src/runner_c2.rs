@@ -9,13 +9,15 @@
 
 use std::collections::BTreeSet;
 
-use binn_areas::{k_wta, wire, Area, AreaRole, Pos, WiringPrior};
+use binn_areas::{k_wta, wire, Area, AreaRole, InhibitoryInterneuronArea, Pos, WiringPrior};
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
     ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample,
 };
 use binn_engine::{CellId, Engine};
-use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL};
+use binn_learn::{
+    C2ReplayBaseline, HomeostaticConfig, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL,
+};
 
 use crate::c2_config::C2Config;
 use crate::runner::clear_eligibility;
@@ -374,6 +376,29 @@ fn run_local_continual(
 
     let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, config.k_wta);
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
+    let mut ei_area = if config.is_ei_istdp_protocol() {
+        eng.enable_dales_law();
+        let target_rate = config.ei_target_rate.max(1e-4);
+        let tau_homeo = config.ei_tau_homeo.max(20.0);
+        for cell in area.cells.clone() {
+            eng.cell_mut(cell)
+                .enable_homeostasis(target_rate, tau_homeo);
+        }
+        if config.ei_alpha_h > 0.0 {
+            learner =
+                learner.with_homeostasis(HomeostaticConfig::new(target_rate, config.ei_alpha_h));
+        }
+        let n_inh = (n_hidden / 4).max(1);
+        Some(
+            InhibitoryInterneuronArea::new(n_hidden, n_inh, 0.25, 0.35).with_istdp(
+                config.ei_eta_i,
+                target_rate,
+                20.0,
+            ),
+        )
+    } else {
+        None
+    };
     let enc = LatencyEncoder::new(n_in, (config.stream.sequence_len as Tick).max(1), 0);
 
     let mut class_assemblies: Vec<Vec<CellId>> = vec![Vec::new(); n_classes];
@@ -409,6 +434,7 @@ fn run_local_continual(
                 t_cursor,
                 true,
                 reserved.as_ref(),
+                ei_area.as_mut(),
             );
             for &cell in &active {
                 let idx = cell as usize - n_in;
@@ -444,6 +470,7 @@ fn run_local_continual(
             readout0,
             n_classes,
             &mut t_cursor,
+            ei_area.as_mut(),
         );
 
         for (earlier, &initial) in acc_after_learn.iter().enumerate().take(class) {
@@ -457,6 +484,7 @@ fn run_local_continual(
                 readout0,
                 n_classes,
                 &mut t_cursor,
+                ei_area.as_mut(),
             );
             forgettings.push(Metrics::forgetting(initial as f64, after as f64) as f32);
         }
@@ -478,6 +506,7 @@ fn run_local_continual(
             readout0,
             n_classes,
             &mut t_cursor,
+            ei_area.as_mut(),
         );
     }
     final_acc /= n_classes.max(1) as f32;
@@ -560,6 +589,7 @@ fn eval_local(
     readout0: CellId,
     n_classes: usize,
     t_cursor: &mut Tick,
+    mut ei_area: Option<&mut InhibitoryInterneuronArea>,
 ) -> f32 {
     if probe.is_empty() {
         return 0.0;
@@ -578,6 +608,7 @@ fn eval_local(
             *t_cursor,
             false,
             None,
+            ei_area.as_deref_mut(),
         );
         if correct {
             ok += 1;
@@ -600,6 +631,7 @@ fn run_multiclass_trial(
     t0: Tick,
     train: bool,
     reserved: Option<&ReservedPolicy>,
+    mut ei_area: Option<&mut InhibitoryInterneuronArea>,
 ) -> (Vec<CellId>, bool) {
     let frame_stride = enc.max_delay().saturating_add(1);
     let hidden_cells: Vec<CellId> = area.cells.clone().collect();
@@ -629,34 +661,87 @@ fn run_multiclass_trial(
         .expect("selection window overflow");
     let _ = eng.step_until(selection_until);
 
-    let mut scores: Vec<(CellId, f32)> = hidden_cells
-        .iter()
-        .map(|&cell| {
-            eng.cell_mut(cell).advance_to(selection_until);
-            (cell, eng.cell(cell).v)
-        })
-        .filter(|(_, v)| v.is_finite() && *v > 0.0)
-        .collect();
-
-    // Mechanistic overlap intervention: bias scores before k-WTA.
-    if let Some(policy) = reserved {
-        match policy {
-            ReservedPolicy::Prefer(pref) => {
-                let set: BTreeSet<_> = pref.iter().copied().collect();
-                for (cell, v) in &mut scores {
-                    if set.contains(cell) {
-                        *v += 10.0;
-                    }
-                }
-            }
-            ReservedPolicy::Exclude(excl) => {
-                let set: BTreeSet<_> = excl.iter().copied().collect();
-                scores.retain(|(cell, _)| !set.contains(cell));
+    let active_cells = if let Some(ei) = ei_area.as_mut() {
+        // Plastic Dale's-law E/I interneuron competition (strictly local, zero sorting).
+        let n_h = hidden_cells.len();
+        let mut e_acts = Vec::with_capacity(n_h);
+        let mut eff_thresholds = Vec::with_capacity(n_h);
+        let mut excluded: BTreeSet<CellId> = BTreeSet::new();
+        let mut preferred: BTreeSet<CellId> = BTreeSet::new();
+        if let Some(policy) = reserved {
+            match policy {
+                ReservedPolicy::Prefer(pref) => preferred.extend(pref.iter().copied()),
+                ReservedPolicy::Exclude(excl) => excluded.extend(excl.iter().copied()),
             }
         }
-    }
+        for &cell in &hidden_cells {
+            eng.cell_mut(cell).advance_to(selection_until);
+            let c = eng.cell(cell);
+            let mut v = if c.v.is_finite() && c.v > 0.0 {
+                c.v
+            } else {
+                0.0
+            };
+            if excluded.contains(&cell) {
+                v = 0.0;
+            } else if preferred.contains(&cell) {
+                v += 1.0;
+            }
+            e_acts.push(v);
+            eff_thresholds.push((0.15 + 0.25 * c.theta_homeo).max(0.02));
+        }
+        let inhibition = ei.compute_inhibition(&e_acts);
+        let mut winners = Vec::new();
+        let mut post_spikes = vec![0.0f32; n_h];
+        for (idx, &cell) in hidden_cells.iter().enumerate() {
+            if excluded.contains(&cell) {
+                continue;
+            }
+            let net = e_acts[idx] - inhibition[idx];
+            if net >= eff_thresholds[idx] {
+                winners.push(cell);
+                post_spikes[idx] = 1.0;
+            }
+        }
+        if train && ei.eta_i > 0.0 {
+            let pre_spikes: Vec<f32> = ei
+                .i_membranes
+                .iter()
+                .map(|&m| if m >= 0.05 { 1.0 } else { 0.0 })
+                .collect();
+            ei.update_istdp(&pre_spikes, &post_spikes, 1.0);
+        }
+        winners
+    } else {
+        let mut scores: Vec<(CellId, f32)> = hidden_cells
+            .iter()
+            .map(|&cell| {
+                eng.cell_mut(cell).advance_to(selection_until);
+                (cell, eng.cell(cell).v)
+            })
+            .filter(|(_, v)| v.is_finite() && *v > 0.0)
+            .collect();
 
-    let active_cells = k_wta(&scores, area.effective_k());
+        // Mechanistic overlap intervention: bias scores before k-WTA.
+        if let Some(policy) = reserved {
+            match policy {
+                ReservedPolicy::Prefer(pref) => {
+                    let set: BTreeSet<_> = pref.iter().copied().collect();
+                    for (cell, v) in &mut scores {
+                        if set.contains(cell) {
+                            *v += 10.0;
+                        }
+                    }
+                }
+                ReservedPolicy::Exclude(excl) => {
+                    let set: BTreeSet<_> = excl.iter().copied().collect();
+                    scores.retain(|(cell, _)| !set.contains(cell));
+                }
+            }
+        }
+
+        k_wta(&scores, area.effective_k())
+    };
     let active = active_cells.len();
     area.log_activity(active);
 
