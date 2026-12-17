@@ -11,13 +11,12 @@ use std::collections::BTreeSet;
 
 use binn_areas::{k_wta, wire, Area, AreaRole, Pos, WiringPrior};
 use binn_core::{Csr, Rng, Tick};
-use binn_data::{
-    ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample,
-};
+use binn_data::{ClassIncExample, ClassIncrementalStream, InputEncodingSpec, Metrics, Sample};
 use binn_engine::{CellId, Engine};
 use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL};
 
 use crate::c2_config::C2Config;
+use crate::logging::{RunLog, StructuredLogger};
 use crate::runner::clear_eligibility;
 
 /// Preregistered overlap interventions (U14): mechanistic, not correlation alone.
@@ -90,6 +89,10 @@ pub struct C2SeedResult {
     pub final_accuracy_local: f32,
     /// Final mean accuracy on all classes (baseline).
     pub final_accuracy_baseline: f32,
+    /// Optional raw-continuous full-sequence baseline forgetting (parity mode).
+    pub mean_forgetting_baseline_raw: Option<f32>,
+    /// Optional raw-continuous full-sequence baseline final accuracy (parity mode).
+    pub final_accuracy_baseline_raw: Option<f32>,
 }
 
 /// Aggregated C2 report.
@@ -108,6 +111,18 @@ pub struct C2Report {
     pub intervention_direction_ok: bool,
     pub below_baseline: bool,
     pub verdict: GateG3Verdict,
+    /// Input encoding descriptor shared across arms.
+    pub input_encoding: String,
+    /// Measured encoder quantization `info_loss()`.
+    pub encoder_info_loss: f32,
+    /// Mean local path parameter count (nnz) across seeds.
+    pub mean_n_params_local: usize,
+    /// Mean baseline parameter count across seeds.
+    pub mean_n_params_baseline: usize,
+    /// Mean forgetting of the labeled raw-continuous full-sequence control arm (parity mode).
+    pub mean_forgetting_baseline_raw: Option<f32>,
+    /// Mean final accuracy of the labeled raw-continuous full-sequence control arm (parity mode).
+    pub final_accuracy_baseline_raw: Option<f32>,
 }
 
 /// C2 experiment runner.
@@ -129,9 +144,43 @@ impl C2Runner {
             "C2Runner::run_c2 requires kill_gate_override (CLI --enable-c2)"
         );
 
+        let enc_spec = config.resolved_input_encoding();
+        let input_encoding = enc_spec.descriptor();
+        let encoder_info_loss = enc_spec.info_loss();
+        let config_hash = config.hash_string();
+        let mut parity_logger = if config.is_parity_protocol() {
+            StructuredLogger::new_parity()
+        } else {
+            StructuredLogger::new()
+        };
+
         let mut seeds = Vec::with_capacity(config.n_seeds);
         for seed in config.seeds() {
-            seeds.push(run_c2_seed(config, seed));
+            let s = run_c2_seed(config, seed);
+            let mut local_log = RunLog::new(&config_hash, seed, "c2-local")
+                .with_activity_sparsity(config.nominal_activity_fraction())
+                .with_input_encoding(&input_encoding, encoder_info_loss);
+            local_log.accuracy = s.final_accuracy_local;
+            parity_logger
+                .emit_results(&local_log)
+                .expect("C2 local log must satisfy GC7 + parity guard");
+            let mut base_log = RunLog::new(&config_hash, seed, "c2-baseline")
+                .with_activity_sparsity(1.0)
+                .with_input_encoding(&input_encoding, encoder_info_loss);
+            base_log.accuracy = s.final_accuracy_baseline;
+            parity_logger
+                .emit_results(&base_log)
+                .expect("C2 baseline log must satisfy GC7 + parity guard");
+            if let Some(raw_acc) = s.final_accuracy_baseline_raw {
+                let mut raw_log = RunLog::new(&config_hash, seed, "c2-baseline-raw")
+                    .with_activity_sparsity(1.0)
+                    .with_input_encoding("raw-continuous", 0.0);
+                raw_log.accuracy = raw_acc;
+                parity_logger
+                    .emit_results(&raw_log)
+                    .expect("C2 raw control log must satisfy GC7 + parity guard");
+            }
+            seeds.push(s);
         }
 
         let mean_forgetting_local = mean_f32(seeds.iter().map(|s| s.mean_forgetting_local));
@@ -139,6 +188,34 @@ impl C2Runner {
         let mean_forgetting_high = mean_f32(seeds.iter().map(|s| s.forgetting_force_high));
         let mean_forgetting_low = mean_f32(seeds.iter().map(|s| s.forgetting_force_low));
         let mean_forgetting_shuffle = mean_f32(seeds.iter().map(|s| s.forgetting_shuffle));
+        let mean_n_params_local = if seeds.is_empty() {
+            0
+        } else {
+            seeds.iter().map(|s| s.n_params_local).sum::<usize>() / seeds.len()
+        };
+        let mean_n_params_baseline = if seeds.is_empty() {
+            0
+        } else {
+            seeds.iter().map(|s| s.n_params_baseline).sum::<usize>() / seeds.len()
+        };
+        let mean_forgetting_baseline_raw = if config.is_parity_protocol() {
+            let vals: Vec<f32> = seeds
+                .iter()
+                .filter_map(|s| s.mean_forgetting_baseline_raw)
+                .collect();
+            (!vals.is_empty()).then(|| mean_f32(vals.into_iter()))
+        } else {
+            None
+        };
+        let final_accuracy_baseline_raw = if config.is_parity_protocol() {
+            let vals: Vec<f32> = seeds
+                .iter()
+                .filter_map(|s| s.final_accuracy_baseline_raw)
+                .collect();
+            (!vals.is_empty()).then(|| mean_f32(vals.into_iter()))
+        } else {
+            None
+        };
 
         // Predicted direction: higher forced overlap → more forgetting.
         let intervention_direction_ok = mean_forgetting_high > mean_forgetting_low + 1e-6;
@@ -153,8 +230,8 @@ impl C2Runner {
         };
 
         C2Report {
-            config_hash: config.hash_string(),
-            protocol_version: crate::c2_config::C2_PROTOCOL_VERSION,
+            config_hash,
+            protocol_version: config.protocol_version(),
             kill_gate_override: config.kill_gate_override,
             baseline_label: C2_REPLAY_BASELINE_LABEL,
             seeds,
@@ -166,6 +243,12 @@ impl C2Runner {
             intervention_direction_ok,
             below_baseline,
             verdict,
+            input_encoding,
+            encoder_info_loss,
+            mean_n_params_local,
+            mean_n_params_baseline,
+            mean_forgetting_baseline_raw,
+            final_accuracy_baseline_raw,
         }
     }
 
@@ -193,6 +276,22 @@ impl C2Runner {
             "- baseline: `{}` (replay_capacity={}, lr={})\n",
             report.baseline_label, config.baseline_replay_capacity, config.baseline_lr
         ));
+        md.push_str(&format!(
+            "- input encoding: `{}` (`encoder_info_loss = {:.6}`)\n",
+            report.input_encoding, report.encoder_info_loss
+        ));
+        md.push_str(&format!(
+            "- parameters: local `nnz = {}`, baseline `n_params = {}`\n",
+            report.mean_n_params_local, report.mean_n_params_baseline
+        ));
+        if let (Some(f_raw), Some(a_raw)) = (
+            report.mean_forgetting_baseline_raw,
+            report.final_accuracy_baseline_raw,
+        ) {
+            md.push_str(&format!(
+                "- raw-continuous full-sequence control: forgetting = `{f_raw:.4}`, final_acc = `{a_raw:.4}`\n"
+            ));
+        }
         md.push_str(&format!(
             "- G3 verdict: **{}**\n\n",
             report.verdict.as_str()
@@ -269,7 +368,12 @@ fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
     let high = run_local_continual(config, seed, OverlapIntervention::ForceHigh);
     let low = run_local_continual(config, seed, OverlapIntervention::ForceLow);
     let shuffle = run_local_continual(config, seed, OverlapIntervention::ShuffleOverlap);
-    let baseline = run_baseline_continual(config, seed);
+    let baseline = run_baseline_continual(config, seed, config.is_parity_protocol());
+    let baseline_raw = if config.is_parity_protocol() {
+        Some(run_baseline_continual(config, seed, false))
+    } else {
+        None
+    };
 
     C2SeedResult {
         seed,
@@ -283,6 +387,8 @@ fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
         n_params_baseline: baseline.n_params,
         final_accuracy_local: natural.final_accuracy,
         final_accuracy_baseline: baseline.final_accuracy,
+        mean_forgetting_baseline_raw: baseline_raw.as_ref().map(|b| b.mean_forgetting),
+        final_accuracy_baseline_raw: baseline_raw.as_ref().map(|b| b.final_accuracy),
     }
 }
 
@@ -293,11 +399,36 @@ struct ContinualOutcome {
     n_params: usize,
 }
 
-fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
+fn baseline_features(
+    ex: &ClassIncExample,
+    parity_protocol: bool,
+    use_encoded_parity: bool,
+    spec: InputEncodingSpec,
+) -> Vec<f32> {
+    if !parity_protocol {
+        ex.flat_features()
+    } else if use_encoded_parity {
+        ex.encode(spec).reconstruct_flat()
+    } else {
+        ex.flat_sequence_features()
+    }
+}
+
+fn run_baseline_continual(
+    config: &C2Config,
+    seed: u64,
+    use_encoded_parity: bool,
+) -> ContinualOutcome {
     let mut stream_cfg = config.stream.clone();
     stream_cfg.seed ^= seed;
     let mut stream = ClassIncrementalStream::new(stream_cfg);
-    let n_in = config.stream.n_features;
+    let parity_protocol = config.is_parity_protocol();
+    let spec = config.resolved_input_encoding();
+    let n_in = if parity_protocol {
+        config.stream.n_features * config.stream.sequence_len
+    } else {
+        config.stream.n_features
+    };
     let n_classes = config.stream.n_classes;
     let mut baseline = C2ReplayBaseline::new(
         n_in,
@@ -314,17 +445,34 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
         let class = stream.phase();
         let batch = stream.drain_phase_train();
         for ex in &batch {
-            baseline.observe(&ex.flat_features(), ex.label);
+            let feats = baseline_features(ex, parity_protocol, use_encoded_parity, spec);
+            baseline.observe(&feats, ex.label);
         }
         // Probe accuracy right after learning this class.
         let probe = stream.probe_class(class as u32);
-        let probe_pairs: Vec<_> = probe.iter().map(|e| (e.flat_features(), e.label)).collect();
+        let probe_pairs: Vec<_> = probe
+            .iter()
+            .map(|e| {
+                (
+                    baseline_features(e, parity_protocol, use_encoded_parity, spec),
+                    e.label,
+                )
+            })
+            .collect();
         acc_after_learn[class] = baseline.accuracy(&probe_pairs);
 
         // Forgetting on earlier classes.
         for (earlier, &initial) in acc_after_learn.iter().enumerate().take(class) {
             let p = stream.probe_class(earlier as u32);
-            let pairs: Vec<_> = p.iter().map(|e| (e.flat_features(), e.label)).collect();
+            let pairs: Vec<_> = p
+                .iter()
+                .map(|e| {
+                    (
+                        baseline_features(e, parity_protocol, use_encoded_parity, spec),
+                        e.label,
+                    )
+                })
+                .collect();
             let after = baseline.accuracy(&pairs);
             forgettings.push(Metrics::forgetting(initial as f64, after as f64) as f32);
         }
@@ -337,7 +485,15 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
     let mut final_acc = 0.0f32;
     for c in 0..n_classes {
         let p = stream.probe_class(c as u32);
-        let pairs: Vec<_> = p.iter().map(|e| (e.flat_features(), e.label)).collect();
+        let pairs: Vec<_> = p
+            .iter()
+            .map(|e| {
+                (
+                    baseline_features(e, parity_protocol, use_encoded_parity, spec),
+                    e.label,
+                )
+            })
+            .collect();
         final_acc += baseline.accuracy(&pairs);
     }
     final_acc /= n_classes.max(1) as f32;
@@ -359,7 +515,8 @@ fn run_local_continual(
     stream_cfg.seed ^= seed;
     let mut stream = ClassIncrementalStream::new(stream_cfg);
 
-    let n_in = config.stream.n_features;
+    let enc = config.resolved_input_encoding();
+    let n_in = enc.n_input_cells();
     let n_hidden = config.n_hidden;
     let n_classes = config.stream.n_classes;
     let readout0 = (n_in + n_hidden) as CellId;
@@ -374,7 +531,6 @@ fn run_local_continual(
 
     let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, config.k_wta);
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
-    let enc = LatencyEncoder::new(n_in, (config.stream.sequence_len as Tick).max(1), 0);
 
     let mut class_assemblies: Vec<Vec<CellId>> = vec![Vec::new(); n_classes];
     let mut acc_after_learn = vec![0.0f32; n_classes];
@@ -555,7 +711,7 @@ fn eval_local(
     eng: &mut Engine,
     learner: &mut ThreeFactor,
     area: &mut Area,
-    enc: &LatencyEncoder,
+    enc: &InputEncodingSpec,
     probe: &[ClassIncExample],
     readout0: CellId,
     n_classes: usize,
@@ -592,7 +748,7 @@ fn run_multiclass_trial(
     eng: &mut Engine,
     learner: &mut ThreeFactor,
     area: &mut Area,
-    enc: &LatencyEncoder,
+    enc: &InputEncodingSpec,
     seq: &[Sample],
     label: u32,
     readout0: CellId,
@@ -601,7 +757,7 @@ fn run_multiclass_trial(
     train: bool,
     reserved: Option<&ReservedPolicy>,
 ) -> (Vec<CellId>, bool) {
-    let frame_stride = enc.max_delay().saturating_add(1);
+    let encoded_trial = enc.encode_sequence(seq, label);
     let hidden_cells: Vec<CellId> = area.cells.clone().collect();
     let saved_thresholds: Vec<f32> = hidden_cells
         .iter()
@@ -612,16 +768,10 @@ fn run_multiclass_trial(
     }
 
     let mut latest_input_at = t0;
-    for (frame_i, sample) in seq.iter().enumerate() {
-        let encoded = enc.encode(sample);
-        for ev in &encoded {
-            let at = t0
-                + (frame_i as Tick)
-                    .saturating_mul(frame_stride)
-                    .saturating_add(ev.t);
-            latest_input_at = latest_input_at.max(at);
-            eng.force_spike(ev.cell, at);
-        }
+    for ev in encoded_trial.spikes() {
+        let at = t0.saturating_add(ev.t);
+        latest_input_at = latest_input_at.max(at);
+        eng.force_spike(ev.cell, at);
     }
 
     let selection_until = latest_input_at
@@ -922,5 +1072,50 @@ mod tests {
             OverlapIntervention::ShuffleOverlap.as_str(),
             "shuffle-overlap"
         );
+    }
+
+    #[test]
+    fn c2_parity_passes_full_sequence_and_reports_info_loss_and_params() {
+        for mut cfg in [
+            C2Config::c2_parity_latency_quick(),
+            C2Config::c2_parity_population_quick(),
+        ] {
+            cfg.kill_gate_override = true;
+            cfg.stream = ClassIncConfig {
+                seed: 5,
+                n_classes: 3,
+                n_features: 3,
+                train_per_class: 6,
+                test_per_class: 4,
+                sequence_len: 3,
+                difficulty: 0.03,
+            };
+            cfg.input_encoding = Some(match cfg.resolved_input_encoding() {
+                InputEncodingSpec::Latency { .. } => InputEncodingSpec::latency(3, 3, 0),
+                InputEncodingSpec::Population { .. } => InputEncodingSpec::population(3, 4, 1, 0),
+                other => other,
+            });
+            cfg.n_seeds = 1;
+            cfg.n_hidden = 16;
+            cfg.k_wta = 1;
+            cfg.baseline_replay_capacity = 8;
+
+            let mut runner = C2Runner::new();
+            let report = runner.run_c2(&cfg);
+            assert_eq!(
+                report.protocol_version,
+                crate::c2_config::C2_PARITY_PROTOCOL_VERSION
+            );
+            assert!(report.encoder_info_loss.is_finite());
+            assert!(report.mean_n_params_local > 0);
+            // Full sequence baseline: n_classes * (n_features * sequence_len + 1) = 3 * (3 * 3 + 1) = 30.
+            assert_eq!(report.mean_n_params_baseline, 3 * (3 * 3 + 1));
+            assert!(report.mean_forgetting_baseline_raw.is_some());
+            assert!(report.final_accuracy_baseline_raw.is_some());
+            let md = C2Runner::render_results_markdown(&report, &cfg);
+            assert!(md.contains("encoder_info_loss"));
+            assert!(md.contains("n_params = 30"));
+            assert!(md.contains("raw-continuous full-sequence control"));
+        }
     }
 }

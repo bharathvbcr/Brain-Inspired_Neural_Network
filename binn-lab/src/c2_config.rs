@@ -4,16 +4,23 @@
 //! Running C2 requires an explicit kill-gate override (`--enable-c2` /
 //! `--override-g2-for c2`); see `results/C2_OVERRIDE.md`.
 
-use binn_data::ClassIncConfig;
+use binn_core::Tick;
+use binn_data::{ClassIncConfig, InputEncodingSpec};
 
 /// Prefix for C2 config hashes (distinct from `c1-`).
 pub const C2_HASH_PREFIX: &str = "c2-";
 
-/// Scientific protocol version mixed into every C2 config hash.
+/// Scientific protocol version mixed into every legacy C2 config hash.
 pub const C2_PROTOCOL_VERSION: u64 = 1;
+
+/// Unified encoded-input parity protocol version for C2 (full-sequence parity).
+pub const C2_PARITY_PROTOCOL_VERSION: u64 = 2;
 
 /// Experiment name for the default C2 preset.
 pub const C2_EXPERIMENT: &str = "c2";
+
+/// Experiment name prefix for C2 parity presets.
+pub const C2_PARITY_EXPERIMENT_PREFIX: &str = "c2-parity";
 
 /// Public, hashable C2 configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +57,11 @@ pub struct C2Config {
     pub quick: bool,
     /// Explicit acknowledgment that this run overrides the v8 G2 kill-gate.
     pub kill_gate_override: bool,
+    /// Optional fixed input encoding specification for C2 parity runs (protocol 2).
+    ///
+    /// `None` preserves legacy protocol-1 C2 hashes (`c2-c45f08841f2f9df9`,
+    /// `c2-ddc6176952829d90`) byte-for-byte.
+    pub input_encoding: Option<InputEncodingSpec>,
 }
 
 impl C2Config {
@@ -72,7 +84,80 @@ impl C2Config {
             scientific_n_seeds: 10,
             quick: false,
             kill_gate_override: false,
+            input_encoding: None,
         }
+    }
+
+    /// Unified encoded-input parity preset using [`InputEncodingSpec::Latency`] (protocol 2).
+    pub fn c2_parity_latency() -> Self {
+        let mut c = Self::c2_default();
+        c.experiment = format!("{C2_PARITY_EXPERIMENT_PREFIX}-latency");
+        c.master_seed = 0xC29A_7A7E_0001;
+        c.input_encoding = Some(InputEncodingSpec::latency(
+            c.stream.n_features,
+            (c.stream.sequence_len as Tick).max(1),
+            0,
+        ));
+        c
+    }
+
+    /// Quick/PILOT schedule for C2 latency parity (protocol 2).
+    pub fn c2_parity_latency_quick() -> Self {
+        let mut c = Self::c2_quick();
+        c.experiment = format!("{C2_PARITY_EXPERIMENT_PREFIX}-latency");
+        c.master_seed = 0xC29A_7A7E_0001;
+        c.input_encoding = Some(InputEncodingSpec::latency(
+            c.stream.n_features,
+            (c.stream.sequence_len as Tick).max(1),
+            0,
+        ));
+        c
+    }
+
+    /// Unified encoded-input parity preset using [`InputEncodingSpec::Population`] (protocol 2).
+    pub fn c2_parity_population() -> Self {
+        let mut c = Self::c2_default();
+        c.experiment = format!("{C2_PARITY_EXPERIMENT_PREFIX}-population");
+        c.master_seed = 0xC29A_9090_0001;
+        c.input_encoding = Some(InputEncodingSpec::population(c.stream.n_features, 4, 1, 0));
+        c
+    }
+
+    /// Quick/PILOT schedule for C2 population parity (protocol 2).
+    pub fn c2_parity_population_quick() -> Self {
+        let mut c = Self::c2_quick();
+        c.experiment = format!("{C2_PARITY_EXPERIMENT_PREFIX}-population");
+        c.master_seed = 0xC29A_9090_0001;
+        c.input_encoding = Some(InputEncodingSpec::population(c.stream.n_features, 4, 1, 0));
+        c
+    }
+
+    /// True when this config runs C2 under unified encoded-input parity (protocol 2).
+    #[inline]
+    pub fn is_parity_protocol(&self) -> bool {
+        self.experiment.starts_with(C2_PARITY_EXPERIMENT_PREFIX)
+    }
+
+    /// Protocol version mixed into [`Self::hash`].
+    #[inline]
+    pub fn protocol_version(&self) -> u64 {
+        if self.is_parity_protocol() {
+            C2_PARITY_PROTOCOL_VERSION
+        } else {
+            C2_PROTOCOL_VERSION
+        }
+    }
+
+    /// Resolved fixed input encoding specification for C2 trials.
+    #[inline]
+    pub fn resolved_input_encoding(&self) -> InputEncodingSpec {
+        self.input_encoding.unwrap_or_else(|| {
+            InputEncodingSpec::latency(
+                self.stream.n_features,
+                (self.stream.sequence_len as Tick).max(1),
+                0,
+            )
+        })
     }
 
     /// Quick/PILOT schedule for CI + smoke.
@@ -90,7 +175,14 @@ impl C2Config {
 
     /// Known presets for hash round-trips.
     pub fn known_presets() -> Vec<Self> {
-        vec![Self::c2_default(), Self::c2_quick()]
+        vec![
+            Self::c2_default(),
+            Self::c2_quick(),
+            Self::c2_parity_latency(),
+            Self::c2_parity_latency_quick(),
+            Self::c2_parity_population(),
+            Self::c2_parity_population_quick(),
+        ]
     }
 
     /// Reproduce a run from a previously printed hex hash of a known preset.
@@ -118,7 +210,7 @@ impl C2Config {
             *h ^= word;
             *h = (*h).wrapping_mul(0x100_0000_01b3);
         }
-        mix(&mut h, C2_PROTOCOL_VERSION);
+        mix(&mut h, self.protocol_version());
         for b in self.experiment.as_bytes() {
             mix(&mut h, *b as u64);
         }
@@ -136,6 +228,9 @@ impl C2Config {
         mix(&mut h, self.baseline_lr.to_bits() as u64);
         mix(&mut h, self.scientific_n_seeds as u64);
         mix(&mut h, u64::from(self.quick));
+        if self.is_parity_protocol() {
+            mix(&mut h, self.resolved_input_encoding().fingerprint());
+        }
         h
     }
 

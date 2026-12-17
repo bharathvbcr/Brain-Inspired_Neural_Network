@@ -26,6 +26,10 @@ pub fn write_report(path: &Path, report: &str) -> Result<(), String> {
 pub enum EmitError {
     /// GC7: results emission requires a recorded activity-sparsity value.
     MissingActivitySparsity,
+    /// Parity mode: results emission requires a recorded input_encoding descriptor.
+    MissingInputEncoding,
+    /// Parity mode: results emission requires a finite recorded encoder_info_loss.
+    MissingEncoderInfoLoss,
 }
 
 impl std::fmt::Display for EmitError {
@@ -35,6 +39,18 @@ impl std::fmt::Display for EmitError {
                 write!(
                     f,
                     "GC7: refuse emit_results without activity_sparsity / activity-sparsity"
+                )
+            }
+            EmitError::MissingInputEncoding => {
+                write!(
+                    f,
+                    "parity guard: refuse emit_results without input_encoding descriptor"
+                )
+            }
+            EmitError::MissingEncoderInfoLoss => {
+                write!(
+                    f,
+                    "parity guard: refuse emit_results without finite encoder_info_loss"
                 )
             }
         }
@@ -70,6 +86,12 @@ pub struct RunLog {
     pub source_spikes: Option<u64>,
     /// Optional F5: synaptic delivery count.
     pub synaptic_deliveries: Option<u64>,
+    /// Input encoding kind/descriptor (e.g. `latency`, `population`, `shd-passthrough`).
+    /// Required in parity mode before [`StructuredLogger::emit_results`].
+    pub input_encoding: Option<String>,
+    /// Measured encoder quantization/clipping `info_loss()` in `[0, 1]`.
+    /// Required in parity mode before [`StructuredLogger::emit_results`].
+    pub encoder_info_loss: Option<f32>,
     /// Free-form note.
     pub note: String,
 }
@@ -89,6 +111,8 @@ impl RunLog {
             work_vs_activity_ratio: None,
             source_spikes: None,
             synaptic_deliveries: None,
+            input_encoding: None,
+            encoder_info_loss: None,
             note: String::new(),
         }
     }
@@ -116,19 +140,52 @@ impl RunLog {
         self.activity_sparsity = Some(sparsity);
         self
     }
+
+    /// Attach input encoding descriptor and measured `info_loss()`.
+    #[inline]
+    pub fn with_input_encoding(mut self, encoding: impl Into<String>, info_loss: f32) -> Self {
+        self.input_encoding = Some(encoding.into());
+        self.encoder_info_loss = Some(info_loss);
+        self
+    }
 }
 
-/// Structured logger that gates emission on GC7.
+/// Structured logger that gates emission on GC7 (and parity encoding metadata when enabled).
 #[derive(Clone, Debug, Default)]
 pub struct StructuredLogger {
     lines: Vec<String>,
+    parity_mode: bool,
 }
 
 impl StructuredLogger {
-    /// Empty logger.
+    /// Empty logger (GC7 active; parity guard off for legacy runs).
     #[inline]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Empty logger with parity-mode reporting guard enabled.
+    ///
+    /// Refuses [`Self::emit_results`] unless `activity_sparsity`,
+    /// `input_encoding`, and a finite `encoder_info_loss` are all present.
+    #[inline]
+    pub fn new_parity() -> Self {
+        Self {
+            lines: Vec::new(),
+            parity_mode: true,
+        }
+    }
+
+    /// Toggle parity-mode reporting enforcement.
+    #[inline]
+    pub fn set_parity_mode(&mut self, enabled: bool) {
+        self.parity_mode = enabled;
+    }
+
+    /// Whether parity-mode reporting enforcement is active.
+    #[inline]
+    pub fn parity_mode(&self) -> bool {
+        self.parity_mode
     }
 
     /// Emitted lines so far (empty if every emit was refused).
@@ -137,17 +194,35 @@ impl StructuredLogger {
         &self.lines
     }
 
-    /// Emit one results line. **Refuses** when `activity_sparsity` is missing (GC7).
+    /// Emit one results line. **Refuses** when `activity_sparsity` is missing (GC7),
+    /// and in parity mode also refuses when `input_encoding` or finite
+    /// `encoder_info_loss` is missing.
     pub fn emit_results(&mut self, log: &RunLog) -> Result<String, EmitError> {
         let sparsity = log
             .activity_sparsity
             .ok_or(EmitError::MissingActivitySparsity)?;
+        if self.parity_mode {
+            match log.input_encoding.as_deref() {
+                Some(enc) if !enc.trim().is_empty() => {}
+                _ => return Err(EmitError::MissingInputEncoding),
+            }
+            match log.encoder_info_loss {
+                Some(loss) if loss.is_finite() => {}
+                _ => return Err(EmitError::MissingEncoderInfoLoss),
+            }
+        }
         let mut line = String::new();
         let _ = write!(
             &mut line,
             "config_hash={} seed={} condition={} accuracy={:.6} activity_sparsity={:.6} activity-sparsity={:.6}",
             log.config_hash, log.seed, log.condition, log.accuracy, sparsity, sparsity
         );
+        if let Some(ref enc) = log.input_encoding {
+            let _ = write!(&mut line, " input_encoding={}", enc.replace(' ', "_"));
+        }
+        if let Some(loss) = log.encoder_info_loss {
+            let _ = write!(&mut line, " encoder_info_loss={loss:.6}");
+        }
         if let Some(wpa) = log.work_per_accuracy {
             let _ = write!(&mut line, " work_per_accuracy={wpa:.6}");
         }
@@ -594,6 +669,41 @@ mod tests {
         let line = log.emit_results(&with_acc).unwrap();
         assert!(line.contains("activity_sparsity=0.020000"));
         assert!(line.contains("activity-sparsity=0.020000"));
+        assert_eq!(log.lines().len(), 1);
+    }
+
+    #[test]
+    fn parity_mode_refuses_emit_without_encoding_or_info_loss() {
+        let mut log = StructuredLogger::new_parity();
+        let missing_enc =
+            RunLog::new("c1-parity", 1, "local-assembly").with_activity_sparsity(0.02);
+        assert_eq!(
+            log.emit_results(&missing_enc).unwrap_err(),
+            EmitError::MissingInputEncoding
+        );
+
+        let mut missing_loss =
+            RunLog::new("c1-parity", 1, "local-assembly").with_activity_sparsity(0.02);
+        missing_loss.input_encoding = Some("latency".into());
+        assert_eq!(
+            log.emit_results(&missing_loss).unwrap_err(),
+            EmitError::MissingEncoderInfoLoss
+        );
+
+        let mut nan_loss = missing_loss.clone();
+        nan_loss.encoder_info_loss = Some(f32::NAN);
+        assert_eq!(
+            log.emit_results(&nan_loss).unwrap_err(),
+            EmitError::MissingEncoderInfoLoss
+        );
+        assert!(log.lines().is_empty());
+
+        let complete = RunLog::new("c1-parity", 1, "local-assembly")
+            .with_activity_sparsity(0.02)
+            .with_input_encoding("latency", 0.00142);
+        let line = log.emit_results(&complete).unwrap();
+        assert!(line.contains("input_encoding=latency"));
+        assert!(line.contains("encoder_info_loss=0.001420"));
         assert_eq!(log.lines().len(), 1);
     }
 
