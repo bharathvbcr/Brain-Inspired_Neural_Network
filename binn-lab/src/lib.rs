@@ -55,7 +55,10 @@ pub mod transfer_harness;
 pub use c2_config::{C2Config, C2_EXPERIMENT, C2_HASH_PREFIX, C2_PROTOCOL_VERSION};
 pub use c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_HASH_PREFIX, C3_BPTT_PROTOCOL_VERSION};
 pub use c3_config::{C3Config, C3_EXPERIMENT, C3_HASH_PREFIX, C3_PROTOCOL_VERSION};
-pub use c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_HASH_PREFIX, C3_V2_PROTOCOL_VERSION};
+pub use c3_v2_config::{
+    C3V2Arm, C3V2Config, PcHyperParams, C3_V2_HASH_PREFIX, C3_V2_PROTOCOL_VERSION, PC_ALPHA_X_GRID,
+    PC_ETA_W_GRID, PC_K_STEPS_GRID, PC_LAMBDA_GRID,
+};
 pub use config::{
     n_for_80_percent_power, Config, C1_DEFAULT_HASH_PREFIX, C1_DFA_LIVE_EXPERIMENT_PREFIX,
     C1_DFA_LIVE_PROTOCOL_VERSION, C1_ELIG_RFB_EXPERIMENT_PREFIX, C1_ELIG_RFB_PROTOCOL_VERSION,
@@ -162,8 +165,8 @@ pub use runner_c3_bptt::{
     C3_BPTT_ORACLE_PULSES_CONTRAST, C3_BPTT_SUPERSPIKE_REFERENCE,
 };
 pub use runner_c3_v2::{
-    C3V2ArmResult, C3V2DepthResult, C3V2ParityEvidence, C3V2Report, C3V2Runner, C3V2Verdict,
-    C3_V2_MATCHED_GRADIENT_REFERENCE,
+    C3V2ArmResult, C3V2DepthResult, C3V2ParityEvidence, C3V2PcDepthRow, C3V2PcSweepReport,
+    C3V2Report, C3V2Runner, C3V2Verdict, C3_V2_MATCHED_GRADIENT_REFERENCE,
 };
 pub use runner_credit::{
     CreditArmSummary, CreditConditionOutcome, CreditReport, CreditRunner, CreditSeedResult,

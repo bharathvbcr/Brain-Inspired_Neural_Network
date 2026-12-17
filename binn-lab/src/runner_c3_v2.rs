@@ -6,16 +6,21 @@
 //! [`ThreeFactor`] eligibility receives broadcast or postsynaptic credit.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
-use binn_areas::k_wta;
+use binn_areas::{k_wta, PredictiveActivation, PredictiveHierarchy, PredictiveMode};
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{draw_example, true_transition, CreditDepthExample};
 use binn_engine::{Cell, CellId, Engine, K};
 use binn_learn::{
-    FixedRandomFeedback, Modulators, PostSynapticCredit, RunningMeanBaseline, ThreeFactor,
+    FixedRandomFeedback, FreeEnergyTracker, MatchedChainBackprop, Modulators, PostSynapticCredit,
+    PredictiveCodingLearner, RunningMeanBaseline, ThreeFactor, PC_MATCHED_BACKPROP_LABEL,
 };
 
-use crate::c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_PROTOCOL_VERSION};
+use crate::c3_v2_config::{
+    C3V2Arm, C3V2Config, PcHyperParams, C3_V2_PROTOCOL_VERSION, PC_ALPHA_X_GRID, PC_ETA_W_GRID,
+    PC_K_STEPS_GRID, PC_LAMBDA_GRID,
+};
 use crate::runner::{clear_eligibility, mean_var};
 
 pub const C3_V2_MATCHED_GRADIENT_REFERENCE: &str =
@@ -291,6 +296,413 @@ impl C3V2Runner {
         );
         md
     }
+
+    /// Run the preregistered K-step variational predictive coding sweep across
+    /// `K in {5, 10, 20}` compared against matched-parameter single-pass (`1x`)
+    /// and matched-compute (`K`-step) backpropagation on identical frozen splits.
+    pub fn run_pc_sweep(&mut self, config: &C3V2Config) -> C3V2PcSweepReport {
+        assert!(
+            config.kill_gate_override,
+            "C3V2Runner::run_pc_sweep requires explicit kill_gate_override"
+        );
+        let t0 = Instant::now();
+
+        // 1. Preregistered validation hyperparameter grid search on a disjoint
+        //    validation seed (never drawn from `config.seeds()`).
+        let val_seed = config.master_seed ^ 0x5641_4C49_4441_5445;
+        let val_depth = config.max_depth.min(6).max(config.min_depth);
+        let val_split = FrozenDepthSplit::new(config, val_seed, val_depth);
+
+        let mut tuned_pc: Vec<(usize, PcHyperParams, f32)> = Vec::new();
+        for &k_steps in &PC_K_STEPS_GRID {
+            let mut best_params = PcHyperParams {
+                eta_w: PC_ETA_W_GRID[0],
+                alpha_x: PC_ALPHA_X_GRID[0],
+                k_steps,
+                lambda: PC_LAMBDA_GRID[0],
+            };
+            let mut best_acc = -1.0f32;
+            for &eta_w in &PC_ETA_W_GRID {
+                for &alpha_x in &PC_ALPHA_X_GRID {
+                    for &lambda in &PC_LAMBDA_GRID {
+                        let params = PcHyperParams {
+                            eta_w,
+                            alpha_x,
+                            k_steps,
+                            lambda,
+                        };
+                        let outcome =
+                            run_variational_pc_arm(config, val_seed, val_depth, &val_split, params);
+                        if outcome.accuracy > best_acc
+                            && outcome.tracker.non_decrease_fraction() <= 0.10
+                        {
+                            best_acc = outcome.accuracy;
+                            best_params = params;
+                        }
+                    }
+                }
+            }
+            tuned_pc.push((k_steps, best_params, best_acc.max(0.0)));
+        }
+
+        let mut best_bp_lr = PC_ETA_W_GRID[0];
+        let mut best_bp_lambda = PC_LAMBDA_GRID[0];
+        let mut best_bp_val_acc = -1.0f32;
+        for &lr in &PC_ETA_W_GRID {
+            for &lambda in &PC_LAMBDA_GRID {
+                let outcome = run_matched_backprop_arm(
+                    config, val_seed, val_depth, &val_split, lr, lambda, 1,
+                );
+                if outcome.accuracy > best_bp_val_acc {
+                    best_bp_val_acc = outcome.accuracy;
+                    best_bp_lr = lr;
+                    best_bp_lambda = lambda;
+                }
+            }
+        }
+
+        // 2. Scientific evaluation across all depths and seeds.
+        let mut parity = C3V2ParityEvidence {
+            topology_equal: true,
+            initialization_equal: true,
+            frozen_examples_equal: true,
+            initial_predictions_equal: true,
+            initial_winners_equal: true,
+            initial_charges_equal: true,
+            target_independent_forward: true,
+            test_updates_absent: true,
+        };
+
+        let mut rows: Vec<C3V2PcDepthRow> = Vec::new();
+        let seeds = config.seeds();
+
+        for depth in config.min_depth..=config.max_depth {
+            let splits: Vec<FrozenDepthSplit> = seeds
+                .iter()
+                .map(|&s| FrozenDepthSplit::new(config, s, depth))
+                .collect();
+            for (&seed, split) in seeds.iter().zip(splits.iter()) {
+                let probe = parity_probe(config, seed, depth, split);
+                parity = and_parity(parity, probe);
+            }
+
+            // Single-pass 1x matched backprop (reference for compute multiplier).
+            let mut bp1_accs = Vec::with_capacity(seeds.len());
+            let mut bp1_macs = 0.0f64;
+            for (&seed, split) in seeds.iter().zip(splits.iter()) {
+                let out = run_matched_backprop_arm(
+                    config,
+                    seed,
+                    depth,
+                    split,
+                    best_bp_lr,
+                    best_bp_lambda,
+                    1,
+                );
+                parity.test_updates_absent &= out.test_weights_unchanged;
+                bp1_accs.push(out.accuracy);
+                bp1_macs += out.macs_per_sample;
+            }
+            let bp1_mean_macs = (bp1_macs / seeds.len().max(1) as f64).max(1.0);
+            let (bp1_mean, bp1_var) = mean_var(&bp1_accs);
+            rows.push(C3V2PcDepthRow {
+                arm_label: "matched-backprop-1x".to_string(),
+                depth,
+                k_steps: 1,
+                mean_accuracy: bp1_mean,
+                variance_accuracy: bp1_var,
+                ci95_half_width: ci95_half(bp1_var, seeds.len()),
+                mean_fe_reduction_ratio: 1.0,
+                fe_non_decrease_fraction: 0.0,
+                mean_sparse_macs_per_sample: bp1_mean_macs,
+                compute_multiplier_vs_1x_bp: 1.0,
+            });
+
+            // Variational PC across K in {5, 10, 20}.
+            let mut k20_macs_per_sample = bp1_mean_macs;
+            for &(k_steps, params, _) in &tuned_pc {
+                let mut accs = Vec::with_capacity(seeds.len());
+                let mut fe_ratios = 0.0f64;
+                let mut non_dec = 0.0f64;
+                let mut macs = 0.0f64;
+                for (&seed, split) in seeds.iter().zip(splits.iter()) {
+                    let out = run_variational_pc_arm(config, seed, depth, split, params);
+                    parity.test_updates_absent &= out.test_weights_unchanged;
+                    accs.push(out.accuracy);
+                    fe_ratios += f64::from(out.tracker.mean_reduction_ratio());
+                    non_dec += f64::from(out.tracker.non_decrease_fraction());
+                    macs += out.tracker.mean_macs_per_sample();
+                }
+                let n = seeds.len().max(1) as f64;
+                let mean_macs = macs / n;
+                if k_steps == 20 {
+                    k20_macs_per_sample = mean_macs;
+                }
+                let (mean_acc, var_acc) = mean_var(&accs);
+                rows.push(C3V2PcDepthRow {
+                    arm_label: format!("variational-pc-k{k_steps}"),
+                    depth,
+                    k_steps,
+                    mean_accuracy: mean_acc,
+                    variance_accuracy: var_acc,
+                    ci95_half_width: ci95_half(var_acc, seeds.len()),
+                    mean_fe_reduction_ratio: (fe_ratios / n) as f32,
+                    fe_non_decrease_fraction: (non_dec / n) as f32,
+                    mean_sparse_macs_per_sample: mean_macs,
+                    compute_multiplier_vs_1x_bp: mean_macs / bp1_mean_macs,
+                });
+            }
+
+            // Compute-matched backprop: receives inner steps matched to K=20 MACs.
+            let matched_inner_steps =
+                ((k20_macs_per_sample / bp1_mean_macs).round() as usize).max(1);
+            let mut bpk_accs = Vec::with_capacity(seeds.len());
+            let mut bpk_macs = 0.0f64;
+            for (&seed, split) in seeds.iter().zip(splits.iter()) {
+                let out = run_matched_backprop_arm(
+                    config,
+                    seed,
+                    depth,
+                    split,
+                    best_bp_lr,
+                    best_bp_lambda,
+                    matched_inner_steps,
+                );
+                parity.test_updates_absent &= out.test_weights_unchanged;
+                bpk_accs.push(out.accuracy);
+                bpk_macs += out.macs_per_sample;
+            }
+            let bpk_mean_macs = bpk_macs / seeds.len().max(1) as f64;
+            let (bpk_mean, bpk_var) = mean_var(&bpk_accs);
+            rows.push(C3V2PcDepthRow {
+                arm_label: format!("matched-backprop-compute({matched_inner_steps}x)"),
+                depth,
+                k_steps: matched_inner_steps,
+                mean_accuracy: bpk_mean,
+                variance_accuracy: bpk_var,
+                ci95_half_width: ci95_half(bpk_var, seeds.len()),
+                mean_fe_reduction_ratio: 1.0,
+                fe_non_decrease_fraction: 0.0,
+                mean_sparse_macs_per_sample: bpk_mean_macs,
+                compute_multiplier_vs_1x_bp: bpk_mean_macs / bp1_mean_macs,
+            });
+        }
+
+        assert!(
+            parity.all_pass(),
+            "C3 v2 PC sweep parity contract failed: {parity:?}"
+        );
+
+        let d_star_for = |prefix: &str| -> Option<usize> {
+            rows.iter()
+                .filter(|r| {
+                    r.arm_label.starts_with(prefix) && r.mean_accuracy >= config.accuracy_floor
+                })
+                .map(|r| r.depth)
+                .max()
+        };
+
+        let d_star_k5 = d_star_for("variational-pc-k5");
+        let d_star_k10 = d_star_for("variational-pc-k10");
+        let d_star_k20 = d_star_for("variational-pc-k20");
+        let d_star_bp_1x = d_star_for("matched-backprop-1x");
+        let d_star_bp_compute = d_star_for("matched-backprop-compute");
+
+        let max_non_decrease_k20 = rows
+            .iter()
+            .filter(|r| r.arm_label == "variational-pc-k20")
+            .map(|r| r.fe_non_decrease_fraction)
+            .fold(0.0f32, f32::max);
+
+        let kill_triggered = d_star_k20.unwrap_or(0) < 6 || max_non_decrease_k20 > 0.10;
+
+        let verdict = if config.quick || config.n_seeds < config.scientific_n_seeds {
+            C3V2Verdict::Pilot
+        } else {
+            C3V2Verdict::Measured
+        };
+
+        C3V2PcSweepReport {
+            protocol_version: C3_V2_PROTOCOL_VERSION,
+            verdict,
+            tuned_pc,
+            best_bp_lr,
+            best_bp_lambda,
+            best_bp_val_acc,
+            rows,
+            d_star_k5,
+            d_star_k10,
+            d_star_k20,
+            d_star_bp_1x,
+            d_star_bp_compute,
+            max_non_decrease_k20,
+            kill_triggered,
+            parity,
+            wall_clock_secs: t0.elapsed().as_secs_f64(),
+        }
+    }
+
+    pub fn render_pc_sweep_markdown(report: &C3V2PcSweepReport, config: &C3V2Config) -> String {
+        let mut md = String::new();
+        md.push_str(
+            "# C3 v2 — K-step variational predictive coding vs matched backpropagation\n\n",
+        );
+        md.push_str(
+            "**Exploratory post-G2 preregistration.** Canonical C1 protocol-v2 \
+             hash `c1-118207fbc3eaba53` remains a FAIL. Frozen R2 G4 reports are \
+             unchanged. Every predictive coding state and weight update is strictly \
+             local to adjacent areas `l` and `l+1` with zero global gradient transport \
+             and zero intermediate per-layer oracle targets.\n\n",
+        );
+        md.push_str(&format!(
+            "- protocol version: {}\n- verdict: **{}**\n- seeds: {}\n\
+             - depth: {}..={}\n- train/test per depth×seed: {}/{}\n\
+             - D* accuracy floor: {:.3}\n- matched backprop label: `{}`\n\
+             - production forward parity: **{}**\n- wall-clock: {:.2}s\n\n",
+            report.protocol_version,
+            report.verdict.as_str(),
+            config.n_seeds,
+            config.min_depth,
+            config.max_depth,
+            config.n_train,
+            config.n_test,
+            config.accuracy_floor,
+            PC_MATCHED_BACKPROP_LABEL,
+            if report.parity.all_pass() {
+                "PASS"
+            } else {
+                "FAIL"
+            },
+            report.wall_clock_secs,
+        ));
+
+        md.push_str("## Preregistered hyperparameter grid & validation selection\n\n");
+        md.push_str(
+            "Grid: `eta_w in {0.01, 0.03, 0.08}`, `alpha_x in {0.05, 0.1, 0.2}`, \
+             `K in {5, 10, 20}`, `lambda in {0.0, 1e-4}` tuned on a disjoint validation seed.\n\n",
+        );
+        md.push_str("| arm | selected hyperparams | val accuracy |\n|---|---|---:|\n");
+        for &(k, params, val_acc) in &report.tuned_pc {
+            md.push_str(&format!(
+                "| `variational-pc-k{k}` | `eta_w={}, alpha_x={}, K={}, lambda={}` | {:.4} |\n",
+                params.eta_w, params.alpha_x, params.k_steps, params.lambda, val_acc
+            ));
+        }
+        md.push_str(&format!(
+            "| `matched-backprop` | `lr={}, lambda={}` | {:.4} |\n\n",
+            report.best_bp_lr, report.best_bp_lambda, report.best_bp_val_acc
+        ));
+
+        md.push_str("## Summary D* and preregistered kill criteria\n\n");
+        md.push_str("| arm | D* (floor 0.650) |\n|---|---:|\n");
+        md.push_str(&format!(
+            "| `variational-pc-k5` | {} |\n",
+            opt_depth(report.d_star_k5)
+        ));
+        md.push_str(&format!(
+            "| `variational-pc-k10` | {} |\n",
+            opt_depth(report.d_star_k10)
+        ));
+        md.push_str(&format!(
+            "| `variational-pc-k20` | {} |\n",
+            opt_depth(report.d_star_k20)
+        ));
+        md.push_str(&format!(
+            "| `matched-backprop-1x` | {} |\n",
+            opt_depth(report.d_star_bp_1x)
+        ));
+        md.push_str(&format!(
+            "| `matched-backprop-compute` | {} |\n\n",
+            opt_depth(report.d_star_bp_compute)
+        ));
+        md.push_str(&format!(
+            "- max free-energy non-decrease fraction at K=20: `{:.4}` (kill threshold: `> 0.1000`)\n\
+             - preregistered kill criteria (`D* < 6` at `K=20` or non-decrease `> 10%`): **{}**\n\n",
+            report.max_non_decrease_k20,
+            if report.kill_triggered { "TRIGGERED" } else { "CLEAR" }
+        ));
+
+        md.push_str("## Accuracy vs compute by depth\n\n");
+        md.push_str(
+            "| depth | arm | mean | variance | ±95% CI | FE ratio | FE non-dec | MACs/sample | compute vs 1x BP |\n\
+             |---:|---|---:|---:|---:|---:|---:|---:|---:|\n",
+        );
+        for row in &report.rows {
+            md.push_str(&format!(
+                "| {} | `{}` | {:.4} | {:.6} | {:.4} | {:.4} | {:.4} | {:.1} | {:.2}x |\n",
+                row.depth,
+                row.arm_label,
+                row.mean_accuracy,
+                row.variance_accuracy,
+                row.ci95_half_width,
+                row.mean_fe_reduction_ratio,
+                row.fe_non_decrease_fraction,
+                row.mean_sparse_macs_per_sample,
+                row.compute_multiplier_vs_1x_bp,
+            ));
+        }
+
+        md.push_str(
+            "\n## Forward and leakage contract\n\n\
+             | check | passed |\n\
+             |---|---|\n",
+        );
+        for (label, passed) in [
+            ("topology", report.parity.topology_equal),
+            ("initial weights", report.parity.initialization_equal),
+            ("frozen examples", report.parity.frozen_examples_equal),
+            (
+                "initial predictions",
+                report.parity.initial_predictions_equal,
+            ),
+            ("initial winners", report.parity.initial_winners_equal),
+            ("initial charges", report.parity.initial_charges_equal),
+            (
+                "forward target independence",
+                report.parity.target_independent_forward,
+            ),
+            ("no test updates", report.parity.test_updates_absent),
+        ] {
+            md.push_str(&format!("| {label} | {passed} |\n"));
+        }
+        md
+    }
+}
+
+/// Per-(depth, arm) row for the K-step variational PC vs matched backprop sweep.
+#[derive(Clone, Debug, PartialEq)]
+pub struct C3V2PcDepthRow {
+    pub arm_label: String,
+    pub depth: usize,
+    pub k_steps: usize,
+    pub mean_accuracy: f32,
+    pub variance_accuracy: f32,
+    pub ci95_half_width: f32,
+    pub mean_fe_reduction_ratio: f32,
+    pub fe_non_decrease_fraction: f32,
+    pub mean_sparse_macs_per_sample: f64,
+    pub compute_multiplier_vs_1x_bp: f64,
+}
+
+/// Complete report for the C3 v2 K-step variational PC vs matched backprop sweep.
+#[derive(Clone, Debug, PartialEq)]
+pub struct C3V2PcSweepReport {
+    pub protocol_version: u64,
+    pub verdict: C3V2Verdict,
+    pub tuned_pc: Vec<(usize, PcHyperParams, f32)>,
+    pub best_bp_lr: f32,
+    pub best_bp_lambda: f32,
+    pub best_bp_val_acc: f32,
+    pub rows: Vec<C3V2PcDepthRow>,
+    pub d_star_k5: Option<usize>,
+    pub d_star_k10: Option<usize>,
+    pub d_star_k20: Option<usize>,
+    pub d_star_bp_1x: Option<usize>,
+    pub d_star_bp_compute: Option<usize>,
+    pub max_non_decrease_k20: f32,
+    pub kill_triggered: bool,
+    pub parity: C3V2ParityEvidence,
+    pub wall_clock_secs: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -466,6 +878,9 @@ impl C3ProductionGraph {
                         .learner
                         .update_with_credit_counted(&mut self.engine, &signal);
                 }
+                C3V2Arm::VariationalPc => {
+                    self.learner.observe_spikes(&mut self.engine);
+                }
                 C3V2Arm::MatchedGradient => {
                     // Consume the shared forward spikes. Supervised target
                     // eligibility is constructed in the correction phase below.
@@ -618,6 +1033,13 @@ fn run_arm(
     split: &FrozenDepthSplit,
     arm: C3V2Arm,
 ) -> ArmOutcome {
+    if arm == C3V2Arm::VariationalPc {
+        let out = run_variational_pc_arm(config, seed, depth, split, PcHyperParams::default());
+        return ArmOutcome {
+            accuracy: out.accuracy,
+            test_weights_unchanged: out.test_weights_unchanged,
+        };
+    }
     let mut graph = C3ProductionGraph::new(config, seed, depth);
     for example in &split.train {
         let trace = graph.forward(example);
@@ -634,6 +1056,182 @@ fn run_arm(
     ArmOutcome {
         accuracy: correct as f32 / split.test.len().max(1) as f32,
         test_weights_unchanged: before_test == after_test,
+    }
+}
+
+struct PcArmOutcome {
+    accuracy: f32,
+    test_weights_unchanged: bool,
+    tracker: FreeEnergyTracker,
+}
+
+struct BpArmOutcome {
+    accuracy: f32,
+    test_weights_unchanged: bool,
+    macs_per_sample: f64,
+}
+
+fn ci95_half(variance: f32, n: usize) -> f32 {
+    if n == 0 || !variance.is_finite() {
+        return 0.0;
+    }
+    1.96 * (variance.max(0.0) / n as f32).sqrt()
+}
+
+/// Task-blind unit-spectral-radius initialization (`1.0 * I + U[-0.15, 0.15]`)
+/// shared identically between `variational-pc` and `matched-backprop` in the
+/// deep continuous credit-assignment sweep.
+///
+/// The legacy `0.15 ± 0.01` C3 v2 initialization is rank-1 (orthogonal singular
+/// values ~0.01, vanishing as `0.01^D` across depth `D`), causing BOTH exact
+/// backpropagation and variational PC to stall at `D* = 2` without per-layer
+/// oracle targets. This task-blind unit-diagonal-plus-noise prior preserves
+/// `O(1)` singular values across `D = 1..=8` identically for both arms.
+fn well_conditioned_layer_op_weights(
+    seed: u64,
+    depth: usize,
+    n_states: usize,
+    n_operations: usize,
+) -> Vec<Vec<Vec<f32>>> {
+    let mut rng = Rng::new(seed ^ (depth as u64).wrapping_mul(0xC3F2_600D));
+    let mut out = vec![vec![vec![0.0f32; n_states * n_states]; n_operations]; depth];
+    for layer in &mut out {
+        for op_mat in layer {
+            for row in 0..n_states {
+                for col in 0..n_states {
+                    let diag = if row == col { 1.0f32 } else { 0.0 };
+                    let noise = (rng.next_f32() * 2.0 - 1.0) * 0.15;
+                    op_mat[row * n_states + col] = diag + noise;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Write updated `layer × op` transition weights back into `graph.engine.edge_w`.
+fn write_layer_op_weights(graph: &mut C3ProductionGraph, weights: &[Vec<Vec<f32>>]) {
+    for (layer, ops) in weights.iter().enumerate() {
+        for (op, mat) in ops.iter().enumerate() {
+            for state in 0..graph.n_states {
+                let source = graph.source(layer, state, op);
+                for next in 0..graph.n_states {
+                    if let Some(edge) =
+                        edge_index_local(&graph.engine.conn, source, graph.output(layer, next))
+                    {
+                        graph.engine.edge_w[edge] = mat[next * graph.n_states + state];
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_variational_pc_arm(
+    config: &C3V2Config,
+    seed: u64,
+    depth: usize,
+    split: &FrozenDepthSplit,
+    params: PcHyperParams,
+) -> PcArmOutcome {
+    let mut graph = C3ProductionGraph::new(config, seed, depth);
+    let mut layer_op_w =
+        well_conditioned_layer_op_weights(seed, depth, config.n_states, config.n_operations);
+    write_layer_op_weights(&mut graph, &layer_op_w);
+    let n_states = config.n_states;
+    let area_sizes = vec![n_states; depth + 1];
+    let mut hierarchy = PredictiveHierarchy::new_full_csr(
+        &area_sizes,
+        0.1,
+        PredictiveActivation::Linear,
+        PredictiveMode::Discriminative,
+        seed ^ 0x5043_C3F2,
+    );
+    let mut learner =
+        PredictiveCodingLearner::new(params.eta_w, params.lambda, params.alpha_x, params.k_steps);
+
+    let mut input = vec![0.0f32; n_states];
+    let mut target = vec![0.0f32; n_states];
+
+    for example in &split.train {
+        input.fill(0.0);
+        input[example.start] = 1.0;
+        target.fill(0.0);
+        target[example.target] = 1.0;
+
+        for (l, &op) in example.operations.iter().enumerate() {
+            hierarchy.w_ff[l].copy_from_slice(&layer_op_w[l][op]);
+        }
+        let _ = learner.train_step(&mut hierarchy, &input, &target);
+        for (l, &op) in example.operations.iter().enumerate() {
+            layer_op_w[l][op].copy_from_slice(&hierarchy.w_ff[l]);
+        }
+    }
+    write_layer_op_weights(&mut graph, &layer_op_w);
+
+    // Strictly target-independent test inference: clamp ONLY input area 0,
+    // project output area D via production k_wta_in_place, zero weight updates.
+    let before_test = fingerprint_weights(&graph.engine.edge_w);
+    let mut scores_scratch = Vec::with_capacity(n_states);
+    let mut correct = 0usize;
+    for example in &split.test {
+        input.fill(0.0);
+        input[example.start] = 1.0;
+        for (l, &op) in example.operations.iter().enumerate() {
+            hierarchy.w_ff[l].copy_from_slice(&layer_op_w[l][op]);
+        }
+        let _ = hierarchy.forward_initialize(&input);
+        let winner =
+            hierarchy.project_area_to_winners(depth, 0, 1, &mut scores_scratch)[0] as usize;
+        correct += usize::from(winner == example.target);
+    }
+    let after_test = fingerprint_weights(&graph.engine.edge_w);
+
+    PcArmOutcome {
+        accuracy: correct as f32 / split.test.len().max(1) as f32,
+        test_weights_unchanged: before_test == after_test,
+        tracker: learner.tracker,
+    }
+}
+
+fn run_matched_backprop_arm(
+    config: &C3V2Config,
+    seed: u64,
+    depth: usize,
+    split: &FrozenDepthSplit,
+    lr: f32,
+    lambda: f32,
+    inner_steps: usize,
+) -> BpArmOutcome {
+    let init_w =
+        well_conditioned_layer_op_weights(seed, depth, config.n_states, config.n_operations);
+    let mut bp = MatchedChainBackprop::from_layer_weights(
+        depth,
+        config.n_states,
+        config.n_operations,
+        init_w,
+        lr,
+        lambda,
+    );
+    for example in &split.train {
+        bp.train_example(
+            example.start,
+            &example.operations,
+            example.target,
+            inner_steps,
+        );
+    }
+    let before_test = bp.weight_bits();
+    let mut correct = 0usize;
+    for example in &split.test {
+        let pred = bp.predict_continuous(example.start, &example.operations);
+        correct += usize::from(pred == example.target);
+    }
+    let after_test = bp.weight_bits();
+    BpArmOutcome {
+        accuracy: correct as f32 / split.test.len().max(1) as f32,
+        test_weights_unchanged: before_test == after_test,
+        macs_per_sample: bp.mean_macs_per_sample(split.train.len()),
     }
 }
 

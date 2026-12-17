@@ -8,12 +8,19 @@
 //! without hub interaction. Composition *compounds* when
 //! `acc_composed > acc_additive + margin`.
 
-use binn_areas::Hub;
+use binn_areas::{Hub, PredictiveActivation, PredictiveHierarchy, PredictiveMode};
 use binn_core::Rng;
+use binn_learn::{
+    FreeEnergyTracker, MatchedHubBackprop, PredictiveCodingLearner, PC_MATCHED_BACKPROP_LABEL,
+};
 
+use crate::c3_v2_config::{
+    PcHyperParams, PC_ALPHA_X_GRID, PC_ETA_W_GRID, PC_K_STEPS_GRID, PC_LAMBDA_GRID,
+};
+use crate::guards::ReadoutAudit;
 use crate::logging::{TraceArea, TraceProjection, TraceRecorder};
 use crate::r1_config::R1Config;
-use crate::runner::mean;
+use crate::runner::{mean, mean_var};
 
 /// Per-`n_areas` outcome (mean over seeds).
 #[derive(Clone, Debug, PartialEq)]
@@ -21,11 +28,25 @@ pub struct AreaSweepPoint {
     pub n_areas: usize,
     pub mean_composed: f32,
     pub mean_additive: f32,
+    pub mean_pc_hub: f32,
+    pub var_pc_hub: f32,
+    pub ci95_pc_hub: f32,
+    pub mean_matched_bp_1x: f32,
+    pub mean_matched_bp_compute: f32,
+    pub pc_fe_reduction_ratio: f32,
+    pub pc_fe_non_decrease_fraction: f32,
+    pub pc_macs_per_sample: f64,
+    pub bp_1x_macs_per_sample: f64,
+    pub bp_compute_macs_per_sample: f64,
     pub mean_nnz: f32,
     pub mean_locality: f32,
     pub compounds: bool,
+    pub pc_compounds: bool,
     pub seed_composed: Vec<f32>,
     pub seed_additive: Vec<f32>,
+    pub seed_pc_hub: Vec<f32>,
+    pub seed_matched_bp_1x: Vec<f32>,
+    pub seed_matched_bp_compute: Vec<f32>,
 }
 
 /// Aggregated R1 report.
@@ -35,9 +56,15 @@ pub struct R1Report {
     pub protocol_version: u64,
     pub kill_gate_override: bool,
     pub points: Vec<AreaSweepPoint>,
-    /// Fraction of sweep points where composition compounds.
+    /// Fraction of sweep points where legacy linear composition compounds.
     pub compound_fraction: f32,
+    /// Fraction of sweep points where the settled predictive hub compounds over additive.
+    pub pc_compound_fraction: f32,
     pub verdict: R1Verdict,
+    pub pc_verdict: R1Verdict,
+    pub pc_params: PcHyperParams,
+    pub bp_lr: f32,
+    pub bp_lambda: f32,
     /// Disclosed budgets (shared across the sweep).
     pub cells_per_area: usize,
     pub train_per_point: usize,
@@ -84,31 +111,73 @@ impl R1Runner {
         assert!(config.min_areas >= 2);
         assert!(config.max_areas >= config.min_areas);
 
+        // Tune settled predictive hub & matched backprop on a disjoint validation
+        // seed using the preregistered hyperparameter grid before scientific seeds.
+        let val_seed = config.master_seed ^ 0x5231_5641_4C49_4431;
+        let val_areas = config.max_areas.max(config.min_areas);
+        let (pc_params, bp_lr, bp_lambda) = tune_r1_pc_grid(config, val_seed, val_areas);
+
         let mut points = Vec::new();
         for n_areas in config.min_areas..=config.max_areas {
             let mut seed_composed = Vec::with_capacity(config.n_seeds);
             let mut seed_additive = Vec::with_capacity(config.n_seeds);
+            let mut seed_pc_hub = Vec::with_capacity(config.n_seeds);
+            let mut seed_matched_bp_1x = Vec::with_capacity(config.n_seeds);
+            let mut seed_matched_bp_compute = Vec::with_capacity(config.n_seeds);
             let mut nnz_acc = 0.0f32;
             let mut loc_acc = 0.0f32;
+            let mut fe_ratio_acc = 0.0f64;
+            let mut fe_non_dec_acc = 0.0f64;
+            let mut pc_macs_acc = 0.0f64;
+            let mut bp1_macs_acc = 0.0f64;
+            let mut bpk_macs_acc = 0.0f64;
             for seed in config.seeds() {
-                let outcome = run_r1_point(config, seed, n_areas);
+                let outcome = run_r1_point(config, seed, n_areas, pc_params, bp_lr, bp_lambda);
                 seed_composed.push(outcome.composed);
                 seed_additive.push(outcome.additive);
+                seed_pc_hub.push(outcome.pc_hub);
+                seed_matched_bp_1x.push(outcome.matched_bp_1x);
+                seed_matched_bp_compute.push(outcome.matched_bp_compute);
                 nnz_acc += outcome.nnz as f32;
                 loc_acc += outcome.locality;
+                fe_ratio_acc += f64::from(outcome.pc_tracker.mean_reduction_ratio());
+                fe_non_dec_acc += f64::from(outcome.pc_tracker.non_decrease_fraction());
+                pc_macs_acc += outcome.pc_tracker.mean_macs_per_sample();
+                bp1_macs_acc += outcome.bp_1x_macs_per_sample;
+                bpk_macs_acc += outcome.bp_compute_macs_per_sample;
             }
+            let n_s = config.n_seeds.max(1) as f64;
             let mean_composed = mean(&seed_composed);
             let mean_additive = mean(&seed_additive);
+            let (mean_pc_hub, var_pc_hub) = mean_var(&seed_pc_hub);
+            let ci95_pc_hub = 1.96 * (var_pc_hub.max(0.0) / n_s as f32).sqrt();
+            let mean_matched_bp_1x = mean(&seed_matched_bp_1x);
+            let mean_matched_bp_compute = mean(&seed_matched_bp_compute);
             let compounds = mean_composed > mean_additive + config.compound_margin;
+            let pc_compounds = mean_pc_hub > mean_additive + config.compound_margin;
             points.push(AreaSweepPoint {
                 n_areas,
                 mean_composed,
                 mean_additive,
+                mean_pc_hub,
+                var_pc_hub,
+                ci95_pc_hub,
+                mean_matched_bp_1x,
+                mean_matched_bp_compute,
+                pc_fe_reduction_ratio: (fe_ratio_acc / n_s) as f32,
+                pc_fe_non_decrease_fraction: (fe_non_dec_acc / n_s) as f32,
+                pc_macs_per_sample: pc_macs_acc / n_s,
+                bp_1x_macs_per_sample: bp1_macs_acc / n_s,
+                bp_compute_macs_per_sample: bpk_macs_acc / n_s,
                 mean_nnz: nnz_acc / config.n_seeds.max(1) as f32,
                 mean_locality: loc_acc / config.n_seeds.max(1) as f32,
                 compounds,
+                pc_compounds,
                 seed_composed,
                 seed_additive,
+                seed_pc_hub,
+                seed_matched_bp_1x,
+                seed_matched_bp_compute,
             });
         }
 
@@ -117,10 +186,22 @@ impl R1Runner {
         } else {
             points.iter().filter(|p| p.compounds).count() as f32 / points.len() as f32
         };
+        let pc_compound_fraction = if points.is_empty() {
+            0.0
+        } else {
+            points.iter().filter(|p| p.pc_compounds).count() as f32 / points.len() as f32
+        };
 
         let verdict = if config.quick || config.n_seeds < config.scientific_n_seeds {
             R1Verdict::Pilot
         } else if compound_fraction >= 0.5 {
+            R1Verdict::Compounds
+        } else {
+            R1Verdict::Additive
+        };
+        let pc_verdict = if config.quick || config.n_seeds < config.scientific_n_seeds {
+            R1Verdict::Pilot
+        } else if pc_compound_fraction >= 0.5 {
             R1Verdict::Compounds
         } else {
             R1Verdict::Additive
@@ -132,7 +213,12 @@ impl R1Runner {
             kill_gate_override: config.kill_gate_override,
             points,
             compound_fraction,
+            pc_compound_fraction,
             verdict,
+            pc_verdict,
+            pc_params,
+            bp_lr,
+            bp_lambda,
             cells_per_area: config.cells_per_area,
             train_per_point: config.n_train,
             test_per_point: config.n_test,
@@ -208,28 +294,56 @@ impl R1Runner {
             config.compound_margin
         ));
         md.push_str(&format!(
-            "- compound fraction: {:.3}\n",
-            report.compound_fraction
+            "- legacy linear compound fraction: {:.3} (verdict: **{}**)\n",
+            report.compound_fraction,
+            report.verdict.as_str()
         ));
-        md.push_str(&format!("- verdict: **{}**\n\n", report.verdict.as_str()));
+        md.push_str(&format!(
+            "- settled predictive hub compound fraction: {:.3} (verdict: **{}**)\n",
+            report.pc_compound_fraction,
+            report.pc_verdict.as_str()
+        ));
+        md.push_str(&format!(
+            "- settled predictive hub hyperparams (preregistered grid): `eta_w={}, alpha_x={}, K={}, lambda={}`\n",
+            report.pc_params.eta_w,
+            report.pc_params.alpha_x,
+            report.pc_params.k_steps,
+            report.pc_params.lambda
+        ));
+        md.push_str(&format!(
+            "- matched backprop (`{}`) hyperparams: `lr={}, lambda={}`\n\n",
+            PC_MATCHED_BACKPROP_LABEL, report.bp_lr, report.bp_lambda
+        ));
         if config.quick {
             md.push_str(
                 "> PILOT only: the quick schedule validates the harness and cannot \
                  alone license a scientific composition claim.\n\n",
             );
         }
-        md.push_str("## Composition vs additive\n\n");
+        md.push_str("## Composition vs additive vs settled predictive hub vs matched backprop\n\n");
         md.push_str(
-            "| n_areas | composed | additive | compounds | mean nnz | locality |\n\
-             |---:|---:|---:|---|---:|---:|\n",
+            "| n_areas | legacy composed | additive | settled PC hub | ±95% CI | PC compounds | matched BP (1x) | matched BP (compute) | FE ratio | PC MACs/sample | compute vs 1x BP | mean nnz | locality |\n\
+             |---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|\n",
         );
         for p in &report.points {
+            let mult = if p.bp_1x_macs_per_sample > 0.0 {
+                p.pc_macs_per_sample / p.bp_1x_macs_per_sample
+            } else {
+                1.0
+            };
             md.push_str(&format!(
-                "| {} | {:.4} | {:.4} | {} | {:.0} | {:.3} |\n",
+                "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {} | {:.4} | {:.4} | {:.4} | {:.1} | {:.2}x | {:.0} | {:.3} |\n",
                 p.n_areas,
                 p.mean_composed,
                 p.mean_additive,
-                p.compounds,
+                p.mean_pc_hub,
+                p.ci95_pc_hub,
+                p.pc_compounds,
+                p.mean_matched_bp_1x,
+                p.mean_matched_bp_compute,
+                p.pc_fe_reduction_ratio,
+                p.pc_macs_per_sample,
+                mult,
                 p.mean_nnz,
                 p.mean_locality
             ));
@@ -257,11 +371,157 @@ impl R1Runner {
 struct PointOutcome {
     composed: f32,
     additive: f32,
+    pc_hub: f32,
+    matched_bp_1x: f32,
+    matched_bp_compute: f32,
+    pc_tracker: FreeEnergyTracker,
+    bp_1x_macs_per_sample: f64,
+    bp_compute_macs_per_sample: f64,
     nnz: usize,
     locality: f32,
 }
 
-fn run_r1_point(config: &R1Config, seed: u64, n_areas: usize) -> PointOutcome {
+fn encode_r1_input(bits: &[f32]) -> Vec<f32> {
+    // Center noisy bits around the 0.5 boundary + append constant bias node 1.0
+    // (matching ComposedMajority's bias term) so nonlinear hidden hub units can
+    // denoise each spoke before pooling.
+    let mut out = Vec::with_capacity(bits.len() + 1);
+    for &b in bits {
+        out.push((b - 0.5) * 2.0);
+    }
+    out.push(1.0);
+    out
+}
+
+fn tune_r1_pc_grid(config: &R1Config, val_seed: u64, n_areas: usize) -> (PcHyperParams, f32, f32) {
+    let mut val_train_rng = Rng::new(val_seed ^ 0x71A1_0001);
+    let val_train: Vec<(Vec<f32>, u32)> = (0..config.n_train)
+        .map(|_| draw_majority(&mut val_train_rng, n_areas))
+        .collect();
+    let mut val_test_rng = Rng::new(val_seed ^ 0x7E57_0001);
+    let val_test: Vec<(Vec<f32>, u32)> = (0..config.n_test)
+        .map(|_| draw_majority(&mut val_test_rng, n_areas))
+        .collect();
+
+    let n_hidden = (n_areas * 2).max(config.cells_per_area);
+    let mut best_pc = PcHyperParams::default();
+    let mut best_pc_acc = -1.0f32;
+
+    for &k_steps in &PC_K_STEPS_GRID {
+        for &eta_w in &PC_ETA_W_GRID {
+            for &alpha_x in &PC_ALPHA_X_GRID {
+                for &lambda in &PC_LAMBDA_GRID {
+                    let params = PcHyperParams {
+                        eta_w,
+                        alpha_x,
+                        k_steps,
+                        lambda,
+                    };
+                    let (acc, tracker) =
+                        eval_r1_pc_hub(n_areas, n_hidden, val_seed, params, &val_train, &val_test);
+                    if acc > best_pc_acc && tracker.non_decrease_fraction() <= 0.10 {
+                        best_pc_acc = acc;
+                        best_pc = params;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut best_bp_lr = PC_ETA_W_GRID[0];
+    let mut best_bp_lambda = PC_LAMBDA_GRID[0];
+    let mut best_bp_acc = -1.0f32;
+    let init_h = PredictiveHierarchy::new_full_csr(
+        &[n_areas + 1, n_hidden, 2],
+        0.5,
+        PredictiveActivation::Tanh,
+        PredictiveMode::Discriminative,
+        val_seed ^ 0x5043_A100,
+    );
+    for &lr in &PC_ETA_W_GRID {
+        for &lambda in &PC_LAMBDA_GRID {
+            let mut bp = MatchedHubBackprop::from_weights(
+                n_areas + 1,
+                n_hidden,
+                2,
+                init_h.w_ff[0].clone(),
+                init_h.w_ff[1].clone(),
+                lr,
+                lambda,
+            );
+            for (bits, label) in &val_train {
+                let x = encode_r1_input(bits);
+                let tgt = [f32::from(*label == 0), f32::from(*label == 1)];
+                bp.train_example(&x, &tgt, 1);
+            }
+            let mut ok = 0usize;
+            for (bits, label) in &val_test {
+                let x = encode_r1_input(bits);
+                ok += usize::from(bp.predict_class(&x) == *label);
+            }
+            let acc = ok as f32 / val_test.len().max(1) as f32;
+            if acc > best_bp_acc {
+                best_bp_acc = acc;
+                best_bp_lr = lr;
+                best_bp_lambda = lambda;
+            }
+        }
+    }
+
+    (best_pc, best_bp_lr, best_bp_lambda)
+}
+
+fn eval_r1_pc_hub(
+    n_areas: usize,
+    n_hidden: usize,
+    seed: u64,
+    params: PcHyperParams,
+    train: &[(Vec<f32>, u32)],
+    test: &[(Vec<f32>, u32)],
+) -> (f32, FreeEnergyTracker) {
+    let mut hierarchy = PredictiveHierarchy::new_full_csr(
+        &[n_areas + 1, n_hidden, 2],
+        0.5,
+        PredictiveActivation::Tanh,
+        PredictiveMode::Discriminative,
+        seed ^ 0x5043_A100,
+    );
+    let mut learner =
+        PredictiveCodingLearner::new(params.eta_w, params.lambda, params.alpha_x, params.k_steps);
+    for (bits, label) in train {
+        let x = encode_r1_input(bits);
+        let tgt = [f32::from(*label == 0), f32::from(*label == 1)];
+        let _ = learner.train_step(&mut hierarchy, &x, &tgt);
+    }
+
+    let before_test = hierarchy.weight_bits();
+    let mut scores_scratch = Vec::with_capacity(2);
+    let mut preds = Vec::with_capacity(test.len());
+    let mut truths = Vec::with_capacity(test.len());
+    for (bits, label) in test {
+        let x = encode_r1_input(bits);
+        let _ = hierarchy.forward_initialize(&x);
+        let winner = hierarchy.project_area_to_winners(2, 0, 1, &mut scores_scratch)[0];
+        preds.push(winner == 1);
+        truths.push(*label == 1);
+    }
+    let after_test = hierarchy.weight_bits();
+    assert_eq!(
+        before_test, after_test,
+        "R1 settled predictive hub must not mutate weights during test inference"
+    );
+    let audit = ReadoutAudit::new(&preds, &truths, None);
+    (audit.accuracy, learner.tracker)
+}
+
+fn run_r1_point(
+    config: &R1Config,
+    seed: u64,
+    n_areas: usize,
+    pc_params: PcHyperParams,
+    bp_lr: f32,
+    bp_lambda: f32,
+) -> PointOutcome {
     let hub = Hub::with_central_hub(n_areas, config.cells_per_area, config.k_wta);
     let csr = hub.compose_csr(seed ^ 0xA0EA_0001, config.p_intra, config.p_inter);
     let locality = hub.event_locality(&csr, seed ^ 0xA0EA_0001, config.p_intra, config.p_inter);
@@ -277,29 +537,104 @@ fn run_r1_point(config: &R1Config, seed: u64, n_areas: usize) -> PointOutcome {
     let mut additive =
         ComposedMajority::new(n_areas, config.additive_lr, seed ^ 0xADD1_0001, &flat);
 
+    // Freeze identical train & test splits across all four arms.
     let mut train_rng = Rng::new(seed ^ 0x71A1_0001);
-    for _ in 0..config.n_train {
-        let (bits, label) = draw_majority(&mut train_rng, n_areas);
-        composed.observe(&bits, label);
-        additive.observe(&bits, label);
+    let train_split: Vec<(Vec<f32>, u32)> = (0..config.n_train)
+        .map(|_| draw_majority(&mut train_rng, n_areas))
+        .collect();
+    let mut test_rng = Rng::new(seed ^ 0x7E57_0001);
+    let test_split: Vec<(Vec<f32>, u32)> = (0..config.n_test)
+        .map(|_| draw_majority(&mut test_rng, n_areas))
+        .collect();
+
+    for (bits, label) in &train_split {
+        composed.observe(bits, *label);
+        additive.observe(bits, *label);
     }
 
-    let mut test_rng = Rng::new(seed ^ 0x7E57_0001);
     let mut ok_c = 0usize;
     let mut ok_a = 0usize;
-    for _ in 0..config.n_test {
-        let (bits, label) = draw_majority(&mut test_rng, n_areas);
-        if composed.predict(&bits) == label {
+    for (bits, label) in &test_split {
+        if composed.predict(bits) == *label {
             ok_c += 1;
         }
-        if additive.predict(&bits) == label {
+        if additive.predict(bits) == *label {
             ok_a += 1;
         }
     }
+
+    // Settled predictive hub + matched-parameter/matched-compute backprop.
+    let n_hidden = (n_areas * 2).max(config.cells_per_area);
+    let (pc_hub, pc_tracker) = eval_r1_pc_hub(
+        n_areas,
+        n_hidden,
+        seed,
+        pc_params,
+        &train_split,
+        &test_split,
+    );
+
+    let init_h = PredictiveHierarchy::new_full_csr(
+        &[n_areas + 1, n_hidden, 2],
+        0.5,
+        PredictiveActivation::Tanh,
+        PredictiveMode::Discriminative,
+        seed ^ 0x5043_A100,
+    );
+    let mut bp_1x = MatchedHubBackprop::from_weights(
+        n_areas + 1,
+        n_hidden,
+        2,
+        init_h.w_ff[0].clone(),
+        init_h.w_ff[1].clone(),
+        bp_lr,
+        bp_lambda,
+    );
+    for (bits, label) in &train_split {
+        let x = encode_r1_input(bits);
+        let tgt = [f32::from(*label == 0), f32::from(*label == 1)];
+        bp_1x.train_example(&x, &tgt, 1);
+    }
+    let bp1_macs = bp_1x.mean_macs_per_sample().max(1.0);
+    let bp1_preds: Vec<bool> = test_split
+        .iter()
+        .map(|(bits, _)| bp_1x.predict_class(&encode_r1_input(bits)) == 1)
+        .collect();
+    let truths: Vec<bool> = test_split.iter().map(|(_, y)| *y == 1).collect();
+    let matched_bp_1x = ReadoutAudit::new(&bp1_preds, &truths, None).accuracy;
+
+    let matched_inner_steps =
+        ((pc_tracker.mean_macs_per_sample() / bp1_macs).round() as usize).max(1);
+    let mut bp_compute = MatchedHubBackprop::from_weights(
+        n_areas + 1,
+        n_hidden,
+        2,
+        init_h.w_ff[0].clone(),
+        init_h.w_ff[1].clone(),
+        bp_lr,
+        bp_lambda,
+    );
+    for (bits, label) in &train_split {
+        let x = encode_r1_input(bits);
+        let tgt = [f32::from(*label == 0), f32::from(*label == 1)];
+        bp_compute.train_example(&x, &tgt, matched_inner_steps);
+    }
+    let bpk_preds: Vec<bool> = test_split
+        .iter()
+        .map(|(bits, _)| bp_compute.predict_class(&encode_r1_input(bits)) == 1)
+        .collect();
+    let matched_bp_compute = ReadoutAudit::new(&bpk_preds, &truths, None).accuracy;
+
     let n = config.n_test.max(1) as f32;
     PointOutcome {
         composed: ok_c as f32 / n,
         additive: ok_a as f32 / n,
+        pc_hub,
+        matched_bp_1x,
+        matched_bp_compute,
+        pc_tracker,
+        bp_1x_macs_per_sample: bp1_macs,
+        bp_compute_macs_per_sample: bp_compute.mean_macs_per_sample(),
         nnz,
         locality,
     }

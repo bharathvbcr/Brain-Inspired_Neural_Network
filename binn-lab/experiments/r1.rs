@@ -175,12 +175,26 @@ fn main() -> ExitCode {
         );
     }
 
-    println!("verdict: {}", report.verdict.as_str());
-    println!("compound_fraction: {:.3}", report.compound_fraction);
+    println!("verdict (legacy linear): {}", report.verdict.as_str());
+    println!(
+        "compound_fraction (legacy linear): {:.3}",
+        report.compound_fraction
+    );
+    println!("verdict (settled PC hub): {}", report.pc_verdict.as_str());
+    println!(
+        "compound_fraction (settled PC hub): {:.3}",
+        report.pc_compound_fraction
+    );
     for p in &report.points {
         println!(
-            "  n={}: composed={:.4} additive={:.4} compounds={}",
-            p.n_areas, p.mean_composed, p.mean_additive, p.compounds
+            "  n={}: composed={:.4} additive={:.4} pc_hub={:.4} bp1x={:.4} bp_cmp={:.4} pc_compounds={}",
+            p.n_areas,
+            p.mean_composed,
+            p.mean_additive,
+            p.mean_pc_hub,
+            p.mean_matched_bp_1x,
+            p.mean_matched_bp_compute,
+            p.pc_compounds
         );
     }
     println!("results note: {}", out_path.display());
