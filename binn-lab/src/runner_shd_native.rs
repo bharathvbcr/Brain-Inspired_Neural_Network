@@ -18,6 +18,7 @@ use binn_learn::{
     EngineBpttBaseline, EngineTrace, Modulators, ThreeFactor, ENGINE_SUPERSPIKE_BPTT_LABEL,
 };
 
+use crate::guards::{ReadoutAudit, StimulusProbe};
 use crate::parity::{
     fingerprint_spike_schedule, fingerprint_weights, probe_two_layer_parity,
     reset_local_dynamic_state, run_local_two_layer_forward, to_engine_input_spikes, ParityEvidence,
@@ -106,6 +107,8 @@ pub struct ShdNativeSeedResult {
     pub seed: u64,
     pub local_accuracy: f32,
     pub bptt_accuracy: f32,
+    pub local_audit: ReadoutAudit,
+    pub bptt_audit: ReadoutAudit,
     pub local_work: WorkCounters,
     pub bptt_work: WorkCounters,
     pub local_weight_hash: u64,
@@ -363,7 +366,9 @@ fn run_shd_seed(
         }
     }
     let local_before_test = fingerprint_weights(&eng_local.edge_w);
-    let mut local_correct = 0usize;
+    let mut local_preds = Vec::with_capacity(test.len());
+    let mut truths = Vec::with_capacity(test.len());
+    let mut local_probe = StimulusProbe::new();
     for (spikes, label) in test {
         let out = run_local_two_layer_forward(
             &mut eng_local,
@@ -373,10 +378,13 @@ fn run_shd_seed(
             config.k_wta,
             t_cursor,
         );
-        local_correct += usize::from(out.prediction == *label);
+        local_probe.observe_f32(&out.readout_charges);
+        local_preds.push(out.prediction);
+        truths.push(*label);
         reset_local_dynamic_state(&mut eng_local, hidden_range.clone(), readout_range.clone());
         t_cursor = eng_local.time() + 10;
     }
+    let local_audit = ReadoutAudit::new_multiclass(&local_preds, &truths, Some(&local_probe));
     let local_after_test = fingerprint_weights(&eng_local.edge_w);
     parity.test_updates_absent &= local_before_test == local_after_test;
     let ew_local = eng_local.work();
@@ -412,8 +420,9 @@ fn run_shd_seed(
         }
     }
     let bptt_before_test = fingerprint_weights(&eng_bptt.edge_w);
-    let mut bptt_correct = 0usize;
-    for (spikes, label) in test {
+    let mut bptt_preds = Vec::with_capacity(test.len());
+    let mut bptt_probe = StimulusProbe::new();
+    for (spikes, _label) in test {
         let input = to_engine_input_spikes(spikes);
         let trace = EngineTrace::capture_two_layer(
             &mut eng_bptt,
@@ -424,10 +433,12 @@ fn run_shd_seed(
             t_bptt,
             None,
         );
-        bptt_correct += usize::from(trace.prediction == *label);
+        bptt_probe.observe_f32(&trace.readout_charges);
+        bptt_preds.push(trace.prediction);
         EngineBpttBaseline::reset_dynamic_state(&mut eng_bptt, &trace.saved_cells);
         t_bptt = eng_bptt.time() + 10;
     }
+    let bptt_audit = ReadoutAudit::new_multiclass(&bptt_preds, &truths, Some(&bptt_probe));
     let bptt_after_test = fingerprint_weights(&eng_bptt.edge_w);
     parity.test_updates_absent &= bptt_before_test == bptt_after_test;
     let ew_bptt = eng_bptt.work();
@@ -440,8 +451,10 @@ fn run_shd_seed(
 
     ShdNativeSeedResult {
         seed,
-        local_accuracy: local_correct as f32 / test.len() as f32,
-        bptt_accuracy: bptt_correct as f32 / test.len() as f32,
+        local_accuracy: local_audit.accuracy,
+        bptt_accuracy: bptt_audit.accuracy,
+        local_audit,
+        bptt_audit,
         local_work,
         bptt_work,
         local_weight_hash: local_after_test,
