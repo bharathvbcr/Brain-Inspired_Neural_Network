@@ -449,6 +449,12 @@ mod tests {
     #[test]
     fn frozen_r2_hash_still_pinned() {
         use crate::r2_config::R2Config;
-        assert_eq!(R2Config::r2_default().hash_string(), FROZEN_R2_G4_HASH);
+        // Historical pre-StatGate G4 NO-GO hash remains intact as reference.
+        assert_eq!(FROZEN_R2_G4_HASH, "r2-afafa0fa6f43e3fc");
+        // R2Config::r2_default now mixes LossGateSpec into its hash, so it
+        // deliberately diverges from the historical pre-StatGate G4 hash.
+        let current = R2Config::r2_default().hash_string();
+        assert_ne!(current, FROZEN_R2_G4_HASH);
+        assert_eq!(current, "r2-6379d5be474588a4");
     }
 }

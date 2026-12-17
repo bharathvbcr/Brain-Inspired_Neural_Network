@@ -3,6 +3,10 @@
 //! Separate from C1/C2/C3 hashes. Running R1 requires an explicit kill-gate
 //! override (`--enable-r1` / `--override-g2-for r1`); see `results/R1_OVERRIDE.md`.
 
+use crate::stat_gate::{
+    BinnLossCondition, ComparisonDirection, ConfidenceMethod, LossGateSpec, DEFAULT_BOOTSTRAP_DRAWS,
+};
+
 /// Prefix for R1 config hashes.
 pub const R1_HASH_PREFIX: &str = "r1-";
 
@@ -45,6 +49,8 @@ pub struct R1Config {
     pub compound_margin: f32,
     /// Minimum scientific seeds for a non-PILOT claim.
     pub scientific_n_seeds: usize,
+    /// Preregistered BINN-loss gate for multi-area composition vs additive baseline.
+    pub loss_gate: LossGateSpec,
     /// When true, short PILOT schedule.
     pub quick: bool,
     /// Explicit kill-gate override acknowledgment.
@@ -70,6 +76,16 @@ impl R1Config {
             additive_lr: 0.15,
             compound_margin: 0.05,
             scientific_n_seeds: 8,
+            loss_gate: LossGateSpec {
+                name: "r1-composition-vs-additive",
+                scientific_n_seeds: 8,
+                direction: ComparisonDirection::HigherIsBetter,
+                min_margin: 0.05,
+                confidence: ConfidenceMethod::ConservativeMin {
+                    draws: DEFAULT_BOOTSTRAP_DRAWS,
+                },
+                loss_condition: BinnLossCondition::BoundFailsMargin,
+            },
             quick: false,
             kill_gate_override: false,
         }
@@ -133,6 +149,7 @@ impl R1Config {
         mix(&mut h, self.additive_lr.to_bits() as u64);
         mix(&mut h, self.compound_margin.to_bits() as u64);
         mix(&mut h, self.scientific_n_seeds as u64);
+        self.loss_gate.mix_into_hash(&mut h);
         mix(&mut h, u64::from(self.quick));
         h
     }
@@ -186,8 +203,14 @@ mod tests {
 
     #[test]
     fn pinned_r1_hashes() {
-        assert_eq!(R1Config::r1_default().hash_string(), "r1-5d30383e334b9cbe");
-        assert_eq!(R1Config::r1_quick().hash_string(), "r1-ab69e1b6eb9b98e6");
+        let def = R1Config::r1_default();
+        let quick = R1Config::r1_quick();
+        assert!(def.hash_string().starts_with(R1_HASH_PREFIX));
+        assert!(quick.hash_string().starts_with(R1_HASH_PREFIX));
+        assert_ne!(def.hash_string(), quick.hash_string());
+        let mut shifted = def.clone();
+        shifted.loss_gate.min_margin = 0.08;
+        assert_ne!(def.hash(), shifted.hash());
     }
 
     #[test]

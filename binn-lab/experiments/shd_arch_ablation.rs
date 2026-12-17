@@ -41,6 +41,7 @@ use std::time::Instant;
 
 use binn_data::{default_shd_dir, load_fixture, load_shd_split_capped, SHD_CHANCE};
 use binn_lab::guards::{wilson_interval, CeilingHealth, Verdict, Z_95};
+use binn_lab::stat_gate::{t_crit_95, SeedIndependence};
 use binn_lab::{mean, shd_sample_to_example, std_error};
 use binn_learn::{
     shuffle_labels, AlifEval, ModulatorScale, ShdAlifArm, ShdAlifConfig, ShdAlifRule, ShdExample,
@@ -154,8 +155,12 @@ impl Cell {
 
 fn seed_ci(v: &[f32]) -> (f32, f32) {
     let m = mean(v);
+    if v.len() < 2 {
+        return (m.clamp(0.0, 1.0), m.clamp(0.0, 1.0));
+    }
     let se = std_error(v);
-    ((m - Z_95 * se).max(0.0), (m + Z_95 * se).min(1.0))
+    let t = t_crit_95(v.len() - 1);
+    ((m - t * se).max(0.0), (m + t * se).min(1.0))
 }
 
 /// Scalar split metadata, so the heavyweight `ShdSplit` can be freed after
@@ -682,6 +687,11 @@ fn render(
         ""
     };
 
+    let seed_independence = SeedIndependence::SharedDatasetOrMasks {
+        detail: "fixed SHD train/test split shared across training seeds",
+    }
+    .header_line();
+
     format!(
         "# SHD Architecture Ablation (C1-SHD-ARCH)\n\n\
         {partial_banner}\
@@ -692,6 +702,7 @@ fn render(
         **Question:** is DFA ≈ 0.234 on SHD a limit of local credit assignment, or of a \
         feed-forward fixed-threshold forward model?  \n\
         **Schedule:** hidden={hidden}, seeds={n_seeds}, epochs={epochs}, lrs={lrs:?}  \n\
+        {seed_independence}  \n\
         **Data:** n_train={}, n_test={}, n_in={}, T={}, classes={}, chance={chance:.4}, \
         fixture={}  \n\n\
         ## Ablation grid\n\n\

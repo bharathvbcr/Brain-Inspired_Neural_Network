@@ -240,9 +240,9 @@ fn main() -> ExitCode {
     let gap_lfb = gap_series(&lfb_pairs);
 
     let gap_rpe_m = mean(&gap_rpe.values);
-    let gap_rpe_lcb = gap_rpe_m - 1.96 * std_error(&gap_rpe.values);
+    let gap_rpe_lcb = binn_lab::student_t_lcb_95(&gap_rpe.values);
     let gap_lfb_m = mean(&gap_lfb.values);
-    let gap_lfb_lcb = gap_lfb_m - 1.96 * std_error(&gap_lfb.values);
+    let gap_lfb_lcb = binn_lab::student_t_lcb_95(&gap_lfb.values);
 
     // 2026-08-21: this was `exceeded_ceiling > 0` alone, which is blind to a
     // reference that never learned. A gradient reference sitting at chance makes
@@ -337,11 +337,13 @@ fn main() -> ExitCode {
         gap_rpe.unidentifiable, gap_lfb.unidentifiable
     );
 
+    let seed_independence = binn_lab::SeedIndependence::IndependentPerSeed.header_line();
     let summary = format!(
         "# Track B Rescue Experiment Report\n\n\
         **Protocol Version:** {PROTOCOL_VERSION}  \n\
         **Experiment ID:** {TRACK_B_EXPERIMENT} (schedule name; not a `c1-*-<hex>` config hash)  \n\
         **Schedule:** {} (n={n_seeds}, seed block s_idx {seed_offset}..{})  \n\
+        {seed_independence}  \n\
         **Substrate:** matched dense-LIF — G2-numeric thresholds only (not live Engine G2)  \n\n\
         **Gap-closed:** clamped to `[0, 1]` via `binn_lab::guards::gap_closed_clamped`, \
         identical to the C1 runner. Seeds whose reference is within \

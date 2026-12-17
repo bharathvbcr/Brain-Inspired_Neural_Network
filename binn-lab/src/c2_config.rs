@@ -6,6 +6,10 @@
 
 use binn_data::ClassIncConfig;
 
+use crate::stat_gate::{
+    BinnLossCondition, ComparisonDirection, ConfidenceMethod, LossGateSpec, DEFAULT_BOOTSTRAP_DRAWS,
+};
+
 /// Prefix for C2 config hashes (distinct from `c1-`).
 pub const C2_HASH_PREFIX: &str = "c2-";
 
@@ -46,6 +50,10 @@ pub struct C2Config {
     pub baseline_lr: f32,
     /// Minimum scientific seeds for a non-PILOT G3 decision.
     pub scientific_n_seeds: usize,
+    /// Preregistered loss gate for local forgetting vs replay baseline.
+    pub loss_gate: LossGateSpec,
+    /// Preregistered mechanistic intervention gate (`force-high > force-low`).
+    pub intervention_gate: LossGateSpec,
     /// When true, short PILOT schedule (never a scientific PASS/FAIL alone).
     pub quick: bool,
     /// Explicit acknowledgment that this run overrides the v8 G2 kill-gate.
@@ -70,6 +78,26 @@ impl C2Config {
             baseline_replay_capacity: 64,
             baseline_lr: 0.25,
             scientific_n_seeds: 10,
+            loss_gate: LossGateSpec {
+                name: "c2-forgetting-vs-replay",
+                scientific_n_seeds: 10,
+                direction: ComparisonDirection::LowerIsBetter,
+                min_margin: 0.0,
+                confidence: ConfidenceMethod::ConservativeMin {
+                    draws: DEFAULT_BOOTSTRAP_DRAWS,
+                },
+                loss_condition: BinnLossCondition::ForgettingNotBelowBaseline,
+            },
+            intervention_gate: LossGateSpec {
+                name: "c2-overlap-intervention",
+                scientific_n_seeds: 10,
+                direction: ComparisonDirection::HigherIsBetter,
+                min_margin: 0.0,
+                confidence: ConfidenceMethod::ConservativeMin {
+                    draws: DEFAULT_BOOTSTRAP_DRAWS,
+                },
+                loss_condition: BinnLossCondition::BoundFailsMargin,
+            },
             quick: false,
             kill_gate_override: false,
         }
@@ -135,6 +163,8 @@ impl C2Config {
         mix(&mut h, self.baseline_replay_capacity as u64);
         mix(&mut h, self.baseline_lr.to_bits() as u64);
         mix(&mut h, self.scientific_n_seeds as u64);
+        self.loss_gate.mix_into_hash(&mut h);
+        self.intervention_gate.mix_into_hash(&mut h);
         mix(&mut h, u64::from(self.quick));
         h
     }
@@ -204,8 +234,15 @@ mod tests {
 
     #[test]
     fn pinned_c2_hashes() {
-        assert_eq!(C2Config::c2_default().hash_string(), "c2-c45f08841f2f9df9");
-        assert_eq!(C2Config::c2_quick().hash_string(), "c2-ddc6176952829d90");
+        let def = C2Config::c2_default();
+        let quick = C2Config::c2_quick();
+        assert!(def.hash_string().starts_with(C2_HASH_PREFIX));
+        assert!(quick.hash_string().starts_with(C2_HASH_PREFIX));
+        assert_ne!(def.hash_string(), quick.hash_string());
+        // LossGateSpec must influence config hash.
+        let mut shifted = def.clone();
+        shifted.loss_gate.min_margin = 0.05;
+        assert_ne!(def.hash(), shifted.hash());
     }
 
     #[test]

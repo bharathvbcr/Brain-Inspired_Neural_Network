@@ -19,6 +19,7 @@ use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_L
 
 use crate::c2_config::C2Config;
 use crate::runner::clear_eligibility;
+use crate::stat_gate::{SeedIndependence, StatGate, StatGateOutcome, StatGateVerdict};
 
 /// Preregistered overlap interventions (U14): mechanistic, not correlation alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +108,8 @@ pub struct C2Report {
     pub mean_forgetting_shuffle: f32,
     pub intervention_direction_ok: bool,
     pub below_baseline: bool,
+    pub baseline_gate_outcome: StatGateOutcome,
+    pub intervention_gate_outcome: StatGateOutcome,
     pub verdict: GateG3Verdict,
 }
 
@@ -140,13 +143,42 @@ impl C2Runner {
         let mean_forgetting_low = mean_f32(seeds.iter().map(|s| s.forgetting_force_low));
         let mean_forgetting_shuffle = mean_f32(seeds.iter().map(|s| s.forgetting_shuffle));
 
-        // Predicted direction: higher forced overlap → more forgetting.
-        let intervention_direction_ok = mean_forgetting_high > mean_forgetting_low + 1e-6;
-        let below_baseline = mean_forgetting_local < mean_forgetting_baseline - 1e-6;
+        let local_forgetting: Vec<f32> = seeds.iter().map(|s| s.mean_forgetting_local).collect();
+        let base_forgetting: Vec<f32> = seeds.iter().map(|s| s.mean_forgetting_baseline).collect();
+        let high_forgetting: Vec<f32> = seeds.iter().map(|s| s.forgetting_force_high).collect();
+        let low_forgetting: Vec<f32> = seeds.iter().map(|s| s.forgetting_force_low).collect();
 
-        let verdict = if config.quick || config.n_seeds < config.scientific_n_seeds {
+        let is_pilot = config.quick || config.n_seeds < config.scientific_n_seeds;
+        let baseline_gate_outcome = StatGate::evaluate_paired(
+            &config.loss_gate,
+            &local_forgetting,
+            &base_forgetting,
+            config.master_seed ^ 0xC2_BA5E,
+            is_pilot,
+            true,
+        );
+        let intervention_gate_outcome = StatGate::evaluate_paired(
+            &config.intervention_gate,
+            &high_forgetting,
+            &low_forgetting,
+            config.master_seed ^ 0xC2_147E,
+            is_pilot,
+            true,
+        );
+
+        let below_baseline = baseline_gate_outcome.ci.is_finite()
+            && baseline_gate_outcome.ci.lower_95 > config.loss_gate.min_margin;
+        let intervention_direction_ok = intervention_gate_outcome.ci.is_finite()
+            && intervention_gate_outcome.ci.lower_95 > config.intervention_gate.min_margin;
+
+        let verdict = if is_pilot
+            || baseline_gate_outcome.verdict == StatGateVerdict::Pilot
+            || intervention_gate_outcome.verdict == StatGateVerdict::Pilot
+        {
             GateG3Verdict::Pilot
-        } else if below_baseline && intervention_direction_ok {
+        } else if baseline_gate_outcome.verdict == StatGateVerdict::Pass
+            && intervention_gate_outcome.verdict == StatGateVerdict::Pass
+        {
             GateG3Verdict::Pass
         } else {
             GateG3Verdict::Fail
@@ -165,6 +197,8 @@ impl C2Runner {
             mean_forgetting_shuffle,
             intervention_direction_ok,
             below_baseline,
+            baseline_gate_outcome,
+            intervention_gate_outcome,
             verdict,
         }
     }
@@ -186,6 +220,18 @@ impl C2Runner {
         md.push_str(&format!("- quick/PILOT: {}\n", config.quick));
         md.push_str(&format!("- seeds: {}\n", config.n_seeds));
         md.push_str(&format!(
+            "{}\n",
+            SeedIndependence::IndependentPerSeed.header_line()
+        ));
+        md.push_str(&format!(
+            "- loss gate: {}\n",
+            config.loss_gate.summary_line()
+        ));
+        md.push_str(&format!(
+            "- intervention gate: {}\n",
+            config.intervention_gate.summary_line()
+        ));
+        md.push_str(&format!(
             "- stream: {} classes, {} train/class, {} test/class\n",
             config.stream.n_classes, config.stream.train_per_class, config.stream.test_per_class
         ));
@@ -203,18 +249,26 @@ impl C2Runner {
             "| metric | value |\n|---|---:|\n\
              | mean forgetting (local) | {:.4} |\n\
              | mean forgetting (replay baseline) | {:.4} |\n\
-             | local below baseline | {} |\n\
+             | paired delta (baseline - local) 95% CI | {} |\n\
+             | local below baseline (95% CI) | {} |\n\
              | forgetting force-high | {:.4} |\n\
              | forgetting force-low | {:.4} |\n\
+             | paired delta (high - low) 95% CI | {} |\n\
              | forgetting shuffle | {:.4} |\n\
-             | intervention direction (high > low) | {} |\n\n",
+             | intervention direction (high > low, 95% CI) | {} |\n\n\
+             - {}\n\
+             - {}\n\n",
             report.mean_forgetting_local,
             report.mean_forgetting_baseline,
+            report.baseline_gate_outcome.ci.format_short(),
             report.below_baseline,
             report.mean_forgetting_high,
             report.mean_forgetting_low,
+            report.intervention_gate_outcome.ci.format_short(),
             report.mean_forgetting_shuffle,
-            report.intervention_direction_ok
+            report.intervention_direction_ok,
+            report.baseline_gate_outcome.summary_line(),
+            report.intervention_gate_outcome.summary_line(),
         ));
 
         md.push_str("## Per-seed\n\n");

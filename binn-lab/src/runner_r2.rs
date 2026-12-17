@@ -14,6 +14,10 @@ use binn_core::Rng;
 
 use crate::r2_config::R2Config;
 use crate::runner::mean;
+use crate::stat_gate::{
+    bootstrap_slope_ci, student_t_ci_95, ConfidenceInterval, ConfidenceMethod, SeedIndependence,
+    StatGate, StatGateOutcome, StatGateVerdict, DEFAULT_BOOTSTRAP_DRAWS,
+};
 
 /// One point on the scaling curve.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,6 +86,8 @@ pub struct R2Report {
     pub kill_gate_override: bool,
     pub points: Vec<ScalingPoint>,
     pub fit: LogLinearFit,
+    pub slope_ci_95: ConfidenceInterval,
+    pub gate_outcome: StatGateOutcome,
     pub shape: CurveShape,
     pub decision: GateG4Decision,
     /// Disclosed sweep ceiling (do not extrapolate beyond this as proof).
@@ -131,9 +137,36 @@ impl R2Runner {
 
         let fit = fit_log_linear(&points);
         let shape = classify_shape(&points, config);
-        let decision = if config.quick || config.n_seeds < config.scientific_n_seeds {
+        let xs: Vec<f32> = points
+            .iter()
+            .map(|p| (p.n_areas as f32).max(1.0).ln())
+            .collect();
+        let per_point_seeds: Vec<Vec<f32>> =
+            points.iter().map(|p| p.seed_capabilities.clone()).collect();
+        let draws = match config.loss_gate.confidence {
+            ConfidenceMethod::PairedBootstrap { draws }
+            | ConfidenceMethod::ConservativeMin { draws } => draws,
+            ConfidenceMethod::StudentT => DEFAULT_BOOTSTRAP_DRAWS,
+        };
+        let slope_ci_95 = bootstrap_slope_ci(
+            &xs,
+            &per_point_seeds,
+            config.master_seed ^ 0xA200_5109,
+            draws,
+        )
+        .unwrap_or(ConfidenceInterval {
+            point: fit.slope,
+            lower_95: f32::NAN,
+            upper_95: f32::NAN,
+            se: f32::NAN,
+            n: config.n_seeds,
+        });
+        let is_pilot = config.quick || config.n_seeds < config.scientific_n_seeds;
+        let gate_outcome =
+            StatGate::evaluate_interval(&config.loss_gate, slope_ci_95, is_pilot, true);
+        let decision = if is_pilot || gate_outcome.verdict == StatGateVerdict::Pilot {
             GateG4Decision::Pilot
-        } else if shape == CurveShape::Healthy {
+        } else if shape == CurveShape::Healthy && gate_outcome.verdict == StatGateVerdict::Pass {
             GateG4Decision::Go
         } else {
             GateG4Decision::NoGo
@@ -145,6 +178,8 @@ impl R2Runner {
             kill_gate_override: config.kill_gate_override,
             points,
             fit,
+            slope_ci_95,
+            gate_outcome,
             shape,
             decision,
             disclosed_max_areas: config.max_areas,
@@ -173,12 +208,27 @@ impl R2Runner {
         md.push_str(&format!("- quick/PILOT: {}\n", config.quick));
         md.push_str(&format!("- seeds: {}\n", config.n_seeds));
         md.push_str(&format!(
+            "{}\n",
+            SeedIndependence::IndependentPerSeed.header_line()
+        ));
+        md.push_str(&format!(
+            "- loss gate: {}\n",
+            config.loss_gate.summary_line()
+        ));
+        md.push_str(&format!(
             "- disclosed sweep: {}..= {} step {}\n",
             config.min_areas, config.max_areas, config.area_step
         ));
         md.push_str(&format!(
-            "- fit: capability ≈ {:.4} · ln(n) + {:.4}  (R²={:.3})\n",
-            report.fit.slope, report.fit.intercept, report.fit.r_squared
+            "- fit: capability ≈ {:.4} · ln(n) + {:.4}  (R²={:.3}, slope 95% bootstrap CI {})\n",
+            report.fit.slope,
+            report.fit.intercept,
+            report.fit.r_squared,
+            report.slope_ci_95.format_bounds()
+        ));
+        md.push_str(&format!(
+            "- gate outcome: {}\n",
+            report.gate_outcome.summary_line()
         ));
         md.push_str(&format!("- curve shape: **{}**\n", report.shape.as_str()));
         md.push_str(&format!(
@@ -192,11 +242,15 @@ impl R2Runner {
             );
         }
         md.push_str("## Capability vs #areas\n\n");
-        md.push_str("| n_areas | mean capability | mean nnz |\n|---:|---:|---:|\n");
+        md.push_str("| n_areas | mean capability | 95% CI | mean nnz |\n|---:|---:|---|---:|\n");
         for p in &report.points {
+            let ci = student_t_ci_95(&p.seed_capabilities);
             md.push_str(&format!(
-                "| {} | {:.4} | {:.0} |\n",
-                p.n_areas, p.mean_capability, p.mean_nnz
+                "| {} | {:.4} | {} | {:.0} |\n",
+                p.n_areas,
+                p.mean_capability,
+                ci.format_bounds(),
+                p.mean_nnz
             ));
         }
         md.push_str(

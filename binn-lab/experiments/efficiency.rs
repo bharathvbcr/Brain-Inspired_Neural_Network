@@ -14,7 +14,10 @@ use std::time::Instant;
 use binn_core::Csr;
 use binn_data::{Metrics, WorkCosts};
 use binn_engine::{Engine, ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
-use binn_lab::{ConditionLabel, Config, Runner};
+use binn_lab::{
+    BinnLossCondition, ComparisonDirection, ConditionLabel, ConfidenceMethod, Config, LossGateSpec,
+    Runner, SeedIndependence, StatGate, StatGateVerdict, DEFAULT_BOOTSTRAP_DRAWS,
+};
 use binn_learn::forward_scan_training;
 
 fn main() -> ExitCode {
@@ -73,20 +76,107 @@ fn main() -> ExitCode {
         .iter()
         .find(|(label, _)| *label == ConditionLabel::DenseMatched)
         .map(|(_, budget)| budget);
-    let matched_values: Vec<f32> = report
+    let matched_pairs: Vec<(f32, f32)> = report
         .seeds
         .iter()
-        .filter_map(|seed| seed.dense_matched)
+        .filter_map(|seed| seed.dense_matched.map(|m| (seed.local_assembly, m)))
         .collect();
+    let local_for_match: Vec<f32> = matched_pairs.iter().map(|(l, _)| *l).collect();
+    let matched_values: Vec<f32> = matched_pairs.iter().map(|(_, m)| *m).collect();
     let matched_accuracy = (!matched_values.is_empty())
         .then(|| matched_values.iter().sum::<f32>() / matched_values.len() as f32);
-    let accuracy_matched = matched_accuracy
-        .map(|accuracy| report.summary.mean_local + 1e-6 >= accuracy)
-        .unwrap_or(false);
-    let work_better = matched
-        .map(|budget| local.work_per_accuracy < budget.work_per_accuracy)
-        .unwrap_or_else(|| local.work_per_accuracy < dense.work_per_accuracy);
-    let g5_pass = !quick && accuracy_matched && work_better;
+
+    let acc_gate_spec = LossGateSpec {
+        name: "g5-accuracy-noninferiority",
+        scientific_n_seeds: config.scientific_n_seeds,
+        direction: ComparisonDirection::HigherIsBetter,
+        min_margin: -0.01,
+        confidence: ConfidenceMethod::ConservativeMin {
+            draws: DEFAULT_BOOTSTRAP_DRAWS,
+        },
+        loss_condition: BinnLossCondition::WorkNotBelowBaseline,
+    };
+    let work_gate_spec = LossGateSpec {
+        name: "g5-work-per-accuracy",
+        scientific_n_seeds: config.scientific_n_seeds,
+        direction: ComparisonDirection::LowerIsBetter,
+        min_margin: 0.0,
+        confidence: ConfidenceMethod::ConservativeMin {
+            draws: DEFAULT_BOOTSTRAP_DRAWS,
+        },
+        loss_condition: BinnLossCondition::WorkNotBelowBaseline,
+    };
+
+    let is_pilot = quick || config.n_seeds < config.scientific_n_seeds;
+    let acc_outcome = StatGate::evaluate_paired(
+        &acc_gate_spec,
+        &local_for_match,
+        &matched_values,
+        config.master_seed ^ 0x65_ACC1,
+        is_pilot,
+        !matched_pairs.is_empty(),
+    );
+
+    let (local_wpa_seeds, base_wpa_seeds): (Vec<f32>, Vec<f32>) = if let Some(mb) = matched {
+        matched_pairs
+            .iter()
+            .map(|(l_acc, m_acc)| {
+                (
+                    Metrics::work_per_accuracy(
+                        local.work,
+                        WorkCosts::unit(),
+                        l_acc.max(1e-4) as f64,
+                    ) as f32,
+                    Metrics::work_per_accuracy(mb.work, WorkCosts::unit(), m_acc.max(1e-4) as f64)
+                        as f32,
+                )
+            })
+            .unzip()
+    } else {
+        report
+            .seeds
+            .iter()
+            .map(|s| {
+                (
+                    Metrics::work_per_accuracy(
+                        local.work,
+                        WorkCosts::unit(),
+                        s.local_assembly.max(1e-4) as f64,
+                    ) as f32,
+                    Metrics::work_per_accuracy(
+                        dense.work,
+                        WorkCosts::unit(),
+                        s.dense_local.max(1e-4) as f64,
+                    ) as f32,
+                )
+            })
+            .unzip()
+    };
+    let work_outcome = StatGate::evaluate_paired(
+        &work_gate_spec,
+        &local_wpa_seeds,
+        &base_wpa_seeds,
+        config.master_seed ^ 0x65_B0DE,
+        is_pilot,
+        true,
+    );
+
+    let g5_verdict = if is_pilot
+        || acc_outcome.verdict == StatGateVerdict::Pilot
+        || work_outcome.verdict == StatGateVerdict::Pilot
+    {
+        StatGateVerdict::Pilot
+    } else if acc_outcome.verdict == StatGateVerdict::InvalidHarness
+        || work_outcome.verdict == StatGateVerdict::InvalidHarness
+    {
+        StatGateVerdict::InvalidHarness
+    } else if acc_outcome.verdict == StatGateVerdict::Pass
+        && work_outcome.verdict == StatGateVerdict::Pass
+    {
+        StatGateVerdict::Pass
+    } else {
+        StatGateVerdict::Fail
+    };
 
     let local_f5 = Metrics::activity_compute_account(
         local.work,
@@ -125,7 +215,12 @@ fn main() -> ExitCode {
         "# U18-U20 / Gate G5 — throughput and efficiency\n\n\
          **Exploratory post-G2 override.** C1 Gate G2 FAIL remains unchanged.\n\n\
          - schedule: {}\n\
+         {}\n\
          - C1 config hash: `{}`\n\
+         - accuracy loss gate: {}\n\
+         - work loss gate: {}\n\
+         - accuracy gate outcome: {}\n\
+         - work gate outcome: {}\n\
          - verdict: **{}**\n\
          - activity sparsity: {:.4}\n\
          - local accuracy: {:.4}\n\
@@ -156,14 +251,13 @@ fn main() -> ExitCode {
          Gate G5 requires lower work/accuracy at matched accuracy and disclosed sparsity. \
          F5 ratio ≫ 1 means sparse activity understates event/queue work.\n",
         if quick { "PILOT" } else { "scientific" },
+        SeedIndependence::IndependentPerSeed.header_line(),
         config.hash_string(),
-        if quick {
-            "PILOT"
-        } else if g5_pass {
-            "PASS"
-        } else {
-            "FAIL"
-        },
+        acc_gate_spec.summary_line(),
+        work_gate_spec.summary_line(),
+        acc_outcome.summary_line(),
+        work_outcome.summary_line(),
+        g5_verdict.as_str(),
         report.mean_activity_sparsity,
         report.summary.mean_local,
         matched_accuracy
@@ -374,16 +468,7 @@ fn main() -> ExitCode {
         "F5 local work_vs_activity: {:.2}",
         local_f5.work_vs_activity_ratio
     );
-    println!(
-        "G5 verdict: {}",
-        if quick {
-            "PILOT"
-        } else if g5_pass {
-            "PASS"
-        } else {
-            "FAIL"
-        }
-    );
+    println!("G5 verdict: {}", g5_verdict.as_str());
     println!("results note: {}", out.display());
     println!("F1/F5 systems note: {}", f1f5_out.display());
     ExitCode::SUCCESS
