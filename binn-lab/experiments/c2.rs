@@ -20,13 +20,14 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use binn_lab::{C2Config, C2Runner};
+use binn_lab::{print_ungated_log_banner, C2Config, C2Runner, SeedMetricLog};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut quick = false;
     let mut hash: Option<String> = None;
     let mut out: Option<PathBuf> = None;
+    let mut log_jsonl: Option<PathBuf> = None;
     let mut enable_c2 = false;
     let mut i = 0;
     while i < args.len() {
@@ -64,6 +65,14 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
                 out = Some(PathBuf::from(&args[i]));
+            }
+            "--log-jsonl" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--log-jsonl requires a path");
+                    return ExitCode::from(2);
+                }
+                log_jsonl = Some(PathBuf::from(&args[i]));
             }
             "-h" | "--help" => {
                 print_help();
@@ -149,6 +158,15 @@ fn main() -> ExitCode {
         eprintln!("failed to write {}: {e}", out_path.display());
         return ExitCode::from(1);
     }
+
+    let jsonl_path = log_jsonl.unwrap_or_else(|| out_path.with_extension("jsonl"));
+    let mut metric_log = SeedMetricLog::new();
+    metric_log.extend(C2Runner::seed_metric_records(&report, &config));
+    if let Err(e) = metric_log.write_jsonl(&jsonl_path) {
+        eprintln!("failed to write {}: {e}", jsonl_path.display());
+        return ExitCode::from(1);
+    }
+    print_ungated_log_banner("c2", &jsonl_path);
 
     println!("G3 verdict: {}", report.verdict.as_str());
     println!(

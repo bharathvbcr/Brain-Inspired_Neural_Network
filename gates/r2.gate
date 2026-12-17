@@ -1,0 +1,17 @@
+# Preregistered gate specification for R2 scaling curve (Gate G4 DECISION).
+
+gate_id = r2_g4_scaling
+experiment = r2
+protocol_version = 1
+min_seeds = 10
+bootstrap_draws = 2000
+alpha = 0.05
+
+[check.scaling_gain_n9_vs_n3]
+kind = paired_diff
+arm_a = composed:n9
+arm_b = composed:n3
+metric = capability
+direction = greater
+threshold = 0.02
+require_ci = true

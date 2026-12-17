@@ -11,7 +11,7 @@
 use binn_areas::Hub;
 use binn_core::Rng;
 
-use crate::logging::{TraceArea, TraceProjection, TraceRecorder};
+use crate::logging::{SeedMetricRecord, TraceArea, TraceProjection, TraceRecorder};
 use crate::r1_config::R1Config;
 use crate::runner::mean;
 
@@ -137,6 +137,43 @@ impl R1Runner {
             train_per_point: config.n_train,
             test_per_point: config.n_test,
         }
+    }
+
+    /// Convert per-point per-seed R1 outcomes into canonical [`SeedMetricRecord`] JSONL entries.
+    pub fn seed_metric_records(report: &R1Report, config: &R1Config) -> Vec<SeedMetricRecord> {
+        let seeds = config.seeds();
+        let mut records = Vec::new();
+        for p in &report.points {
+            for (idx, (&comp, &add)) in p.seed_composed.iter().zip(&p.seed_additive).enumerate() {
+                let seed = seeds.get(idx).copied().unwrap_or(idx as u64);
+                let dataset_seed = seed ^ 0x71A1_0001;
+                records.push(
+                    SeedMetricRecord::new(
+                        "r1",
+                        &report.config_hash,
+                        report.protocol_version,
+                        dataset_seed,
+                        seed,
+                        format!("composed:n{}", p.n_areas),
+                    )
+                    .with_metric("score", f64::from(comp))
+                    .with_meta("n_areas", p.n_areas.to_string()),
+                );
+                records.push(
+                    SeedMetricRecord::new(
+                        "r1",
+                        &report.config_hash,
+                        report.protocol_version,
+                        dataset_seed,
+                        seed,
+                        format!("additive:n{}", p.n_areas),
+                    )
+                    .with_metric("score", f64::from(add))
+                    .with_meta("n_areas", p.n_areas.to_string()),
+                );
+            }
+        }
+        records
     }
 
     /// Static JSONL trace for one representative `(seed, n_areas)` point.

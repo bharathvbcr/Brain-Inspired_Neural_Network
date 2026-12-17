@@ -11,6 +11,7 @@ use binn_core::Rng;
 use binn_data::{draw_example, true_transition, CreditDepthExample};
 
 use crate::c3_config::C3Config;
+use crate::logging::SeedMetricRecord;
 use crate::runner::mean;
 
 /// Honest label for the disclosed teacher-forced oracle reference.
@@ -131,6 +132,48 @@ impl C3Runner {
             d_star_gradient,
             verdict,
         }
+    }
+
+    /// Convert per-depth per-seed C3 outcomes into canonical [`SeedMetricRecord`] JSONL entries.
+    pub fn seed_metric_records(report: &C3Report, config: &C3Config) -> Vec<SeedMetricRecord> {
+        let seeds = config.seeds();
+        let mut records = Vec::new();
+        for dr in &report.depth_results {
+            for (idx, (&loc, &grad)) in dr
+                .seed_accuracies_local
+                .iter()
+                .zip(&dr.seed_accuracies_gradient)
+                .enumerate()
+            {
+                let seed = seeds.get(idx).copied().unwrap_or(idx as u64);
+                let dataset_seed = seed ^ (dr.depth as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
+                records.push(
+                    SeedMetricRecord::new(
+                        "c3",
+                        &report.config_hash,
+                        report.protocol_version,
+                        dataset_seed,
+                        seed,
+                        format!("local:d{}", dr.depth),
+                    )
+                    .with_metric("accuracy", f64::from(loc))
+                    .with_meta("depth", dr.depth.to_string()),
+                );
+                records.push(
+                    SeedMetricRecord::new(
+                        "c3",
+                        &report.config_hash,
+                        report.protocol_version,
+                        dataset_seed,
+                        seed,
+                        format!("oracle:d{}", dr.depth),
+                    )
+                    .with_metric("accuracy", f64::from(grad))
+                    .with_meta("depth", dr.depth.to_string()),
+                );
+            }
+        }
+        records
     }
 
     /// Render a results markdown note.

@@ -175,3 +175,7 @@ path = "experiments/shd_instrument.rs"
 [[bin]]
 name = "credit-depth-scaling"
 path = "experiments/credit_depth_scaling.rs"
+
+[[bin]]
+name = "binn-verdict"
+path = "src/bin/binn_verdict.rs"

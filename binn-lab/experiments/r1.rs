@@ -14,13 +14,14 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use binn_lab::{R1Config, R1Runner};
+use binn_lab::{print_ungated_log_banner, R1Config, R1Runner, SeedMetricLog};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut quick = false;
     let mut hash: Option<String> = None;
     let mut out: Option<PathBuf> = None;
+    let mut log_jsonl: Option<PathBuf> = None;
     let mut export_trace: Option<PathBuf> = None;
     let mut enable_r1 = false;
     let mut i = 0;
@@ -59,6 +60,14 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
                 out = Some(PathBuf::from(&args[i]));
+            }
+            "--log-jsonl" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--log-jsonl requires a path");
+                    return ExitCode::from(2);
+                }
+                log_jsonl = Some(PathBuf::from(&args[i]));
             }
             "--export-trace" => {
                 // Optional path; default when flag present with no following path.
@@ -145,6 +154,15 @@ fn main() -> ExitCode {
         eprintln!("failed to write {}: {e}", out_path.display());
         return ExitCode::from(1);
     }
+
+    let jsonl_path = log_jsonl.unwrap_or_else(|| out_path.with_extension("jsonl"));
+    let mut metric_log = SeedMetricLog::new();
+    metric_log.extend(R1Runner::seed_metric_records(&report, &config));
+    if let Err(e) = metric_log.write_jsonl(&jsonl_path) {
+        eprintln!("failed to write {}: {e}", jsonl_path.display());
+        return ExitCode::from(1);
+    }
+    print_ungated_log_banner("r1", &jsonl_path);
 
     if let Some(trace_arg) = export_trace {
         let seeds = config.seeds();

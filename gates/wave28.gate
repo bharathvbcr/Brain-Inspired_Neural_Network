@@ -1,0 +1,48 @@
+# Preregistered Wave 28 gate specification.
+# Migrated from scripts/aws/analyse_wave28.py and
+# PREREG_2026-09-05_W28_THE_RATE_AT_WHICH_DROPOUT_BITES.md.
+#
+# Conditional two-clause design at h128: H28-1 tests whether the rate arm
+# loses > 0.03 accuracy under spike-dropout-p90 in >= 9 of 12 seeds; H28-2
+# evaluates the two-sided |DiD| < 0.03 band only when H28-1 passes.
+
+gate_id = wave28_dropout_ladder
+protocol_version = 28
+min_seeds = 9
+bootstrap_draws = 2000
+alpha = 0.05
+require_valid_cells = true
+required_hidden = 128
+
+[check.H28-1_p90_sensitivity]
+kind = paired_diff_count
+arm_a = ff+fixed:intact
+arm_b = ff+fixed:spike-dropout-p90
+metric = accuracy
+direction = greater
+threshold = 0.03
+min_passing_pairs = 9
+is_precondition = true
+
+[check.H28-2_p90_did_band]
+kind = paired_did_count
+arm_a_intact = ff+fixed+attn:d32l4:intact
+arm_a_perturbed = ff+fixed+attn:d32l4:spike-dropout-p90
+arm_b_intact = ff+fixed:intact
+arm_b_perturbed = ff+fixed:spike-dropout-p90
+metric = accuracy
+direction = abs_less
+threshold = 0.03
+min_passing_pairs = 9
+depends_on = H28-1_p90_sensitivity
+
+[check.H28-2_p70_descriptive]
+kind = paired_did_descriptive
+arm_a_intact = ff+fixed+attn:d32l4:intact
+arm_a_perturbed = ff+fixed+attn:d32l4:spike-dropout-p70
+arm_b_intact = ff+fixed:intact
+arm_b_perturbed = ff+fixed:spike-dropout-p70
+metric = accuracy
+direction = abs_less
+threshold = 0.03
+descriptive = true

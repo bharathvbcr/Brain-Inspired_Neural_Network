@@ -17,7 +17,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use binn_lab::{R2Config, R2CreditConfig, R2CreditRunner, R2Runner};
+use binn_lab::{
+    print_ungated_log_banner, R2Config, R2CreditConfig, R2CreditRunner, R2Runner, SeedMetricLog,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -25,6 +27,7 @@ fn main() -> ExitCode {
     let mut credit = false;
     let mut hash: Option<String> = None;
     let mut out: Option<PathBuf> = None;
+    let mut log_jsonl: Option<PathBuf> = None;
     let mut enable_r2 = false;
     let mut i = 0;
     while i < args.len() {
@@ -64,6 +67,14 @@ fn main() -> ExitCode {
                 }
                 out = Some(PathBuf::from(&args[i]));
             }
+            "--log-jsonl" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("--log-jsonl requires a path");
+                    return ExitCode::from(2);
+                }
+                log_jsonl = Some(PathBuf::from(&args[i]));
+            }
             "-h" | "--help" => {
                 print_help();
                 return ExitCode::SUCCESS;
@@ -100,10 +111,15 @@ fn main() -> ExitCode {
     if credit {
         return run_credit(quick, hash, out);
     }
-    run_frozen_r2(quick, hash, out)
+    run_frozen_r2(quick, hash, out, log_jsonl)
 }
 
-fn run_frozen_r2(quick: bool, hash: Option<String>, out: Option<PathBuf>) -> ExitCode {
+fn run_frozen_r2(
+    quick: bool,
+    hash: Option<String>,
+    out: Option<PathBuf>,
+    log_jsonl: Option<PathBuf>,
+) -> ExitCode {
     let mut config = if let Some(h) = hash {
         if h.starts_with(binn_lab::R2_CREDIT_HASH_PREFIX) {
             eprintln!(
@@ -149,6 +165,15 @@ fn run_frozen_r2(quick: bool, hash: Option<String>, out: Option<PathBuf>) -> Exi
     if let Err(code) = write_note(&out_path, &md) {
         return code;
     }
+
+    let jsonl_path = log_jsonl.unwrap_or_else(|| out_path.with_extension("jsonl"));
+    let mut metric_log = SeedMetricLog::new();
+    metric_log.extend(R2Runner::seed_metric_records(&report, &config));
+    if let Err(e) = metric_log.write_jsonl(&jsonl_path) {
+        eprintln!("failed to write {}: {e}", jsonl_path.display());
+        return ExitCode::from(1);
+    }
+    print_ungated_log_banner("r2", &jsonl_path);
 
     println!("G4 decision: {}", report.decision.as_str());
     println!("curve shape: {}", report.shape.as_str());

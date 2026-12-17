@@ -12,6 +12,7 @@
 use binn_areas::Hub;
 use binn_core::Rng;
 
+use crate::logging::SeedMetricRecord;
 use crate::r2_config::R2Config;
 use crate::runner::mean;
 
@@ -149,6 +150,31 @@ impl R2Runner {
             decision,
             disclosed_max_areas: config.max_areas,
         }
+    }
+
+    /// Convert per-point per-seed R2 outcomes into canonical [`SeedMetricRecord`] JSONL entries.
+    pub fn seed_metric_records(report: &R2Report, config: &R2Config) -> Vec<SeedMetricRecord> {
+        let seeds = config.seeds();
+        let mut records = Vec::new();
+        for p in &report.points {
+            for (idx, &cap) in p.seed_capabilities.iter().enumerate() {
+                let seed = seeds.get(idx).copied().unwrap_or(idx as u64);
+                let dataset_seed = seed ^ 0x71A2_0001;
+                records.push(
+                    SeedMetricRecord::new(
+                        "r2",
+                        &report.config_hash,
+                        report.protocol_version,
+                        dataset_seed,
+                        seed,
+                        format!("composed:n{}", p.n_areas),
+                    )
+                    .with_metric("capability", f64::from(cap))
+                    .with_meta("n_areas", p.n_areas.to_string()),
+                );
+            }
+        }
+        records
     }
 
     /// Render results markdown.

@@ -1,0 +1,28 @@
+# Preregistered Gate G3 specification for C2 class-incremental continual learning.
+# Replaces point-mean 1e-6 comparisons in binn-lab/src/runner_c2.rs with
+# paired bootstrap and Student-t confidence interval checks.
+
+gate_id = c2_g3
+experiment = c2
+protocol_version = 1
+min_seeds = 10
+bootstrap_draws = 2000
+alpha = 0.05
+
+[check.below_baseline]
+kind = paired_diff
+arm_a = local
+arm_b = baseline
+metric = forgetting
+direction = less
+threshold = 0.0
+require_ci = true
+
+[check.overlap_intervention]
+kind = paired_diff
+arm_a = force-high
+arm_b = force-low
+metric = forgetting
+direction = greater
+threshold = 0.0
+require_ci = true

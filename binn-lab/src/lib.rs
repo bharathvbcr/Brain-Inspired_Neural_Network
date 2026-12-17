@@ -51,6 +51,7 @@ pub mod shd_dense;
 pub mod shd_sweep_runner;
 pub mod timestamp;
 pub mod transfer_harness;
+pub mod verdict;
 
 pub use c2_config::{C2Config, C2_EXPERIMENT, C2_HASH_PREFIX, C2_PROTOCOL_VERSION};
 pub use c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_HASH_PREFIX, C3_BPTT_PROTOCOL_VERSION};
@@ -109,9 +110,10 @@ pub use instrument_status::{
     authorize_campaign, CampaignKind, InstrumentState, SHD_INSTRUMENT_STATE,
 };
 pub use logging::{
-    json_escape, trace_export_seed, trace_out_path, write_report, EmitError, RunLog,
-    StructuredLogger, TraceArea, TraceEligEdge, TraceProjection, TraceRecorder, TraceScore,
-    TraceWeightEdge, TRACE_OUT_ENV, TRACE_SEED_ENV,
+    json_escape, print_ungated_log_banner, trace_export_seed, trace_out_path, write_report,
+    EmitError, RunLog, SeedMetricLog, SeedMetricRecord, StructuredLogger, TraceArea, TraceEligEdge,
+    TraceProjection, TraceRecorder, TraceScore, TraceWeightEdge, SEED_METRIC_TYPE, TRACE_OUT_ENV,
+    TRACE_SEED_ENV, VERDICT_PIPED_ENV,
 };
 pub use mac_probe_config::{
     effective_init_w, readout_boost_and_gain, scaled_k_wta, syn_matched_fan_out, MacProbeConfig,

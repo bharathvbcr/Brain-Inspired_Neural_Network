@@ -5,7 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use binn_lab::{C3BpttArm, C3BpttConfig, C3BpttRunner, C3V2Arm, C3V2Config, C3V2Runner};
+use binn_lab::{
+    print_ungated_log_banner, C3BpttArm, C3BpttConfig, C3BpttRunner, C3V2Arm, C3V2Config,
+    C3V2Runner, SeedMetricLog,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -14,6 +17,7 @@ fn main() -> ExitCode {
     let mut bptt_reference = false;
     let mut hash: Option<String> = None;
     let mut out: Option<PathBuf> = None;
+    let mut log_jsonl: Option<PathBuf> = None;
     let mut list_hashes = false;
     let mut i = 0;
     while i < args.len() {
@@ -50,6 +54,14 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 };
                 out = Some(PathBuf::from(value));
+            }
+            "--log-jsonl" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    eprintln!("--log-jsonl requires a path");
+                    return ExitCode::from(2);
+                };
+                log_jsonl = Some(PathBuf::from(value));
             }
             "-h" | "--help" => {
                 print_help();
@@ -99,7 +111,7 @@ fn main() -> ExitCode {
         enabled = true;
     }
     if bptt_reference {
-        return run_c3_bptt(quick, hash, out, enabled);
+        return run_c3_bptt(quick, hash, out, log_jsonl, enabled);
     }
     if !enabled {
         eprintln!(
@@ -187,7 +199,13 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_c3_bptt(quick: bool, hash: Option<String>, out: Option<PathBuf>, enabled: bool) -> ExitCode {
+fn run_c3_bptt(
+    quick: bool,
+    hash: Option<String>,
+    out: Option<PathBuf>,
+    log_jsonl: Option<PathBuf>,
+    enabled: bool,
+) -> ExitCode {
     if !enabled {
         eprintln!(
             "C3 BPTT is an exploratory post-G2 protocol. Explicitly acknowledge the\n\
@@ -259,6 +277,14 @@ fn run_c3_bptt(quick: bool, hash: Option<String>, out: Option<PathBuf>, enabled:
         eprintln!("failed to write {}: {error}", out_path.display());
         return ExitCode::from(1);
     }
+    let jsonl_path = log_jsonl.unwrap_or_else(|| out_path.with_extension("jsonl"));
+    let mut metric_log = SeedMetricLog::new();
+    metric_log.extend(C3BpttRunner::seed_metric_records(&report, &config));
+    if let Err(error) = metric_log.write_jsonl(&jsonl_path) {
+        eprintln!("failed to write {}: {error}", jsonl_path.display());
+        return ExitCode::from(1);
+    }
+    print_ungated_log_banner("c3-bptt", &jsonl_path);
     println!("verdict: {}", report.verdict.as_str());
     for result in &report.arm_results {
         println!(
