@@ -160,6 +160,16 @@ pub const C1_K_ANNEAL_PROTOCOL_VERSION: u64 = 28;
 /// rung rather than a separate arm. Fresh hash; does **not** remassage v15.
 pub const C1_COUNTERFACTUAL_PROTOCOL_VERSION: u64 = 29;
 
+/// Two-stage SoftHebb competitive assembly learning with homeostatic
+/// normalization + ThreeFactor readout (protocol 30).
+///
+/// Stage 1 runs unsupervised SoftHebb warmup with per-unit homeostatic rate
+/// tracking and `HomeostaticRenewal` on the same event-driven `Engine` (every
+/// warmup pass is counted in `EngineWorkCounters`). Stage 2 trains the readout
+/// with `ThreeFactor` while using continuous SoftHebb competition so losing
+/// units retain non-zero eligibility. Fresh hash; does **not** disturb v2–v29.
+pub const C1_SOFTHEBB_PROTOCOL_VERSION: u64 = 30;
+
 /// Anchor `λ_c` for protocol 29: a loser *at* the boundary is credited with the
 /// full eligibility a real spike would have written. Values above 1 would credit
 /// a cell that lost more than one that won, which the arm does not test.
@@ -237,6 +247,9 @@ pub const C1_K_ANNEAL_EXPERIMENT_PREFIX: &str = "c1-k-anneal";
 
 /// Experiment-name prefix that marks counterfactual eligibility × margin (v29).
 pub const C1_COUNTERFACTUAL_EXPERIMENT_PREFIX: &str = "c1-sfb-cf";
+
+/// Experiment-name prefix that marks SoftHebb competitive assembly learning (v30).
+pub const C1_SOFTHEBB_EXPERIMENT_PREFIX: &str = "c1-softhebb";
 
 /// Resolved protocol-29 counterfactual-credit parameters.
 ///
@@ -339,6 +352,14 @@ pub struct Config {
     pub cf_sigma_frac: f32,
     /// Protocol 29 candidate budget as a multiple of `k_wta`.
     pub cf_candidate_multiple: usize,
+    /// Protocol 30 SoftHebb unsupervised learning rate `η_h`.
+    pub softhebb_eta_h: f32,
+    /// Protocol 30 SoftHebb softmax competition temperature `T`.
+    pub softhebb_temperature: f32,
+    /// Protocol 30 SoftHebb homeostatic target firing rate.
+    pub softhebb_target_rate: f32,
+    /// Protocol 30 unsupervised SoftHebb warmup passes over the train split.
+    pub softhebb_warmup_epochs: usize,
 }
 
 impl Config {
@@ -381,6 +402,10 @@ impl Config {
             cf_lambda: 0.0,
             cf_sigma_frac: 0.0,
             cf_candidate_multiple: 0,
+            softhebb_eta_h: 0.05,
+            softhebb_temperature: 0.5,
+            softhebb_target_rate: 0.05,
+            softhebb_warmup_epochs: 2,
         }
     }
 
@@ -973,6 +998,34 @@ impl Config {
             .starts_with(C1_COUNTERFACTUAL_EXPERIMENT_PREFIX)
     }
 
+    /// True when this config is SoftHebb competitive assembly learning (protocol 30).
+    #[inline]
+    pub fn is_softhebb_protocol(&self) -> bool {
+        self.experiment.starts_with(C1_SOFTHEBB_EXPERIMENT_PREFIX)
+    }
+
+    /// Scientific SoftHebb + ThreeFactor preset (protocol 30, 20 seeds).
+    pub fn c1_softhebb() -> Self {
+        let mut c = Self::c1_default();
+        c.experiment = C1_SOFTHEBB_EXPERIMENT_PREFIX.into();
+        c.softhebb_eta_h = 0.05;
+        c.softhebb_temperature = 0.5;
+        c.softhebb_target_rate = 0.05;
+        c.softhebb_warmup_epochs = 2;
+        c
+    }
+
+    /// Quick/PILOT SoftHebb + ThreeFactor preset (protocol 30, 5 seeds).
+    pub fn c1_softhebb_quick() -> Self {
+        let mut c = Self::c1_quick();
+        c.experiment = format!("{C1_SOFTHEBB_EXPERIMENT_PREFIX}-quick");
+        c.softhebb_eta_h = 0.05;
+        c.softhebb_temperature = 0.5;
+        c.softhebb_target_rate = 0.05;
+        c.softhebb_warmup_epochs = 1;
+        c
+    }
+
     /// Counterfactual credit parameters, or `None` when the mechanism is off.
     ///
     /// `None` for every protocol but 29, and also for a protocol-29 config whose
@@ -1080,7 +1133,9 @@ impl Config {
     /// Protocol version mixed into [`Self::hash`].
     #[inline]
     pub fn protocol_version(&self) -> u64 {
-        if self.is_k_anneal_protocol() {
+        if self.is_softhebb_protocol() {
+            C1_SOFTHEBB_PROTOCOL_VERSION
+        } else if self.is_k_anneal_protocol() {
             C1_K_ANNEAL_PROTOCOL_VERSION
         } else if self.is_reinforce_fb_learned_protocol() {
             C1_RFB_LEARNED_PROTOCOL_VERSION
@@ -1186,6 +1241,8 @@ impl Config {
             // the one run that could not be reproduced from its own note.
             Self::c1_counterfactual().with_cf_lambda(0.0),
             Self::c1_counterfactual_quick().with_cf_lambda(0.0),
+            Self::c1_softhebb(),
+            Self::c1_softhebb_quick(),
         ]
     }
 
@@ -1255,6 +1312,13 @@ impl Config {
             mix(&mut h, self.cf_lambda.to_bits() as u64);
             mix(&mut h, self.cf_sigma_frac.to_bits() as u64);
             mix(&mut h, self.cf_candidate_multiple as u64);
+        }
+        // SoftHebb knobs are mixed only under protocol 30 so archived hashes stay frozen.
+        if self.is_softhebb_protocol() {
+            mix(&mut h, self.softhebb_eta_h.to_bits() as u64);
+            mix(&mut h, self.softhebb_temperature.to_bits() as u64);
+            mix(&mut h, self.softhebb_target_rate.to_bits() as u64);
+            mix(&mut h, self.softhebb_warmup_epochs as u64);
         }
         // Mac-probe geometry knobs: mix only when active so frozen C1 hashes stay.
         if self.is_mac_probe_geometry() {

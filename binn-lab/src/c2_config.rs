@@ -12,8 +12,14 @@ pub const C2_HASH_PREFIX: &str = "c2-";
 /// Scientific protocol version mixed into every C2 config hash.
 pub const C2_PROTOCOL_VERSION: u64 = 1;
 
+/// SoftHebb continual assembly allocation protocol version (C2 protocol 2).
+pub const C2_SOFTHEBB_PROTOCOL_VERSION: u64 = 2;
+
 /// Experiment name for the default C2 preset.
 pub const C2_EXPERIMENT: &str = "c2";
+
+/// Experiment name for the SoftHebb C2 preset.
+pub const C2_SOFTHEBB_EXPERIMENT: &str = "c2-softhebb";
 
 /// Public, hashable C2 configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +56,14 @@ pub struct C2Config {
     pub quick: bool,
     /// Explicit acknowledgment that this run overrides the v8 G2 kill-gate.
     pub kill_gate_override: bool,
+    /// Protocol 2 SoftHebb unsupervised learning rate `η_h`.
+    pub softhebb_eta_h: f32,
+    /// Protocol 2 SoftHebb softmax competition temperature `T`.
+    pub softhebb_temperature: f32,
+    /// Protocol 2 SoftHebb homeostatic target firing rate.
+    pub softhebb_target_rate: f32,
+    /// Protocol 2 unsupervised SoftHebb warmup passes per phase.
+    pub softhebb_warmup_epochs: usize,
 }
 
 impl C2Config {
@@ -72,6 +86,10 @@ impl C2Config {
             scientific_n_seeds: 10,
             quick: false,
             kill_gate_override: false,
+            softhebb_eta_h: 0.05,
+            softhebb_temperature: 0.5,
+            softhebb_target_rate: 0.05,
+            softhebb_warmup_epochs: 1,
         }
     }
 
@@ -88,9 +106,52 @@ impl C2Config {
         c
     }
 
+    /// Scientific SoftHebb C2 preset (protocol 2, 10 seeds).
+    pub fn c2_softhebb() -> Self {
+        let mut c = Self::c2_default();
+        c.experiment = C2_SOFTHEBB_EXPERIMENT.into();
+        c.softhebb_eta_h = 0.05;
+        c.softhebb_temperature = 0.5;
+        c.softhebb_target_rate = 0.05;
+        c.softhebb_warmup_epochs = 1;
+        c
+    }
+
+    /// Quick/PILOT SoftHebb C2 preset (protocol 2, 3 seeds).
+    pub fn c2_softhebb_quick() -> Self {
+        let mut c = Self::c2_quick();
+        c.experiment = format!("{C2_SOFTHEBB_EXPERIMENT}-quick");
+        c.softhebb_eta_h = 0.05;
+        c.softhebb_temperature = 0.5;
+        c.softhebb_target_rate = 0.05;
+        c.softhebb_warmup_epochs = 1;
+        c
+    }
+
+    /// True when this config uses the SoftHebb continual assembly protocol (v2).
+    #[inline]
+    pub fn is_softhebb_protocol(&self) -> bool {
+        self.experiment.starts_with(C2_SOFTHEBB_EXPERIMENT)
+    }
+
+    /// Protocol version mixed into [`Self::hash`].
+    #[inline]
+    pub fn protocol_version(&self) -> u64 {
+        if self.is_softhebb_protocol() {
+            C2_SOFTHEBB_PROTOCOL_VERSION
+        } else {
+            C2_PROTOCOL_VERSION
+        }
+    }
+
     /// Known presets for hash round-trips.
     pub fn known_presets() -> Vec<Self> {
-        vec![Self::c2_default(), Self::c2_quick()]
+        vec![
+            Self::c2_default(),
+            Self::c2_quick(),
+            Self::c2_softhebb(),
+            Self::c2_softhebb_quick(),
+        ]
     }
 
     /// Reproduce a run from a previously printed hex hash of a known preset.
@@ -118,7 +179,7 @@ impl C2Config {
             *h ^= word;
             *h = (*h).wrapping_mul(0x100_0000_01b3);
         }
-        mix(&mut h, C2_PROTOCOL_VERSION);
+        mix(&mut h, self.protocol_version());
         for b in self.experiment.as_bytes() {
             mix(&mut h, *b as u64);
         }
@@ -136,6 +197,12 @@ impl C2Config {
         mix(&mut h, self.baseline_lr.to_bits() as u64);
         mix(&mut h, self.scientific_n_seeds as u64);
         mix(&mut h, u64::from(self.quick));
+        if self.is_softhebb_protocol() {
+            mix(&mut h, self.softhebb_eta_h.to_bits() as u64);
+            mix(&mut h, self.softhebb_temperature.to_bits() as u64);
+            mix(&mut h, self.softhebb_target_rate.to_bits() as u64);
+            mix(&mut h, self.softhebb_warmup_epochs as u64);
+        }
         h
     }
 

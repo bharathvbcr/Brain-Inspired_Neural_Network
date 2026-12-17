@@ -9,13 +9,16 @@
 
 use std::collections::BTreeSet;
 
-use binn_areas::{k_wta, wire, Area, AreaRole, Pos, WiringPrior};
+use binn_areas::{k_wta, softhebb_compete_with_winner, wire, Area, AreaRole, Pos, WiringPrior};
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
     ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample,
 };
-use binn_engine::{CellId, Engine};
-use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL};
+use binn_engine::{CellId, Engine, EngineWorkCounters};
+use binn_learn::{
+    C2ReplayBaseline, CandidateSpike, Modulators, SoftHebbConfig, SoftHebbLearner, ThreeFactor,
+    C2_REPLAY_BASELINE_LABEL,
+};
 
 use crate::c2_config::C2Config;
 use crate::runner::clear_eligibility;
@@ -90,6 +93,10 @@ pub struct C2SeedResult {
     pub final_accuracy_local: f32,
     /// Final mean accuracy on all classes (baseline).
     pub final_accuracy_baseline: f32,
+    /// Post-warmup silent-unit fraction (0.0 for non-SoftHebb protocols).
+    pub silent_unit_fraction: f32,
+    /// Disjoint engine work counters for the local arm (including any warmup passes).
+    pub work_local: EngineWorkCounters,
 }
 
 /// Aggregated C2 report.
@@ -154,7 +161,7 @@ impl C2Runner {
 
         C2Report {
             config_hash: config.hash_string(),
-            protocol_version: crate::c2_config::C2_PROTOCOL_VERSION,
+            protocol_version: config.protocol_version(),
             kill_gate_override: config.kill_gate_override,
             baseline_label: C2_REPLAY_BASELINE_LABEL,
             seeds,
@@ -283,6 +290,8 @@ fn run_c2_seed(config: &C2Config, seed: u64) -> C2SeedResult {
         n_params_baseline: baseline.n_params,
         final_accuracy_local: natural.final_accuracy,
         final_accuracy_baseline: baseline.final_accuracy,
+        silent_unit_fraction: natural.silent_unit_fraction,
+        work_local: natural.work,
     }
 }
 
@@ -291,6 +300,8 @@ struct ContinualOutcome {
     mean_overlap: f32,
     final_accuracy: f32,
     n_params: usize,
+    silent_unit_fraction: f32,
+    work: EngineWorkCounters,
 }
 
 fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
@@ -347,6 +358,8 @@ fn run_baseline_continual(config: &C2Config, seed: u64) -> ContinualOutcome {
         mean_overlap: 0.0,
         final_accuracy: final_acc,
         n_params: baseline.n_params(),
+        silent_unit_fraction: 0.0,
+        work: EngineWorkCounters::default(),
     }
 }
 
@@ -374,6 +387,19 @@ fn run_local_continual(
 
     let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, config.k_wta);
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
+    let mut softhebb = if config.is_softhebb_protocol() {
+        Some(SoftHebbLearner::new(
+            n_hidden,
+            SoftHebbConfig {
+                eta_h: config.softhebb_eta_h,
+                temperature: config.softhebb_temperature,
+                target_rate: config.softhebb_target_rate,
+                ..SoftHebbConfig::default()
+            },
+        ))
+    } else {
+        None
+    };
     let enc = LatencyEncoder::new(n_in, (config.stream.sequence_len as Tick).max(1), 0);
 
     let mut class_assemblies: Vec<Vec<CellId>> = vec![Vec::new(); n_classes];
@@ -381,11 +407,98 @@ fn run_local_continual(
     let mut forgettings = Vec::new();
     let mut t_cursor: Tick = 0;
     let mut intervention_rng = Rng::new(seed ^ 0x0FE8_1AF0);
+    let mut softhebb_tick = 1u64;
 
     while !stream.exhausted() {
         let class = stream.phase();
         let batch = stream.drain_phase_train();
         let mut assembly_hits: Vec<usize> = vec![0; n_hidden];
+
+        // Unsupervised SoftHebb warmup on incoming phase stream (no labels,
+        // no class-ID masking). Runs through `Engine` so all compute is counted
+        // in `EngineWorkCounters`.
+        if let Some(ref mut sh) = softhebb {
+            let frame_stride = enc.max_delay().saturating_add(1);
+            let hidden_cells: Vec<CellId> = area.cells.clone().collect();
+            for _w_epoch in 0..config.softhebb_warmup_epochs {
+                for ex in &batch {
+                    let saved_thetas: Vec<f32> =
+                        hidden_cells.iter().map(|&c| eng.cell(c).theta).collect();
+                    for &c in &hidden_cells {
+                        eng.cell_mut(c).theta = f32::INFINITY;
+                    }
+                    let mut pre_activities = vec![0.0f32; n_in];
+                    let mut latest_input_at = t_cursor;
+                    for (frame_i, sample) in ex.sequence.iter().enumerate() {
+                        let encoded = enc.encode(sample);
+                        for ev in &encoded {
+                            let at = t_cursor
+                                + (frame_i as Tick)
+                                    .saturating_mul(frame_stride)
+                                    .saturating_add(ev.t);
+                            latest_input_at = latest_input_at.max(at);
+                            eng.force_spike(ev.cell, at);
+                            if (ev.cell as usize) < n_in {
+                                pre_activities[ev.cell as usize] += 1.0;
+                            }
+                        }
+                    }
+                    let norm = (ex.sequence.len().max(1)) as f32;
+                    for x in &mut pre_activities {
+                        *x /= norm;
+                    }
+                    let selection_until = latest_input_at
+                        .checked_add(eng.max_synaptic_delay().max(1))
+                        .expect("c2 warmup selection window overflow");
+                    let _ = eng.step_until(selection_until);
+                    let pre_activations: Vec<f32> = hidden_cells
+                        .iter()
+                        .map(|&c| {
+                            eng.cell_mut(c).advance_to(selection_until);
+                            eng.cell(c).v
+                        })
+                        .collect();
+                    let hidden_lo = area.cells.start;
+                    let biased: Vec<(CellId, f32)> = pre_activations
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &v)| {
+                            (v.is_finite() && v > 0.0).then_some((
+                                hidden_lo + i as CellId,
+                                v * (1.0 + sh.excitability_offset(i)).max(0.05),
+                            ))
+                        })
+                        .collect();
+                    let (winners, _) = softhebb_compete_with_winner(
+                        &biased,
+                        area.effective_k().max(1),
+                        sh.config.temperature,
+                    );
+                    let winner_idxs: Vec<usize> =
+                        winners.iter().map(|&c| (c - hidden_lo) as usize).collect();
+                    let _ = sh.update_engine(
+                        &mut eng,
+                        n_in as CellId,
+                        n_in as CellId,
+                        &pre_activities,
+                        &pre_activations,
+                        &winner_idxs,
+                        softhebb_tick,
+                    );
+                    softhebb_tick = softhebb_tick.saturating_add(1);
+
+                    for (&c, &theta) in hidden_cells.iter().zip(saved_thetas.iter()) {
+                        let cell = eng.cell_mut(c);
+                        cell.theta = theta;
+                        cell.v = 0.0;
+                    }
+                    eng.close_inhibited_cycle();
+                    t_cursor = eng.time() + 20;
+                }
+            }
+            learner.observe_spikes(&mut eng);
+            clear_eligibility(&mut eng);
+        }
 
         for ex in &batch {
             let reserved = reserved_set(
@@ -409,6 +522,8 @@ fn run_local_continual(
                 t_cursor,
                 true,
                 reserved.as_ref(),
+                softhebb.as_mut(),
+                &mut softhebb_tick,
             );
             for &cell in &active {
                 let idx = cell as usize - n_in;
@@ -444,6 +559,8 @@ fn run_local_continual(
             readout0,
             n_classes,
             &mut t_cursor,
+            softhebb.as_mut(),
+            &mut softhebb_tick,
         );
 
         for (earlier, &initial) in acc_after_learn.iter().enumerate().take(class) {
@@ -457,6 +574,8 @@ fn run_local_continual(
                 readout0,
                 n_classes,
                 &mut t_cursor,
+                softhebb.as_mut(),
+                &mut softhebb_tick,
             );
             forgettings.push(Metrics::forgetting(initial as f64, after as f64) as f32);
         }
@@ -478,6 +597,8 @@ fn run_local_continual(
             readout0,
             n_classes,
             &mut t_cursor,
+            softhebb.as_mut(),
+            &mut softhebb_tick,
         );
     }
     final_acc /= n_classes.max(1) as f32;
@@ -491,11 +612,18 @@ fn run_local_continual(
         }
     }
 
+    let silent_unit_fraction = softhebb
+        .as_ref()
+        .map(|sh| sh.silent_unit_fraction())
+        .unwrap_or(0.0);
+
     ContinualOutcome {
         mean_forgetting: mean_f32(forgettings.into_iter()),
         mean_overlap: mean_f32(overlaps.into_iter()),
         final_accuracy: final_acc,
         n_params: nnz,
+        silent_unit_fraction,
+        work: eng.work(),
     }
 }
 
@@ -560,6 +688,8 @@ fn eval_local(
     readout0: CellId,
     n_classes: usize,
     t_cursor: &mut Tick,
+    mut softhebb: Option<&mut SoftHebbLearner>,
+    softhebb_tick: &mut u64,
 ) -> f32 {
     if probe.is_empty() {
         return 0.0;
@@ -578,6 +708,8 @@ fn eval_local(
             *t_cursor,
             false,
             None,
+            softhebb.as_deref_mut(),
+            softhebb_tick,
         );
         if correct {
             ok += 1;
@@ -600,6 +732,8 @@ fn run_multiclass_trial(
     t0: Tick,
     train: bool,
     reserved: Option<&ReservedPolicy>,
+    softhebb: Option<&mut SoftHebbLearner>,
+    _softhebb_tick: &mut u64,
 ) -> (Vec<CellId>, bool) {
     let frame_stride = enc.max_delay().saturating_add(1);
     let hidden_cells: Vec<CellId> = area.cells.clone().collect();
@@ -629,34 +763,66 @@ fn run_multiclass_trial(
         .expect("selection window overflow");
     let _ = eng.step_until(selection_until);
 
-    let mut scores: Vec<(CellId, f32)> = hidden_cells
-        .iter()
-        .map(|&cell| {
-            eng.cell_mut(cell).advance_to(selection_until);
-            (cell, eng.cell(cell).v)
-        })
-        .filter(|(_, v)| v.is_finite() && *v > 0.0)
-        .collect();
-
-    // Mechanistic overlap intervention: bias scores before k-WTA.
-    if let Some(policy) = reserved {
-        match policy {
-            ReservedPolicy::Prefer(pref) => {
-                let set: BTreeSet<_> = pref.iter().copied().collect();
-                for (cell, v) in &mut scores {
-                    if set.contains(cell) {
-                        *v += 10.0;
+    let (active_cells, softhebb_resp) = if let Some(ref sh) = softhebb {
+        let mut biased: Vec<(CellId, f32)> = hidden_cells
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &cell)| {
+                eng.cell_mut(cell).advance_to(selection_until);
+                let v = eng.cell(cell).v;
+                (v.is_finite() && v > 0.0)
+                    .then_some((cell, v * (1.0 + sh.excitability_offset(i)).max(0.05)))
+            })
+            .collect();
+        if let Some(policy) = reserved {
+            match policy {
+                ReservedPolicy::Prefer(pref) => {
+                    let set: BTreeSet<_> = pref.iter().copied().collect();
+                    for (cell, v) in &mut biased {
+                        if set.contains(cell) {
+                            *v += 10.0;
+                        }
                     }
                 }
-            }
-            ReservedPolicy::Exclude(excl) => {
-                let set: BTreeSet<_> = excl.iter().copied().collect();
-                scores.retain(|(cell, _)| !set.contains(cell));
+                ReservedPolicy::Exclude(excl) => {
+                    let set: BTreeSet<_> = excl.iter().copied().collect();
+                    biased.retain(|(cell, _)| !set.contains(cell));
+                }
             }
         }
-    }
+        let (winners, resp) =
+            softhebb_compete_with_winner(&biased, area.effective_k(), sh.config.temperature);
+        (winners, Some(resp))
+    } else {
+        let mut scores: Vec<(CellId, f32)> = hidden_cells
+            .iter()
+            .map(|&cell| {
+                eng.cell_mut(cell).advance_to(selection_until);
+                (cell, eng.cell(cell).v)
+            })
+            .filter(|(_, v)| v.is_finite() && *v > 0.0)
+            .collect();
 
-    let active_cells = k_wta(&scores, area.effective_k());
+        // Mechanistic overlap intervention: bias scores before k-WTA.
+        if let Some(policy) = reserved {
+            match policy {
+                ReservedPolicy::Prefer(pref) => {
+                    let set: BTreeSet<_> = pref.iter().copied().collect();
+                    for (cell, v) in &mut scores {
+                        if set.contains(cell) {
+                            *v += 10.0;
+                        }
+                    }
+                }
+                ReservedPolicy::Exclude(excl) => {
+                    let set: BTreeSet<_> = excl.iter().copied().collect();
+                    scores.retain(|(cell, _)| !set.contains(cell));
+                }
+            }
+        }
+
+        (k_wta(&scores, area.effective_k()), None)
+    };
     let active = active_cells.len();
     area.log_activity(active);
 
@@ -668,6 +834,36 @@ fn run_multiclass_trial(
         .expect("winner time overflow");
     for &cell in &active_cells {
         eng.force_spike(cell, winner_at);
+    }
+    if train {
+        if let Some(resp) = softhebb_resp {
+            let max_y = resp
+                .iter()
+                .map(|&(_, y)| y)
+                .fold(0.0f32, f32::max)
+                .max(1e-6);
+            let mut losers: Vec<(CellId, f32)> = resp
+                .into_iter()
+                .filter(|(c, y)| y.is_finite() && *y > 1e-4 && !active_cells.contains(c))
+                .collect();
+            losers.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            losers.truncate(area.effective_k().saturating_mul(4).max(4));
+            let candidates: Vec<CandidateSpike> = losers
+                .into_iter()
+                .map(|(cell, y)| CandidateSpike {
+                    cell,
+                    t: winner_at,
+                    scale: (y / max_y).clamp(1e-4, 1.0),
+                })
+                .collect();
+            if !candidates.is_empty() {
+                let _ = learner.queue_candidate_spikes(candidates);
+            }
+        }
     }
     let readout_until = winner_at
         .checked_add(eng.max_synaptic_delay().max(1) + 4)

@@ -100,6 +100,7 @@ fn main() -> ExitCode {
     let mut structured_fb_cont = false;
     let mut counterfactual = false;
     let mut cf_lambda: Option<f32> = None;
+    let mut softhebb = false;
     let mut match_undertrain = false;
     let mut export_trace: Option<PathBuf> = None;
     let mut mac_probe = false;
@@ -177,6 +178,7 @@ fn main() -> ExitCode {
             }
             "--structured-fb-cont" | "--sfb-cont" | "--continuous-sfb" => structured_fb_cont = true,
             "--counterfactual" | "--sfb-cf" | "--cf" => counterfactual = true,
+            "--softhebb" | "--soft-hebb" => softhebb = true,
             "--cf-lambda" | "--lambda-c" => {
                 i += 1;
                 counterfactual = true;
@@ -1096,6 +1098,12 @@ fn main() -> ExitCode {
             Config::c1_structured_fb_epoch_quick()
         } else {
             Config::c1_structured_fb_epoch()
+        }
+    } else if softhebb {
+        if quick {
+            Config::c1_softhebb_quick()
+        } else {
+            Config::c1_softhebb()
         }
     } else if counterfactual {
         let base = if quick {

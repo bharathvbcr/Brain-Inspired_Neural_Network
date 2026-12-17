@@ -221,6 +221,75 @@ pub fn k_wta_straight_through(
     (hard_winners, soft_weights)
 }
 
+/// Continuous SoftHebb competition: compute softmax responsibilities
+/// `y_i = softmax(u_i / temperature)` across all finite-scored competing units
+/// without muting losing units to zero eligibility.
+///
+/// Output preserves the input order for finite-scored entries. When
+/// `temperature <= 0.0` or non-finite, falls back to the zero-temperature
+/// limit: `1.0` on the deterministic argmax (highest score, lowest `CellId`)
+/// and `0.0` on all other finite-scored units.
+pub fn softhebb_compete(scores: &[(CellId, f32)], temperature: f32) -> Vec<(CellId, f32)> {
+    let finite: Vec<(CellId, f32)> = scores
+        .iter()
+        .copied()
+        .filter(|&(_, s)| s.is_finite())
+        .collect();
+    if finite.is_empty() {
+        return Vec::new();
+    }
+
+    // Deterministic winner: highest score, lowest CellId on ties.
+    let mut best_idx = 0usize;
+    for i in 1..finite.len() {
+        if cmp_score_desc_id_asc(&finite[i], &finite[best_idx]) == std::cmp::Ordering::Less {
+            best_idx = i;
+        }
+    }
+
+    if !temperature.is_finite() || temperature <= 0.0 {
+        return finite
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, _))| (id, if i == best_idx { 1.0 } else { 0.0 }))
+            .collect();
+    }
+
+    let max_s = finite[best_idx].1;
+    let mut out = Vec::with_capacity(finite.len());
+    let mut total = 0.0f32;
+    for &(id, s) in &finite {
+        let e = ((s - max_s) / temperature).exp().max(0.0);
+        out.push((id, e));
+        total += e;
+    }
+
+    if total > 0.0 && total.is_finite() {
+        for (_, y) in &mut out {
+            *y /= total;
+        }
+    } else {
+        for (i, (_, y)) in out.iter_mut().enumerate() {
+            *y = if i == best_idx { 1.0 } else { 0.0 };
+        }
+    }
+    out
+}
+
+/// Continuous SoftHebb competition returning both the top-`k` winners (for
+/// sparse spiking emission and GC7 activity accounting) and the continuous
+/// softmax responsibilities for every competing unit (so losing units keep
+/// non-zero eligibility).
+pub fn softhebb_compete_with_winner(
+    scores: &[(CellId, f32)],
+    k: usize,
+    temperature: f32,
+) -> (Vec<CellId>, Vec<(CellId, f32)>) {
+    let winners = k_wta(scores, k);
+    let responsibilities = softhebb_compete(scores, temperature);
+    (winners, responsibilities)
+}
+
 /// Highest score among the cells that did **not** win.
 ///
 /// This is the competition's decision boundary: every winner sits at or above
@@ -499,5 +568,37 @@ mod tests {
             }
         }
         assert!(soft_entries_checked > 0);
+    }
+
+    #[test]
+    fn softhebb_compete_simplex_temperature_and_determinism() {
+        let scores = [(3, 1.0), (1, 2.5), (2, 2.5), (4, -0.5)];
+        let y_a = softhebb_compete(&scores, 0.5);
+        let y_b = softhebb_compete(&scores, 0.5);
+        assert_eq!(y_a.len(), 4);
+        // Bit-exact determinism.
+        for (a, b) in y_a.iter().zip(y_b.iter()) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.to_bits(), b.1.to_bits());
+        }
+        // Simplex sum to 1 and strictly positive (no muted losers).
+        let sum: f32 = y_a.iter().map(|&(_, y)| y).sum();
+        assert!((sum - 1.0).abs() < 1e-6);
+        assert!(y_a.iter().all(|&(_, y)| y > 0.0 && y < 1.0));
+
+        // Lower temperature sharpens responsibilities toward the top units.
+        let y_sharp = softhebb_compete(&scores, 0.1);
+        assert!(y_sharp[1].1 > y_a[1].1);
+        assert!(y_sharp[3].1 < y_a[3].1);
+
+        // Zero temperature selects deterministic argmax (tie broken by lower CellId: id 1).
+        let y_zero = softhebb_compete(&scores, 0.0);
+        assert_eq!(y_zero, vec![(3, 0.0), (1, 1.0), (2, 0.0), (4, 0.0)]);
+
+        // softhebb_compete_with_winner returns top-k winners and non-zero loser responsibilities.
+        let (winners, resp) = softhebb_compete_with_winner(&scores, 2, 1.0);
+        assert_eq!(winners, vec![1, 2]);
+        assert_eq!(resp.len(), 4);
+        assert!(resp.iter().all(|&(_, y)| y > 0.0));
     }
 }

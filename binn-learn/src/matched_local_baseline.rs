@@ -342,6 +342,13 @@ impl MatchedGradient {
         self.arch.evaluate(test).0
     }
 
+    /// Read-only binary prediction and output probability for degeneracy auditing.
+    pub fn predict(&self, x1: &[f32; T], x2: &[f32; T]) -> (bool, f32) {
+        let cache = self.arch.forward(x1, x2);
+        let p = sigmoid(cache.logit);
+        (p >= 0.5, p)
+    }
+
     fn backward_step(&mut self, cache: &ForwardCache, dlogit: f32) {
         let h = self.arch.hidden;
         let theta = THETA_REST;
