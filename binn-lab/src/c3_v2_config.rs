@@ -6,21 +6,32 @@
 pub const C3_V2_HASH_PREFIX: &str = "c3v2-";
 pub const C3_V2_PROTOCOL_VERSION: u64 = 2;
 
+/// Shared preregistered learning-rate grid for iPC and matched backprop tuning.
+pub const IPC_ETA_GRID: [f32; 4] = [0.02, 0.05, 0.08, 0.15];
+/// Shared preregistered top-down state-correction step grid `gamma`.
+pub const IPC_GAMMA_GRID: [f32; 3] = [0.1, 0.3, 0.5];
+/// Shared preregistered weight-decay grid `lambda`.
+pub const IPC_LAMBDA_GRID: [f32; 2] = [0.0, 1e-4];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum C3V2Arm {
     Broadcast,
     Rpe,
     Eprop,
     Dfa,
+    IncrementalPc,
+    MatchedBackprop,
     MatchedGradient,
 }
 
 impl C3V2Arm {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Broadcast,
         Self::Rpe,
         Self::Eprop,
         Self::Dfa,
+        Self::IncrementalPc,
+        Self::MatchedBackprop,
         Self::MatchedGradient,
     ];
 
@@ -30,6 +41,8 @@ impl C3V2Arm {
             Self::Rpe => "rpe-three-factor",
             Self::Eprop => "eprop-postsynaptic",
             Self::Dfa => "dfa-fixed-feedback",
+            Self::IncrementalPc => "incremental-pc",
+            Self::MatchedBackprop => "matched-backprop-baseline",
             Self::MatchedGradient => "matched-forward-oracle-gradient-reference",
         }
     }

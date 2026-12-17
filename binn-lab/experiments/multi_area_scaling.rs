@@ -31,7 +31,7 @@ use std::fs::File;
 use std::io::Write;
 use std::time::Instant;
 
-use binn_areas::multi_area::{InterAreaStepOpts, MultiAreaNetwork};
+use binn_areas::multi_area::{InterAreaStepOpts, IpcStepOpts, MultiAreaNetwork};
 use binn_areas::wta::{k_wta, soft_k_wta, WtaAnnealer};
 use binn_core::metal_backend::{benchmarkable_backends, SpmvBackend, SpmvBackendConfig};
 use binn_core::sparse::Csr;
@@ -39,7 +39,9 @@ use binn_core::Rng;
 use binn_data::{Sample, SynthConfig, SyntheticStream};
 use binn_engine::{CellId, Engine};
 use binn_lab::guards::{ReadoutAudit, StimulusProbe, Verdict};
-use binn_learn::multi_area_learn::{winners_to_activity, MultiAreaLearner};
+use binn_learn::multi_area_learn::{
+    winners_to_activity, IpcHyperparams, MultiAreaLearner, IPC_DEFAULT_WEIGHT_BOUND,
+};
 
 /// Preregistered accuracy floor.
 const ACCURACY_FLOOR: f32 = 0.65;
@@ -192,6 +194,7 @@ impl AreaReadout {
 fn main() {
     let args: Vec<String> = env::args().collect();
     let is_quick = args.iter().any(|a| a == "--quick");
+    let use_ipc = args.iter().any(|a| a == "--ipc");
     let bench_scaling = args.iter().any(|a| a == "--bench-scaling");
     let eval_scaling = args.iter().any(|a| a == "--eval-scaling") || !bench_scaling;
 
@@ -205,7 +208,14 @@ fn main() {
     report_lines.push("# Multi-Area Structural Scaling Report\n\n".to_string());
 
     if eval_scaling {
-        println!("=== Evaluating Multi-Area Structural Scaling ===");
+        println!(
+            "=== Evaluating Multi-Area Structural Scaling ({}) ===",
+            if use_ipc {
+                "single-step iPC"
+            } else {
+                "feedforward RPE"
+            }
+        );
         let n_epochs = if is_quick { 10 } else { 30 };
         let n_total = if is_quick { 200 } else { 400 };
         let n_train = n_total * 3 / 4;
@@ -250,8 +260,19 @@ fn main() {
             for i in 0..(n_areas - 1) {
                 let (csr, weights) =
                     inter_area_projection(DATASET_SEED ^ ((i as u64 + 1) * 0x9E37_79B9));
-                net.add_projection(i, i + 1, csr, weights);
+                net.add_projection(i, i + 1, csr.clone(), weights.clone());
+                if use_ipc {
+                    net.add_predictive_projection(i + 1, i, csr, weights);
+                }
             }
+
+            let ipc_hp = IpcHyperparams {
+                eta_ff: 0.05,
+                eta_td: 0.05,
+                gamma: 0.3,
+                lambda: 0.0,
+                w_bound: IPC_DEFAULT_WEIGHT_BOUND,
+            };
 
             let total_cells = n_areas * CELLS_PER_AREA;
             let mut engine = Engine::with_cells(total_cells);
@@ -269,61 +290,129 @@ fn main() {
                     engine.reset_state();
 
                     // Stimulus-dependent area-0 activation (annealed soft-WTA).
-                    let mut prev_winners = encode_area0_winners(
+                    let area0_winners = encode_area0_winners(
                         &w_stim,
                         sample,
                         temp,
                         1000 + epoch as u64 * 7919 + s_idx as u64,
                     );
-                    let mut winner_trace: Vec<Vec<CellId>> = vec![prev_winners.clone()];
 
-                    for i in 0..(n_areas - 1) {
-                        let bias = area_stimulus_bias(&w_stim, sample, i + 1);
-                        prev_winners = net.fused_inter_area_step(
+                    if use_ipc {
+                        let area_biases: Vec<Vec<f32>> = (0..n_areas)
+                            .map(|a| area_stimulus_bias(&w_stim, sample, a))
+                            .collect();
+                        let bias_slices: Vec<&[f32]> =
+                            area_biases.iter().map(Vec::as_slice).collect();
+                        let step = net.ipc_step(
                             &mut engine,
-                            i,
-                            i + 1,
-                            &prev_winners,
-                            InterAreaStepOpts::new(
+                            &area0_winners,
+                            IpcStepOpts::new(
                                 temp,
-                                2000 + epoch as u64 * 7919 + s_idx as u64 + i as u64,
+                                2000 + epoch as u64 * 7919 + s_idx as u64,
+                                ipc_hp.gamma,
                             )
-                            .with_bias(&bias),
+                            .with_area_biases(&bias_slices),
                         );
-                        winner_trace.push(prev_winners.clone());
-                    }
+                        let final_winners = &step.winners[n_areas - 1];
+                        let truth = sample.label != Some(0);
+                        if readout.predict(final_winners) == truth {
+                            epoch_correct += 1;
+                        }
+                        let rpe = readout.update(final_winners, truth);
+                        let mut top_err = vec![0.0f32; CELLS_PER_AREA];
+                        for &c in final_winners {
+                            if c >= final_offset {
+                                let local = (c - final_offset) as usize;
+                                if local < CELLS_PER_AREA {
+                                    top_err[local] = rpe;
+                                }
+                            }
+                        }
 
-                    let truth = sample.label != Some(0);
-                    if readout.predict(&prev_winners) == truth {
-                        epoch_correct += 1;
-                    }
-                    let rpe = readout.update(&prev_winners, truth);
+                        // Strictly local iPC updates on W_td and W_ff
+                        for i in 0..(n_areas - 1) {
+                            let pred_proj = &mut net.predictive_projections[i];
+                            learner.update_ipc_top_down_weights(
+                                &pred_proj.feedback_conn,
+                                &mut pred_proj.weights,
+                                &step.errors[i],
+                                &step.states[i + 1],
+                                ipc_hp.eta_td,
+                                ipc_hp.lambda,
+                                ipc_hp.w_bound,
+                            );
+                            let post_err = if i + 1 == n_areas - 1 {
+                                &top_err
+                            } else {
+                                &step.errors[i + 1]
+                            };
+                            if let Some(proj) = net.projections.get_mut(i) {
+                                learner.update_ipc_feedforward_weights(
+                                    &proj.conn,
+                                    &mut proj.weights,
+                                    &step.states[i],
+                                    post_err,
+                                    ipc_hp.eta_ff,
+                                    ipc_hp.lambda,
+                                    ipc_hp.w_bound,
+                                );
+                            }
+                        }
+                    } else {
+                        let mut prev_winners = area0_winners;
+                        let mut winner_trace: Vec<Vec<CellId>> = vec![prev_winners.clone()];
 
-                    // Feedback-aligned plasticity driven by REAL per-area
-                    // activity, not `vec![1.0; n]` dummies.
-                    for i in 0..(n_areas - 1) {
-                        let pre_offset = (i * CELLS_PER_AREA) as CellId;
-                        let post_offset = ((i + 1) * CELLS_PER_AREA) as CellId;
-                        let pre_act =
-                            winners_to_activity(&winner_trace[i], pre_offset, CELLS_PER_AREA);
-                        let post_act =
-                            winners_to_activity(&winner_trace[i + 1], post_offset, CELLS_PER_AREA);
-                        if let Some(proj) = net.projections.get_mut(i) {
-                            learner.update_inter_area_weights(
-                                &proj.conn,
-                                &mut proj.weights,
-                                &proj.feedback_b,
-                                rpe,
-                                &pre_act,
-                                &post_act,
+                        for i in 0..(n_areas - 1) {
+                            let bias = area_stimulus_bias(&w_stim, sample, i + 1);
+                            prev_winners = net.fused_inter_area_step(
+                                &mut engine,
+                                i,
+                                i + 1,
+                                &prev_winners,
+                                InterAreaStepOpts::new(
+                                    temp,
+                                    2000 + epoch as u64 * 7919 + s_idx as u64 + i as u64,
+                                )
+                                .with_bias(&bias),
                             );
-                            learner.update_inter_area_feedback(
-                                &proj.conn,
-                                &mut proj.feedback_b,
-                                rpe,
-                                &pre_act,
-                                &post_act,
+                            winner_trace.push(prev_winners.clone());
+                        }
+
+                        let truth = sample.label != Some(0);
+                        if readout.predict(&prev_winners) == truth {
+                            epoch_correct += 1;
+                        }
+                        let rpe = readout.update(&prev_winners, truth);
+
+                        // Feedback-aligned plasticity driven by REAL per-area
+                        // activity, not `vec![1.0; n]` dummies.
+                        for i in 0..(n_areas - 1) {
+                            let pre_offset = (i * CELLS_PER_AREA) as CellId;
+                            let post_offset = ((i + 1) * CELLS_PER_AREA) as CellId;
+                            let pre_act =
+                                winners_to_activity(&winner_trace[i], pre_offset, CELLS_PER_AREA);
+                            let post_act = winners_to_activity(
+                                &winner_trace[i + 1],
+                                post_offset,
+                                CELLS_PER_AREA,
                             );
+                            if let Some(proj) = net.projections.get_mut(i) {
+                                learner.update_inter_area_weights(
+                                    &proj.conn,
+                                    &mut proj.weights,
+                                    &proj.feedback_b,
+                                    rpe,
+                                    &pre_act,
+                                    &post_act,
+                                );
+                                learner.update_inter_area_feedback(
+                                    &proj.conn,
+                                    &mut proj.feedback_b,
+                                    rpe,
+                                    &pre_act,
+                                    &post_act,
+                                );
+                            }
                         }
                     }
                 }

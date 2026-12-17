@@ -55,7 +55,10 @@ pub mod transfer_harness;
 pub use c2_config::{C2Config, C2_EXPERIMENT, C2_HASH_PREFIX, C2_PROTOCOL_VERSION};
 pub use c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_HASH_PREFIX, C3_BPTT_PROTOCOL_VERSION};
 pub use c3_config::{C3Config, C3_EXPERIMENT, C3_HASH_PREFIX, C3_PROTOCOL_VERSION};
-pub use c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_HASH_PREFIX, C3_V2_PROTOCOL_VERSION};
+pub use c3_v2_config::{
+    C3V2Arm, C3V2Config, C3_V2_HASH_PREFIX, C3_V2_PROTOCOL_VERSION, IPC_ETA_GRID, IPC_GAMMA_GRID,
+    IPC_LAMBDA_GRID,
+};
 pub use config::{
     n_for_80_percent_power, Config, C1_DEFAULT_HASH_PREFIX, C1_DFA_LIVE_EXPERIMENT_PREFIX,
     C1_DFA_LIVE_PROTOCOL_VERSION, C1_ELIG_RFB_EXPERIMENT_PREFIX, C1_ELIG_RFB_PROTOCOL_VERSION,
@@ -162,8 +165,8 @@ pub use runner_c3_bptt::{
     C3_BPTT_ORACLE_PULSES_CONTRAST, C3_BPTT_SUPERSPIKE_REFERENCE,
 };
 pub use runner_c3_v2::{
-    C3V2ArmResult, C3V2DepthResult, C3V2ParityEvidence, C3V2Report, C3V2Runner, C3V2Verdict,
-    C3_V2_MATCHED_GRADIENT_REFERENCE,
+    C3V2ArmResult, C3V2DepthResult, C3V2ParityEvidence, C3V2Report, C3V2Runner,
+    C3V2TunedHyperparams, C3V2Verdict, C3_V2_MATCHED_GRADIENT_REFERENCE,
 };
 pub use runner_credit::{
     CreditArmSummary, CreditConditionOutcome, CreditReport, CreditRunner, CreditSeedResult,
@@ -183,7 +186,7 @@ pub use runner_eventprop_match::{
 };
 pub use runner_match::{gap_closed_matched, MatchReport, MatchRunner, MatchSeedResult};
 pub use runner_mech::{MechReport, MechRunner, MechSeedResult};
-pub use runner_r1::{AreaSweepPoint, R1Report, R1Runner, R1Verdict};
+pub use runner_r1::{AreaSweepPoint, R1Report, R1Runner, R1TunedHyperparams, R1Verdict};
 pub use runner_r2::{CurveShape, GateG4Decision, LogLinearFit, R2Report, R2Runner, ScalingPoint};
 pub use runner_r2_credit::{
     R2CreditArmCurve, R2CreditReport, R2CreditRunner, FROZEN_G2_HASH, FROZEN_R2_G4_HASH,

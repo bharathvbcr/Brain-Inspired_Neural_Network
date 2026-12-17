@@ -32,7 +32,9 @@ pub mod shd_temporal;
 pub mod surrogate_lif_baseline;
 pub mod three_factor;
 
-pub use multi_area_learn::{winners_to_activity, MultiAreaLearner};
+pub use multi_area_learn::{
+    winners_to_activity, IpcHyperparams, MultiAreaLearner, IPC_DEFAULT_WEIGHT_BOUND,
+};
 
 pub use bptt_baseline::{
     BpttBaseline, GradientExample, GradientReferenceReport, REFERENCE_SEQUENCE_LEN,
