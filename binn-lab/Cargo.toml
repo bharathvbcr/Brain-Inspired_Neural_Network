@@ -149,6 +149,10 @@ path = "experiments/paper_figures.rs"
 required-features = ["plots"]
 
 [[bin]]
+name = "softhebb-eval"
+path = "experiments/softhebb_eval.rs"
+
+[[bin]]
 name = "transfer-falsifier"
 path = "experiments/transfer_falsifier.rs"
 

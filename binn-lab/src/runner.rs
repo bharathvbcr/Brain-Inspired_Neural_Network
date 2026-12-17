@@ -11,7 +11,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use binn_areas::{
-    boundary_below, k_wta, project, soft_k_wta, wire, Area, AreaRole, Assembly, Pos, WiringPrior,
+    boundary_below, k_wta, project, soft_k_wta, softhebb_compete_with_winner, wire, Area, AreaRole,
+    Assembly, Pos, WiringPrior,
 };
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
@@ -22,7 +23,8 @@ use binn_engine::{CellId, Engine, K};
 use binn_learn::{
     margin_weight, reinforce_term, BpttBaseline, CandidateSpike, DenseTemporalExample,
     EpropReference, FixedRandomFeedback, GradientExample, LearnedReinforceFeedback, Modulators,
-    ReinforceFeedback, ShdExample, SurrogateLifReference, ThreeFactor, REFERENCE_SEQUENCE_LEN,
+    ReinforceFeedback, ShdExample, SoftHebbConfig, SoftHebbLearner, SurrogateLifReference,
+    ThreeFactor, REFERENCE_SEQUENCE_LEN,
 };
 
 use crate::config::{
@@ -30,7 +32,7 @@ use crate::config::{
     C1_ELIG_RFB_PROTOCOL_VERSION, C1_ELIG_RFB_TAU_E, C1_ISOLATION_PROTOCOL_VERSION,
     C1_PROJECT_PROTOCOL_VERSION, C1_PROTOCOL_VERSION, C1_REINFORCE_FB_PROTOCOL_VERSION,
     C1_RFB_EPOCH_PROTOCOL_VERSION, C1_SENSITIVITY_PROTOCOL_VERSION, C1_SFB_SOFT_TEMPERATURE,
-    C1_SPIKE_PROTOCOL_VERSION, C1_SPIKE_S_PROTOCOL_VERSION,
+    C1_SOFTHEBB_PROTOCOL_VERSION, C1_SPIKE_PROTOCOL_VERSION, C1_SPIKE_S_PROTOCOL_VERSION,
     C1_STRUCTURED_FB_CAPACITY_PROTOCOL_VERSION, C1_STRUCTURED_FB_CONT_PROTOCOL_VERSION,
     C1_STRUCTURED_FB_EPOCH_PROTOCOL_VERSION, C1_STRUCTURED_FB_FINTH_PROTOCOL_VERSION,
     C1_STRUCTURED_FB_PROTOCOL_VERSION, C1_STRUCTURED_FB_SOFT_PROTOCOL_VERSION,
@@ -218,6 +220,9 @@ pub struct C1Report {
     /// child condition cannot carry it back), never that it ran and deposited
     /// nothing — that case is `Some` with `deposited == 0`.
     pub counterfactual: Option<CounterfactualDiagnostics>,
+    /// Protocol-30 post-warmup silent-unit fraction averaged across seeds (`None`
+    /// for non-SoftHebb protocols).
+    pub softhebb_silent_fraction: Option<f32>,
     pub budgets: Vec<(ConditionLabel, BudgetDisclosure)>,
     pub emitted: Vec<RunRecord>,
     pub plot_notes: Vec<String>,
@@ -316,6 +321,9 @@ impl Runner {
                 d.considered, d.deposited, d.trials
             ));
         }
+        if let Some(sf) = o.softhebb_silent_fraction {
+            json.push_str(&format!(",\"softhebb_silent_fraction\":{sf:.8}"));
+        }
         json.push('}');
         json
     }
@@ -335,6 +343,8 @@ impl Runner {
         let mut positive_control_acc = Vec::new();
         let mut budget_acc: Vec<(ConditionLabel, BudgetDisclosure)> = Vec::new();
         let mut cf_totals: Option<CounterfactualDiagnostics> = None;
+        let mut sh_silent_sum = 0.0f32;
+        let mut sh_silent_n = 0usize;
 
         for seed in config.seeds() {
             let split = freeze_trials(config, seed);
@@ -429,6 +439,10 @@ impl Runner {
                 acc.deposited = acc.deposited.saturating_add(d.deposited);
                 acc.trials = acc.trials.saturating_add(d.trials);
             }
+            if let Some(sf) = local.softhebb_silent_fraction {
+                sh_silent_sum += sf;
+                sh_silent_n += 1;
+            }
 
             seeds_out.push(SeedResult {
                 seed,
@@ -482,6 +496,8 @@ impl Runner {
             mean_activity_sparsity,
             required_scientific_n_seeds: required_n,
             counterfactual: cf_totals,
+            softhebb_silent_fraction: (sh_silent_n > 0)
+                .then_some(sh_silent_sum / sh_silent_n as f32),
             budgets: budget_acc,
             emitted,
             plot_notes,
@@ -575,6 +591,20 @@ impl Runner {
             md.push_str(&format!(
                 "**Structured frozen feedback protocol:** `{C1_STRUCTURED_FB_PROTOCOL_VERSION}` — same live RFB plasticity path as v13, but hidden `B_i = sign(w→readout_1 − w→readout_0)` after readout boost (not Uniform[-1,1]); single-pass; **positive control stays on broadcast ±1**; does **not** remassage v13 hash `c1-660401d74db3c88d` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n"
             ));
+        } else if config.is_softhebb_protocol() {
+            md.push_str(&format!(
+                "**SoftHebb competitive assembly protocol:** `{C1_SOFTHEBB_PROTOCOL_VERSION}` — Stage 1 runs {} unsupervised SoftHebb warmup pass(es) with local Oja normalization, anti-Hebbian suppression, per-unit homeostatic rate tracking, and `HomeostaticRenewal` on the same event-driven `Engine` (every warmup pass counted in `EngineWorkCounters`); Stage 2 trains the readout with `ThreeFactor` and continuous SoftHebb responsibilities (η_h={}, T={}, target_rate={}). Does **not** reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n",
+                config.softhebb_warmup_epochs,
+                config.softhebb_eta_h,
+                config.softhebb_temperature,
+                config.softhebb_target_rate
+            ));
+            if let Some(sf) = report.softhebb_silent_fraction {
+                md.push_str(&format!(
+                    "- post-warmup silent-unit fraction: **{sf:.4}** (activity kill gate ≤ 0.10: **{}**)\n\n",
+                    if sf <= 0.10 { "PASS" } else { "KILL" }
+                ));
+            }
         } else if config.is_reinforce_fb_epoch_protocol() {
             md.push_str(&format!(
                 "**Live RFB × epoch-matched protocol:** `{C1_RFB_EPOCH_PROTOCOL_VERSION}` — same neuromodulator as v13 (`ReinforceFeedback` × `reinforce_term`), but local/dense arms train for **{}** epochs over the frozen train split (isolates single-pass handicap); **positive control stays on broadcast ±1**; does **not** remassage v13 hash `c1-660401d74db3c88d` or reopen protocol-v2 `c1-118207fbc3eaba53`.\n\n",
@@ -928,6 +958,7 @@ struct CondOutcome {
     weight_trace: Vec<f64>,
     mac_probe: Option<MacProbeDiagnostics>,
     counterfactual: Option<CounterfactualDiagnostics>,
+    softhebb_silent_fraction: Option<f32>,
 }
 
 pub fn freeze_trials(config: &Config, seed: u64) -> FrozenSplit {
@@ -1069,8 +1100,11 @@ fn parse_condition_json(line: &str) -> Option<CondOutcome> {
         }),
         _ => None,
     };
+    let softhebb_silent_fraction =
+        field(line, "softhebb_silent_fraction").and_then(|v| v.parse::<f32>().ok());
     Some(CondOutcome {
         counterfactual,
+        softhebb_silent_fraction,
         accuracy,
         activity_sparsity,
         n_params,
@@ -1230,6 +1264,7 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
     CondOutcome {
         // Eligibility reference: same — no competition to be near-missed.
         counterfactual: None,
+        softhebb_silent_fraction: None,
         accuracy: report.accuracy,
         activity_sparsity: 1.0,
         n_params,
@@ -1280,6 +1315,7 @@ fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) ->
         // Gradient reference: dense BPTT, no k-WTA competition, so there is
         // no boundary and no near-miss. Not recorded rather than recorded zero.
         counterfactual: None,
+        softhebb_silent_fraction: None,
         accuracy: report.accuracy,
         activity_sparsity: 1.0,
         n_params,
@@ -1316,10 +1352,10 @@ pub(crate) fn run_positive_control(config: &Config, seed: u64) -> f32 {
     // Calibrated spike-s uses a disclosed multi-frame easy task + longer PC
     // schedule (learner path stays natural-spiking; thresholds unchanged).
     let mut cfg = config.clone();
-    let rfb_pc = cfg.uses_live_reinforce_feedback();
-    // Protocol v13: PC validates encoding/WTA/substrate under default broadcast
-    // ±1. Main coincidence arms still use ReinforceFeedback (disclosed in the
-    // results note). Does not flip default C1; only isolates the harness check.
+    let rfb_pc = cfg.uses_live_reinforce_feedback() || cfg.is_softhebb_protocol();
+    // Protocol v13+ / v30: PC validates encoding/WTA/substrate under default broadcast
+    // ±1. Main coincidence arms still use the protocol's plasticity/competition arm
+    // (disclosed in the results note). Does not flip default C1; only isolates the harness check.
     if rfb_pc {
         cfg.experiment = "c1".into();
     }
@@ -1505,6 +1541,19 @@ fn run_spiking_condition(
 
     let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, config.k_wta);
     let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
+    let mut softhebb = if config.is_softhebb_protocol() {
+        Some(SoftHebbLearner::new(
+            n_hidden,
+            SoftHebbConfig {
+                eta_h: config.softhebb_eta_h,
+                temperature: config.softhebb_temperature,
+                target_rate: config.softhebb_target_rate,
+                ..SoftHebbConfig::default()
+            },
+        ))
+    } else {
+        None
+    };
     // Spike / project protocols also isolate trial boundaries so new mechanisms
     // are not confounded by sticky last_spike / dendrite residue.
     let trial_isolation = config.is_isolation_protocol()
@@ -1654,6 +1703,94 @@ fn run_spiking_condition(
     }
 
     let local_epochs = config.local_train_epochs();
+    let mut softhebb_silent_fraction: Option<f32> = None;
+    // Stage 1 (Protocol 30): unsupervised SoftHebb warmup on the same Engine so
+    // every warmup spike, synaptic delivery, and cell update is counted in
+    // `EngineWorkCounters` and every weight change in `plasticity_updates`.
+    if let Some(ref mut sh) = softhebb {
+        let frame_stride = enc.max_delay().saturating_add(1);
+        let hidden_range = area.cells.clone();
+        let hidden_lo = hidden_range.start;
+        let k_active = area.effective_k().max(1);
+        let mut warmup_tick = 1u64;
+        for _w_epoch in 0..config.softhebb_warmup_epochs {
+            for (seq, _label) in &split.train {
+                let saved_thetas: Vec<f32> =
+                    hidden_range.clone().map(|c| eng.cell(c).theta).collect();
+                for c in hidden_range.clone() {
+                    eng.cell_mut(c).theta = f32::INFINITY;
+                }
+                let mut pre_activities = vec![0.0f32; n_in];
+                let mut latest_input_at = t_cursor;
+                for (frame_i, sample) in seq.iter().enumerate() {
+                    let encoded = enc.encode(sample);
+                    for ev in &encoded {
+                        let cell = ev.cell.min((n_in - 1) as CellId);
+                        let at = t_cursor
+                            + (frame_i as Tick)
+                                .saturating_mul(frame_stride)
+                                .saturating_add(ev.t);
+                        latest_input_at = latest_input_at.max(at);
+                        eng.force_spike(cell, at);
+                        pre_activities[cell as usize] += 1.0;
+                    }
+                }
+                let norm = (seq.len().max(1)) as f32;
+                for x in &mut pre_activities {
+                    *x /= norm;
+                }
+                let selection_until = latest_input_at
+                    .checked_add(eng.max_synaptic_delay().max(1))
+                    .expect("warmup selection window overflow");
+                let _ = eng.step_until(selection_until);
+                let pre_activations: Vec<f32> = hidden_range
+                    .clone()
+                    .map(|c| {
+                        eng.cell_mut(c).advance_to(selection_until);
+                        eng.cell(c).v
+                    })
+                    .collect();
+                let biased: Vec<(CellId, f32)> = pre_activations
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &v)| {
+                        (v.is_finite() && v > 0.0).then_some((
+                            hidden_lo + i as CellId,
+                            v * (1.0 + sh.excitability_offset(i)).max(0.05),
+                        ))
+                    })
+                    .collect();
+                let (winners, _) =
+                    softhebb_compete_with_winner(&biased, k_active, sh.config.temperature);
+                let winner_idxs: Vec<usize> =
+                    winners.iter().map(|&c| (c - hidden_lo) as usize).collect();
+                let res = sh.update_engine(
+                    &mut eng,
+                    n_in as CellId,
+                    n_in as CellId,
+                    &pre_activities,
+                    &pre_activations,
+                    &winner_idxs,
+                    warmup_tick,
+                );
+                plasticity_updates = plasticity_updates.saturating_add(res.plasticity_updates);
+                warmup_tick = warmup_tick.saturating_add(1);
+
+                for (c, theta) in hidden_range.clone().zip(saved_thetas) {
+                    let cell = eng.cell_mut(c);
+                    cell.theta = theta;
+                    cell.v = 0.0;
+                }
+                eng.close_inhibited_cycle();
+                t_cursor = eng.time() + 20;
+            }
+        }
+        softhebb_silent_fraction = Some(sh.silent_unit_fraction());
+        // Advance ThreeFactor spike cursor past warmup spikes and clear traces.
+        learner.observe_spikes(&mut eng);
+        clear_eligibility(&mut eng);
+    }
+
     let mut global_step = 0usize;
     for _epoch in 0..local_epochs {
         for (step, (seq, label)) in split.train.iter().enumerate() {
@@ -1702,6 +1839,7 @@ fn run_spiking_condition(
                 soft_wta_temp,
                 seed ^ (global_step as u64),
                 counterfactual,
+                softhebb.as_mut(),
                 trial_trace.as_mut(),
             );
             plasticity_updates = plasticity_updates.saturating_add(trial_work.plasticity_apps);
@@ -1782,6 +1920,7 @@ fn run_spiking_condition(
             soft_wta_temp,
             seed ^ 0x7E57_0000,
             counterfactual,
+            softhebb.as_mut(),
             trial_trace.as_mut(),
         );
         if pred_ok {
@@ -1909,6 +2048,7 @@ fn run_spiking_condition(
             deposited: cf_deposited,
             trials: cf_train_trials,
         }),
+        softhebb_silent_fraction,
         mac_probe: Some(MacProbeDiagnostics {
             measured_nnz: nnz,
             max_fan_out: config.max_fan_out,
@@ -2076,6 +2216,7 @@ fn run_trial(
     soft_wta_temp: Option<f32>,
     soft_wta_seed: u64,
     counterfactual: Option<CounterfactualCredit>,
+    softhebb: Option<&mut SoftHebbLearner>,
     mut trace: Option<&mut TraceTrialHook<'_>>,
 ) -> (bool, SparsitySample, TrialWork) {
     // True temporal input: encode every frame (no peak collapse).
@@ -2095,7 +2236,7 @@ fn run_trial(
         )
     };
 
-    let (scores, active_cells, selection_until) = if use_project {
+    let (scores, active_cells, selection_until, softhebb_resp) = if use_project {
         // Assembly-Calculus scientific path: `project` force-fires the input
         // assembly, measures delivered charge, applies k-WTA, and Hebbian-imprints.
         let mut members = Vec::new();
@@ -2120,7 +2261,7 @@ fn run_trial(
             .filter(|(_, v)| v.is_finite() && *v > 0.0)
             .collect();
         let selection_until = eng.time();
-        (scores, active_cells, selection_until)
+        (scores, active_cells, selection_until, None)
     } else {
         // Canonical / isolation / spike paths mute or keep finite θ then score.
         if !natural_spiking {
@@ -2148,59 +2289,76 @@ fn run_trial(
             .expect("selection window overflow");
         let _ = eng.step_until(selection_until);
 
-        let scores: Vec<(CellId, f32)> = if spike_count_wta {
-            // Calibrated natural-spiking: LIF reset zeroes residual membrane of
-            // cells that actually spiked, so membrane-score k-WTA collapses.
-            // Score integrate-window spike counts (tie-break: residual v).
-            let mut counts = vec![0u32; hidden_range.len()];
-            let hidden_lo = hidden_range.start;
-            let hidden_hi = hidden_range.end;
-            for sp in eng.spikes().as_slice() {
-                if sp.t > t0
-                    && sp.t <= selection_until
-                    && sp.cell >= hidden_lo
-                    && sp.cell < hidden_hi
-                {
-                    let offset = (sp.cell - hidden_lo) as usize;
-                    if offset < counts.len() {
-                        counts[offset] = counts[offset].saturating_add(1);
-                    }
-                }
-            }
-            let any_spikes = counts.iter().any(|&c| c > 0);
-            hidden_range
+        let (scores, active_cells, softhebb_resp) = if let Some(ref sh) = softhebb {
+            let biased: Vec<(CellId, f32)> = hidden_range
                 .clone()
                 .enumerate()
-                .map(|(i, cell)| {
+                .filter_map(|(i, cell)| {
                     eng.cell_mut(cell).advance_to(selection_until);
                     let v = eng.cell(cell).v;
-                    let score = if any_spikes {
-                        counts[i] as f32 + (v.max(0.0) * 1e-3)
-                    } else {
-                        // Subthreshold fallback: same membrane score as mute path.
-                        v
-                    };
-                    (cell, score)
+                    (v.is_finite() && v > 0.0)
+                        .then_some((cell, v * (1.0 + sh.excitability_offset(i)).max(0.05)))
                 })
-                .filter(|(_, v)| v.is_finite() && *v > 0.0)
-                .collect()
+                .collect();
+            let (winners, resp) =
+                softhebb_compete_with_winner(&biased, area.effective_k(), sh.config.temperature);
+            (biased, winners, Some(resp))
         } else {
-            // Membrane-state k-WTA: score Cell::v at decision time (preserves timing).
-            hidden_range
-                .clone()
-                .filter_map(|cell| {
-                    eng.cell_mut(cell).advance_to(selection_until);
-                    let v = eng.cell(cell).v;
-                    (v.is_finite() && v > 0.0).then_some((cell, v))
-                })
-                .collect()
+            let scores: Vec<(CellId, f32)> = if spike_count_wta {
+                // Calibrated natural-spiking: LIF reset zeroes residual membrane of
+                // cells that actually spiked, so membrane-score k-WTA collapses.
+                // Score integrate-window spike counts (tie-break: residual v).
+                let mut counts = vec![0u32; hidden_range.len()];
+                let hidden_lo = hidden_range.start;
+                let hidden_hi = hidden_range.end;
+                for sp in eng.spikes().as_slice() {
+                    if sp.t > t0
+                        && sp.t <= selection_until
+                        && sp.cell >= hidden_lo
+                        && sp.cell < hidden_hi
+                    {
+                        let offset = (sp.cell - hidden_lo) as usize;
+                        if offset < counts.len() {
+                            counts[offset] = counts[offset].saturating_add(1);
+                        }
+                    }
+                }
+                let any_spikes = counts.iter().any(|&c| c > 0);
+                hidden_range
+                    .clone()
+                    .enumerate()
+                    .map(|(i, cell)| {
+                        eng.cell_mut(cell).advance_to(selection_until);
+                        let v = eng.cell(cell).v;
+                        let score = if any_spikes {
+                            counts[i] as f32 + (v.max(0.0) * 1e-3)
+                        } else {
+                            // Subthreshold fallback: same membrane score as mute path.
+                            v
+                        };
+                        (cell, score)
+                    })
+                    .filter(|(_, v)| v.is_finite() && *v > 0.0)
+                    .collect()
+            } else {
+                // Membrane-state k-WTA: score Cell::v at decision time (preserves timing).
+                hidden_range
+                    .clone()
+                    .filter_map(|cell| {
+                        eng.cell_mut(cell).advance_to(selection_until);
+                        let v = eng.cell(cell).v;
+                        (v.is_finite() && v > 0.0).then_some((cell, v))
+                    })
+                    .collect()
+            };
+            let active_cells = if let Some(temp) = soft_wta_temp {
+                soft_k_wta(&scores, area.effective_k(), temp, soft_wta_seed ^ t0)
+            } else {
+                k_wta(&scores, area.effective_k())
+            };
+            (scores, active_cells, None)
         };
-        let active_cells = if let Some(temp) = soft_wta_temp {
-            soft_k_wta(&scores, area.effective_k(), temp, soft_wta_seed ^ t0)
-        } else {
-            k_wta(&scores, area.effective_k())
-        };
-        (scores, active_cells, selection_until)
+        (scores, active_cells, selection_until, softhebb_resp)
     };
 
     let active = active_cells.len();
@@ -2261,6 +2419,36 @@ fn run_trial(
                 counterfactual_candidates(&scores, &active_cells, winner_at, cf);
             work.cf_considered = considered;
             work.cf_deposited = learner.queue_candidate_spikes(candidates) as u64;
+        } else if let Some(resp) = softhebb_resp {
+            // SoftHebb continuous competition: non-winning units retain
+            // non-zero afferent eligibility scaled by their relative softmax
+            // responsibility (no hard muting to e = 0).
+            let max_y = resp
+                .iter()
+                .map(|&(_, y)| y)
+                .fold(0.0f32, f32::max)
+                .max(1e-6);
+            let mut losers: Vec<(CellId, f32)> = resp
+                .into_iter()
+                .filter(|(c, y)| y.is_finite() && *y > 1e-4 && !active_cells.contains(c))
+                .collect();
+            losers.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            losers.truncate(area.effective_k().saturating_mul(4).max(4));
+            let candidates: Vec<CandidateSpike> = losers
+                .into_iter()
+                .map(|(cell, y)| CandidateSpike {
+                    cell,
+                    t: winner_at,
+                    scale: (y / max_y).clamp(1e-4, 1.0),
+                })
+                .collect();
+            if !candidates.is_empty() {
+                let _ = learner.queue_candidate_spikes(candidates);
+            }
         }
     }
     let readout_until = winner_at
@@ -3969,6 +4157,7 @@ mod tests {
                 0,
                 None,
                 None,
+                None,
             );
             t_cursor = eng.time() + 20;
         }
@@ -4185,6 +4374,7 @@ mod tests {
         let cfg = Config::c1_quick();
         let report = C1Report {
             counterfactual: None,
+            softhebb_silent_fraction: None,
             config_hash: cfg.hash_string(),
             seeds: Vec::new(),
             summary: PairedSummary {
@@ -4280,6 +4470,7 @@ mod tests {
         assert_ne!(iso.hash_string(), Config::c1_default().hash_string());
         let report = C1Report {
             counterfactual: None,
+            softhebb_silent_fraction: None,
             config_hash: iso.hash_string(),
             seeds: Vec::new(),
             summary: PairedSummary {
@@ -4379,6 +4570,7 @@ mod tests {
         assert_ne!(spike.hash_string(), Config::c1_isolation().hash_string());
         let report = C1Report {
             counterfactual: None,
+            softhebb_silent_fraction: None,
             config_hash: spike.hash_string(),
             seeds: Vec::new(),
             summary: PairedSummary {
@@ -4421,6 +4613,7 @@ mod tests {
         assert_ne!(spike_s.hash_string(), "c1-118207fbc3eaba53");
         let report = C1Report {
             counterfactual: None,
+            softhebb_silent_fraction: None,
             config_hash: spike_s.hash_string(),
             seeds: Vec::new(),
             summary: PairedSummary {
@@ -4472,6 +4665,7 @@ mod tests {
 
         let report = C1Report {
             counterfactual: None,
+            softhebb_silent_fraction: None,
             config_hash: cfg.hash_string(),
             seeds: Vec::new(),
             summary: PairedSummary {
@@ -4513,6 +4707,7 @@ mod tests {
 
         let report = C1Report {
             counterfactual: None,
+            softhebb_silent_fraction: None,
             config_hash: rfb.hash_string(),
             seeds: Vec::new(),
             summary: PairedSummary {
@@ -4603,6 +4798,7 @@ mod tests {
             );
             let report = C1Report {
                 counterfactual: None,
+                softhebb_silent_fraction: None,
                 config_hash: cfg.hash_string(),
                 seeds: Vec::new(),
                 summary: PairedSummary {

@@ -28,11 +28,13 @@ fn main() -> ExitCode {
     let mut hash: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut enable_c2 = false;
+    let mut softhebb = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--quick" => quick = true,
             "--enable-c2" => enable_c2 = true,
+            "--softhebb" | "--soft-hebb" => softhebb = true,
             "--override-g2-for" => {
                 i += 1;
                 if i >= args.len() {
@@ -110,6 +112,12 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    } else if softhebb {
+        if quick {
+            C2Config::c2_softhebb_quick()
+        } else {
+            C2Config::c2_softhebb()
+        }
     } else if quick {
         C2Config::c2_quick()
     } else {
@@ -118,7 +126,7 @@ fn main() -> ExitCode {
     config.kill_gate_override = true;
 
     println!("C2 config hash: {}", config.hash_string());
-    println!("protocol version: {}", binn_lab::C2_PROTOCOL_VERSION);
+    println!("protocol version: {}", config.protocol_version());
     println!("seeds: {:?}", config.seeds());
     println!("WARNING: kill-gate override active — G2 FAIL (c1-118207fbc3eaba53) still stands");
 

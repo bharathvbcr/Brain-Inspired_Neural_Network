@@ -29,6 +29,7 @@ pub mod shd_eprop_baseline;
 pub mod shd_matched;
 pub mod shd_matched_arms;
 pub mod shd_temporal;
+pub mod softhebb;
 pub mod surrogate_lif_baseline;
 pub mod three_factor;
 
@@ -128,6 +129,7 @@ pub use shd_matched_arms::{
 pub use shd_temporal::{
     apply_temporal, OperatorInvariants, RetentionRule, TemporalAudit, TemporalCondition,
 };
+pub use softhebb::{SoftHebbConfig, SoftHebbLearner, SoftHebbStepResult};
 pub use surrogate_lif_baseline::{
     SurrogateLifReference, DEFAULT_SURROGATE_BETA, SURROGATE_LIF_REFERENCE_LABEL,
 };
