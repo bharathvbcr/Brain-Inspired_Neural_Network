@@ -35,8 +35,24 @@ pub const MIN_EVAL_SAMPLES: usize = 50;
 /// indistinguishable from predicting the majority class.
 pub const CONSTANT_PREDICTOR_EPS: f32 = 1e-4;
 
-/// z for a two-sided 95% interval.
+/// Asymptotic normal `z_{0.975}` for binomial Wilson score intervals.
+///
+/// Do **not** use `Z_95` for small-sample per-seed confidence intervals; use
+/// [`crate::stat_gate::t_crit_95`] (`df = n - 1`) or [`seed_interval_95`] instead.
 pub const Z_95: f32 = 1.96;
+
+/// Two-sided 95% Student-t confidence interval for a small-sample seed slice,
+/// clamped to `[0.0, 1.0]`.
+///
+/// Uses [`crate::stat_gate::t_crit_95`] with `df = values.len() - 1` rather
+/// than asymptotic `Z_95 = 1.96`.
+pub fn seed_interval_95(values: &[f32]) -> (f32, f32) {
+    let ci = crate::stat_gate::student_t_ci_95(values);
+    if !ci.is_finite() {
+        return (f32::NAN, f32::NAN);
+    }
+    (ci.lower_95.clamp(0.0, 1.0), ci.upper_95.clamp(0.0, 1.0))
+}
 
 /// Ways a reported accuracy can be an artifact rather than a measurement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -602,6 +618,49 @@ impl Verdict {
         }
     }
 
+    /// Evaluate paired per-seed measurements `(treatment, baseline)` through
+    /// [`crate::stat_gate::StatGate`] using exact Student-t and deterministic
+    /// paired bootstrap 95% confidence bounds.
+    ///
+    /// Returns `InvalidHarness` on invalid harness or malformed/non-finite data,
+    /// `Underpowered` when `treatment.len() < required_seeds`, and `Pass`/`Fail`
+    /// based on whether the conservative 95% lower bound clears `min_margin`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_paired(
+        treatment: &[f32],
+        baseline: &[f32],
+        direction: crate::stat_gate::ComparisonDirection,
+        min_margin: f32,
+        required_seeds: usize,
+        master_seed: u64,
+        harness_valid: bool,
+    ) -> Self {
+        let spec = crate::stat_gate::LossGateSpec {
+            name: "guards-evaluate-paired",
+            scientific_n_seeds: required_seeds,
+            direction,
+            min_margin,
+            confidence: crate::stat_gate::ConfidenceMethod::ConservativeMin {
+                draws: crate::stat_gate::DEFAULT_BOOTSTRAP_DRAWS,
+            },
+            loss_condition: crate::stat_gate::BinnLossCondition::BoundFailsMargin,
+        };
+        let outcome = crate::stat_gate::StatGate::evaluate_paired(
+            &spec,
+            treatment,
+            baseline,
+            master_seed,
+            false,
+            harness_valid,
+        );
+        match outcome.verdict {
+            crate::stat_gate::StatGateVerdict::Pass => Verdict::Pass,
+            crate::stat_gate::StatGateVerdict::Fail => Verdict::Fail,
+            crate::stat_gate::StatGateVerdict::Pilot => Verdict::Underpowered,
+            crate::stat_gate::StatGateVerdict::InvalidHarness => Verdict::InvalidHarness,
+        }
+    }
+
     /// Markdown-safe cell text.
     pub const fn label(self) -> &'static str {
         match self {
@@ -875,5 +934,71 @@ mod tests {
         p.observe_indices(&[4, 5]);
         assert_eq!(p.n_observed(), 3);
         assert_eq!(p.n_distinct_states(), 2);
+    }
+
+    #[test]
+    fn verdict_evaluate_paired_rejects_noisy_zero_effect_and_underpowered() {
+        use crate::stat_gate::ComparisonDirection;
+
+        let treatment = [0.60, 0.45, 0.70, 0.40, 0.65, 0.48, 0.62, 0.42, 0.58, 0.55];
+        let baseline = [0.50, 0.55, 0.52, 0.58, 0.50, 0.55, 0.54, 0.56, 0.55, 0.55];
+        assert_eq!(
+            Verdict::evaluate_paired(
+                &treatment,
+                &baseline,
+                ComparisonDirection::HigherIsBetter,
+                0.0,
+                10,
+                1234,
+                true
+            ),
+            Verdict::Fail
+        );
+        assert_eq!(
+            Verdict::evaluate_paired(
+                &[0.95, 0.96, 0.94],
+                &[0.50, 0.50, 0.50],
+                ComparisonDirection::HigherIsBetter,
+                0.05,
+                10,
+                1234,
+                true
+            ),
+            Verdict::Underpowered
+        );
+        assert_eq!(
+            Verdict::evaluate_paired(
+                &[0.90; 10],
+                &[0.50; 10],
+                ComparisonDirection::HigherIsBetter,
+                0.05,
+                10,
+                1234,
+                true
+            ),
+            Verdict::Pass
+        );
+        assert_eq!(
+            Verdict::evaluate_paired(
+                &[0.90; 10],
+                &[0.50; 10],
+                ComparisonDirection::HigherIsBetter,
+                0.05,
+                10,
+                1234,
+                false
+            ),
+            Verdict::InvalidHarness
+        );
+    }
+
+    #[test]
+    fn seed_interval_95_uses_student_t_wider_than_z95() {
+        let vals = [0.70f32, 0.74, 0.78];
+        let (lo, hi) = seed_interval_95(&vals);
+        let se = crate::runner::std_error(&vals);
+        let z_lo = 0.74 - Z_95 * se;
+        assert!(lo < z_lo, "Student-t df=2 interval must be wider than Z_95");
+        assert!(hi > 0.74 + Z_95 * se);
     }
 }

@@ -12,6 +12,10 @@ use binn_data::{draw_example, true_transition, CreditDepthExample};
 
 use crate::c3_config::C3Config;
 use crate::runner::mean;
+use crate::stat_gate::{
+    paired_student_t_ci_95, student_t_ci_95, ConfidenceInterval, SeedIndependence, StatGate,
+    StatGateOutcome, StatGateVerdict,
+};
 
 /// Honest label for the disclosed teacher-forced oracle reference.
 pub const C3_ORACLE_TEACHER_FORCED_REFERENCE: &str = "C3_V1_ORACLE_TEACHER_FORCED_REFERENCE";
@@ -26,6 +30,8 @@ pub struct DepthResult {
     pub mean_accuracy_local: f32,
     pub mean_accuracy_gradient: f32,
     pub variance_local: f32,
+    pub local_ci_95: ConfidenceInterval,
+    pub paired_delta_ci_95: ConfidenceInterval,
     pub seed_accuracies_local: Vec<f32>,
     pub seed_accuracies_gradient: Vec<f32>,
 }
@@ -38,10 +44,11 @@ pub struct C3Report {
     pub kill_gate_override: bool,
     pub baseline_label: &'static str,
     pub depth_results: Vec<DepthResult>,
-    /// Max depth at which local mean accuracy ≥ floor (None if never).
+    /// Max depth at which local 95% LCB ≥ floor (None if never).
     pub d_star: Option<usize>,
-    /// Max depth at which gradient reference meets the same floor.
+    /// Max depth at which gradient reference 95% LCB meets the same floor.
     pub d_star_gradient: Option<usize>,
+    pub gate_outcome: StatGateOutcome,
     pub verdict: C3Verdict,
 }
 
@@ -50,8 +57,12 @@ pub struct C3Report {
 pub enum C3Verdict {
     /// PILOT / quick schedule — not a scientific D* claim.
     Pilot,
-    /// Scientific schedule completed and D* measured (may be `None`).
+    /// Scientific schedule completed and D* measured (legacy descriptive status).
     Measured,
+    /// Scientific schedule cleared the preregistered [`LossGateSpec`] at depth >= min_depth.
+    Pass,
+    /// Scientific schedule failed the preregistered [`LossGateSpec`].
+    Fail,
 }
 
 impl C3Verdict {
@@ -59,6 +70,8 @@ impl C3Verdict {
         match self {
             Self::Pilot => "PILOT",
             Self::Measured => "MEASURED",
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
         }
     }
 }
@@ -94,11 +107,16 @@ impl C3Runner {
             }
             let mean_local = mean(&seed_local);
             let mean_grad = mean(&seed_grad);
+            let local_ci_95 = student_t_ci_95(&seed_local);
+            let paired_delta_ci_95 =
+                paired_student_t_ci_95(&seed_local, &seed_grad).unwrap_or(local_ci_95);
             depth_results.push(DepthResult {
                 depth,
                 mean_accuracy_local: mean_local,
                 mean_accuracy_gradient: mean_grad,
                 variance_local: sample_variance(&seed_local, mean_local),
+                local_ci_95,
+                paired_delta_ci_95,
                 seed_accuracies_local: seed_local,
                 seed_accuracies_gradient: seed_grad,
             });
@@ -106,19 +124,39 @@ impl C3Runner {
 
         let d_star = depth_results
             .iter()
-            .filter(|r| r.mean_accuracy_local >= config.accuracy_floor)
+            .filter(|r| {
+                r.local_ci_95.is_finite() && r.local_ci_95.lower_95 >= config.accuracy_floor
+            })
             .map(|r| r.depth)
             .max();
         let d_star_gradient = depth_results
             .iter()
-            .filter(|r| r.mean_accuracy_gradient >= config.accuracy_floor)
+            .filter(|r| {
+                let ci = student_t_ci_95(&r.seed_accuracies_gradient);
+                ci.is_finite() && ci.lower_95 >= config.accuracy_floor
+            })
             .map(|r| r.depth)
             .max();
 
-        let verdict = if config.quick || config.n_seeds < config.scientific_n_seeds {
-            C3Verdict::Pilot
-        } else {
-            C3Verdict::Measured
+        // Evaluate the preregistered LossGateSpec on the deepest depth that
+        // cleared or on max_depth (fail-closed if local never clears).
+        let eval_row = d_star
+            .and_then(|d| depth_results.iter().find(|r| r.depth == d))
+            .or_else(|| depth_results.last())
+            .expect("depth_results non-empty");
+        let is_pilot = config.quick || config.n_seeds < config.scientific_n_seeds;
+        let gate_outcome = StatGate::evaluate_sample(
+            &config.loss_gate,
+            &eval_row.seed_accuracies_local,
+            config.master_seed ^ (eval_row.depth as u64).wrapping_mul(0xC300_6A7E),
+            is_pilot,
+            true,
+        );
+
+        let verdict = match gate_outcome.verdict {
+            StatGateVerdict::Pilot => C3Verdict::Pilot,
+            StatGateVerdict::Pass => C3Verdict::Pass,
+            StatGateVerdict::Fail | StatGateVerdict::InvalidHarness => C3Verdict::Fail,
         };
 
         C3Report {
@@ -129,6 +167,7 @@ impl C3Runner {
             depth_results,
             d_star,
             d_star_gradient,
+            gate_outcome,
             verdict,
         }
     }
@@ -149,6 +188,18 @@ impl C3Runner {
         ));
         md.push_str(&format!("- quick/PILOT: {}\n", config.quick));
         md.push_str(&format!("- seeds: {}\n", config.n_seeds));
+        md.push_str(&format!(
+            "{}\n",
+            SeedIndependence::IndependentPerSeed.header_line()
+        ));
+        md.push_str(&format!(
+            "- loss gate: {}\n",
+            config.loss_gate.summary_line()
+        ));
+        md.push_str(&format!(
+            "- gate outcome: {}\n",
+            report.gate_outcome.summary_line()
+        ));
         md.push_str(&format!(
             "- depth sweep: {}..= {}\n",
             config.min_depth, config.max_depth
@@ -186,14 +237,20 @@ impl C3Runner {
         }
         md.push_str("## Accuracy versus depth\n\n");
         md.push_str(
-            "| depth | local mean | local var | oracle mean | chance |\n\
-             |---:|---:|---:|---:|---:|\n",
+            "| depth | local mean | local 95% CI | local var | oracle mean | paired Δ 95% CI | chance |\n\
+             |---:|---:|---|---:|---:|---|---:|\n",
         );
         let chance = 1.0 / config.n_states.max(1) as f32;
         for r in &report.depth_results {
             md.push_str(&format!(
-                "| {} | {:.4} | {:.6} | {:.4} | {:.4} |\n",
-                r.depth, r.mean_accuracy_local, r.variance_local, r.mean_accuracy_gradient, chance
+                "| {} | {:.4} | {} | {:.6} | {:.4} | {} | {:.4} |\n",
+                r.depth,
+                r.mean_accuracy_local,
+                r.local_ci_95.format_bounds(),
+                r.variance_local,
+                r.mean_accuracy_gradient,
+                r.paired_delta_ci_95.format_short(),
+                chance
             ));
         }
         md.push_str(

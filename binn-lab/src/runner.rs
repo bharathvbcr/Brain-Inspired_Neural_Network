@@ -457,10 +457,12 @@ impl Runner {
             plot_notes.push(format!("weights: {w_note:?}"));
         }
 
+        let use_student_t = config.protocol_version() > crate::config::C1_PROTOCOL_VERSION;
         let summary = summarize_paired(
             &seeds_out,
             config.g2_confidence_z,
             config.g2_min_reference_gap,
+            use_student_t,
         );
         let (positive_control_mean, _) = mean_var(&positive_control_acc);
         let sparsities: Vec<f32> = seeds_out.iter().map(|s| s.activity_sparsity).collect();
@@ -701,8 +703,23 @@ impl Runner {
             sum.mean_gap_closed, sum.var_gap_closed
         ));
         md.push_str(&format!(
-            "- lower confidence bound (z={:.3}, n={}): {:.4}\n",
-            config.g2_confidence_z, sum.n, sum.gap_closed_lower_95
+            "- lower confidence bound ({}={}, n={}): {:.4}\n",
+            if config.protocol_version() > crate::config::C1_PROTOCOL_VERSION {
+                "t_95"
+            } else {
+                "z"
+            },
+            if config.protocol_version() > crate::config::C1_PROTOCOL_VERSION && sum.n > 1 {
+                format!("{:.3}", crate::stat_gate::t_crit_95(sum.n - 1))
+            } else {
+                format!("{:.3}", config.g2_confidence_z)
+            },
+            sum.n,
+            sum.gap_closed_lower_95
+        ));
+        md.push_str(&format!(
+            "{}\n",
+            crate::stat_gate::SeedIndependence::IndependentPerSeed.header_line()
         ));
         md.push_str(&format!(
             "- mean |local − dense| (descriptive): {:.4}\n",
@@ -710,8 +727,11 @@ impl Runner {
         ));
         // Dual-gap harvest (reporting only; gate remains dense-local normalized).
         {
-            let (chance_mean, chance_var, chance_lcb) =
-                chance_normalized_gap_stats(&report.seeds, config.g2_confidence_z);
+            let (chance_mean, chance_var, chance_lcb) = chance_normalized_gap_stats(
+                &report.seeds,
+                config.g2_confidence_z,
+                config.protocol_version() > crate::config::C1_PROTOCOL_VERSION,
+            );
             let locals: Vec<f32> = report.seeds.iter().map(|s| s.local_assembly).collect();
             let local_min = locals.iter().copied().fold(f32::INFINITY, f32::min);
             let local_max = locals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -3046,6 +3066,7 @@ fn summarize_paired(
     seeds: &[SeedResult],
     confidence_z: f32,
     min_reference_gap: f32,
+    use_student_t: bool,
 ) -> PairedSummary {
     assert!(confidence_z.is_finite() && confidence_z >= 0.0);
     assert!(
@@ -3080,8 +3101,13 @@ fn summarize_paired(
     let (mean_dist_to_dense, _) = mean_var(&dist_dense);
     let (mean_gap_closed, var_gap_closed) = mean_var(&gap_closed);
     let n = seeds.len();
+    let crit = if use_student_t && n > 1 {
+        crate::stat_gate::t_crit_95(n - 1)
+    } else {
+        confidence_z
+    };
     let gap_closed_lower_95 = if n > 1 {
-        mean_gap_closed - confidence_z * (var_gap_closed / n as f32).sqrt()
+        mean_gap_closed - crit * (var_gap_closed / n as f32).sqrt()
     } else {
         mean_gap_closed
     };
@@ -3104,7 +3130,11 @@ fn summarize_paired(
 }
 
 /// Descriptive chance-normalized gap (reporting only; does **not** change G2).
-fn chance_normalized_gap_stats(seeds: &[SeedResult], confidence_z: f32) -> (f32, f32, f32) {
+fn chance_normalized_gap_stats(
+    seeds: &[SeedResult],
+    confidence_z: f32,
+    use_student_t: bool,
+) -> (f32, f32, f32) {
     let mut gaps = Vec::with_capacity(seeds.len());
     for s in seeds {
         let denom = s.gradient_reference - 0.5;
@@ -3117,8 +3147,13 @@ fn chance_normalized_gap_stats(seeds: &[SeedResult], confidence_z: f32) -> (f32,
     }
     let (mean, var) = mean_var(&gaps);
     let n = gaps.len();
+    let crit = if use_student_t && n > 1 {
+        crate::stat_gate::t_crit_95(n - 1)
+    } else {
+        confidence_z
+    };
     let lcb = if n > 1 {
-        mean - confidence_z * (var / n as f32).sqrt()
+        mean - crit * (var / n as f32).sqrt()
     } else {
         mean
     };
@@ -3607,7 +3642,7 @@ mod tests {
                 dense_matched: None,
             },
         ];
-        let summary = summarize_paired(&seeds, 0.0, 0.15);
+        let summary = summarize_paired(&seeds, 0.0, 0.15, false);
         // seed1: (0.75-0.50)/(1.00-0.50) = 0.5; seed2: ref gap 0 → closed 0 → mean 0.25
         assert!((summary.mean_gap_closed - 0.25).abs() < 1e-6);
         assert_eq!(summary.gap_closed_lower_95, summary.mean_gap_closed);
@@ -3626,7 +3661,7 @@ mod tests {
             dense_matched: None,
         };
         let seeds = vec![seed; 20];
-        let summary = summarize_paired(&seeds, 1.96, 0.15);
+        let summary = summarize_paired(&seeds, 1.96, 0.15, false);
         assert!(
             summary.mean_gap_closed <= 1.0 + 1e-6,
             "gap_closed must be clamped to [0, 1]"
@@ -3665,8 +3700,53 @@ mod tests {
             dense_matched: None,
         };
         let seeds = vec![seed; 20];
-        let summary = summarize_paired(&seeds, 1.96, 0.15);
+        let summary = summarize_paired(&seeds, 1.96, 0.15, false);
         assert_eq!(gate_g2(&summary, 0.5, 0.65), GateG2Verdict::Fail);
+    }
+
+    #[test]
+    fn summarize_paired_uses_student_t_when_enabled() {
+        let seeds = vec![
+            SeedResult {
+                seed: 1,
+                local_assembly: 0.70,
+                dense_local: 0.50,
+                gradient_reference: 0.90,
+                eligibility_reference: 0.60,
+                activity_sparsity: 0.015,
+                dense_activity_sparsity: 0.015,
+                dense_matched: None,
+            },
+            SeedResult {
+                seed: 2,
+                local_assembly: 0.80,
+                dense_local: 0.50,
+                gradient_reference: 0.90,
+                eligibility_reference: 0.60,
+                activity_sparsity: 0.015,
+                dense_activity_sparsity: 0.015,
+                dense_matched: None,
+            },
+            SeedResult {
+                seed: 3,
+                local_assembly: 0.90,
+                dense_local: 0.50,
+                gradient_reference: 0.90,
+                eligibility_reference: 0.60,
+                activity_sparsity: 0.015,
+                dense_activity_sparsity: 0.015,
+                dense_matched: None,
+            },
+        ];
+        let z_summary = summarize_paired(&seeds, 1.96, 0.15, false);
+        let t_summary = summarize_paired(&seeds, 1.96, 0.15, true);
+        // For n=3 (df=2), t_crit_95(2) = 4.303 > 1.96, so the Student-t lower bound is strictly lower.
+        assert!(
+            t_summary.gap_closed_lower_95 < z_summary.gap_closed_lower_95,
+            "Student-t bound ({}) must be strictly more conservative than z=1.96 ({})",
+            t_summary.gap_closed_lower_95,
+            z_summary.gap_closed_lower_95
+        );
     }
 
     #[test]
@@ -3681,7 +3761,7 @@ mod tests {
             dense_activity_sparsity: 0.015,
             dense_matched: None,
         }];
-        let summary = summarize_paired(&seeds, 0.0, 0.15);
+        let summary = summarize_paired(&seeds, 0.0, 0.15, false);
         assert!((summary.mean_gap_closed - 1.0).abs() < 1e-6);
     }
 

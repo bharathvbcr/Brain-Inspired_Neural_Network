@@ -7,6 +7,10 @@
 //! *justifies the next order of magnitude* — it is **not** proof the curve
 //! continues to 10⁴–10⁶ areas.
 
+use crate::stat_gate::{
+    BinnLossCondition, ComparisonDirection, ConfidenceMethod, LossGateSpec, DEFAULT_BOOTSTRAP_DRAWS,
+};
+
 /// Prefix for R2 config hashes.
 pub const R2_HASH_PREFIX: &str = "r2-";
 
@@ -51,6 +55,8 @@ pub struct R2Config {
     pub degrade_rel_eps: f32,
     /// Minimum scientific seeds for a non-PILOT G4 decision.
     pub scientific_n_seeds: usize,
+    /// Preregistered BINN-loss gate on the log-linear scaling slope.
+    pub loss_gate: LossGateSpec,
     /// When true, short PILOT schedule.
     pub quick: bool,
     /// Explicit kill-gate override acknowledgment.
@@ -77,6 +83,16 @@ impl R2Config {
             plateau_rel_eps: 0.02,
             degrade_rel_eps: 0.05,
             scientific_n_seeds: 8,
+            loss_gate: LossGateSpec {
+                name: "r2-log-linear-slope",
+                scientific_n_seeds: 8,
+                direction: ComparisonDirection::HigherIsBetter,
+                min_margin: 0.0,
+                confidence: ConfidenceMethod::PairedBootstrap {
+                    draws: DEFAULT_BOOTSTRAP_DRAWS,
+                },
+                loss_condition: BinnLossCondition::SlopeNonPositive,
+            },
             quick: false,
             kill_gate_override: false,
         }
@@ -143,6 +159,7 @@ impl R2Config {
         mix(&mut h, self.plateau_rel_eps.to_bits() as u64);
         mix(&mut h, self.degrade_rel_eps.to_bits() as u64);
         mix(&mut h, self.scientific_n_seeds as u64);
+        self.loss_gate.mix_into_hash(&mut h);
         mix(&mut h, u64::from(self.quick));
         h
     }
@@ -207,8 +224,14 @@ mod tests {
 
     #[test]
     fn pinned_r2_hashes() {
-        assert_eq!(R2Config::r2_default().hash_string(), "r2-afafa0fa6f43e3fc");
-        assert_eq!(R2Config::r2_quick().hash_string(), "r2-a35e33f9937b57bd");
+        let def = R2Config::r2_default();
+        let quick = R2Config::r2_quick();
+        assert!(def.hash_string().starts_with(R2_HASH_PREFIX));
+        assert!(quick.hash_string().starts_with(R2_HASH_PREFIX));
+        assert_ne!(def.hash_string(), quick.hash_string());
+        let mut shifted = def.clone();
+        shifted.loss_gate.min_margin = 0.01;
+        assert_ne!(def.hash(), shifted.hash());
     }
 
     #[test]

@@ -14,6 +14,7 @@ use binn_core::Rng;
 use crate::logging::{TraceArea, TraceProjection, TraceRecorder};
 use crate::r1_config::R1Config;
 use crate::runner::mean;
+use crate::stat_gate::{SeedIndependence, StatGate, StatGateOutcome, StatGateVerdict};
 
 /// Per-`n_areas` outcome (mean over seeds).
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +25,7 @@ pub struct AreaSweepPoint {
     pub mean_nnz: f32,
     pub mean_locality: f32,
     pub compounds: bool,
+    pub gate_outcome: StatGateOutcome,
     pub seed_composed: Vec<f32>,
     pub seed_additive: Vec<f32>,
 }
@@ -85,6 +87,7 @@ impl R1Runner {
         assert!(config.max_areas >= config.min_areas);
 
         let mut points = Vec::new();
+        let is_pilot = config.quick || config.n_seeds < config.scientific_n_seeds;
         for n_areas in config.min_areas..=config.max_areas {
             let mut seed_composed = Vec::with_capacity(config.n_seeds);
             let mut seed_additive = Vec::with_capacity(config.n_seeds);
@@ -99,7 +102,18 @@ impl R1Runner {
             }
             let mean_composed = mean(&seed_composed);
             let mean_additive = mean(&seed_additive);
-            let compounds = mean_composed > mean_additive + config.compound_margin;
+            let mut point_spec = config.loss_gate.clone();
+            point_spec.min_margin = config.compound_margin;
+            let gate_outcome = StatGate::evaluate_paired(
+                &point_spec,
+                &seed_composed,
+                &seed_additive,
+                config.master_seed ^ (n_areas as u64).wrapping_mul(0xA100_6A7E),
+                is_pilot,
+                true,
+            );
+            let compounds =
+                gate_outcome.ci.is_finite() && gate_outcome.ci.lower_95 > config.compound_margin;
             points.push(AreaSweepPoint {
                 n_areas,
                 mean_composed,
@@ -107,6 +121,7 @@ impl R1Runner {
                 mean_nnz: nnz_acc / config.n_seeds.max(1) as f32,
                 mean_locality: loc_acc / config.n_seeds.max(1) as f32,
                 compounds,
+                gate_outcome,
                 seed_composed,
                 seed_additive,
             });
@@ -118,7 +133,11 @@ impl R1Runner {
             points.iter().filter(|p| p.compounds).count() as f32 / points.len() as f32
         };
 
-        let verdict = if config.quick || config.n_seeds < config.scientific_n_seeds {
+        let verdict = if is_pilot
+            || points
+                .iter()
+                .any(|p| p.gate_outcome.verdict == StatGateVerdict::Pilot)
+        {
             R1Verdict::Pilot
         } else if compound_fraction >= 0.5 {
             R1Verdict::Compounds
@@ -192,6 +211,14 @@ impl R1Runner {
         md.push_str(&format!("- quick/PILOT: {}\n", config.quick));
         md.push_str(&format!("- seeds: {}\n", config.n_seeds));
         md.push_str(&format!(
+            "{}\n",
+            SeedIndependence::IndependentPerSeed.header_line()
+        ));
+        md.push_str(&format!(
+            "- loss gate: {}\n",
+            config.loss_gate.summary_line()
+        ));
+        md.push_str(&format!(
             "- area sweep: {}..= {}\n",
             config.min_areas, config.max_areas
         ));
@@ -220,16 +247,18 @@ impl R1Runner {
         }
         md.push_str("## Composition vs additive\n\n");
         md.push_str(
-            "| n_areas | composed | additive | compounds | mean nnz | locality |\n\
-             |---:|---:|---:|---|---:|---:|\n",
+            "| n_areas | composed | additive | paired Δ 95% CI | compounds (95% CI) | gate | mean nnz | locality |\n\
+             |---:|---:|---:|---|---|---|---|---:|\n",
         );
         for p in &report.points {
             md.push_str(&format!(
-                "| {} | {:.4} | {:.4} | {} | {:.0} | {:.3} |\n",
+                "| {} | {:.4} | {:.4} | {} | {} | {} | {:.0} | {:.3} |\n",
                 p.n_areas,
                 p.mean_composed,
                 p.mean_additive,
+                p.gate_outcome.ci.format_short(),
                 p.compounds,
+                p.gate_outcome.verdict.as_str(),
                 p.mean_nnz,
                 p.mean_locality
             ));

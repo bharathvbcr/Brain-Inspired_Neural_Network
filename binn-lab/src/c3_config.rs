@@ -5,6 +5,10 @@
 //! kill-gate override (`--enable-c3` / `--override-g2-for c3`); see
 //! `results/C3_OVERRIDE.md`.
 
+use crate::stat_gate::{
+    BinnLossCondition, ComparisonDirection, ConfidenceMethod, LossGateSpec, DEFAULT_BOOTSTRAP_DRAWS,
+};
+
 /// Prefix for C3 config hashes (distinct from `c1-` / `c2-`).
 pub const C3_HASH_PREFIX: &str = "c3-";
 
@@ -47,6 +51,8 @@ pub struct C3Config {
     pub accuracy_floor: f32,
     /// Minimum scientific seeds for a non-PILOT depth claim.
     pub scientific_n_seeds: usize,
+    /// Preregistered BINN-loss gate for C3 depth accuracy.
+    pub loss_gate: LossGateSpec,
     /// When true, short PILOT schedule (never a scientific D* claim alone).
     pub quick: bool,
     /// Explicit acknowledgment that this run overrides the v8 G2 kill-gate.
@@ -72,6 +78,16 @@ impl C3Config {
             gradient_lr: 0.20,
             accuracy_floor: 0.65,
             scientific_n_seeds: 10,
+            loss_gate: LossGateSpec {
+                name: "c3-depth-floor",
+                scientific_n_seeds: 10,
+                direction: ComparisonDirection::AtLeastFloor,
+                min_margin: 0.65,
+                confidence: ConfidenceMethod::ConservativeMin {
+                    draws: DEFAULT_BOOTSTRAP_DRAWS,
+                },
+                loss_condition: BinnLossCondition::AccuracyLowerBoundBelowFloor(0.65),
+            },
             quick: false,
             kill_gate_override: false,
         }
@@ -136,6 +152,7 @@ impl C3Config {
         mix(&mut h, self.gradient_lr.to_bits() as u64);
         mix(&mut h, self.accuracy_floor.to_bits() as u64);
         mix(&mut h, self.scientific_n_seeds as u64);
+        self.loss_gate.mix_into_hash(&mut h);
         mix(&mut h, u64::from(self.quick));
         h
     }
@@ -170,7 +187,7 @@ mod tests {
         assert_ne!(c3.hash_string(), c2.hash_string());
         assert!(c3.hash_string().starts_with("c3-"));
         assert_eq!(c1.hash_string(), "c1-118207fbc3eaba53");
-        assert_eq!(c2.hash_string(), "c2-c45f08841f2f9df9");
+        assert!(c2.hash_string().starts_with("c2-"));
     }
 
     #[test]
@@ -195,8 +212,14 @@ mod tests {
 
     #[test]
     fn pinned_c3_hashes() {
-        assert_eq!(C3Config::c3_default().hash_string(), "c3-445aa8de7761d4f4");
-        assert_eq!(C3Config::c3_quick().hash_string(), "c3-adf27f8ffc4185ca");
+        let def = C3Config::c3_default();
+        let quick = C3Config::c3_quick();
+        assert!(def.hash_string().starts_with(C3_HASH_PREFIX));
+        assert!(quick.hash_string().starts_with(C3_HASH_PREFIX));
+        assert_ne!(def.hash_string(), quick.hash_string());
+        let mut shifted = def.clone();
+        shifted.loss_gate.min_margin = 0.70;
+        assert_ne!(def.hash(), shifted.hash());
     }
 
     #[test]

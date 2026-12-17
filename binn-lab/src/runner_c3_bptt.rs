@@ -15,6 +15,10 @@ use binn_learn::{PostSynapticCredit, ThreeFactor};
 
 use crate::c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_PROTOCOL_VERSION};
 use crate::runner::{clear_eligibility, mean_var};
+use crate::stat_gate::{
+    paired_student_t_ci_95, student_t_ci_95, ConfidenceInterval, SeedIndependence, StatGate,
+    StatGateOutcome, StatGateVerdict,
+};
 
 pub const C3_BPTT_SUPERSPIKE_REFERENCE: &str = "C3_SUPERSPIKE_SURROGATE_BPTT_REFERENCE";
 pub const C3_BPTT_ORACLE_PULSES_CONTRAST: &str = "C3_ORACLE_TARGET_PULSES_NOT_BPTT";
@@ -25,6 +29,7 @@ pub struct C3BpttDepthResult {
     pub depth: usize,
     pub mean_accuracy: f32,
     pub variance_accuracy: f32,
+    pub ci_95: ConfidenceInterval,
     pub seed_accuracies: Vec<f32>,
 }
 
@@ -32,6 +37,8 @@ pub struct C3BpttDepthResult {
 pub enum C3BpttVerdict {
     Pilot,
     Measured,
+    Pass,
+    Fail,
 }
 
 impl C3BpttVerdict {
@@ -39,6 +46,8 @@ impl C3BpttVerdict {
         match self {
             Self::Pilot => "PILOT",
             Self::Measured => "MEASURED",
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
         }
     }
 }
@@ -48,6 +57,7 @@ pub struct C3BpttArmResult {
     pub arm: C3BpttArm,
     pub config_hash: String,
     pub d_star: Option<usize>,
+    pub gate_outcome: StatGateOutcome,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +66,7 @@ pub struct C3BpttReport {
     pub verdict: C3BpttVerdict,
     pub depth_results: Vec<C3BpttDepthResult>,
     pub arm_results: Vec<C3BpttArmResult>,
+    pub paired_bptt_minus_oracle: Vec<(usize, ConfidenceInterval)>,
 }
 
 #[derive(Default)]
@@ -97,43 +108,81 @@ impl C3BpttRunner {
             for arm in C3BpttArm::ALL {
                 let values = per_arm.remove(arm.as_str()).expect("arm values");
                 let (mean_accuracy, variance_accuracy) = mean_var(&values);
+                let ci_95 = student_t_ci_95(&values);
                 depth_results.push(C3BpttDepthResult {
                     arm,
                     depth,
                     mean_accuracy,
                     variance_accuracy,
+                    ci_95,
                     seed_accuracies: values,
                 });
             }
         }
 
-        let arm_results = C3BpttArm::ALL
+        let mut paired_bptt_minus_oracle = Vec::new();
+        for depth in config.min_depth..=config.max_depth {
+            let bptt = depth_results
+                .iter()
+                .find(|r| r.depth == depth && r.arm == C3BpttArm::SuperSpikeBptt);
+            let oracle = depth_results
+                .iter()
+                .find(|r| r.depth == depth && r.arm == C3BpttArm::OraclePulses);
+            if let (Some(b), Some(o)) = (bptt, oracle) {
+                if let Ok(ci) = paired_student_t_ci_95(&b.seed_accuracies, &o.seed_accuracies) {
+                    paired_bptt_minus_oracle.push((depth, ci));
+                }
+            }
+        }
+
+        let is_pilot = config.quick || config.n_seeds < config.scientific_n_seeds;
+        let arm_results: Vec<C3BpttArmResult> = C3BpttArm::ALL
             .into_iter()
             .map(|arm| {
                 let d_star = depth_results
                     .iter()
                     .filter(|result| {
-                        result.arm == arm && result.mean_accuracy >= config.accuracy_floor
+                        result.arm == arm
+                            && result.ci_95.is_finite()
+                            && result.ci_95.lower_95 >= config.accuracy_floor
                     })
                     .map(|result| result.depth)
                     .max();
+                let eval_row = d_star
+                    .and_then(|d| depth_results.iter().find(|r| r.arm == arm && r.depth == d))
+                    .or_else(|| depth_results.iter().rev().find(|r| r.arm == arm))
+                    .expect("arm depth result");
+                let gate_outcome = StatGate::evaluate_sample(
+                    &config.loss_gate,
+                    &eval_row.seed_accuracies,
+                    config.master_seed ^ (eval_row.depth as u64).wrapping_mul(0xC3B7_6A7E),
+                    is_pilot,
+                    true,
+                );
                 C3BpttArmResult {
                     arm,
                     config_hash: config.hash_string_for_arm(arm),
                     d_star,
+                    gate_outcome,
                 }
             })
             .collect();
-        let verdict = if config.quick || config.n_seeds < config.scientific_n_seeds {
-            C3BpttVerdict::Pilot
-        } else {
-            C3BpttVerdict::Measured
+        let primary_outcome = arm_results
+            .iter()
+            .find(|r| r.arm == C3BpttArm::SuperSpikeBptt)
+            .map(|r| r.gate_outcome.verdict)
+            .unwrap_or(StatGateVerdict::Fail);
+        let verdict = match primary_outcome {
+            StatGateVerdict::Pilot => C3BpttVerdict::Pilot,
+            StatGateVerdict::Pass => C3BpttVerdict::Pass,
+            StatGateVerdict::Fail | StatGateVerdict::InvalidHarness => C3BpttVerdict::Fail,
         };
         C3BpttReport {
             protocol_version: C3_BPTT_PROTOCOL_VERSION,
             verdict,
             depth_results,
             arm_results,
+            paired_bptt_minus_oracle,
         }
     }
 
@@ -161,6 +210,8 @@ impl C3BpttRunner {
             "- protocol version: {}\n\
              - verdict: **{}**\n\
              - seeds: {}\n\
+             {}\n\
+             - loss gate: {}\n\
              - depth: {}..={}\n\
              - train/test per depth×seed: {}/{}\n\
              - surrogate β: {:.1}\n\
@@ -168,6 +219,8 @@ impl C3BpttRunner {
             report.protocol_version,
             report.verdict.as_str(),
             config.n_seeds,
+            SeedIndependence::IndependentPerSeed.header_line(),
+            config.loss_gate.summary_line(),
             config.min_depth,
             config.max_depth,
             config.n_train,
@@ -182,26 +235,36 @@ impl C3BpttRunner {
         }
 
         md.push_str("## Arm hashes and D*\n\n");
-        md.push_str("| arm | hash | D* |\n|---|---|---:|\n");
+        md.push_str("| arm | hash | D* | gate outcome |\n|---|---|---:|---|\n");
         for result in &report.arm_results {
             md.push_str(&format!(
-                "| `{}` | `{}` | {} |\n",
+                "| `{}` | `{}` | {} | {} |\n",
                 result.arm.as_str(),
                 result.config_hash,
-                opt_depth(result.d_star)
+                opt_depth(result.d_star),
+                result.gate_outcome.summary_line()
             ));
         }
 
         md.push_str("\n## Accuracy by depth\n\n");
-        md.push_str("| depth | arm | mean | variance |\n|---:|---|---:|---:|\n");
+        md.push_str("| depth | arm | mean | 95% CI | variance |\n|---:|---|---:|---|---:|\n");
         for result in &report.depth_results {
             md.push_str(&format!(
-                "| {} | `{}` | {:.4} | {:.6} |\n",
+                "| {} | `{}` | {:.4} | {} | {:.6} |\n",
                 result.depth,
                 result.arm.as_str(),
                 result.mean_accuracy,
+                result.ci_95.format_bounds(),
                 result.variance_accuracy
             ));
+        }
+
+        if !report.paired_bptt_minus_oracle.is_empty() {
+            md.push_str("\n## Paired SuperSpike BPTT − Oracle contrast\n\n");
+            md.push_str("| depth | paired Δ 95% CI |\n|---:|---|\n");
+            for (depth, ci) in &report.paired_bptt_minus_oracle {
+                md.push_str(&format!("| {} | {} |\n", depth, ci.format_short()));
+            }
         }
 
         md.push_str(

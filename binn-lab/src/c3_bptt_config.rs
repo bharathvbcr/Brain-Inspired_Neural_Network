@@ -3,6 +3,10 @@
 //! Separate from frozen `c3v2-*` (oracle-pulse matched gradient is **not** BPTT).
 //! Uses prefix `c3-bptt-*` and fresh held-out seeds.
 
+use crate::stat_gate::{
+    BinnLossCondition, ComparisonDirection, ConfidenceMethod, LossGateSpec, DEFAULT_BOOTSTRAP_DRAWS,
+};
+
 pub const C3_BPTT_HASH_PREFIX: &str = "c3-bptt-";
 pub const C3_BPTT_PROTOCOL_VERSION: u64 = 1;
 
@@ -46,6 +50,7 @@ pub struct C3BpttConfig {
     pub surrogate_beta: f32,
     pub accuracy_floor: f32,
     pub scientific_n_seeds: usize,
+    pub loss_gate: LossGateSpec,
     pub quick: bool,
     pub kill_gate_override: bool,
 }
@@ -68,6 +73,16 @@ impl C3BpttConfig {
             surrogate_beta: 5.0,
             accuracy_floor: 0.65,
             scientific_n_seeds: 20,
+            loss_gate: LossGateSpec {
+                name: "c3-bptt-depth-floor",
+                scientific_n_seeds: 20,
+                direction: ComparisonDirection::AtLeastFloor,
+                min_margin: 0.65,
+                confidence: ConfidenceMethod::ConservativeMin {
+                    draws: DEFAULT_BOOTSTRAP_DRAWS,
+                },
+                loss_condition: BinnLossCondition::AccuracyLowerBoundBelowFloor(0.65),
+            },
             quick: false,
             kill_gate_override: false,
         }
@@ -125,6 +140,7 @@ impl C3BpttConfig {
         ] {
             mix(&mut h, word);
         }
+        self.loss_gate.mix_into_hash(&mut h);
         h
     }
 

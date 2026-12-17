@@ -1,6 +1,10 @@
 //! Protocol-v147 local temporal-eligibility mechanism diagnostic.
 
-use binn_lab::{mean_or_nan, temporal_order_to_dense_examples, write_report};
+use binn_lab::{
+    mean_or_nan, temporal_order_to_dense_examples, write_report, BinnLossCondition,
+    ComparisonDirection, ConfidenceMethod, LossGateSpec, SeedIndependence, StatGate,
+    StatGateVerdict, DEFAULT_BOOTSTRAP_DRAWS,
+};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -18,6 +22,7 @@ const PROTOCOL_VERSION: u64 = 147;
 const MASTER_SEED: u64 = 0x7E4A_5147_0000_0001;
 const OVERFIT_SEED: u64 = 0x7E4A_5147_0F17_0001;
 const DIAGNOSTIC_SEEDS: usize = 3;
+const SCIENTIFIC_N_SEEDS: usize = 10;
 const N_TRAIN: usize = 200;
 const N_TEST: usize = 100;
 const EPOCHS: usize = 20;
@@ -74,9 +79,23 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut out = PathBuf::from("results/temporal_eligibility_diagnostic_v147.md");
+    let mut quick = false;
+    let mut n_seeds = DIAGNOSTIC_SEEDS;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
+            "--quick" => quick = true,
+            "--seeds" => {
+                index += 1;
+                n_seeds = args
+                    .get(index)
+                    .ok_or_else(|| "--seeds requires a positive integer".to_string())?
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --seeds: {e}"))?;
+                if n_seeds == 0 {
+                    return Err("--seeds must be >= 1".into());
+                }
+            }
             "--out" => {
                 index += 1;
                 out = PathBuf::from(
@@ -85,7 +104,10 @@ fn run() -> Result<(), String> {
                 );
             }
             "-h" | "--help" => {
-                println!("Usage: temporal-eligibility-diagnostic [--out PATH]");
+                println!(
+                    "Usage: temporal-eligibility-diagnostic [--quick] [--seeds N] [--out PATH]\n\
+                     Default diagnostic schedule: {DIAGNOSTIC_SEEDS} seeds (PILOT). Scientific floor: >= {SCIENTIFIC_N_SEEDS} seeds."
+                );
                 return Ok(());
             }
             other => return Err(format!("unknown argument {other}")),
@@ -126,8 +148,8 @@ fn run() -> Result<(), String> {
         && scales_are_live(overfit_scale)
         && overfit_replay_ok;
 
-    let mut results = Vec::with_capacity(DIAGNOSTIC_SEEDS);
-    for seed_index in 0..DIAGNOSTIC_SEEDS {
+    let mut results = Vec::with_capacity(n_seeds);
+    for seed_index in 0..n_seeds {
         let seed = MASTER_SEED ^ (seed_index as u64).wrapping_mul(0x1000_00E7);
         let split = TemporalOrderSplit::generate(N_TRAIN, N_TEST, difficulty, seed)?;
         let train = temporal_order_to_dense_examples(&split.train);
@@ -177,17 +199,59 @@ fn run() -> Result<(), String> {
             && scales_are_live(result.bptt_scale)
             && result.replay
     });
-    let learns = overfit_gate
-        && all_healthy
-        && mean_rfb_test >= LEARNING_FLOOR
-        && mean_bptt_test >= BPTT_NEAR_PERFECT;
-    let stopped_at_chance = mean_rfb_test <= CHANCE_LIKE_MAX && mean_bptt_test >= BPTT_NEAR_PERFECT;
-    let verdict = if learns {
+    let rfb_test_seeds: Vec<f32> = results.iter().map(|r| r.rfb_test.accuracy).collect();
+    let bptt_test_seeds: Vec<f32> = results.iter().map(|r| r.bptt_test.accuracy).collect();
+    let is_pilot = quick || n_seeds < SCIENTIFIC_N_SEEDS;
+    let harness_valid = overfit_gate && all_healthy && mean_bptt_test >= BPTT_NEAR_PERFECT;
+
+    let floor_gate = LossGateSpec {
+        name: "temporal-elig-rfb-floor",
+        scientific_n_seeds: SCIENTIFIC_N_SEEDS,
+        direction: ComparisonDirection::AtLeastFloor,
+        min_margin: LEARNING_FLOOR,
+        confidence: ConfidenceMethod::ConservativeMin {
+            draws: DEFAULT_BOOTSTRAP_DRAWS,
+        },
+        loss_condition: BinnLossCondition::AccuracyLowerBoundBelowFloor(LEARNING_FLOOR),
+    };
+    let paired_gate = LossGateSpec {
+        name: "temporal-elig-rfb-minus-bptt",
+        scientific_n_seeds: SCIENTIFIC_N_SEEDS,
+        direction: ComparisonDirection::HigherIsBetter,
+        min_margin: -0.35,
+        confidence: ConfidenceMethod::ConservativeMin {
+            draws: DEFAULT_BOOTSTRAP_DRAWS,
+        },
+        loss_condition: BinnLossCondition::BoundFailsMargin,
+    };
+
+    let floor_outcome = StatGate::evaluate_sample(
+        &floor_gate,
+        &rfb_test_seeds,
+        MASTER_SEED ^ 0xF100_0001,
+        is_pilot,
+        harness_valid,
+    );
+    let paired_outcome = StatGate::evaluate_paired(
+        &paired_gate,
+        &rfb_test_seeds,
+        &bptt_test_seeds,
+        MASTER_SEED ^ 0x9A17_0002,
+        is_pilot,
+        harness_valid,
+    );
+
+    let learns = floor_outcome.verdict == StatGateVerdict::Pass;
+    let stopped_at_chance =
+        !is_pilot && harness_valid && floor_outcome.ci.upper_95 <= CHANCE_LIKE_MAX;
+    let verdict = if !overfit_gate || !all_healthy {
+        "INVALID_HARNESS — mechanical or replay gate failed"
+    } else if is_pilot {
+        "PILOT — diagnostic seed count below scientific floor"
+    } else if learns {
         "PASS — temporal eligibility restores matched-feedback learning"
     } else if stopped_at_chance {
         "FAIL — corrected matched feedback remains at chance; stop this design"
-    } else if !overfit_gate || !all_healthy {
-        "INVALID_HARNESS — mechanical or replay gate failed"
     } else {
         "FAIL — mechanism missed the frozen learning gate; stop and reassess"
     };
@@ -216,8 +280,11 @@ fn run() -> Result<(), String> {
          **Protocol:** v{PROTOCOL_VERSION}\n\
          **Hash:** `temporal-elig-v147-{:016x}`\n\
          **Difficulty:** `(jitter=0, distractors=4)` only\n\
-         **Schedule:** {DIAGNOSTIC_SEEDS} fresh seeds, {N_TRAIN}/{N_TEST}, \
+         **Schedule:** {n_seeds} fresh seeds (scientific floor >= {SCIENTIFIC_N_SEEDS}), {N_TRAIN}/{N_TEST}, \
          {EPOCHS} epochs, hidden={HIDDEN}, lr={LR:.3}\n\
+         {}\n\
+         **Loss gate:** {}\n\
+         **Paired contrast:** {}\n\
          **Verdict:** **{verdict}**\n\n\
          ## Mandatory pre-calibration overfit gate\n\n\
          Training accuracy {:.4}; predicted classes {}/4; majority {:.3}; \
@@ -228,13 +295,16 @@ fn run() -> Result<(), String> {
          | Seed | RFB train | RFB test | RFB classes | Majority | Hidden grad RMS | Hidden step RMS | Readout grad RMS | Readout step RMS | BPTT train | BPTT test | BPTT classes | Replay |\n\
          |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n\
          {rows}\n\
-         Means: RFB train {mean_rfb_train:.4}, RFB test {mean_rfb_test:.4}; \
-         BPTT train {mean_bptt_train:.4}, BPTT test {mean_bptt_test:.4}.\n\
-         RFB learning requires mean test >= {LEARNING_FLOOR:.2}; \
-         chance-like stop is <= {CHANCE_LIKE_MAX:.2} while BPTT >= {BPTT_NEAR_PERFECT:.2}.\n\n\
+         Means: RFB train {mean_rfb_train:.4}, RFB test {mean_rfb_test:.4} (95% CI {}); \
+         BPTT train {mean_bptt_train:.4}, BPTT test {mean_bptt_test:.4}; paired RFB−BPTT 95% CI {}.\n\
+         RFB learning requires 95% LCB >= {LEARNING_FLOOR:.2} at n >= {SCIENTIFIC_N_SEEDS}; \
+         chance-like stop is 95% UCB <= {CHANCE_LIKE_MAX:.2} while BPTT >= {BPTT_NEAR_PERFECT:.2}.\n\n\
          This is a mechanism diagnostic, not a replacement calibration. It runs \
          no optimizer sweep and no difficulty sweep. Protocols v145/v146 remain blocked.\n",
         protocol_hash(),
+        SeedIndependence::IndependentPerSeed.header_line(),
+        floor_outcome.summary_line(),
+        paired_outcome.summary_line(),
         overfit_health.accuracy,
         overfit_health.classes,
         overfit_health.majority,
@@ -245,6 +315,8 @@ fn run() -> Result<(), String> {
         yes_no(overfit_replay_ok),
         OVERFIT_FLOOR,
         yes_no(overfit_gate),
+        floor_outcome.ci.format_bounds(),
+        paired_outcome.ci.format_short(),
     );
     write_report(&out, &report)?;
     let decision = if learns {

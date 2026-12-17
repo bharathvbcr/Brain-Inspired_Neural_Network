@@ -193,7 +193,7 @@ fn main() -> ExitCode {
         }
     }
     let gap_learned_m = mean(&gap_learned);
-    let gap_learned_lcb = gap_learned_m - 1.96 * std_error(&gap_learned);
+    let gap_learned_lcb = binn_lab::student_t_lcb_95(&gap_learned);
 
     // A treatment that beats its own ceiling means the ceiling is not a ceiling.
     // 2026-08-21: `gap_exceeded_ceiling == 0` is blind to a reference that never
@@ -269,11 +269,13 @@ fn main() -> ExitCode {
         )
     };
 
+    let seed_independence = binn_lab::SeedIndependence::IndependentPerSeed.header_line();
     let summary = format!(
         "# Matched Online-FB Schedule Contrast Report\n\n\
         **Protocol Version:** {PROTOCOL_VERSION}  \n\
         **Experiment ID:** {EXPERIMENT_NAME} (historical name; **matched-only**)  \n\
         **Schedule:** {} (n={n_seeds})  \n\
+        {seed_independence}  \n\
         **Substrate:** matched dense-LIF — **not** live Engine / muted-θ / k-WTA  \n\
         **claim_axis:** exploratory matched schedule (not MUST live-transfer)  \n\
         **must_not_claim:** live k-WTA PASS; Gate G2 cleared on live C1; breaks transfer barrier  \n\n\

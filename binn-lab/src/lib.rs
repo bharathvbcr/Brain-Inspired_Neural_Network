@@ -49,6 +49,7 @@ pub mod runner_shd_cal;
 pub mod shd_cal_config;
 pub mod shd_dense;
 pub mod shd_sweep_runner;
+pub mod stat_gate;
 pub mod timestamp;
 pub mod transfer_harness;
 
@@ -202,6 +203,12 @@ pub use shd_dense::{
     load_shd_dense_examples, majority_class_rate, shd_sample_to_example,
 };
 pub use shd_sweep_runner::{ShdSweepReport, ShdSweepResult};
+pub use stat_gate::{
+    bootstrap_mean_ci, bootstrap_slope_ci, hierarchical_paired_ci, paired_bootstrap_ci,
+    paired_student_t_ci_95, student_t_ci_95, student_t_lcb_95, t_crit_95, BinnLossCondition,
+    ComparisonDirection, ConfidenceInterval, ConfidenceMethod, LossGateSpec, SeedIndependence,
+    StatGate, StatGateOutcome, StatGateVerdict, DEFAULT_BOOTSTRAP_DRAWS,
+};
 pub use transfer_harness::{
     MicroTrace, Selection, ThresholdReset, Timing, TraceMode, TransferEval, TransferModel,
     TransferPole, MICRO_TOLERANCE, TRACE_TAU_E, TRANSFER_HASH_PREFIX, TRANSFER_K,

@@ -10,7 +10,7 @@ use binn_data::{
     time_shuffle, TransferBundle, TEMPORAL_DIFFICULTIES, TEMPORAL_ORDER_CHANCE,
     TEMPORAL_ORDER_N_CLASSES, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
-use binn_lab::guards::Z_95;
+use binn_lab::stat_gate::{t_crit_95, SeedIndependence};
 use binn_lab::{
     mean_or_nan, std_error, temporal_order_to_dense_examples, temporal_order_to_shd_examples,
     MicroTrace, TransferModel, TransferPole, TRANSFER_PROTOCOL_VERSION,
@@ -264,6 +264,7 @@ fn run() -> Result<(), String> {
         "# Same-specification Rust/NumPy transfer falsifier\n\n\
          **Protocol:** v{TRANSFER_PROTOCOL_VERSION}  \n\
          **Schedule:** {}  \n\
+         {}  \n\
          **Verdict:** **{verdict}**  \n\
          **Micro-conformance:** {}  \n\
          **Byte-identical replay:** {}  \n\n\
@@ -280,6 +281,7 @@ fn run() -> Result<(), String> {
         } else {
             "10 paired seeds, 1000/500, 20 epochs"
         },
+        SeedIndependence::IndependentPerSeed.header_line(),
         yes_no(micro_conformance),
         yes_no(replay),
         matched_mean,
@@ -421,7 +423,10 @@ fn lower_95(values: &[f32]) -> f32 {
     if values.is_empty() {
         return f32::NAN;
     }
-    mean_or_nan(values) - Z_95 * std_error(values)
+    if values.len() == 1 {
+        return values[0];
+    }
+    mean_or_nan(values) - t_crit_95(values.len() - 1) * std_error(values)
 }
 
 fn read_freeze(path: &Path) -> Result<binn_data::TemporalDifficulty, String> {
@@ -481,7 +486,7 @@ mod tests {
             assert_eq!(lower_95(&[single]).to_bits(), single.to_bits());
         }
 
-        // Two or more: the longhand the fix replaced, bit for bit.
+        // Two or more: exact two-sided 95% Student-t critical value t_crit_95(n - 1).
         fn reference(values: &[f32]) -> f32 {
             let average = values.iter().sum::<f32>() / values.len() as f32;
             let variance = values
@@ -489,7 +494,7 @@ mod tests {
                 .map(|value| (value - average).powi(2))
                 .sum::<f32>()
                 / (values.len() - 1) as f32;
-            average - 1.96 * (variance / values.len() as f32).sqrt()
+            average - t_crit_95(values.len() - 1) * (variance / values.len() as f32).sqrt()
         }
         for values in [
             &[0.80f32, 0.84][..],
