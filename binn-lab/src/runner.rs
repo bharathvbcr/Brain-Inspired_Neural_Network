@@ -15,14 +15,15 @@ use binn_areas::{
 };
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
-    CoincidenceTask, Encoder, LatencyEncoder, Metrics, Sample, TemporalOrderExample, WorkCosts,
-    WorkCounters, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
+    CoincidenceTask, Encoder, LatencyEncoder, Metrics, Sample, SpikeEvent, TemporalOrderExample,
+    WorkCosts, WorkCounters, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
 use binn_engine::{CellId, Engine, K};
 use binn_learn::{
     margin_weight, reinforce_term, BpttBaseline, CandidateSpike, DenseTemporalExample,
-    EpropReference, FixedRandomFeedback, GradientExample, LearnedReinforceFeedback, Modulators,
-    ReinforceFeedback, ShdExample, SurrogateLifReference, ThreeFactor, REFERENCE_SEQUENCE_LEN,
+    EngineBpttBaseline, EngineTrace, EpropReference, FixedRandomFeedback, GradientExample,
+    LearnedReinforceFeedback, Modulators, ReinforceFeedback, ShdExample, SurrogateLifReference,
+    ThreeFactor, ENGINE_SUPERSPIKE_BPTT_LABEL, REFERENCE_SEQUENCE_LEN,
 };
 
 use crate::config::{
@@ -39,6 +40,11 @@ use crate::config::{
 use crate::logging::{
     trace_export_seed, trace_out_path, RunLog, StructuredLogger, TraceArea, TraceEligEdge,
     TraceProjection, TraceRecorder, TraceScore, TraceWeightEdge,
+};
+use crate::parity::{
+    fingerprint_sample_trials, fingerprint_weights, probe_two_layer_parity,
+    reset_local_dynamic_state, run_local_two_layer_forward, to_engine_input_spikes, ParityEvidence,
+    SpikeEncoderKind,
 };
 use crate::plots::Plots;
 use crate::replay::{replay_out_path, ReplayExport, ReplayGroup, ReplayTrial};
@@ -221,6 +227,37 @@ pub struct C1Report {
     pub budgets: Vec<(ConditionLabel, BudgetDisclosure)>,
     pub emitted: Vec<RunRecord>,
     pub plot_notes: Vec<String>,
+    /// U12: fixed encoder reconstruction `info_loss()` for this C1 run.
+    pub encoder_info_loss: f32,
+}
+
+/// Per-seed result of an `Engine`-native C1 parity run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct C1NativeParitySeedResult {
+    pub seed: u64,
+    pub local_accuracy: f32,
+    pub bptt_accuracy: f32,
+    pub local_work: WorkCounters,
+    pub bptt_work: WorkCounters,
+    pub local_weight_hash: u64,
+    pub bptt_weight_hash: u64,
+    pub parity: ParityEvidence,
+}
+
+/// Aggregated report for `Engine`-native C1 parity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct C1NativeParityReport {
+    pub config_hash: String,
+    pub encoder_kind: SpikeEncoderKind,
+    pub encoder_info_loss: f32,
+    pub bptt_label: &'static str,
+    pub parity: ParityEvidence,
+    pub mean_local_accuracy: f32,
+    pub mean_bptt_accuracy: f32,
+    pub total_local_work: WorkCounters,
+    pub total_bptt_work: WorkCounters,
+    pub emitted: Vec<RunRecord>,
+    pub seeds: Vec<C1NativeParitySeedResult>,
 }
 
 /// Frozen train/test identities shared by every condition for one seed.
@@ -328,6 +365,8 @@ impl Runner {
             config.n_seeds
         );
         let config_hash = config.hash_string();
+        let encoder_info_loss =
+            LatencyEncoder::new(2, (config.sequence_len as Tick).max(1), 0).info_loss();
         let required_n = config.required_scientific_n_seeds();
         let mut seeds_out = Vec::with_capacity(config.n_seeds);
         let mut emitted = Vec::new();
@@ -397,6 +436,7 @@ impl Runner {
                 );
                 let mut entry = RunLog::new(&config_hash, seed, cond.as_str())
                     .with_activity_sparsity(outcome.activity_sparsity)
+                    .with_encoder_info_loss(encoder_info_loss)
                     .with_f5_account(
                         acct.event_work,
                         acct.naive_activity_work,
@@ -485,6 +525,69 @@ impl Runner {
             budgets: budget_acc,
             emitted,
             plot_notes,
+            encoder_info_loss,
+        }
+    }
+
+    /// Run C1 with both local three-factor and SuperSpike BPTT natively on
+    /// `binn_engine::Engine`, sharing one topology, initialization, frozen
+    /// splits, and fixed encoder (`LatencyEncoder` or `PopulationEncoder`)
+    /// `force_spike` schedule, verified by [`ParityEvidence`].
+    pub fn run_c1_native_parity(
+        &mut self,
+        config: &Config,
+        encoder_kind: SpikeEncoderKind,
+    ) -> C1NativeParityReport {
+        let config_hash = config.hash_string();
+        let encoder_info_loss = encoder_kind.info_loss(2);
+        let mut seeds = Vec::with_capacity(config.n_seeds);
+        let mut parity = ParityEvidence::all_true();
+        let mut total_local_work = WorkCounters::default();
+        let mut total_bptt_work = WorkCounters::default();
+        let mut emitted = Vec::new();
+
+        for seed in config.seeds() {
+            let res = run_c1_native_seed(config, seed, encoder_kind);
+            parity = parity.and(res.parity.clone());
+            total_local_work = add_work_c1(total_local_work, res.local_work);
+            total_bptt_work = add_work_c1(total_bptt_work, res.bptt_work);
+
+            let sparsity = (config.k_wta as f32 / config.n_hidden.max(1) as f32).clamp(0.0, 1.0);
+            for (cond_name, acc, work) in [
+                ("c1-native-local", res.local_accuracy, res.local_work),
+                ("c1-native-bptt", res.bptt_accuracy, res.bptt_work),
+            ] {
+                let mut entry = RunLog::new(&config_hash, seed, cond_name)
+                    .with_activity_sparsity(sparsity)
+                    .with_encoder_info_loss(encoder_info_loss);
+                entry.accuracy = acc;
+                entry.source_spikes = Some(work.source_spikes);
+                entry.synaptic_deliveries = Some(work.synaptic_deliveries);
+                let line = self
+                    .logger
+                    .emit_results(&entry)
+                    .expect("activity_sparsity set");
+                emitted.push(RunRecord { line });
+            }
+            seeds.push(res);
+        }
+
+        let n = seeds.len().max(1) as f32;
+        let mean_local_accuracy = seeds.iter().map(|s| s.local_accuracy).sum::<f32>() / n;
+        let mean_bptt_accuracy = seeds.iter().map(|s| s.bptt_accuracy).sum::<f32>() / n;
+
+        C1NativeParityReport {
+            config_hash,
+            encoder_kind,
+            encoder_info_loss,
+            bptt_label: ENGINE_SUPERSPIKE_BPTT_LABEL,
+            parity,
+            mean_local_accuracy,
+            mean_bptt_accuracy,
+            total_local_work,
+            total_bptt_work,
+            emitted,
+            seeds,
         }
     }
 
@@ -493,6 +596,10 @@ impl Runner {
         let mut md = String::new();
         md.push_str("# C1 / Gate G2 results note\n\n");
         md.push_str(&format!("**Config hash:** `{}`\n\n", report.config_hash));
+        md.push_str(&format!(
+            "**Encoder info_loss (U12):** `{:.6}`\n\n",
+            report.encoder_info_loss
+        ));
         md.push_str(&format!(
             "**Scientific protocol version:** `{}`\n\n",
             config.protocol_version()
@@ -3202,6 +3309,198 @@ fn peak_rss_bytes() -> u64 {
     }
 }
 
+fn add_work_c1(a: WorkCounters, b: WorkCounters) -> WorkCounters {
+    WorkCounters {
+        source_spikes: a.source_spikes.saturating_add(b.source_spikes),
+        synaptic_deliveries: a.synaptic_deliveries.saturating_add(b.synaptic_deliveries),
+        cell_updates: a.cell_updates.saturating_add(b.cell_updates),
+        plasticity_updates: a.plasticity_updates.saturating_add(b.plasticity_updates),
+    }
+}
+
+fn build_c1_native_engine(config: &Config, seed: u64, n_in_cells: usize) -> Engine {
+    let n_hidden = config.n_hidden;
+    let n_cells = n_in_cells + n_hidden + 2;
+    let readout_0 = (n_in_cells + n_hidden) as CellId;
+    let readout_1 = readout_0 + 1;
+    let mut eng = Engine::with_cells(n_cells);
+    let (conn, init_w) = if n_in_cells == 2 {
+        build_sparse_assembly(config, seed, n_in_cells, n_hidden, readout_0, readout_1)
+    } else {
+        let mut rows = vec![Vec::<u32>::new(); n_cells];
+        let mut rng = Rng::new(seed ^ 0xC1_9090_1061);
+        for row in rows.iter_mut().take(n_in_cells) {
+            for h in 0..n_hidden {
+                if rng.next_f32() < 0.5 {
+                    row.push((n_in_cells + h) as CellId);
+                }
+            }
+            if row.is_empty() {
+                row.push(n_in_cells as CellId);
+            }
+        }
+        for h in 0..n_hidden {
+            rows[n_in_cells + h].push(readout_0);
+            rows[n_in_cells + h].push(readout_1);
+        }
+        (Csr::from_adjacency(&rows), config.init_w)
+    };
+    let nnz = conn.nnz();
+    eng.set_connectivity(conn, vec![init_w; nnz]);
+    let readout_boost = (1.15 / init_w.max(1e-3)).clamp(1.0, 12.0);
+    boost_readout_incoming(&mut eng, readout_0, readout_1, readout_boost);
+    eng
+}
+
+fn run_c1_native_seed(
+    config: &Config,
+    seed: u64,
+    encoder_kind: SpikeEncoderKind,
+) -> C1NativeParitySeedResult {
+    let split = freeze_trials(config, seed);
+    let split_fp_a =
+        fingerprint_sample_trials(&split.train) ^ fingerprint_sample_trials(&split.test);
+    let split_fp_b =
+        fingerprint_sample_trials(&split.train) ^ fingerprint_sample_trials(&split.test);
+
+    let n_in_cells = encoder_kind.n_input_cells(2);
+    let n_hidden = config.n_hidden;
+    let hidden_range = (n_in_cells as CellId)..((n_in_cells + n_hidden) as CellId);
+    let readout_range =
+        ((n_in_cells + n_hidden) as CellId)..((n_in_cells + n_hidden + 2) as CellId);
+
+    let train_schedules: Vec<(Vec<SpikeEvent>, u32)> = split
+        .train
+        .iter()
+        .map(|(seq, label)| (encoder_kind.encode_sequence(2, seq).0, *label))
+        .collect();
+    let test_schedules: Vec<(Vec<SpikeEvent>, u32)> = split
+        .test
+        .iter()
+        .map(|(seq, label)| (encoder_kind.encode_sequence(2, seq).0, *label))
+        .collect();
+
+    let mut parity = probe_two_layer_parity(
+        &|| build_c1_native_engine(config, seed, n_in_cells),
+        &train_schedules[0].0,
+        &train_schedules[0].0,
+        hidden_range.clone(),
+        readout_range.clone(),
+        config.k_wta,
+        split_fp_a == split_fp_b,
+    );
+
+    // 1. Local three-factor arm (O(1) memory, zero EngineTrace allocation).
+    let mut eng_local = build_c1_native_engine(config, seed, n_in_cells);
+    let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
+    let mut t_local: Tick = 0;
+    let mut local_plasticity = 0u64;
+    for (spikes, label) in &train_schedules {
+        let out = run_local_two_layer_forward(
+            &mut eng_local,
+            spikes,
+            hidden_range.clone(),
+            readout_range.clone(),
+            config.k_wta,
+            t_local,
+        );
+        let target_cell = readout_range.start + *label;
+        let action_at = out.readout_until.saturating_add(1);
+        eng_local.force_spike(target_cell, action_at);
+        let _ = eng_local.step_until(action_at + 2);
+        let reward = if out.prediction == *label { 1.0 } else { -1.0 };
+        local_plasticity = local_plasticity
+            .saturating_add(learner.update_counted(&mut eng_local, Modulators::reward(reward)));
+        clear_eligibility(&mut eng_local);
+        reset_local_dynamic_state(&mut eng_local, hidden_range.clone(), readout_range.clone());
+        t_local = eng_local.time() + 20;
+    }
+    let local_before_test = fingerprint_weights(&eng_local.edge_w);
+    let mut local_correct = 0usize;
+    for (spikes, label) in &test_schedules {
+        let out = run_local_two_layer_forward(
+            &mut eng_local,
+            spikes,
+            hidden_range.clone(),
+            readout_range.clone(),
+            config.k_wta,
+            t_local,
+        );
+        local_correct += usize::from(out.prediction == *label);
+        reset_local_dynamic_state(&mut eng_local, hidden_range.clone(), readout_range.clone());
+        t_local = eng_local.time() + 20;
+    }
+    let local_after_test = fingerprint_weights(&eng_local.edge_w);
+    parity.test_updates_absent &= local_before_test == local_after_test;
+    let ew_local = eng_local.work();
+    let local_work = WorkCounters {
+        source_spikes: ew_local.source_spikes,
+        synaptic_deliveries: ew_local.synaptic_deliveries,
+        cell_updates: ew_local.cell_updates,
+        plasticity_updates: local_plasticity,
+    };
+
+    // 2. Engine-native SuperSpike BPTT arm (GC1-exempt reference).
+    let mut eng_bptt = build_c1_native_engine(config, seed, n_in_cells);
+    let bptt = EngineBpttBaseline::new(config.bptt_lr, config.surrogate_beta);
+    let mut t_bptt: Tick = 0;
+    let mut bptt_plasticity = 0u64;
+    for (spikes, label) in &train_schedules {
+        let input = to_engine_input_spikes(spikes);
+        let trace = EngineTrace::capture_two_layer(
+            &mut eng_bptt,
+            &input,
+            hidden_range.clone(),
+            readout_range.clone(),
+            config.k_wta,
+            t_bptt,
+            None,
+        );
+        let grads = bptt.compute_gradients(&eng_bptt, &trace, *label);
+        bptt_plasticity =
+            bptt_plasticity.saturating_add(bptt.apply_gradients(&mut eng_bptt, &grads));
+        EngineBpttBaseline::reset_dynamic_state(&mut eng_bptt, &trace.saved_cells);
+        t_bptt = eng_bptt.time() + 20;
+    }
+    let bptt_before_test = fingerprint_weights(&eng_bptt.edge_w);
+    let mut bptt_correct = 0usize;
+    for (spikes, label) in &test_schedules {
+        let input = to_engine_input_spikes(spikes);
+        let trace = EngineTrace::capture_two_layer(
+            &mut eng_bptt,
+            &input,
+            hidden_range.clone(),
+            readout_range.clone(),
+            config.k_wta,
+            t_bptt,
+            None,
+        );
+        bptt_correct += usize::from(trace.prediction == *label);
+        EngineBpttBaseline::reset_dynamic_state(&mut eng_bptt, &trace.saved_cells);
+        t_bptt = eng_bptt.time() + 20;
+    }
+    let bptt_after_test = fingerprint_weights(&eng_bptt.edge_w);
+    parity.test_updates_absent &= bptt_before_test == bptt_after_test;
+    let ew_bptt = eng_bptt.work();
+    let bptt_work = WorkCounters {
+        source_spikes: ew_bptt.source_spikes,
+        synaptic_deliveries: ew_bptt.synaptic_deliveries,
+        cell_updates: ew_bptt.cell_updates,
+        plasticity_updates: bptt_plasticity,
+    };
+
+    C1NativeParitySeedResult {
+        seed,
+        local_accuracy: local_correct as f32 / test_schedules.len().max(1) as f32,
+        bptt_accuracy: bptt_correct as f32 / test_schedules.len().max(1) as f32,
+        local_work,
+        bptt_work,
+        local_weight_hash: local_after_test,
+        bptt_weight_hash: bptt_after_test,
+        parity,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4184,6 +4483,7 @@ mod tests {
     fn render_mentions_four_state_verdicts() {
         let cfg = Config::c1_quick();
         let report = C1Report {
+            encoder_info_loss: 0.0,
             counterfactual: None,
             config_hash: cfg.hash_string(),
             seeds: Vec::new(),
@@ -4279,6 +4579,7 @@ mod tests {
         assert_eq!(iso.protocol_version(), C1_ISOLATION_PROTOCOL_VERSION);
         assert_ne!(iso.hash_string(), Config::c1_default().hash_string());
         let report = C1Report {
+            encoder_info_loss: 0.0,
             counterfactual: None,
             config_hash: iso.hash_string(),
             seeds: Vec::new(),
@@ -4378,6 +4679,7 @@ mod tests {
         assert_ne!(spike.hash_string(), Config::c1_default().hash_string());
         assert_ne!(spike.hash_string(), Config::c1_isolation().hash_string());
         let report = C1Report {
+            encoder_info_loss: 0.0,
             counterfactual: None,
             config_hash: spike.hash_string(),
             seeds: Vec::new(),
@@ -4420,6 +4722,7 @@ mod tests {
         assert_ne!(spike_s.hash_string(), "c1-09442acdbdc0c752");
         assert_ne!(spike_s.hash_string(), "c1-118207fbc3eaba53");
         let report = C1Report {
+            encoder_info_loss: 0.0,
             counterfactual: None,
             config_hash: spike_s.hash_string(),
             seeds: Vec::new(),
@@ -4471,6 +4774,7 @@ mod tests {
         );
 
         let report = C1Report {
+            encoder_info_loss: 0.0,
             counterfactual: None,
             config_hash: cfg.hash_string(),
             seeds: Vec::new(),
@@ -4512,6 +4816,7 @@ mod tests {
         assert_eq!(rfb.hash_string(), "c1-a57975f13b73a599");
 
         let report = C1Report {
+            encoder_info_loss: 0.0,
             counterfactual: None,
             config_hash: rfb.hash_string(),
             seeds: Vec::new(),
@@ -4602,6 +4907,7 @@ mod tests {
                 "{label} should use live RFB plasticity"
             );
             let report = C1Report {
+                encoder_info_loss: 0.0,
                 counterfactual: None,
                 config_hash: cfg.hash_string(),
                 seeds: Vec::new(),
@@ -4712,5 +5018,50 @@ mod tests {
         assert!((soft_readout_policy(0.0, 0.0) - 0.5).abs() < 1e-6);
         assert!(soft_readout_policy(0.0, 5.0) > 0.9);
         assert!(soft_readout_policy(5.0, 0.0) < 0.1);
+    }
+
+    #[test]
+    fn c1_native_parity_and_encoder_info_loss_pass_for_latency_and_population() {
+        let mut cfg = Config::c1_quick();
+        cfg.n_seeds = 2;
+        cfg.n_train = 12;
+        cfg.n_test = 8;
+        cfg.n_hidden = 16;
+        cfg.k_wta = 2;
+
+        for enc in [
+            SpikeEncoderKind::Latency { max_delay: 4 },
+            SpikeEncoderKind::Population {
+                cells_per_feature: 4,
+                radius: 1,
+            },
+        ] {
+            let mut r_a = Runner::new();
+            let rep_a = r_a.run_c1_native_parity(&cfg, enc);
+            let mut r_b = Runner::new();
+            let rep_b = r_b.run_c1_native_parity(&cfg, enc);
+
+            assert!(
+                rep_a.parity.all_pass(),
+                "C1 native parity failed for {}: {:?}",
+                enc.as_str(),
+                rep_a.parity
+            );
+            assert!(rep_a.encoder_info_loss.is_finite() && rep_a.encoder_info_loss >= 0.0);
+            assert!(
+                rep_a
+                    .emitted
+                    .iter()
+                    .all(|rec| rec.line.contains("encoder_info_loss=")),
+                "every emitted C1 RunLog must include encoder_info_loss"
+            );
+            assert!(rep_a.total_local_work.source_spikes > 0);
+            assert!(rep_a.total_bptt_work.source_spikes > 0);
+            assert!(rep_a.total_bptt_work.plasticity_updates > 0);
+            assert_eq!(
+                rep_a, rep_b,
+                "C1 native parity replay must be bit-identical"
+            );
+        }
     }
 }

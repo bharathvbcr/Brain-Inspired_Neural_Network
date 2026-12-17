@@ -9,6 +9,7 @@ pub mod consolidation;
 pub mod contrastive;
 pub mod credit;
 pub mod eligibility;
+pub mod engine_bptt_baseline;
 pub mod eprop_baseline;
 pub mod input_rate_control;
 pub mod matched_deep_gradient;
@@ -54,6 +55,11 @@ pub use credit::{
 pub use eligibility::{
     decay, stdp, stdp_surrogate, DualEligibility, Eligibility, PlateauGatedEligibility,
     SurrogateEligibility,
+};
+pub use engine_bptt_baseline::{
+    cell_impulse_kernel, superspike_activation, superspike_derivative, EngineBpttBaseline,
+    EngineBpttConfig, EngineInputSpike, EngineTickSnapshot, EngineTrace,
+    DEFAULT_ENGINE_SURROGATE_BETA, DEFAULT_ENGINE_WEIGHT_CLIP, ENGINE_SUPERSPIKE_BPTT_LABEL,
 };
 pub use eprop_baseline::{EpropReference, DEFAULT_EPROP_BETA, EPROP_REFERENCE_LABEL};
 pub use input_rate_control::{

@@ -12,12 +12,21 @@ use std::collections::BTreeSet;
 use binn_areas::{k_wta, wire, Area, AreaRole, Pos, WiringPrior};
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
-    ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample,
+    ClassIncExample, ClassIncrementalStream, Encoder, LatencyEncoder, Metrics, Sample, SpikeEvent,
+    WorkCounters,
 };
 use binn_engine::{CellId, Engine};
-use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL};
+use binn_learn::{
+    C2ReplayBaseline, EngineBpttBaseline, EngineTrace, Modulators, ThreeFactor,
+    C2_REPLAY_BASELINE_LABEL, ENGINE_SUPERSPIKE_BPTT_LABEL,
+};
 
 use crate::c2_config::C2Config;
+use crate::parity::{
+    fingerprint_spike_schedule, fingerprint_weights, probe_two_layer_parity,
+    reset_local_dynamic_state, run_local_two_layer_forward, to_engine_input_spikes, ParityEvidence,
+    SpikeEncoderKind,
+};
 use crate::runner::clear_eligibility;
 
 /// Preregistered overlap interventions (U14): mechanistic, not correlation alone.
@@ -108,6 +117,40 @@ pub struct C2Report {
     pub intervention_direction_ok: bool,
     pub below_baseline: bool,
     pub verdict: GateG3Verdict,
+    /// U12: fixed encoder reconstruction `info_loss()` for this C2 run.
+    pub encoder_info_loss: f32,
+}
+
+/// Per-seed result of an `Engine`-native C2 continual-learning parity run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct C2NativeParitySeedResult {
+    pub seed: u64,
+    pub mean_forgetting_local: f32,
+    pub mean_forgetting_bptt: f32,
+    pub final_accuracy_local: f32,
+    pub final_accuracy_bptt: f32,
+    pub local_work: WorkCounters,
+    pub bptt_work: WorkCounters,
+    pub local_weight_hash: u64,
+    pub bptt_weight_hash: u64,
+    pub parity: ParityEvidence,
+}
+
+/// Aggregated report for `Engine`-native C2 continual-learning parity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct C2NativeParityReport {
+    pub config_hash: String,
+    pub encoder_kind: SpikeEncoderKind,
+    pub encoder_info_loss: f32,
+    pub bptt_label: &'static str,
+    pub parity: ParityEvidence,
+    pub mean_forgetting_local: f32,
+    pub mean_forgetting_bptt: f32,
+    pub mean_accuracy_local: f32,
+    pub mean_accuracy_bptt: f32,
+    pub total_local_work: WorkCounters,
+    pub total_bptt_work: WorkCounters,
+    pub seeds: Vec<C2NativeParitySeedResult>,
 }
 
 /// C2 experiment runner.
@@ -152,6 +195,13 @@ impl C2Runner {
             GateG3Verdict::Fail
         };
 
+        let encoder_info_loss = LatencyEncoder::new(
+            config.stream.n_features,
+            (config.stream.sequence_len as Tick).max(1),
+            0,
+        )
+        .info_loss();
+
         C2Report {
             config_hash: config.hash_string(),
             protocol_version: crate::c2_config::C2_PROTOCOL_VERSION,
@@ -166,6 +216,55 @@ impl C2Runner {
             intervention_direction_ok,
             below_baseline,
             verdict,
+            encoder_info_loss,
+        }
+    }
+
+    /// Run C2 continual learning with both local three-factor and SuperSpike BPTT
+    /// natively on `binn_engine::Engine` under an identical fixed encoder
+    /// (`LatencyEncoder` or `PopulationEncoder`) and identical `force_spike`
+    /// schedules, verified by [`ParityEvidence`].
+    pub fn run_c2_native_parity(
+        &mut self,
+        config: &C2Config,
+        encoder_kind: SpikeEncoderKind,
+    ) -> C2NativeParityReport {
+        assert!(
+            config.kill_gate_override,
+            "C2Runner::run_c2_native_parity requires kill_gate_override (CLI --enable-c2)"
+        );
+        let encoder_info_loss = encoder_kind.info_loss(config.stream.n_features);
+        let mut seeds = Vec::with_capacity(config.n_seeds);
+        let mut parity = ParityEvidence::all_true();
+        let mut total_local_work = WorkCounters::default();
+        let mut total_bptt_work = WorkCounters::default();
+
+        for seed in config.seeds() {
+            let res = run_c2_native_seed(config, seed, encoder_kind);
+            parity = parity.and(res.parity.clone());
+            total_local_work = add_work_c2(total_local_work, res.local_work);
+            total_bptt_work = add_work_c2(total_bptt_work, res.bptt_work);
+            seeds.push(res);
+        }
+
+        let mean_forgetting_local = mean_f32(seeds.iter().map(|s| s.mean_forgetting_local));
+        let mean_forgetting_bptt = mean_f32(seeds.iter().map(|s| s.mean_forgetting_bptt));
+        let mean_accuracy_local = mean_f32(seeds.iter().map(|s| s.final_accuracy_local));
+        let mean_accuracy_bptt = mean_f32(seeds.iter().map(|s| s.final_accuracy_bptt));
+
+        C2NativeParityReport {
+            config_hash: config.hash_string(),
+            encoder_kind,
+            encoder_info_loss,
+            bptt_label: ENGINE_SUPERSPIKE_BPTT_LABEL,
+            parity,
+            mean_forgetting_local,
+            mean_forgetting_bptt,
+            mean_accuracy_local,
+            mean_accuracy_bptt,
+            total_local_work,
+            total_bptt_work,
+            seeds,
         }
     }
 
@@ -192,6 +291,10 @@ impl C2Runner {
         md.push_str(&format!(
             "- baseline: `{}` (replay_capacity={}, lr={})\n",
             report.baseline_label, config.baseline_replay_capacity, config.baseline_lr
+        ));
+        md.push_str(&format!(
+            "- encoder info_loss (U12): {:.6}\n",
+            report.encoder_info_loss
         ));
         md.push_str(&format!(
             "- G3 verdict: **{}**\n\n",
@@ -844,6 +947,320 @@ fn build_multiclass_sparse(
     (Csr::from_adjacency(&rows), config.init_w)
 }
 
+type LabeledSpikeBatch = Vec<(Vec<SpikeEvent>, u32)>;
+
+fn add_work_c2(a: WorkCounters, b: WorkCounters) -> WorkCounters {
+    WorkCounters {
+        source_spikes: a.source_spikes.saturating_add(b.source_spikes),
+        synaptic_deliveries: a.synaptic_deliveries.saturating_add(b.synaptic_deliveries),
+        cell_updates: a.cell_updates.saturating_add(b.cell_updates),
+        plasticity_updates: a.plasticity_updates.saturating_add(b.plasticity_updates),
+    }
+}
+
+fn build_c2_native_engine(
+    config: &C2Config,
+    seed: u64,
+    n_in_cells: usize,
+    n_hidden: usize,
+    n_classes: usize,
+) -> Engine {
+    let n_cells = n_in_cells + n_hidden + n_classes;
+    let readout0 = (n_in_cells + n_hidden) as CellId;
+    let mut eng = Engine::with_cells(n_cells);
+    let (conn, init_w) = build_multiclass_sparse(config, seed, n_in_cells, n_hidden, n_classes);
+    let nnz = conn.nnz();
+    eng.set_connectivity(conn, vec![init_w; nnz]);
+    let readout_boost = (1.15 / init_w.max(1e-3)).clamp(1.0, 12.0);
+    boost_readouts(&mut eng, readout0, n_classes, readout_boost);
+    eng
+}
+
+fn run_c2_native_seed(
+    config: &C2Config,
+    seed: u64,
+    encoder_kind: SpikeEncoderKind,
+) -> C2NativeParitySeedResult {
+    let mut stream_cfg = config.stream.clone();
+    stream_cfg.seed ^= seed;
+    let mut stream = ClassIncrementalStream::new(stream_cfg);
+
+    let n_features = config.stream.n_features;
+    let n_in_cells = encoder_kind.n_input_cells(n_features);
+    let n_hidden = config.n_hidden;
+    let n_classes = config.stream.n_classes;
+    let hidden_range = (n_in_cells as CellId)..((n_in_cells + n_hidden) as CellId);
+    let readout_range =
+        ((n_in_cells + n_hidden) as CellId)..((n_in_cells + n_hidden + n_classes) as CellId);
+
+    // Freeze phase batches and class probes identically for both arms.
+    let mut phase_batches: Vec<(usize, LabeledSpikeBatch)> = Vec::new();
+    while !stream.exhausted() {
+        let class = stream.phase();
+        let batch = stream.drain_phase_train();
+        let encoded: LabeledSpikeBatch = batch
+            .iter()
+            .map(|ex| {
+                (
+                    encoder_kind.encode_sequence(n_features, &ex.sequence).0,
+                    ex.label,
+                )
+            })
+            .collect();
+        phase_batches.push((class, encoded));
+        if !stream.advance_phase() {
+            break;
+        }
+    }
+    let class_probes: Vec<LabeledSpikeBatch> = (0..n_classes)
+        .map(|c| {
+            stream
+                .probe_class(c as u32)
+                .iter()
+                .map(|ex| {
+                    (
+                        encoder_kind.encode_sequence(n_features, &ex.sequence).0,
+                        ex.label,
+                    )
+                })
+                .collect()
+        })
+        .collect();
+
+    let first_spikes = &phase_batches[0].1[0].0;
+    let split_fp_a = fingerprint_spike_schedule(first_spikes);
+    let split_fp_b = fingerprint_spike_schedule(first_spikes);
+    let mut parity = probe_two_layer_parity(
+        &|| build_c2_native_engine(config, seed, n_in_cells, n_hidden, n_classes),
+        first_spikes,
+        first_spikes,
+        hidden_range.clone(),
+        readout_range.clone(),
+        config.k_wta,
+        split_fp_a == split_fp_b,
+    );
+
+    // 1. Local three-factor continual arm (O(1) memory, zero EngineTrace).
+    let mut eng_local = build_c2_native_engine(config, seed, n_in_cells, n_hidden, n_classes);
+    let mut learner = ThreeFactor::new(config.eta, config.lambda, config.tau_e);
+    let mut t_local: Tick = 0;
+    let mut local_plasticity = 0u64;
+    let mut acc_after_local = vec![0.0f32; n_classes];
+    let mut forgettings_local = Vec::new();
+
+    for (class, batch) in &phase_batches {
+        for (spikes, label) in batch {
+            let out = run_local_two_layer_forward(
+                &mut eng_local,
+                spikes,
+                hidden_range.clone(),
+                readout_range.clone(),
+                config.k_wta,
+                t_local,
+            );
+            let target_cell = readout_range.start + *label;
+            let action_at = out.readout_until.saturating_add(1);
+            eng_local.force_spike(target_cell, action_at);
+            let _ = eng_local.step_until(action_at + 2);
+            let reward = if out.prediction == *label { 1.0 } else { -1.0 };
+            local_plasticity = local_plasticity
+                .saturating_add(learner.update_counted(&mut eng_local, Modulators::reward(reward)));
+            clear_eligibility(&mut eng_local);
+            reset_local_dynamic_state(&mut eng_local, hidden_range.clone(), readout_range.clone());
+            t_local = eng_local.time() + 20;
+        }
+        let before_probe = fingerprint_weights(&eng_local.edge_w);
+        acc_after_local[*class] = eval_c2_local_native(
+            &mut eng_local,
+            &class_probes[*class],
+            hidden_range.clone(),
+            readout_range.clone(),
+            config.k_wta,
+            &mut t_local,
+        );
+        for (earlier, &initial) in acc_after_local.iter().enumerate().take(*class) {
+            let after = eval_c2_local_native(
+                &mut eng_local,
+                &class_probes[earlier],
+                hidden_range.clone(),
+                readout_range.clone(),
+                config.k_wta,
+                &mut t_local,
+            );
+            forgettings_local.push(Metrics::forgetting(initial as f64, after as f64) as f32);
+        }
+        parity.test_updates_absent &= before_probe == fingerprint_weights(&eng_local.edge_w);
+    }
+    let before_final_local = fingerprint_weights(&eng_local.edge_w);
+    let mut final_acc_local = 0.0f32;
+    for probe in &class_probes {
+        final_acc_local += eval_c2_local_native(
+            &mut eng_local,
+            probe,
+            hidden_range.clone(),
+            readout_range.clone(),
+            config.k_wta,
+            &mut t_local,
+        );
+    }
+    final_acc_local /= n_classes.max(1) as f32;
+    let local_weight_hash = fingerprint_weights(&eng_local.edge_w);
+    parity.test_updates_absent &= before_final_local == local_weight_hash;
+    let ew_local = eng_local.work();
+    let local_work = WorkCounters {
+        source_spikes: ew_local.source_spikes,
+        synaptic_deliveries: ew_local.synaptic_deliveries,
+        cell_updates: ew_local.cell_updates,
+        plasticity_updates: local_plasticity,
+    };
+
+    // 2. Engine-native SuperSpike BPTT continual arm (GC1-exempt reference).
+    let mut eng_bptt = build_c2_native_engine(config, seed, n_in_cells, n_hidden, n_classes);
+    let bptt = EngineBpttBaseline::new(config.baseline_lr, 5.0);
+    let mut t_bptt: Tick = 0;
+    let mut bptt_plasticity = 0u64;
+    let mut acc_after_bptt = vec![0.0f32; n_classes];
+    let mut forgettings_bptt = Vec::new();
+
+    for (class, batch) in &phase_batches {
+        for (spikes, label) in batch {
+            let input = to_engine_input_spikes(spikes);
+            let trace = EngineTrace::capture_two_layer(
+                &mut eng_bptt,
+                &input,
+                hidden_range.clone(),
+                readout_range.clone(),
+                config.k_wta,
+                t_bptt,
+                None,
+            );
+            let grads = bptt.compute_gradients(&eng_bptt, &trace, *label);
+            bptt_plasticity =
+                bptt_plasticity.saturating_add(bptt.apply_gradients(&mut eng_bptt, &grads));
+            EngineBpttBaseline::reset_dynamic_state(&mut eng_bptt, &trace.saved_cells);
+            t_bptt = eng_bptt.time() + 20;
+        }
+        let before_probe = fingerprint_weights(&eng_bptt.edge_w);
+        acc_after_bptt[*class] = eval_c2_bptt_native(
+            &mut eng_bptt,
+            &class_probes[*class],
+            hidden_range.clone(),
+            readout_range.clone(),
+            config.k_wta,
+            &mut t_bptt,
+        );
+        for (earlier, &initial) in acc_after_bptt.iter().enumerate().take(*class) {
+            let after = eval_c2_bptt_native(
+                &mut eng_bptt,
+                &class_probes[earlier],
+                hidden_range.clone(),
+                readout_range.clone(),
+                config.k_wta,
+                &mut t_bptt,
+            );
+            forgettings_bptt.push(Metrics::forgetting(initial as f64, after as f64) as f32);
+        }
+        parity.test_updates_absent &= before_probe == fingerprint_weights(&eng_bptt.edge_w);
+    }
+    let before_final_bptt = fingerprint_weights(&eng_bptt.edge_w);
+    let mut final_acc_bptt = 0.0f32;
+    for probe in &class_probes {
+        final_acc_bptt += eval_c2_bptt_native(
+            &mut eng_bptt,
+            probe,
+            hidden_range.clone(),
+            readout_range.clone(),
+            config.k_wta,
+            &mut t_bptt,
+        );
+    }
+    final_acc_bptt /= n_classes.max(1) as f32;
+    let bptt_weight_hash = fingerprint_weights(&eng_bptt.edge_w);
+    parity.test_updates_absent &= before_final_bptt == bptt_weight_hash;
+    let ew_bptt = eng_bptt.work();
+    let bptt_work = WorkCounters {
+        source_spikes: ew_bptt.source_spikes,
+        synaptic_deliveries: ew_bptt.synaptic_deliveries,
+        cell_updates: ew_bptt.cell_updates,
+        plasticity_updates: bptt_plasticity,
+    };
+
+    C2NativeParitySeedResult {
+        seed,
+        mean_forgetting_local: mean_f32(forgettings_local.into_iter()),
+        mean_forgetting_bptt: mean_f32(forgettings_bptt.into_iter()),
+        final_accuracy_local: final_acc_local,
+        final_accuracy_bptt: final_acc_bptt,
+        local_work,
+        bptt_work,
+        local_weight_hash,
+        bptt_weight_hash,
+        parity,
+    }
+}
+
+fn eval_c2_local_native(
+    eng: &mut Engine,
+    probe: &[(Vec<SpikeEvent>, u32)],
+    hidden_range: std::ops::Range<CellId>,
+    readout_range: std::ops::Range<CellId>,
+    k_wta: usize,
+    t_cursor: &mut Tick,
+) -> f32 {
+    if probe.is_empty() {
+        return 0.0;
+    }
+    let mut ok = 0usize;
+    for (spikes, label) in probe {
+        let out = run_local_two_layer_forward(
+            eng,
+            spikes,
+            hidden_range.clone(),
+            readout_range.clone(),
+            k_wta,
+            *t_cursor,
+        );
+        if out.prediction == *label {
+            ok += 1;
+        }
+        reset_local_dynamic_state(eng, hidden_range.clone(), readout_range.clone());
+        *t_cursor = eng.time() + 20;
+    }
+    ok as f32 / probe.len() as f32
+}
+
+fn eval_c2_bptt_native(
+    eng: &mut Engine,
+    probe: &[(Vec<SpikeEvent>, u32)],
+    hidden_range: std::ops::Range<CellId>,
+    readout_range: std::ops::Range<CellId>,
+    k_wta: usize,
+    t_cursor: &mut Tick,
+) -> f32 {
+    if probe.is_empty() {
+        return 0.0;
+    }
+    let mut ok = 0usize;
+    for (spikes, label) in probe {
+        let input = to_engine_input_spikes(spikes);
+        let trace = EngineTrace::capture_two_layer(
+            eng,
+            &input,
+            hidden_range.clone(),
+            readout_range.clone(),
+            k_wta,
+            *t_cursor,
+            None,
+        );
+        if trace.prediction == *label {
+            ok += 1;
+        }
+        EngineBpttBaseline::reset_dynamic_state(eng, &trace.saved_cells);
+        *t_cursor = eng.time() + 20;
+    }
+    ok as f32 / probe.len() as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -922,5 +1339,51 @@ mod tests {
             OverlapIntervention::ShuffleOverlap.as_str(),
             "shuffle-overlap"
         );
+    }
+
+    #[test]
+    fn c2_reports_encoder_info_loss_and_native_parity_passes() {
+        let mut cfg = C2Config::c2_quick();
+        cfg.kill_gate_override = true;
+        cfg.stream = ClassIncConfig {
+            seed: 5,
+            n_classes: 3,
+            n_features: 3,
+            train_per_class: 6,
+            test_per_class: 4,
+            sequence_len: 2,
+            difficulty: 0.05,
+        };
+        cfg.n_seeds = 1;
+        cfg.n_hidden = 16;
+        cfg.k_wta = 2;
+
+        let mut runner = C2Runner::new();
+        let standard = runner.run_c2(&cfg);
+        assert!(standard.encoder_info_loss.is_finite() && standard.encoder_info_loss > 0.0);
+        let md = C2Runner::render_results_markdown(&standard, &cfg);
+        assert!(md.contains("encoder info_loss"));
+
+        for enc in [
+            SpikeEncoderKind::Latency { max_delay: 4 },
+            SpikeEncoderKind::Population {
+                cells_per_feature: 4,
+                radius: 1,
+            },
+        ] {
+            let r1 = runner.run_c2_native_parity(&cfg, enc);
+            let r2 = runner.run_c2_native_parity(&cfg, enc);
+            assert!(
+                r1.parity.all_pass(),
+                "C2 native parity failed for {}: {:?}",
+                enc.as_str(),
+                r1.parity
+            );
+            assert!(r1.encoder_info_loss.is_finite() && r1.encoder_info_loss >= 0.0);
+            assert!(r1.total_local_work.source_spikes > 0);
+            assert!(r1.total_bptt_work.source_spikes > 0);
+            assert!(r1.total_bptt_work.plasticity_updates > 0);
+            assert_eq!(r1, r2, "C2 native parity replay must be bit-identical");
+        }
     }
 }

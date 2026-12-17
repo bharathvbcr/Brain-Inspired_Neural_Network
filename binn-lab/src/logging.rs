@@ -70,6 +70,8 @@ pub struct RunLog {
     pub source_spikes: Option<u64>,
     /// Optional F5: synaptic delivery count.
     pub synaptic_deliveries: Option<u64>,
+    /// Optional U12: fixed encoder reconstruction info_loss() in `[0, 1]`.
+    pub encoder_info_loss: Option<f32>,
     /// Free-form note.
     pub note: String,
 }
@@ -89,6 +91,7 @@ impl RunLog {
             work_vs_activity_ratio: None,
             source_spikes: None,
             synaptic_deliveries: None,
+            encoder_info_loss: None,
             note: String::new(),
         }
     }
@@ -114,6 +117,13 @@ impl RunLog {
     #[inline]
     pub fn with_activity_sparsity(mut self, sparsity: f32) -> Self {
         self.activity_sparsity = Some(sparsity);
+        self
+    }
+
+    /// Attach U12 fixed-encoder reconstruction `info_loss()`.
+    #[inline]
+    pub fn with_encoder_info_loss(mut self, info_loss: f32) -> Self {
+        self.encoder_info_loss = Some(info_loss);
         self
     }
 }
@@ -165,6 +175,9 @@ impl StructuredLogger {
         }
         if let Some(deliv) = log.synaptic_deliveries {
             let _ = write!(&mut line, " synaptic_deliveries={deliv}");
+        }
+        if let Some(loss) = log.encoder_info_loss {
+            let _ = write!(&mut line, " encoder_info_loss={loss:.6}");
         }
         if !log.note.is_empty() {
             let _ = write!(&mut line, " note={}", log.note.replace(' ', "_"));
