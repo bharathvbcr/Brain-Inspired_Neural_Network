@@ -1,0 +1,26 @@
+# Preregistered gate specification for C3 v1 tabular credit-depth proxy.
+# Evaluates depth-1 accuracy floor with paired bootstrap & Student-t intervals.
+
+gate_id = c3_credit_depth
+experiment = c3
+protocol_version = 1
+min_seeds = 10
+bootstrap_draws = 2000
+alpha = 0.05
+
+[check.local_depth1_floor]
+kind = mean_floor
+arm = local:d1
+metric = accuracy
+direction = greater_eq
+threshold = 0.70
+require_ci = true
+
+[check.oracle_depth1_ceiling]
+kind = mean_floor
+arm = oracle:d1
+metric = accuracy
+direction = greater_eq
+threshold = 0.85
+require_ci = true
+is_precondition = true

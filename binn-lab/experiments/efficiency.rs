@@ -14,7 +14,10 @@ use std::time::Instant;
 use binn_core::Csr;
 use binn_data::{Metrics, WorkCosts};
 use binn_engine::{Engine, ParallelismProfile, PartitionPlan, PARALLEL_CELL_THRESHOLD};
-use binn_lab::{ConditionLabel, Config, Runner};
+use binn_lab::{
+    print_ungated_log_banner, ConditionLabel, Config, Runner, SeedMetricLog, SeedMetricRecord,
+    C1_PROTOCOL_VERSION,
+};
 use binn_learn::forward_scan_training;
 
 fn main() -> ExitCode {
@@ -49,6 +52,11 @@ fn main() -> ExitCode {
                 "results/f1_f5_systems.md"
             })
         });
+    let log_jsonl = args
+        .windows(2)
+        .find(|pair| pair[0] == "--log-jsonl")
+        .map(|pair| PathBuf::from(&pair[1]))
+        .unwrap_or_else(|| out.with_extension("jsonl"));
     if !enabled {
         eprintln!("U18-U20 require --enable-efficiency (post-G2 exploratory override)");
         return ExitCode::from(2);
@@ -346,6 +354,67 @@ fn main() -> ExitCode {
         eprintln!("failed to write {}: {error}", f1f5_out.display());
         return ExitCode::from(1);
     }
+
+    let mut metric_log = SeedMetricLog::new();
+    let cfg_hash = config.hash_string();
+    for s in &report.seeds {
+        metric_log.push(
+            SeedMetricRecord::new(
+                "efficiency",
+                &cfg_hash,
+                C1_PROTOCOL_VERSION,
+                s.seed,
+                s.seed,
+                "local-assembly",
+            )
+            .with_metric("accuracy", f64::from(s.local_assembly))
+            .with_metric("activity_sparsity", f64::from(s.activity_sparsity))
+            .with_metric("work_per_accuracy", local.work_per_accuracy)
+            .with_metric("event_work", local_f5.event_work)
+            .with_metric("work_vs_activity_ratio", local_f5.work_vs_activity_ratio),
+        );
+        metric_log.push(
+            SeedMetricRecord::new(
+                "efficiency",
+                &cfg_hash,
+                C1_PROTOCOL_VERSION,
+                s.seed,
+                s.seed,
+                "dense-local",
+            )
+            .with_metric("accuracy", f64::from(s.dense_local))
+            .with_metric("activity_sparsity", f64::from(s.dense_activity_sparsity))
+            .with_metric("work_per_accuracy", dense.work_per_accuracy)
+            .with_metric("event_work", dense_f5.event_work)
+            .with_metric("work_vs_activity_ratio", dense_f5.work_vs_activity_ratio),
+        );
+        if let Some(dm_acc) = s.dense_matched {
+            let mut rec = SeedMetricRecord::new(
+                "efficiency",
+                &cfg_hash,
+                C1_PROTOCOL_VERSION,
+                s.seed,
+                s.seed,
+                "dense-matched",
+            )
+            .with_metric("accuracy", f64::from(dm_acc))
+            .with_metric("activity_sparsity", f64::from(s.dense_activity_sparsity));
+            if let Some(mb) = matched {
+                rec = rec.with_metric("work_per_accuracy", mb.work_per_accuracy);
+            }
+            if let Some(mf5) = matched_f5 {
+                rec = rec
+                    .with_metric("event_work", mf5.event_work)
+                    .with_metric("work_vs_activity_ratio", mf5.work_vs_activity_ratio);
+            }
+            metric_log.push(rec);
+        }
+    }
+    if let Err(error) = metric_log.write_jsonl(&log_jsonl) {
+        eprintln!("failed to write {}: {error}", log_jsonl.display());
+        return ExitCode::from(1);
+    }
+    print_ungated_log_banner("efficiency", &log_jsonl);
 
     // Optional Polars CSV summary when built with `--features tables`.
     #[cfg(feature = "tables")]

@@ -1,0 +1,36 @@
+# Preregistered Wave 27 gate specification.
+# Migrated from scripts/aws/analyse_wave27.py and
+# PREREG_2026-09-04_W27_THE_INSTRUMENTS_THAT_WERE_NEVER_RUN.md.
+#
+# Tests the p30 spike-dropout sensitivity precondition and conditional
+# attention DiD at h128 with seed-paired floor MIN_PAIRS = 9.
+
+gate_id = wave27_instruments
+protocol_version = 27
+min_seeds = 9
+bootstrap_draws = 2000
+alpha = 0.05
+require_valid_cells = true
+required_hidden = 128
+
+[check.H27-2_p30_sensitivity]
+kind = paired_diff_count
+arm_a = ff+fixed:intact
+arm_b = ff+fixed:spike-dropout-p30
+metric = accuracy
+direction = greater
+threshold = 0.03
+min_passing_pairs = 9
+is_precondition = true
+
+[check.H27-2_p30_did]
+kind = paired_did_count
+arm_a_intact = ff+fixed+attn:d32l4:intact
+arm_a_perturbed = ff+fixed+attn:d32l4:spike-dropout-p30
+arm_b_intact = ff+fixed:intact
+arm_b_perturbed = ff+fixed:spike-dropout-p30
+metric = accuracy
+direction = abs_less
+threshold = 0.03
+min_passing_pairs = 9
+depends_on = H27-2_p30_sensitivity

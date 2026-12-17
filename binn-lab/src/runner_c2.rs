@@ -18,6 +18,7 @@ use binn_engine::{CellId, Engine};
 use binn_learn::{C2ReplayBaseline, Modulators, ThreeFactor, C2_REPLAY_BASELINE_LABEL};
 
 use crate::c2_config::C2Config;
+use crate::logging::SeedMetricRecord;
 use crate::runner::clear_eligibility;
 
 /// Preregistered overlap interventions (U14): mechanistic, not correlation alone.
@@ -167,6 +168,75 @@ impl C2Runner {
             below_baseline,
             verdict,
         }
+    }
+
+    /// Convert per-seed C2 outcomes into canonical [`SeedMetricRecord`] JSONL entries.
+    pub fn seed_metric_records(report: &C2Report, config: &C2Config) -> Vec<SeedMetricRecord> {
+        let mut records = Vec::with_capacity(report.seeds.len() * 5);
+        for s in &report.seeds {
+            let dataset_seed = config.stream.seed ^ s.seed;
+            records.push(
+                SeedMetricRecord::new(
+                    "c2",
+                    &report.config_hash,
+                    report.protocol_version,
+                    dataset_seed,
+                    s.seed,
+                    "local",
+                )
+                .with_metric("forgetting", f64::from(s.mean_forgetting_local))
+                .with_metric("accuracy", f64::from(s.final_accuracy_local))
+                .with_metric("assembly_overlap", f64::from(s.mean_assembly_overlap))
+                .with_metric("n_params", s.n_params_local as f64),
+            );
+            records.push(
+                SeedMetricRecord::new(
+                    "c2",
+                    &report.config_hash,
+                    report.protocol_version,
+                    dataset_seed,
+                    s.seed,
+                    "baseline",
+                )
+                .with_metric("forgetting", f64::from(s.mean_forgetting_baseline))
+                .with_metric("accuracy", f64::from(s.final_accuracy_baseline))
+                .with_metric("n_params", s.n_params_baseline as f64),
+            );
+            records.push(
+                SeedMetricRecord::new(
+                    "c2",
+                    &report.config_hash,
+                    report.protocol_version,
+                    dataset_seed,
+                    s.seed,
+                    "force-high",
+                )
+                .with_metric("forgetting", f64::from(s.forgetting_force_high)),
+            );
+            records.push(
+                SeedMetricRecord::new(
+                    "c2",
+                    &report.config_hash,
+                    report.protocol_version,
+                    dataset_seed,
+                    s.seed,
+                    "force-low",
+                )
+                .with_metric("forgetting", f64::from(s.forgetting_force_low)),
+            );
+            records.push(
+                SeedMetricRecord::new(
+                    "c2",
+                    &report.config_hash,
+                    report.protocol_version,
+                    dataset_seed,
+                    s.seed,
+                    "shuffle",
+                )
+                .with_metric("forgetting", f64::from(s.forgetting_shuffle)),
+            );
+        }
+        records
     }
 
     /// Render a results markdown note.

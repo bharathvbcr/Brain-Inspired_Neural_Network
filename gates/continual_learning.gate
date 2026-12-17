@@ -1,0 +1,26 @@
+# Preregistered gate specification for continual learning (binn-lab/experiments/continual_learning.rs).
+# Evaluates learned feedback vs BPTT across paired seeds on forgetting and retention.
+
+gate_id = continual_learning
+experiment = continual_learning
+protocol_version = 1
+min_seeds = 10
+bootstrap_draws = 2000
+alpha = 0.05
+
+[check.forgetting_not_worse_than_bptt]
+kind = paired_diff
+arm_a = learned-fb
+arm_b = bptt
+metric = forgetting
+direction = less_eq
+threshold = 0.05
+require_ci = true
+
+[check.retention_above_floor]
+kind = mean_floor
+arm = learned-fb
+metric = retention
+direction = greater_eq
+threshold = 0.50
+require_ci = true

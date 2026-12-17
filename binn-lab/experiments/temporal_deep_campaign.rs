@@ -11,7 +11,8 @@ use binn_data::{
 };
 use binn_lab::guards::CeilingHealth;
 use binn_lab::{
-    mean_or_nan, temporal_order_to_dense_examples, temporal_order_to_shd_examples, write_report,
+    mean_or_nan, print_ungated_log_banner, temporal_order_to_dense_examples,
+    temporal_order_to_shd_examples, write_report, SeedMetricLog, SeedMetricRecord,
 };
 use binn_learn::{
     random_feedback, train_bptt, train_feedback, train_learned_feedback, InputRateClassifier,
@@ -55,6 +56,7 @@ fn run() -> Result<(), String> {
     let mut quick = false;
     let mut depth_run = false;
     let mut out: Option<PathBuf> = None;
+    let mut log_jsonl: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -67,8 +69,17 @@ fn run() -> Result<(), String> {
                         .ok_or_else(|| "--out requires a path".to_string())?,
                 ));
             }
+            "--log-jsonl" => {
+                index += 1;
+                log_jsonl = Some(PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| "--log-jsonl requires a path".to_string())?,
+                ));
+            }
             "-h" | "--help" => {
-                println!("Usage: temporal-deep-campaign [--quick] [--depth-run] [--out PATH]");
+                println!(
+                    "Usage: temporal-deep-campaign [--quick] [--depth-run] [--out PATH] [--log-jsonl PATH]"
+                );
                 return Ok(());
             }
             other => return Err(format!("unknown argument {other}")),
@@ -76,25 +87,24 @@ fn run() -> Result<(), String> {
         index += 1;
     }
     if depth_run {
-        run_depth(
-            quick,
-            out.unwrap_or_else(|| PathBuf::from("results/temporal_depth_v145.md")),
-        )
+        let out_path = out.unwrap_or_else(|| PathBuf::from("results/temporal_depth_v145.md"));
+        let jsonl_path = log_jsonl.unwrap_or_else(|| out_path.with_extension("jsonl"));
+        run_depth(quick, out_path, jsonl_path)
     } else {
-        run_calibration(
-            quick,
-            out.unwrap_or_else(|| PathBuf::from("results/temporal_calibration_v144.md")),
-        )
+        let out_path = out.unwrap_or_else(|| PathBuf::from("results/temporal_calibration_v144.md"));
+        let jsonl_path = log_jsonl.unwrap_or_else(|| out_path.with_extension("jsonl"));
+        run_calibration(quick, out_path, jsonl_path)
     }
 }
 
-fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
+fn run_calibration(quick: bool, out: PathBuf, log_jsonl: PathBuf) -> Result<(), String> {
     let n_seeds = if quick { 1 } else { 3 };
     let n_train = if quick { 40 } else { 200 };
     let n_test = if quick { 20 } else { 100 };
     let epochs = if quick { 3 } else { 20 };
     let hidden = if quick { 16 } else { 64 };
     let mut results = Vec::new();
+    let mut metric_log = SeedMetricLog::new();
     for difficulty in TEMPORAL_DIFFICULTIES {
         let mut rfb = Vec::new();
         let mut bptt = Vec::new();
@@ -126,8 +136,10 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
             let feedback = random_feedback(&initial, seed);
             train_feedback(&mut treatment, &feedback, &train, epochs, 0.005);
             train_bptt(&mut ceiling, &train, epochs);
-            rfb.push(treatment.accuracy(&test));
-            bptt.push(ceiling.accuracy(&test));
+            let rfb_acc = treatment.accuracy(&test);
+            let bptt_acc = ceiling.accuracy(&test);
+            rfb.push(rfb_acc);
+            bptt.push(bptt_acc);
 
             let raw_train = temporal_order_to_shd_examples(&split.train);
             let raw_test = temporal_order_to_shd_examples(&split.test);
@@ -140,7 +152,8 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
                 },
                 seed,
             );
-            raw.push(raw_model.train_and_evaluate(&raw_train, &raw_test).accuracy);
+            let raw_acc = raw_model.train_and_evaluate(&raw_train, &raw_test).accuracy;
+            raw.push(raw_acc);
 
             let shuffled_train =
                 temporal_order_to_dense_examples(&time_shuffle(&split.train, seed ^ 0x715A));
@@ -148,7 +161,32 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
                 temporal_order_to_dense_examples(&time_shuffle(&split.test, seed ^ 0x7E57));
             let mut shuffled_model = initial.clone();
             train_bptt(&mut shuffled_model, &shuffled_train, epochs);
-            shuffled.push(shuffled_model.accuracy(&shuffled_test));
+            let shuf_acc = shuffled_model.accuracy(&shuffled_test);
+            shuffled.push(shuf_acc);
+
+            let cfg_hash = format!("temporal-v144-{:016x}", calibration_hash(difficulty));
+            let tag = format!(
+                "j{}-d{}",
+                difficulty.jitter_radius, difficulty.distractor_events
+            );
+            for (arm_prefix, acc) in [
+                ("rfb", rfb_acc),
+                ("bptt", bptt_acc),
+                ("raw", raw_acc),
+                ("shuffled", shuf_acc),
+            ] {
+                metric_log.push(
+                    SeedMetricRecord::new(
+                        "temporal-calibration",
+                        &cfg_hash,
+                        CALIBRATION_PROTOCOL,
+                        seed,
+                        seed,
+                        format!("{arm_prefix}:{tag}"),
+                    )
+                    .with_metric("accuracy", f64::from(acc)),
+                );
+            }
         }
         results.push(CalibrationResult {
             difficulty,
@@ -208,6 +246,8 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
         },
     );
     write_report(&out, &report)?;
+    metric_log.write_jsonl(&log_jsonl)?;
+    print_ungated_log_banner("temporal-calibration", &log_jsonl);
     if !quick {
         match selected {
             Some(result) => {
@@ -236,7 +276,7 @@ fn run_calibration(quick: bool, out: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
+fn run_depth(quick: bool, out: PathBuf, log_jsonl: PathBuf) -> Result<(), String> {
     let difficulty = read_freeze(Path::new(FREEZE_PATH))?;
     let n_seeds = if quick { 1 } else { 10 };
     let n_train = if quick { 40 } else { 1_000 };
@@ -245,6 +285,8 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
     let width = if quick { 16 } else { 128 };
     let mut rows = String::new();
     let mut any_inversion = false;
+    let mut metric_log = SeedMetricLog::new();
+    let cfg_hash = format!("temporal-v145-{:016x}", calibration_hash(difficulty));
     for depth in 1..=4 {
         let mut treatment_acc = Vec::new();
         let mut ceiling_acc = Vec::new();
@@ -269,8 +311,34 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
             let mut feedback = random_feedback(&initial, seed);
             train_learned_feedback(&mut treatment, &mut feedback, &train, epochs, 0.005, 0.01);
             train_bptt(&mut ceiling, &train, epochs);
-            treatment_acc.push(treatment.accuracy(&test));
-            ceiling_acc.push(ceiling.accuracy(&test));
+            let t_acc = treatment.accuracy(&test);
+            let c_acc = ceiling.accuracy(&test);
+            treatment_acc.push(t_acc);
+            ceiling_acc.push(c_acc);
+            metric_log.push(
+                SeedMetricRecord::new(
+                    "temporal-deep",
+                    &cfg_hash,
+                    DEPTH_PROTOCOL,
+                    seed,
+                    seed,
+                    format!("learned-feedback:d{depth}"),
+                )
+                .with_metric("accuracy", f64::from(t_acc))
+                .with_meta("depth", depth.to_string()),
+            );
+            metric_log.push(
+                SeedMetricRecord::new(
+                    "temporal-deep",
+                    &cfg_hash,
+                    DEPTH_PROTOCOL,
+                    seed,
+                    seed,
+                    format!("bptt:d{depth}"),
+                )
+                .with_metric("accuracy", f64::from(c_acc))
+                .with_meta("depth", depth.to_string()),
+            );
         }
         let treatment = mean_or_nan(&treatment_acc);
         let ceiling = mean_or_nan(&ceiling_acc);
@@ -306,6 +374,8 @@ fn run_depth(quick: bool, out: PathBuf) -> Result<(), String> {
         }
     );
     write_report(&out, &report)?;
+    metric_log.write_jsonl(&log_jsonl)?;
+    print_ungated_log_banner("temporal-deep", &log_jsonl);
     println!("{report}");
     Ok(())
 }

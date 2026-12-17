@@ -1,0 +1,17 @@
+# Preregistered gate specification for R1 multi-area composition vs additive baseline.
+
+gate_id = r1_composition
+experiment = r1
+protocol_version = 1
+min_seeds = 10
+bootstrap_draws = 2000
+alpha = 0.05
+
+[check.compounds_n2]
+kind = paired_diff
+arm_a = composed:n2
+arm_b = additive:n2
+metric = score
+direction = greater
+threshold = 0.02
+require_ci = true

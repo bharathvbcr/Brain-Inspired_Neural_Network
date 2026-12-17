@@ -1,0 +1,25 @@
+# Preregistered gate specification for C3 SuperSpike BPTT reference family.
+
+gate_id = c3_bptt
+experiment = c3-bptt
+protocol_version = 1
+min_seeds = 10
+bootstrap_draws = 2000
+alpha = 0.05
+
+[check.superspike_depth1_floor]
+kind = mean_floor
+arm = superspike-bptt:d1
+metric = accuracy
+direction = greater_eq
+threshold = 0.70
+require_ci = true
+
+[check.superspike_vs_oracle_d1]
+kind = paired_diff
+arm_a = superspike-bptt:d1
+arm_b = oracle-pulses:d1
+metric = accuracy
+direction = greater_eq
+threshold = -0.05
+require_ci = true

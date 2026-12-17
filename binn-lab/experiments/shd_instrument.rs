@@ -10,7 +10,9 @@ use binn_data::{
     frame_events, read_event_cache, read_event_cache_count, read_speaker_sidecar, FramedShdSample,
     FrequencyGeometry, ShdEventContract,
 };
-use binn_lab::{authorize_campaign, CampaignKind};
+use binn_lab::{
+    authorize_campaign, print_ungated_log_banner, CampaignKind, SeedMetricLog, SeedMetricRecord,
+};
 use rayon::prelude::*;
 
 use binn_lab::gradient_clip::{clip_by_global_norm, ClipOutcome};
@@ -630,6 +632,7 @@ const TRAIN_CELL_FLAGS: &[&str] = &[
     "--val-speakers",
     "--tau-m",
     "--numerics",
+    "--seed-log",
 ];
 
 /// `--numerics exact|blas`. Absent means `exact`; present without a value is an
@@ -795,6 +798,7 @@ fn train_cell(args: &[String]) -> Result<(), String> {
     let weights_path = required_path(args, "--weights")?;
     let orders_path = required_path(args, "--orders")?;
     let out = required_path(args, "--out")?;
+    let seed_log_path = optional_path(args, "--seed-log")?;
     let train_limit = optional_usize(args, "--max-train")?;
     let test_limit = optional_usize(args, "--max-test")?;
     // Read-out probing. Both flags absent means no probing and a byte-identical
@@ -1290,7 +1294,63 @@ fn train_cell(args: &[String]) -> Result<(), String> {
         // the field being absent, and absent means exact.
         numerics_fields,
     );
-    atomic_write(&out, result.as_bytes())
+    atomic_write(&out, result.as_bytes())?;
+
+    let jsonl_path = seed_log_path.unwrap_or_else(|| {
+        if out.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            out.with_extension("seed_metric.jsonl")
+        } else {
+            out.with_extension("jsonl")
+        }
+    });
+    let mut arm_label = weights.arm.label().to_string();
+    if let Some(attn_cfg) = weights.attention_config() {
+        arm_label.push_str(&format!(":d{}l{}", attn_cfg.d_model, attn_cfg.layers));
+        let rv = readout_label(attn_cfg.variant);
+        if rv != "default" {
+            arm_label.push(':');
+            arm_label.push_str(rv);
+        }
+    }
+    arm_label.push(':');
+    arm_label.push_str(&condition.label());
+    let valid_cell = evaluation.accuracy.is_finite()
+        && diagnostics.non_finite_events == 0
+        && evaluation.non_finite_forward == 0
+        && evaluation.saturated_fraction <= 0.05
+        && evaluation.silent_fraction <= 0.95
+        && evaluation.classes_predicted >= 2;
+    let rec = SeedMetricRecord::new(
+        "shd-instrument",
+        format!(
+            "shd-cal-cell-v1:{}:{}:h{}",
+            contract.id(),
+            geometry.id(),
+            weights.base.hidden
+        ),
+        1,
+        temporal_seed,
+        provenance_seed.unwrap_or(0) as u64,
+        arm_label,
+    )
+    .with_metric("accuracy", evaluation.accuracy)
+    .with_metric(
+        "mean_loss",
+        diagnostics.loss_sum / diagnostics.samples.max(1) as f64,
+    )
+    .with_metric("classes_predicted", evaluation.classes_predicted as f64)
+    .with_metric("majority_prediction", evaluation.majority_prediction)
+    .with_metric("mean_firing_rate", evaluation.mean_firing_rate)
+    .with_metric("silent_fraction", evaluation.silent_fraction)
+    .with_metric("saturated_fraction", evaluation.saturated_fraction)
+    .with_meta("valid", if valid_cell { "true" } else { "false" })
+    .with_meta("hidden", weights.base.hidden.to_string())
+    .with_meta("temporal_condition", condition.label());
+    let mut metric_log = SeedMetricLog::new();
+    metric_log.push(rec);
+    metric_log.write_jsonl(&jsonl_path)?;
+    print_ungated_log_banner("shd-instrument", &jsonl_path);
+    Ok(())
 }
 
 /// Split the framed training set into train and validation **by speaker**.

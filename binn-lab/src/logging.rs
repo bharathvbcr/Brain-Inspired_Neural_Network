@@ -5,6 +5,7 @@
 //!
 //! Trace export is stdlib-only JSON (no `serde`); one object per line.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -563,6 +564,607 @@ pub fn trace_export_seed() -> Option<u64> {
         .and_then(|s| s.parse().ok())
 }
 
+// ---------------------------------------------------------------------------
+// Unified per-seed JSONL metric schema (`SeedMetricRecord`) + pure-Rust JSON
+// ---------------------------------------------------------------------------
+
+/// Environment variable set when a runner's log is being piped through `binn-verdict`.
+/// When unset, runners print a prominent `UNGATED_LOG` banner so raw logs are
+/// never mistaken for statistically verified verdicts.
+pub const VERDICT_PIPED_ENV: &str = "BINN_VERDICT_PIPED";
+
+/// Schema type tag emitted on every [`SeedMetricRecord`] JSONL line.
+pub const SEED_METRIC_TYPE: &str = "seed_metric";
+
+/// Print the standard `UNGATED_LOG` warning banner when a runner is invoked
+/// directly without piping through `binn-verdict`.
+pub fn print_ungated_log_banner(experiment_id: &str, log_path: &Path) {
+    if std::env::var(VERDICT_PIPED_ENV)
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    eprintln!(
+        "========================================================================\n\
+         UNGATED_LOG: raw per-seed JSONL written for `{experiment_id}` -> {}\n\
+         This output is NOT a statistically gated verdict. Evaluate it with:\n\
+           cargo run --release -p binn-lab --bin binn-verdict -- --log {} --gate gates/<gate>.gate\n\
+         ========================================================================",
+        log_path.display(),
+        log_path.display()
+    );
+}
+
+/// Canonical per-seed metric record emitted as one JSONL line by all non-C1
+/// runners and SHD wave instruments, and graded by `binn-verdict`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeedMetricRecord {
+    /// Experiment identifier (e.g. `"c2"`, `"c3"`, `"c3-bptt"`, `"r1"`, `"r2"`, `"w29asy"`).
+    pub experiment_id: String,
+    /// Config hash identifying the preregistered configuration.
+    pub config_hash: String,
+    /// Protocol version number.
+    pub protocol_version: u64,
+    /// Seed controlling dataset generation, split, or deletion-mask sampling.
+    pub dataset_seed: u64,
+    /// Seed controlling model initialization and training dynamics.
+    pub training_seed: u64,
+    /// Arm / condition label (e.g. `"local"`, `"baseline"`, `"ff+fixed+attn:d32l4:intact"`).
+    pub arm: String,
+    /// Named scalar metric values (e.g. `"accuracy"`, `"forgetting"`, `"work_per_accuracy"`).
+    pub metrics: BTreeMap<String, f64>,
+    /// Optional per-example prediction vector for hierarchical bootstrap.
+    pub predictions: Option<Vec<u32>>,
+    /// Optional per-example ground-truth label vector paired with `predictions`.
+    pub labels: Option<Vec<u32>>,
+    /// Optional string metadata tags (e.g. `"depth"`, `"n_areas"`, `"temporal_condition"`, `"valid"`).
+    pub metadata: BTreeMap<String, String>,
+}
+
+impl SeedMetricRecord {
+    /// Create a new `SeedMetricRecord` with empty metrics, predictions, labels, and metadata.
+    pub fn new(
+        experiment_id: impl Into<String>,
+        config_hash: impl Into<String>,
+        protocol_version: u64,
+        dataset_seed: u64,
+        training_seed: u64,
+        arm: impl Into<String>,
+    ) -> Self {
+        Self {
+            experiment_id: experiment_id.into(),
+            config_hash: config_hash.into(),
+            protocol_version,
+            dataset_seed,
+            training_seed,
+            arm: arm.into(),
+            metrics: BTreeMap::new(),
+            predictions: None,
+            labels: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    /// Insert a scalar metric value.
+    pub fn with_metric(mut self, name: impl Into<String>, value: f64) -> Self {
+        self.metrics.insert(name.into(), value);
+        self
+    }
+
+    /// Attach per-example predictions and ground-truth labels.
+    pub fn with_predictions(mut self, predictions: Vec<u32>, labels: Vec<u32>) -> Self {
+        self.predictions = Some(predictions);
+        self.labels = Some(labels);
+        self
+    }
+
+    /// Attach a metadata key-value tag.
+    pub fn with_meta(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata.insert(key.into(), value.into());
+        self
+    }
+
+    /// Serialize this record as a single-line JSON object (stdlib-only, no `serde`).
+    pub fn to_json_line(&self) -> String {
+        let mut buf = String::with_capacity(256);
+        let _ = write!(
+            &mut buf,
+            r#"{{"type":"{}","experiment_id":"{}","config_hash":"{}","protocol_version":{},"dataset_seed":{},"training_seed":{},"arm":"{}","metrics":{{"#,
+            SEED_METRIC_TYPE,
+            json_escape(&self.experiment_id),
+            json_escape(&self.config_hash),
+            self.protocol_version,
+            self.dataset_seed,
+            self.training_seed,
+            json_escape(&self.arm),
+        );
+        for (idx, (k, v)) in self.metrics.iter().enumerate() {
+            if idx > 0 {
+                buf.push(',');
+            }
+            let _ = write!(&mut buf, r#""{}":"#, json_escape(k));
+            write_f64(&mut buf, *v);
+        }
+        buf.push('}');
+        if let Some(ref preds) = self.predictions {
+            buf.push_str(r#","predictions":"#);
+            write_u32_array(&mut buf, preds);
+        }
+        if let Some(ref labels) = self.labels {
+            buf.push_str(r#","labels":"#);
+            write_u32_array(&mut buf, labels);
+        }
+        if !self.metadata.is_empty() {
+            buf.push_str(r#","metadata":{"#);
+            for (idx, (k, v)) in self.metadata.iter().enumerate() {
+                if idx > 0 {
+                    buf.push(',');
+                }
+                let _ = write!(&mut buf, r#""{}":"{}""#, json_escape(k), json_escape(v));
+            }
+            buf.push('}');
+        }
+        buf.push('}');
+        buf
+    }
+
+    /// Parse a single JSONL line into a [`SeedMetricRecord`] using a pure-Rust parser.
+    pub fn from_json_line(line: &str) -> Result<Self, String> {
+        let value = mini_json::parse(line)?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "SeedMetricRecord line must be a JSON object".to_string())?;
+        if let Some(tag) = obj.get("type").and_then(mini_json::JsonValue::as_str) {
+            if tag != SEED_METRIC_TYPE {
+                return Err(format!(
+                    "unexpected record type `{tag}` (expected `{SEED_METRIC_TYPE}`)"
+                ));
+            }
+        }
+        let experiment_id = req_str(obj, "experiment_id")?;
+        let config_hash = req_str(obj, "config_hash")?;
+        let protocol_version = req_u64(obj, "protocol_version")?;
+        let dataset_seed = req_u64(obj, "dataset_seed")?;
+        let training_seed = req_u64(obj, "training_seed")?;
+        let arm = req_str(obj, "arm")?;
+
+        let metrics_obj = obj
+            .get("metrics")
+            .and_then(mini_json::JsonValue::as_object)
+            .ok_or_else(|| "missing or non-object `metrics` field".to_string())?;
+        let mut metrics = BTreeMap::new();
+        for (k, v) in metrics_obj {
+            let num = match v {
+                mini_json::JsonValue::Null => f64::NAN,
+                other => other
+                    .as_f64()
+                    .ok_or_else(|| format!("metric `{k}` must be numeric or null"))?,
+            };
+            metrics.insert(k.clone(), num);
+        }
+
+        let predictions = opt_u32_vec(obj, "predictions")?;
+        let labels = opt_u32_vec(obj, "labels")?;
+
+        let mut metadata = BTreeMap::new();
+        if let Some(meta_val) = obj.get("metadata") {
+            if !meta_val.is_null() {
+                let meta_obj = meta_val
+                    .as_object()
+                    .ok_or_else(|| "`metadata` must be an object".to_string())?;
+                for (k, v) in meta_obj {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| format!("metadata `{k}` must be a string"))?;
+                    metadata.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+
+        Ok(Self {
+            experiment_id,
+            config_hash,
+            protocol_version,
+            dataset_seed,
+            training_seed,
+            arm,
+            metrics,
+            predictions,
+            labels,
+            metadata,
+        })
+    }
+}
+
+fn req_str(obj: &BTreeMap<String, mini_json::JsonValue>, key: &str) -> Result<String, String> {
+    obj.get(key)
+        .and_then(mini_json::JsonValue::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("missing or non-string field `{key}`"))
+}
+
+fn req_u64(obj: &BTreeMap<String, mini_json::JsonValue>, key: &str) -> Result<u64, String> {
+    obj.get(key)
+        .and_then(mini_json::JsonValue::as_u64)
+        .ok_or_else(|| format!("missing or non-u64 field `{key}`"))
+}
+
+fn opt_u32_vec(
+    obj: &BTreeMap<String, mini_json::JsonValue>,
+    key: &str,
+) -> Result<Option<Vec<u32>>, String> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("field `{key}` must be an array of u32"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let v = item
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| format!("field `{key}[{idx}]` is not a valid u32"))?;
+        out.push(v);
+    }
+    Ok(Some(out))
+}
+
+/// Append-only collection of [`SeedMetricRecord`]s for JSONL export and import.
+#[derive(Clone, Debug, Default)]
+pub struct SeedMetricLog {
+    records: Vec<SeedMetricRecord>,
+}
+
+impl SeedMetricLog {
+    /// Empty log.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append a record.
+    pub fn push(&mut self, record: SeedMetricRecord) {
+        self.records.push(record);
+    }
+
+    /// Append multiple records.
+    pub fn extend(&mut self, records: impl IntoIterator<Item = SeedMetricRecord>) {
+        self.records.extend(records);
+    }
+
+    /// Slice of recorded entries.
+    #[inline]
+    pub fn records(&self) -> &[SeedMetricRecord] {
+        &self.records
+    }
+
+    /// Write all records to `path` as newline-terminated JSONL, creating parent directories.
+    pub fn write_jsonl(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        use std::io::Write;
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        let mut f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        for record in &self.records {
+            f.write_all(record.to_json_line().as_bytes())
+                .map_err(|e| e.to_string())?;
+            f.write_all(b"\n").map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Read and parse all non-empty JSONL lines from `path`.
+    pub fn read_jsonl(path: impl AsRef<Path>) -> Result<Vec<SeedMetricRecord>, String> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let mut records = Vec::new();
+        for (line_no, raw) in text.lines().enumerate() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let rec = SeedMetricRecord::from_json_line(trimmed)
+                .map_err(|e| format!("{}:{}: {e}", path.display(), line_no + 1))?;
+            records.push(rec);
+        }
+        Ok(records)
+    }
+}
+
+/// Minimal stdlib-only JSON parser (zero external dependencies) shared by
+/// `logging` and `verdict`. Preserves exact `u64` precision for 64-bit seeds.
+pub(crate) mod mini_json {
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum JsonValue {
+        Null,
+        Bool(bool),
+        Number { as_u64: Option<u64>, as_f64: f64 },
+        Str(String),
+        Array(Vec<JsonValue>),
+        Object(BTreeMap<String, JsonValue>),
+    }
+
+    impl JsonValue {
+        pub(crate) fn is_null(&self) -> bool {
+            matches!(self, Self::Null)
+        }
+
+        pub(crate) fn as_str(&self) -> Option<&str> {
+            match self {
+                Self::Str(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn as_bool(&self) -> Option<bool> {
+            match self {
+                Self::Bool(b) => Some(*b),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn as_u64(&self) -> Option<u64> {
+            match self {
+                Self::Number { as_u64, .. } => *as_u64,
+                _ => None,
+            }
+        }
+
+        pub(crate) fn as_f64(&self) -> Option<f64> {
+            match self {
+                Self::Number { as_f64, .. } => Some(*as_f64),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
+            match self {
+                Self::Array(arr) => Some(arr.as_slice()),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+            match self {
+                Self::Object(map) => Some(map),
+                _ => None,
+            }
+        }
+    }
+
+    pub(crate) fn parse(input: &str) -> Result<JsonValue, String> {
+        let mut p = Parser {
+            bytes: input.as_bytes(),
+            pos: 0,
+        };
+        let val = p.parse_value()?;
+        p.skip_ws();
+        if p.pos != p.bytes.len() {
+            return Err(format!("trailing JSON characters at byte {}", p.pos));
+        }
+        Ok(val)
+    }
+
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> Parser<'a> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.bytes.len()
+                && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+            {
+                self.pos += 1;
+            }
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn parse_value(&mut self) -> Result<JsonValue, String> {
+            self.skip_ws();
+            let b = self
+                .peek()
+                .ok_or_else(|| "unexpected end of JSON input".to_string())?;
+            match b {
+                b'{' => self.parse_object(),
+                b'[' => self.parse_array(),
+                b'"' => self.parse_string().map(JsonValue::Str),
+                b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
+                b'f' => self.parse_literal(b"false", JsonValue::Bool(false)),
+                b'n' => self.parse_literal(b"null", JsonValue::Null),
+                b'-' | b'0'..=b'9' => self.parse_number(),
+                other => Err(format!(
+                    "unexpected byte 0x{other:02x} at position {}",
+                    self.pos
+                )),
+            }
+        }
+
+        fn parse_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
+            if self.bytes[self.pos..].starts_with(lit) {
+                self.pos += lit.len();
+                Ok(val)
+            } else {
+                Err(format!("invalid JSON literal at byte {}", self.pos))
+            }
+        }
+
+        fn parse_string(&mut self) -> Result<String, String> {
+            if self.peek() != Some(b'"') {
+                return Err(format!("expected '\"' at byte {}", self.pos));
+            }
+            self.pos += 1;
+            let mut out = String::new();
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                self.pos += 1;
+                match b {
+                    b'"' => return Ok(out),
+                    b'\\' => {
+                        if self.pos >= self.bytes.len() {
+                            return Err("unterminated escape sequence".into());
+                        }
+                        let esc = self.bytes[self.pos];
+                        self.pos += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{0008}'),
+                            b'f' => out.push('\u{000c}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                if self.pos + 4 > self.bytes.len() {
+                                    return Err("truncated \\u escape".into());
+                                }
+                                let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                    .map_err(|_| "invalid utf-8 in \\u escape".to_string())?;
+                                let code = u32::from_str_radix(hex, 16)
+                                    .map_err(|_| format!("invalid \\u escape `{hex}`"))?;
+                                self.pos += 4;
+                                if let Some(ch) = char::from_u32(code) {
+                                    out.push(ch);
+                                }
+                            }
+                            other => {
+                                return Err(format!("invalid escape character 0x{other:02x}"));
+                            }
+                        }
+                    }
+                    _ => {
+                        // Decode UTF-8 sequence starting at self.pos - 1.
+                        let start = self.pos - 1;
+                        if b < 0x80 {
+                            out.push(b as char);
+                        } else {
+                            let rest = std::str::from_utf8(&self.bytes[start..])
+                                .map_err(|_| "invalid utf-8 in JSON string".to_string())?;
+                            let ch = rest
+                                .chars()
+                                .next()
+                                .ok_or_else(|| "unexpected end of utf-8".to_string())?;
+                            out.push(ch);
+                            self.pos = start + ch.len_utf8();
+                        }
+                    }
+                }
+            }
+            Err("unterminated JSON string".into())
+        }
+
+        fn parse_number(&mut self) -> Result<JsonValue, String> {
+            let start = self.pos;
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            let mut is_float = false;
+            if self.peek() == Some(b'.') {
+                is_float = true;
+                self.pos += 1;
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                is_float = true;
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+            let raw = std::str::from_utf8(&self.bytes[start..self.pos])
+                .map_err(|_| "invalid utf-8 in number".to_string())?;
+            let as_u64 = if !is_float && !raw.starts_with('-') {
+                raw.parse::<u64>().ok()
+            } else {
+                None
+            };
+            let as_f64 = raw
+                .parse::<f64>()
+                .map_err(|_| format!("invalid JSON number `{raw}`"))?;
+            Ok(JsonValue::Number { as_u64, as_f64 })
+        }
+
+        fn parse_array(&mut self) -> Result<JsonValue, String> {
+            self.pos += 1; // '['
+            let mut items = Vec::new();
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(JsonValue::Array(items));
+            }
+            loop {
+                items.push(self.parse_value()?);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                    }
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(JsonValue::Array(items));
+                    }
+                    _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
+                }
+            }
+        }
+
+        fn parse_object(&mut self) -> Result<JsonValue, String> {
+            self.pos += 1; // '{'
+            let mut map = BTreeMap::new();
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(JsonValue::Object(map));
+            }
+            loop {
+                self.skip_ws();
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return Err(format!("expected ':' at byte {}", self.pos));
+                }
+                self.pos += 1;
+                let value = self.parse_value()?;
+                map.insert(key, value);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                    }
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Ok(JsonValue::Object(map));
+                    }
+                    _ => return Err(format!("expected ',' or '}}' at byte {}", self.pos)),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,5 +1347,82 @@ mod tests {
         assert!(file_lines[0].contains(r#""type":"meta""#));
         assert!(file_lines[1].contains(r#""type":"spike""#));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn seed_metric_record_roundtrip_with_64bit_seeds_and_predictions() {
+        let rec = SeedMetricRecord::new(
+            "c2",
+            "c2-deadbeef12345678",
+            2,
+            0x7E4A_5144_0000_0001,
+            0x0071_AC00_001C_00F4,
+            "local-assembly",
+        )
+        .with_metric("accuracy", 0.875)
+        .with_metric("forgetting", -0.0125)
+        .with_predictions(vec![0, 1, 2, 1], vec![0, 1, 1, 1])
+        .with_meta("note", "quoted \"tag\"\nline2");
+
+        let line = rec.to_json_line();
+        assert!(looks_like_json_object(&line));
+        assert!(line.contains(r#""type":"seed_metric""#));
+
+        let parsed = SeedMetricRecord::from_json_line(&line).expect("parse roundtrip");
+        assert_eq!(parsed.experiment_id, rec.experiment_id);
+        assert_eq!(parsed.config_hash, rec.config_hash);
+        assert_eq!(parsed.protocol_version, rec.protocol_version);
+        assert_eq!(parsed.dataset_seed, 0x7E4A_5144_0000_0001);
+        assert_eq!(parsed.training_seed, 0x0071_AC00_001C_00F4);
+        assert_eq!(parsed.arm, rec.arm);
+        assert_eq!(parsed.metrics, rec.metrics);
+        assert_eq!(parsed.predictions, rec.predictions);
+        assert_eq!(parsed.labels, rec.labels);
+        assert_eq!(parsed.metadata, rec.metadata);
+    }
+
+    #[test]
+    fn seed_metric_log_write_and_read_jsonl() {
+        let mut log = SeedMetricLog::new();
+        log.push(
+            SeedMetricRecord::new(
+                "w29asy",
+                "w29-hash",
+                29,
+                5170001,
+                5290001,
+                "ff+fixed:intact",
+            )
+            .with_metric("accuracy", 0.72),
+        );
+        log.push(
+            SeedMetricRecord::new(
+                "w29asy",
+                "w29-hash",
+                29,
+                5170001,
+                5290002,
+                "ff+fixed:intact",
+            )
+            .with_metric("accuracy", 0.74),
+        );
+        let path = std::env::temp_dir().join(format!(
+            "binn_seed_metric_log_test_{}.jsonl",
+            std::process::id()
+        ));
+        log.write_jsonl(&path).expect("write jsonl");
+        let loaded = SeedMetricLog::read_jsonl(&path).expect("read jsonl");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].training_seed, 5290001);
+        assert_eq!(loaded[1].training_seed, 5290002);
+        assert!((loaded[1].metrics["accuracy"] - 0.74).abs() < 1e-12);
+    }
+
+    #[test]
+    fn seed_metric_parser_rejects_wrong_type_and_malformed_json() {
+        let bad_type = r#"{"type":"spike","experiment_id":"x","config_hash":"h","protocol_version":1,"dataset_seed":1,"training_seed":1,"arm":"a","metrics":{}}"#;
+        assert!(SeedMetricRecord::from_json_line(bad_type).is_err());
+        assert!(SeedMetricRecord::from_json_line("not json").is_err());
     }
 }

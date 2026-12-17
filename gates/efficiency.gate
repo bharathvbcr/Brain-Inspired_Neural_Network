@@ -1,0 +1,27 @@
+# Preregistered Gate G5 specification for U18-U20 efficiency harness.
+# Replaces bare point-mean comparisons in binn-lab/experiments/efficiency.rs.
+
+gate_id = efficiency_g5
+experiment = efficiency
+protocol_version = 2
+min_seeds = 10
+bootstrap_draws = 2000
+alpha = 0.05
+
+[check.accuracy_matched]
+kind = paired_diff
+arm_a = local-assembly
+arm_b = dense-matched
+metric = accuracy
+direction = greater_eq
+threshold = -0.02
+require_ci = true
+
+[check.work_per_accuracy_better]
+kind = paired_diff
+arm_a = local-assembly
+arm_b = dense-matched
+metric = work_per_accuracy
+direction = less
+threshold = 0.0
+require_ci = false

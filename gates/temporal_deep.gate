@@ -1,0 +1,18 @@
+# Preregistered gate specification for temporal deep campaign (binn-lab/experiments/temporal_deep_campaign.rs).
+# Compares learned feedback vs BPTT at depth 1 on paired seeds.
+
+gate_id = temporal_deep
+experiment = temporal_deep
+protocol_version = 1
+min_seeds = 10
+bootstrap_draws = 2000
+alpha = 0.05
+
+[check.depth1_accuracy_gap]
+kind = paired_diff
+arm_a = learned-feedback:d1
+arm_b = bptt:d1
+metric = accuracy
+direction = greater_eq
+threshold = -0.05
+require_ci = true

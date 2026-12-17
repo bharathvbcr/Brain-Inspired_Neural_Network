@@ -14,6 +14,7 @@ use binn_engine::{Cell, CellId, Engine};
 use binn_learn::{PostSynapticCredit, ThreeFactor};
 
 use crate::c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_PROTOCOL_VERSION};
+use crate::logging::SeedMetricRecord;
 use crate::runner::{clear_eligibility, mean_var};
 
 pub const C3_BPTT_SUPERSPIKE_REFERENCE: &str = "C3_SUPERSPIKE_SURROGATE_BPTT_REFERENCE";
@@ -135,6 +136,35 @@ impl C3BpttRunner {
             depth_results,
             arm_results,
         }
+    }
+
+    /// Convert per-depth per-seed C3 BPTT outcomes into canonical [`SeedMetricRecord`] JSONL entries.
+    pub fn seed_metric_records(
+        report: &C3BpttReport,
+        config: &C3BpttConfig,
+    ) -> Vec<SeedMetricRecord> {
+        let seeds = config.seeds();
+        let mut records = Vec::new();
+        for dr in &report.depth_results {
+            let hash = config.hash_string_for_arm(dr.arm);
+            for (idx, &acc) in dr.seed_accuracies.iter().enumerate() {
+                let seed = seeds.get(idx).copied().unwrap_or(idx as u64);
+                let dataset_seed = seed ^ (dr.depth as u64).wrapping_mul(0xD1B5_4A32_D192_ED03);
+                records.push(
+                    SeedMetricRecord::new(
+                        "c3-bptt",
+                        &hash,
+                        report.protocol_version,
+                        dataset_seed,
+                        seed,
+                        format!("{}:d{}", dr.arm.as_str(), dr.depth),
+                    )
+                    .with_metric("accuracy", f64::from(acc))
+                    .with_meta("depth", dr.depth.to_string()),
+                );
+            }
+        }
+        records
     }
 
     pub fn render_markdown(report: &C3BpttReport, config: &C3BpttConfig) -> String {

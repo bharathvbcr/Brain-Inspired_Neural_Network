@@ -1,0 +1,63 @@
+# Preregistered Wave 29 gate specification.
+# Migrated directly from scripts/aws/analyse_wave29.py and
+# PREREG_2026-09-07_W29_THE_ASYMMETRY_HAS_ITS_OWN_BAR.md.
+#
+# Refuses Wave 28 seeds (5170001..=5170012) by value and retains only
+# registered Wave 29 seeds (5290001..=5290012) at h128 passing cell validity.
+# Also audits shared deletion-mask seeds via `plan_w29.json` (e.g. 5170001).
+
+gate_id = wave29_asymmetry
+experiment = w29asy
+protocol_version = 29
+min_seeds = 9
+bootstrap_draws = 2000
+alpha = 0.05
+allowed_seeds = 5290001..=5290012
+forbidden_seeds = 5170001..=5170012
+require_valid_cells = true
+required_hidden = 128
+
+[check.sensitivity]
+kind = paired_diff_count
+arm_a = ff+fixed:intact
+arm_b = ff+fixed:spike-dropout-p90
+metric = accuracy
+direction = greater
+threshold = 0.03
+min_passing_pairs = 9
+is_precondition = true
+
+[check.H29-1]
+kind = paired_did_count
+arm_a_intact = ff+fixed+attn:d32l4:intact
+arm_a_perturbed = ff+fixed+attn:d32l4:spike-dropout-p90
+arm_b_intact = ff+fixed:intact
+arm_b_perturbed = ff+fixed:spike-dropout-p90
+metric = accuracy
+direction = less
+threshold = 0.03
+min_passing_pairs = 9
+depends_on = sensitivity
+
+[check.H29-2]
+kind = paired_did_count
+arm_a_intact = ff+fixed+attn:d32l4:intact
+arm_a_perturbed = ff+fixed+attn:d32l4:spike-dropout-p90
+arm_b_intact = ff+fixed:intact
+arm_b_perturbed = ff+fixed:spike-dropout-p90
+metric = accuracy
+direction = less
+threshold = -0.03
+min_passing_pairs = 9
+depends_on = sensitivity
+
+[check.H29-3]
+kind = paired_did_descriptive
+arm_a_intact = ff+fixed+attn:d32l4:intact
+arm_a_perturbed = ff+fixed+attn:d32l4:spike-dropout-p70
+arm_b_intact = ff+fixed:intact
+arm_b_perturbed = ff+fixed:spike-dropout-p70
+metric = accuracy
+direction = less
+threshold = 0.03
+descriptive = true

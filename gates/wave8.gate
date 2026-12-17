@@ -1,0 +1,31 @@
+# Preregistered Wave 8 gate specification.
+# Migrated from scripts/aws/analyse_wave8.py and
+# PREREG_2026-08-20_SHD_ATTENTION_HEADLINE_SCOPE.md.
+#
+# Evaluates the 12-seed paired attention vs rate-control scope clauses
+# (S-1 floor >= 0.80, S-2/S-3 paired gain >= 0.05 in >= 10 of 12 seeds).
+
+gate_id = wave8_headline_scope
+protocol_version = 8
+min_seeds = 12
+bootstrap_draws = 2000
+alpha = 0.05
+allowed_seeds = 5170001..=5170012
+require_valid_cells = true
+
+[check.S-1_channels700_floor]
+kind = mean_floor
+arm = ff+fixed+attn:d32l4:intact
+metric = accuracy
+direction = greater_eq
+threshold = 0.80
+require_ci = false
+
+[check.S-2_channels700_gain]
+kind = paired_diff_count
+arm_a = ff+fixed+attn:d32l4:intact
+arm_b = ff+fixed:intact
+metric = accuracy
+direction = greater
+threshold = 0.0
+min_passing_pairs = 10
