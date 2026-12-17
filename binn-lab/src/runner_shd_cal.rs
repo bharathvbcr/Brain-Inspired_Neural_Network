@@ -65,6 +65,10 @@ pub struct ShdCalReport {
     pub modulator_rms_ratio: f32,
     /// True when a ceiling arm scored below the DFA treatment it is meant to bound.
     pub ceiling_inverted: bool,
+    /// Input encoding descriptor (`shd-passthrough`).
+    pub input_encoding: String,
+    /// Measured encoder quantization `info_loss()` (`0.0` for passthrough spike frames).
+    pub encoder_info_loss: f32,
 }
 
 #[derive(Default)]
@@ -246,6 +250,8 @@ impl ShdCalRunner {
             eprop_modulator_rms: eprop_modulator.rms(),
             modulator_rms_ratio: ModulatorScale::ratio(&dfa_modulator, &eprop_modulator),
             ceiling_inverted,
+            input_encoding: "shd-passthrough".into(),
+            encoder_info_loss: 0.0,
         })
     }
 
@@ -274,6 +280,7 @@ impl ShdCalRunner {
              - subset: n_train={}, n_test={} (caps max_train={}, max_test={}; 0=uncapped)\n\
              - hidden / epochs / lr: {} / {} / {:.4}\n\
              - fixture: {}\n\
+             - input encoding: `{}` (`encoder_info_loss = {:.6}`)\n\
              - note: {}\n\n",
             if report.pilot {
                 "PILOT (development / fixture — not a scientific SHD verdict)"
@@ -295,6 +302,8 @@ impl ShdCalRunner {
             config.shd_epochs,
             config.shd_lr,
             report.fixture,
+            report.input_encoding,
+            report.encoder_info_loss,
             report.note,
         ));
 

@@ -15,7 +15,7 @@ use binn_areas::{
 };
 use binn_core::{Csr, Rng, Tick};
 use binn_data::{
-    CoincidenceTask, Encoder, LatencyEncoder, Metrics, Sample, TemporalOrderExample, WorkCosts,
+    CoincidenceTask, InputEncodingSpec, Metrics, Sample, TemporalOrderExample, WorkCosts,
     WorkCounters, TEMPORAL_ORDER_N_IN, TEMPORAL_ORDER_T,
 };
 use binn_engine::{CellId, Engine, K};
@@ -61,6 +61,10 @@ pub enum ConditionLabel {
     GradientReference,
     /// Labeled e-prop-compatible eligibility reference (GC1 baseline).
     EligibilityReference,
+    /// Labeled raw-continuous control arm for the gradient reference (parity mode).
+    GradientReferenceRaw,
+    /// Labeled raw-continuous control arm for the eligibility reference (parity mode).
+    EligibilityReferenceRaw,
 }
 
 impl ConditionLabel {
@@ -71,6 +75,8 @@ impl ConditionLabel {
             ConditionLabel::DenseMatched => "dense-matched",
             ConditionLabel::GradientReference => "gradient-reference",
             ConditionLabel::EligibilityReference => "eligibility-reference",
+            ConditionLabel::GradientReferenceRaw => "gradient-reference-raw",
+            ConditionLabel::EligibilityReferenceRaw => "eligibility-reference-raw",
         }
     }
 
@@ -82,6 +88,8 @@ impl ConditionLabel {
             "dense-matched" => Some(Self::DenseMatched),
             "gradient-reference" => Some(Self::GradientReference),
             "eligibility-reference" => Some(Self::EligibilityReference),
+            "gradient-reference-raw" => Some(Self::GradientReferenceRaw),
+            "eligibility-reference-raw" => Some(Self::EligibilityReferenceRaw),
             _ => None,
         }
     }
@@ -132,6 +140,10 @@ pub struct SeedResult {
     pub dense_activity_sparsity: f32,
     /// Optional dense-local accuracy under a parameter-matched edge budget.
     pub dense_matched: Option<f32>,
+    /// Optional raw-continuous control accuracy for the gradient reference (parity mode).
+    pub gradient_reference_raw: Option<f32>,
+    /// Optional raw-continuous control accuracy for the eligibility reference (parity mode).
+    pub eligibility_reference_raw: Option<f32>,
 }
 
 /// One emitted structured row (after GC7 gate).
@@ -221,6 +233,14 @@ pub struct C1Report {
     pub budgets: Vec<(ConditionLabel, BudgetDisclosure)>,
     pub emitted: Vec<RunRecord>,
     pub plot_notes: Vec<String>,
+    /// Input encoding descriptor shared across arms in this run.
+    pub input_encoding: String,
+    /// Measured encoder quantization `info_loss()` for this run.
+    pub encoder_info_loss: f32,
+    /// Mean raw-continuous gradient reference accuracy (populated in parity mode).
+    pub mean_gradient_reference_raw: Option<f32>,
+    /// Mean raw-continuous eligibility reference accuracy (populated in parity mode).
+    pub mean_eligibility_reference_raw: Option<f32>,
 }
 
 /// Frozen train/test identities shared by every condition for one seed.
@@ -329,6 +349,14 @@ impl Runner {
         );
         let config_hash = config.hash_string();
         let required_n = config.required_scientific_n_seeds();
+        let parity_mode = config.is_parity_protocol();
+        let enc_spec = config.resolved_input_encoding();
+        let input_encoding = enc_spec.descriptor();
+        let encoder_info_loss = enc_spec.info_loss();
+        let prev_parity_mode = self.logger.parity_mode();
+        if parity_mode {
+            self.logger.set_parity_mode(true);
+        }
         let mut seeds_out = Vec::with_capacity(config.n_seeds);
         let mut emitted = Vec::new();
         let mut plot_notes = Vec::new();
@@ -377,6 +405,26 @@ impl Runner {
                 &split,
                 None,
             );
+            let (grad_raw, eprop_raw) = if parity_mode {
+                (
+                    Some(run_condition_prefer_isolated(
+                        config,
+                        seed,
+                        ConditionLabel::GradientReferenceRaw,
+                        &split,
+                        None,
+                    )),
+                    Some(run_condition_prefer_isolated(
+                        config,
+                        seed,
+                        ConditionLabel::EligibilityReferenceRaw,
+                        &split,
+                        None,
+                    )),
+                )
+            } else {
+                (None, None)
+            };
             positive_control_acc.push(run_positive_control(config, seed));
 
             let mut cond_outcomes: Vec<(ConditionLabel, &CondOutcome)> = vec![
@@ -388,6 +436,12 @@ impl Runner {
             if let Some(ref dm) = dense_matched {
                 cond_outcomes.push((ConditionLabel::DenseMatched, dm));
             }
+            if let Some(ref gr) = grad_raw {
+                cond_outcomes.push((ConditionLabel::GradientReferenceRaw, gr));
+            }
+            if let Some(ref er) = eprop_raw {
+                cond_outcomes.push((ConditionLabel::EligibilityReferenceRaw, er));
+            }
             for (cond, outcome) in cond_outcomes {
                 let acct = Metrics::activity_compute_account(
                     outcome.budget.work,
@@ -395,8 +449,16 @@ impl Runner {
                     outcome.budget.n_cells,
                     outcome.activity_sparsity,
                 );
+                let (arm_encoding, arm_info_loss) = match cond {
+                    ConditionLabel::GradientReferenceRaw
+                    | ConditionLabel::EligibilityReferenceRaw => {
+                        ("raw-continuous".to_string(), 0.0)
+                    }
+                    _ => (input_encoding.clone(), encoder_info_loss),
+                };
                 let mut entry = RunLog::new(&config_hash, seed, cond.as_str())
                     .with_activity_sparsity(outcome.activity_sparsity)
+                    .with_input_encoding(arm_encoding, arm_info_loss)
                     .with_f5_account(
                         acct.event_work,
                         acct.naive_activity_work,
@@ -418,7 +480,7 @@ impl Runner {
                 let line = self
                     .logger
                     .emit_results(&entry)
-                    .expect("activity_sparsity set");
+                    .expect("activity_sparsity and encoding metadata set");
                 emitted.push(RunRecord { line });
                 budget_acc.push((cond, outcome.budget.clone()));
             }
@@ -439,6 +501,8 @@ impl Runner {
                 activity_sparsity: local.activity_sparsity,
                 dense_activity_sparsity: dense.activity_sparsity,
                 dense_matched: dense_matched.map(|o| o.accuracy),
+                gradient_reference_raw: grad_raw.map(|o| o.accuracy),
+                eligibility_reference_raw: eprop_raw.map(|o| o.accuracy),
             });
 
             let raster_note = self.plots.raster(
@@ -473,6 +537,26 @@ impl Runner {
             required_n,
         );
 
+        self.logger.set_parity_mode(prev_parity_mode);
+        let mean_gradient_reference_raw = if parity_mode {
+            let vals: Vec<f32> = seeds_out
+                .iter()
+                .filter_map(|s| s.gradient_reference_raw)
+                .collect();
+            (!vals.is_empty()).then(|| mean(&vals))
+        } else {
+            None
+        };
+        let mean_eligibility_reference_raw = if parity_mode {
+            let vals: Vec<f32> = seeds_out
+                .iter()
+                .filter_map(|s| s.eligibility_reference_raw)
+                .collect();
+            (!vals.is_empty()).then(|| mean(&vals))
+        } else {
+            None
+        };
+
         C1Report {
             config_hash,
             seeds: seeds_out,
@@ -485,6 +569,10 @@ impl Runner {
             budgets: budget_acc,
             emitted,
             plot_notes,
+            input_encoding,
+            encoder_info_loss,
+            mean_gradient_reference_raw,
+            mean_eligibility_reference_raw,
         }
     }
 
@@ -497,6 +585,18 @@ impl Runner {
             "**Scientific protocol version:** `{}`\n\n",
             config.protocol_version()
         ));
+        md.push_str(&format!(
+            "**Input encoding:** `{}` (`encoder_info_loss = {:.6}`)\n\n",
+            report.input_encoding, report.encoder_info_loss
+        ));
+        if let (Some(gr), Some(er)) = (
+            report.mean_gradient_reference_raw,
+            report.mean_eligibility_reference_raw,
+        ) {
+            md.push_str(&format!(
+                "**Dual-control raw-continuous references:** gradient-reference-raw = `{gr:.4}`, eligibility-reference-raw = `{er:.4}`\n\n"
+            ));
+        }
         if config.is_counterfactual_protocol() {
             md.push_str(
                 "**claim_axis:** Novel-CS\n\
@@ -825,7 +925,7 @@ impl Runner {
         md.push_str("| condition | n_cells | n_params | wall_secs | peak_rss_bytes | work_per_accuracy | spikes | deliveries | cell_updates | plasticity | event_work | naive_activity_work | work_vs_activity |\n");
         md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
         // Aggregate first-seed budgets for a compact disclosure table.
-        let mut seen = [false; 5];
+        let mut seen = [false; 7];
         for (cond, b) in &report.budgets {
             let idx = match cond {
                 ConditionLabel::LocalAssembly => 0,
@@ -833,6 +933,8 @@ impl Runner {
                 ConditionLabel::DenseMatched => 2,
                 ConditionLabel::GradientReference => 3,
                 ConditionLabel::EligibilityReference => 4,
+                ConditionLabel::GradientReferenceRaw => 5,
+                ConditionLabel::EligibilityReferenceRaw => 6,
             };
             if seen[idx] {
                 continue;
@@ -971,8 +1073,16 @@ fn run_labeled_condition(
         ConditionLabel::LocalAssembly => run_local_assembly(config, seed, split),
         ConditionLabel::DenseLocal => run_dense_local(config, seed, split, None),
         ConditionLabel::DenseMatched => run_dense_local(config, seed, split, match_nnz),
-        ConditionLabel::GradientReference => run_gradient_reference(config, seed, split),
-        ConditionLabel::EligibilityReference => run_eligibility_reference(config, seed, split),
+        ConditionLabel::GradientReference => {
+            run_gradient_reference(config, seed, split, config.is_parity_protocol())
+        }
+        ConditionLabel::EligibilityReference => {
+            run_eligibility_reference(config, seed, split, config.is_parity_protocol())
+        }
+        ConditionLabel::GradientReferenceRaw => run_gradient_reference(config, seed, split, false),
+        ConditionLabel::EligibilityReferenceRaw => {
+            run_eligibility_reference(config, seed, split, false)
+        }
     }
 }
 
@@ -1189,13 +1299,55 @@ pub fn samples_to_gradient_examples(trials: &[(Vec<Sample>, u32)]) -> Vec<Gradie
         .collect()
 }
 
-fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> CondOutcome {
+/// Convert frozen trials through a shared [`InputEncodingSpec`] and reconstruct
+/// them into [`GradientExample`]s so dense references consume the exact
+/// quantized information seen by spiking arms.
+pub fn encoded_trials_to_gradient_examples(
+    trials: &[(Vec<Sample>, u32)],
+    spec: InputEncodingSpec,
+) -> Vec<GradientExample> {
+    trials
+        .iter()
+        .map(|(sequence, label)| {
+            let encoded = spec.encode_sequence(sequence, *label);
+            let reconstructed = encoded.reconstruct();
+            let mut x1 = [0.0f32; REFERENCE_SEQUENCE_LEN];
+            let mut x2 = [0.0f32; REFERENCE_SEQUENCE_LEN];
+            for (t, sample) in reconstructed
+                .iter()
+                .enumerate()
+                .take(REFERENCE_SEQUENCE_LEN)
+            {
+                x1[t] = sample.values[0];
+                x2[t] = sample.values[1];
+            }
+            (x1, x2, *label as f32)
+        })
+        .collect()
+}
+
+fn run_gradient_reference(
+    config: &Config,
+    seed: u64,
+    split: &FrozenSplit,
+    use_encoded_parity: bool,
+) -> CondOutcome {
     assert_eq!(
         config.sequence_len, REFERENCE_SEQUENCE_LEN,
         "C1 gradient reference currently requires sequence_len={REFERENCE_SEQUENCE_LEN}"
     );
-    let train = samples_to_gradient_examples(&split.train);
-    let test = samples_to_gradient_examples(&split.test);
+    let (train, test) = if use_encoded_parity {
+        let spec = config.resolved_input_encoding();
+        (
+            encoded_trials_to_gradient_examples(&split.train, spec),
+            encoded_trials_to_gradient_examples(&split.test, spec),
+        )
+    } else {
+        (
+            samples_to_gradient_examples(&split.train),
+            samples_to_gradient_examples(&split.test),
+        )
+    };
     let wall = Instant::now();
     let rss0 = peak_rss_bytes();
     let report = if config.use_surrogate_lif_reference {
@@ -1249,13 +1401,28 @@ fn run_gradient_reference(config: &Config, seed: u64, split: &FrozenSplit) -> Co
     }
 }
 
-fn run_eligibility_reference(config: &Config, seed: u64, split: &FrozenSplit) -> CondOutcome {
+fn run_eligibility_reference(
+    config: &Config,
+    seed: u64,
+    split: &FrozenSplit,
+    use_encoded_parity: bool,
+) -> CondOutcome {
     assert_eq!(
         config.sequence_len, REFERENCE_SEQUENCE_LEN,
         "C1 eligibility reference currently requires sequence_len={REFERENCE_SEQUENCE_LEN}"
     );
-    let train = samples_to_gradient_examples(&split.train);
-    let test = samples_to_gradient_examples(&split.test);
+    let (train, test) = if use_encoded_parity {
+        let spec = config.resolved_input_encoding();
+        (
+            encoded_trials_to_gradient_examples(&split.train, spec),
+            encoded_trials_to_gradient_examples(&split.test, spec),
+        )
+    } else {
+        (
+            samples_to_gradient_examples(&split.train),
+            samples_to_gradient_examples(&split.test),
+        )
+    };
     let wall = Instant::now();
     let rss0 = peak_rss_bytes();
     let mut r = EpropReference::new(
@@ -1454,7 +1621,8 @@ fn run_spiking_condition(
     split: &FrozenSplit,
     match_nnz: Option<usize>,
 ) -> CondOutcome {
-    let n_in = 2usize;
+    let enc_spec = config.resolved_input_encoding();
+    let n_in = enc_spec.n_input_cells();
     let n_hidden = config.n_hidden;
     let readout_0 = (n_in + n_hidden) as CellId;
     let readout_1 = readout_0 + 1;
@@ -1551,8 +1719,7 @@ fn run_spiking_condition(
     let structured_target_teach = config.uses_structured_target_teach();
     // REINFORCE action sampler for live RFB family (Bernoulli from soft policy).
     let mut reinforce_rng = Rng::new(seed ^ 0xAFB1_AC71_0000_00A1);
-    // Per-frame latency bins; full event stream uses frame_offset + latency.
-    let enc = LatencyEncoder::new(2, (config.sequence_len as Tick).max(1), 0);
+    let enc = enc_spec;
 
     let mut weight_steps = Vec::new();
     let mut weight_trace = Vec::new();
@@ -2056,7 +2223,7 @@ fn run_trial(
     eng: &mut Engine,
     learner: &mut ThreeFactor,
     area: &mut Area,
-    enc: &LatencyEncoder,
+    enc: &InputEncodingSpec,
     seq: &[Sample],
     label: u32,
     readout_0: CellId,
@@ -2078,8 +2245,9 @@ fn run_trial(
     counterfactual: Option<CounterfactualCredit>,
     mut trace: Option<&mut TraceTrialHook<'_>>,
 ) -> (bool, SparsitySample, TrialWork) {
-    // True temporal input: encode every frame (no peak collapse).
-    let frame_stride = enc.max_delay().saturating_add(1);
+    // True temporal input: encode every frame via shared InputEncodingSpec.
+    let encoded_trial = enc.encode_sequence(seq, label);
+    let max_input_cell = (enc.n_input_cells().saturating_sub(1)) as CellId;
     let hidden_range = area.cells.clone();
     let saved_thresholds: Option<Vec<f32>> = if hidden_range
         .clone()
@@ -2099,12 +2267,10 @@ fn run_trial(
         // Assembly-Calculus scientific path: `project` force-fires the input
         // assembly, measures delivered charge, applies k-WTA, and Hebbian-imprints.
         let mut members = Vec::new();
-        for sample in seq {
-            for ev in enc.encode(sample) {
-                let cell = ev.cell.min(1);
-                if !members.contains(&cell) {
-                    members.push(cell);
-                }
+        for ev in encoded_trial.spikes() {
+            let cell = ev.cell.min(max_input_cell);
+            if !members.contains(&cell) {
+                members.push(cell);
             }
         }
         if members.is_empty() {
@@ -2130,17 +2296,11 @@ fn run_trial(
         }
 
         let mut latest_input_at = t0;
-        for (frame_i, sample) in seq.iter().enumerate() {
-            let encoded = enc.encode(sample);
-            for ev in &encoded {
-                let cell = ev.cell.min(1);
-                let at = t0
-                    + (frame_i as Tick)
-                        .saturating_mul(frame_stride)
-                        .saturating_add(ev.t);
-                latest_input_at = latest_input_at.max(at);
-                eng.force_spike(cell, at);
-            }
+        for ev in encoded_trial.spikes() {
+            let cell = ev.cell.min(max_input_cell);
+            let at = t0.saturating_add(ev.t);
+            latest_input_at = latest_input_at.max(at);
+            eng.force_spike(cell, at);
         }
 
         let selection_until = latest_input_at
@@ -3206,6 +3366,7 @@ fn peak_rss_bytes() -> u64 {
 mod tests {
     use super::*;
     use crate::logging::{EmitError, RunLog};
+    use binn_data::{Encoder, LatencyEncoder};
 
     /// The two canonical means must stay distinguishable on the empty slice.
     ///
@@ -3592,6 +3753,8 @@ mod tests {
                 dense_local: 0.50,
                 gradient_reference: 1.00,
                 eligibility_reference: 0.70,
+                gradient_reference_raw: None,
+                eligibility_reference_raw: None,
                 activity_sparsity: 0.015,
                 dense_activity_sparsity: 0.015,
                 dense_matched: None,
@@ -3602,6 +3765,8 @@ mod tests {
                 dense_local: 0.90,
                 gradient_reference: 0.90,
                 eligibility_reference: 0.70,
+                gradient_reference_raw: None,
+                eligibility_reference_raw: None,
                 activity_sparsity: 0.015,
                 dense_activity_sparsity: 0.015,
                 dense_matched: None,
@@ -3621,6 +3786,8 @@ mod tests {
             dense_local: 0.60,
             gradient_reference: 0.61, // gap = 0.01 ≪ min_reference_gap
             eligibility_reference: 0.50,
+            gradient_reference_raw: None,
+            eligibility_reference_raw: None,
             activity_sparsity: 0.015,
             dense_activity_sparsity: 0.015,
             dense_matched: None,
@@ -3660,6 +3827,8 @@ mod tests {
             dense_local: 0.50,
             gradient_reference: 0.90, // healthy: well above dense, above the arm
             eligibility_reference: 0.50,
+            gradient_reference_raw: None,
+            eligibility_reference_raw: None,
             activity_sparsity: 0.015,
             dense_activity_sparsity: 0.015,
             dense_matched: None,
@@ -3677,6 +3846,8 @@ mod tests {
             dense_local: 0.50,
             gradient_reference: 0.70, // gap = 0.20 ≥ 0.15; raw closed = 2.0
             eligibility_reference: 0.70,
+            gradient_reference_raw: None,
+            eligibility_reference_raw: None,
             activity_sparsity: 0.015,
             dense_activity_sparsity: 0.015,
             dense_matched: None,
@@ -3941,7 +4112,7 @@ mod tests {
         let w1_before = mean_edge_weight_to(&eng, readout_1);
         let mut area = Area::new(n_in as CellId..(n_in + n_hidden) as CellId, cfg.k_wta);
         let mut learner = ThreeFactor::new(cfg.eta, cfg.lambda, cfg.tau_e);
-        let enc = LatencyEncoder::new(2, (cfg.sequence_len as Tick).max(1), 0);
+        let enc = InputEncodingSpec::latency(2, (cfg.sequence_len as Tick).max(1), 0);
         let mut t_cursor: Tick = 0;
         for (seq, label) in &split.train {
             let _ = run_trial(
@@ -4206,6 +4377,10 @@ mod tests {
             positive_control_mean: 0.4,
             mean_activity_sparsity: 0.2,
             required_scientific_n_seeds: 20,
+            input_encoding: "latency".into(),
+            encoder_info_loss: 0.0,
+            mean_gradient_reference_raw: None,
+            mean_eligibility_reference_raw: None,
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
@@ -4301,6 +4476,10 @@ mod tests {
             positive_control_mean: 1.0,
             mean_activity_sparsity: 0.015,
             required_scientific_n_seeds: 20,
+            input_encoding: "latency".into(),
+            encoder_info_loss: 0.0,
+            mean_gradient_reference_raw: None,
+            mean_eligibility_reference_raw: None,
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
@@ -4400,6 +4579,10 @@ mod tests {
             positive_control_mean: 1.0,
             mean_activity_sparsity: 0.015,
             required_scientific_n_seeds: 20,
+            input_encoding: "latency".into(),
+            encoder_info_loss: 0.0,
+            mean_gradient_reference_raw: None,
+            mean_eligibility_reference_raw: None,
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
@@ -4442,6 +4625,10 @@ mod tests {
             positive_control_mean: 1.0,
             mean_activity_sparsity: 0.015,
             required_scientific_n_seeds: 20,
+            input_encoding: "latency".into(),
+            encoder_info_loss: 0.0,
+            mean_gradient_reference_raw: None,
+            mean_eligibility_reference_raw: None,
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
@@ -4493,6 +4680,10 @@ mod tests {
             positive_control_mean: 1.0,
             mean_activity_sparsity: 0.015,
             required_scientific_n_seeds: 20,
+            input_encoding: "latency".into(),
+            encoder_info_loss: 0.0,
+            mean_gradient_reference_raw: None,
+            mean_eligibility_reference_raw: None,
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
@@ -4534,6 +4725,10 @@ mod tests {
             positive_control_mean: 1.0,
             mean_activity_sparsity: 0.015,
             required_scientific_n_seeds: 20,
+            input_encoding: "latency".into(),
+            encoder_info_loss: 0.0,
+            mean_gradient_reference_raw: None,
+            mean_eligibility_reference_raw: None,
             budgets: Vec::new(),
             emitted: Vec::new(),
             plot_notes: Vec::new(),
@@ -4624,6 +4819,10 @@ mod tests {
                 positive_control_mean: 1.0,
                 mean_activity_sparsity: 0.015,
                 required_scientific_n_seeds: 20,
+                input_encoding: "latency".into(),
+                encoder_info_loss: 0.0,
+                mean_gradient_reference_raw: None,
+                mean_eligibility_reference_raw: None,
                 budgets: Vec::new(),
                 emitted: Vec::new(),
                 plot_notes: Vec::new(),
@@ -4712,5 +4911,46 @@ mod tests {
         assert!((soft_readout_policy(0.0, 0.0) - 0.5).abs() < 1e-6);
         assert!(soft_readout_policy(0.0, 5.0) > 0.9);
         assert!(soft_readout_policy(5.0, 0.0) < 0.1);
+    }
+
+    #[test]
+    fn c1_parity_latency_and_population_emit_dual_controls_and_info_loss() {
+        for mut cfg in [
+            Config::c1_parity_latency_quick(),
+            Config::c1_parity_population_quick(),
+        ] {
+            cfg.n_train = 8;
+            cfg.n_test = 6;
+            cfg.bptt_epochs = 4;
+            let mut runner = Runner::new();
+            let report = runner.run_c1(&cfg);
+            assert!(report.encoder_info_loss.is_finite());
+            assert!(report.mean_gradient_reference_raw.is_some());
+            assert!(report.mean_eligibility_reference_raw.is_some());
+            assert!(!report.emitted.is_empty());
+            for rec in &report.emitted {
+                assert!(
+                    rec.line.contains("input_encoding="),
+                    "missing input_encoding in {}",
+                    rec.line
+                );
+                assert!(
+                    rec.line.contains("encoder_info_loss="),
+                    "missing encoder_info_loss in {}",
+                    rec.line
+                );
+            }
+            assert!(report
+                .emitted
+                .iter()
+                .any(|r| r.line.contains("condition=gradient-reference-raw")));
+            assert!(report
+                .emitted
+                .iter()
+                .any(|r| r.line.contains("condition=eligibility-reference-raw")));
+            let md = Runner::render_results_markdown(&report, &cfg);
+            assert!(md.contains("encoder_info_loss"));
+            assert!(md.contains("gradient-reference-raw"));
+        }
     }
 }

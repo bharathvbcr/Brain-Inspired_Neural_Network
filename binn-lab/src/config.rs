@@ -1,5 +1,8 @@
 //! Experiment config + stable config hashing (U13).
 
+use binn_core::Tick;
+use binn_data::InputEncodingSpec;
+
 /// Prefix used when printing the default C1 config hash in docs / notes.
 pub const C1_DEFAULT_HASH_PREFIX: &str = "c1-";
 
@@ -238,6 +241,18 @@ pub const C1_K_ANNEAL_EXPERIMENT_PREFIX: &str = "c1-k-anneal";
 /// Experiment-name prefix that marks counterfactual eligibility × margin (v29).
 pub const C1_COUNTERFACTUAL_EXPERIMENT_PREFIX: &str = "c1-sfb-cf";
 
+/// Unified encoded input parity protocol (protocol 30).
+///
+/// Runs local spiking arms and primary gradient/eligibility references on the
+/// exact same encoded representation (`EncodedTrial`), while also running
+/// clearly labeled raw-continuous control arms and enforcing `input_encoding` +
+/// `encoder_info_loss` reporting. Fresh protocol version; does **not** alter
+/// any legacy frozen C1 hashes.
+pub const C1_PARITY_PROTOCOL_VERSION: u64 = 30;
+
+/// Experiment-name prefix that marks unified encoded-input parity presets (v30).
+pub const C1_PARITY_EXPERIMENT_PREFIX: &str = "c1-parity";
+
 /// Resolved protocol-29 counterfactual-credit parameters.
 ///
 /// Produced by [`Config::counterfactual_credit`], which returns `None` whenever
@@ -339,6 +354,11 @@ pub struct Config {
     pub cf_sigma_frac: f32,
     /// Protocol 29 candidate budget as a multiple of `k_wta`.
     pub cf_candidate_multiple: usize,
+    /// Optional fixed input encoding specification for parity runs (protocol 30).
+    ///
+    /// `None` preserves legacy `LatencyEncoder::new(2, sequence_len, 0)` and
+    /// keeps all frozen pre-v30 config hashes byte-for-byte unchanged.
+    pub input_encoding: Option<InputEncodingSpec>,
 }
 
 impl Config {
@@ -381,7 +401,57 @@ impl Config {
             cf_lambda: 0.0,
             cf_sigma_frac: 0.0,
             cf_candidate_multiple: 0,
+            input_encoding: None,
         }
+    }
+
+    /// Unified encoded-input parity preset using [`InputEncodingSpec::Latency`] (protocol 30).
+    pub fn c1_parity_latency() -> Self {
+        let mut c = Self::c1_default();
+        c.experiment = format!("{C1_PARITY_EXPERIMENT_PREFIX}-latency");
+        c.master_seed = 0xC19A_7A7E_0001;
+        c.input_encoding = Some(InputEncodingSpec::latency(2, c.sequence_len as Tick, 0));
+        c
+    }
+
+    /// Quick/PILOT schedule for C1 latency parity (protocol 30).
+    pub fn c1_parity_latency_quick() -> Self {
+        let mut c = Self::c1_quick();
+        c.experiment = format!("{C1_PARITY_EXPERIMENT_PREFIX}-latency");
+        c.master_seed = 0xC19A_7A7E_0001;
+        c.input_encoding = Some(InputEncodingSpec::latency(2, c.sequence_len as Tick, 0));
+        c
+    }
+
+    /// Unified encoded-input parity preset using [`InputEncodingSpec::Population`] (protocol 30).
+    pub fn c1_parity_population() -> Self {
+        let mut c = Self::c1_default();
+        c.experiment = format!("{C1_PARITY_EXPERIMENT_PREFIX}-population");
+        c.master_seed = 0xC19A_9090_0001;
+        c.input_encoding = Some(InputEncodingSpec::population(2, 6, 1, 0));
+        c
+    }
+
+    /// Quick/PILOT schedule for C1 population parity (protocol 30).
+    pub fn c1_parity_population_quick() -> Self {
+        let mut c = Self::c1_quick();
+        c.experiment = format!("{C1_PARITY_EXPERIMENT_PREFIX}-population");
+        c.master_seed = 0xC19A_9090_0001;
+        c.input_encoding = Some(InputEncodingSpec::population(2, 6, 1, 0));
+        c
+    }
+
+    /// True when this config runs the unified encoded-input parity protocol (v30).
+    #[inline]
+    pub fn is_parity_protocol(&self) -> bool {
+        self.experiment.starts_with(C1_PARITY_EXPERIMENT_PREFIX)
+    }
+
+    /// Resolved fixed input encoding specification for C1 trials.
+    #[inline]
+    pub fn resolved_input_encoding(&self) -> InputEncodingSpec {
+        self.input_encoding
+            .unwrap_or_else(|| InputEncodingSpec::latency(2, (self.sequence_len as Tick).max(1), 0))
     }
 
     /// Short deterministic schedule for unit tests / CI (still ≥5 seeds).
@@ -1080,7 +1150,9 @@ impl Config {
     /// Protocol version mixed into [`Self::hash`].
     #[inline]
     pub fn protocol_version(&self) -> u64 {
-        if self.is_k_anneal_protocol() {
+        if self.is_parity_protocol() {
+            C1_PARITY_PROTOCOL_VERSION
+        } else if self.is_k_anneal_protocol() {
             C1_K_ANNEAL_PROTOCOL_VERSION
         } else if self.is_reinforce_fb_learned_protocol() {
             C1_RFB_LEARNED_PROTOCOL_VERSION
@@ -1186,6 +1258,10 @@ impl Config {
             // the one run that could not be reproduced from its own note.
             Self::c1_counterfactual().with_cf_lambda(0.0),
             Self::c1_counterfactual_quick().with_cf_lambda(0.0),
+            Self::c1_parity_latency(),
+            Self::c1_parity_latency_quick(),
+            Self::c1_parity_population(),
+            Self::c1_parity_population_quick(),
         ]
     }
 
@@ -1261,6 +1337,11 @@ impl Config {
             mix(&mut h, self.max_fan_out as u64);
             mix(&mut h, u64::from(self.init_w_rescale));
             mix(&mut h, u64::from(self.readout_gain_normalize));
+        }
+        // Parity input encoding spec: mix only under protocol 30 so all frozen
+        // pre-v30 hashes reproduce byte-for-byte.
+        if self.is_parity_protocol() {
+            mix(&mut h, self.resolved_input_encoding().fingerprint());
         }
         h
     }

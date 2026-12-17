@@ -106,6 +106,12 @@ impl LatencyEncoder {
         self.max_delay
     }
 
+    /// Base cell offset for encoded spikes.
+    #[inline]
+    pub fn cell_offset(&self) -> CellId {
+        self.cell_offset
+    }
+
     /// Decode spikes produced by this encoder back to feature values.
     pub fn reconstruct(&self, spikes: &[SpikeEvent]) -> Vec<f32> {
         let mut out = vec![0.0f32; self.n_features];
@@ -223,10 +229,28 @@ impl PopulationEncoder {
         enc
     }
 
+    /// Number of input features.
+    #[inline]
+    pub fn n_features(&self) -> usize {
+        self.n_features
+    }
+
     /// Cells allocated per feature.
     #[inline]
     pub fn cells_per_feature(&self) -> usize {
         self.cells_per_feature
+    }
+
+    /// Symmetric activation radius around the center bin.
+    #[inline]
+    pub fn radius(&self) -> usize {
+        self.radius
+    }
+
+    /// Base cell offset for encoded spikes.
+    #[inline]
+    pub fn cell_offset(&self) -> CellId {
+        self.cell_offset
     }
 
     /// Reconstruct feature values from population spike centers.

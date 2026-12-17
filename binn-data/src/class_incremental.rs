@@ -87,12 +87,27 @@ pub struct ClassIncExample {
 }
 
 impl ClassIncExample {
-    /// Flattened feature vector of the peak / last frame (for non-spike baselines).
+    /// Flattened feature vector of the peak / last frame (for legacy non-spike baselines).
     pub fn flat_features(&self) -> Vec<f32> {
         self.sequence
             .last()
             .map(|s| s.values.clone())
             .unwrap_or_default()
+    }
+
+    /// Concatenated raw feature vector across every frame of [`Self::sequence`].
+    pub fn flat_sequence_features(&self) -> Vec<f32> {
+        let total: usize = self.sequence.iter().map(|s| s.values.len()).sum();
+        let mut flat = Vec::with_capacity(total);
+        for frame in &self.sequence {
+            flat.extend_from_slice(&frame.values);
+        }
+        flat
+    }
+
+    /// Encode the full [`Self::sequence`] using a shared [`crate::InputEncodingSpec`].
+    pub fn encode(&self, spec: crate::InputEncodingSpec) -> crate::EncodedTrial {
+        spec.encode_sequence(&self.sequence, self.label)
     }
 }
 
