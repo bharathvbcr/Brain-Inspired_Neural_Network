@@ -206,15 +206,15 @@ mod tests {
         assert!(delta_bu.iter().all(|v| v.is_finite()));
 
         // Verify exact match against transpose_csc gather
-        for j in 0..proj.n_upper {
+        for (j, &got) in delta_bu.iter().enumerate().take(proj.n_upper) {
             let mut expected = 0.0f32;
             for (row, edge_idx) in proj.transpose_csc.incoming(j) {
                 expected += proj.weights[edge_idx as usize] * err[row as usize];
             }
             assert!(
-                (delta_bu[j] - expected).abs() < 1e-6,
+                (got - expected).abs() < 1e-6,
                 "col {j}: scatter-add {} != csc {}",
-                delta_bu[j],
+                got,
                 expected
             );
         }

@@ -798,13 +798,13 @@ impl C3ProductionGraph {
         let mut changed = 0u64;
         for (layer_idx, layer_trace) in trace.layers.iter().enumerate() {
             let source = layer_trace.source;
-            for s in 0..n_states {
+            for (s, &err_s) in local_ff_err[layer_idx].iter().enumerate().take(n_states) {
                 if let Some(edge) =
                     edge_index_local(&self.engine.conn, source, self.output(layer_idx, s))
                 {
                     let w = self.engine.edge_w[edge];
-                    let updated = (w + hp.eta_ff * local_ff_err[layer_idx][s] - hp.lambda * w)
-                        .clamp(-hp.w_bound, hp.w_bound);
+                    let updated =
+                        (w + hp.eta_ff * err_s - hp.lambda * w).clamp(-hp.w_bound, hp.w_bound);
                     if updated.to_bits() != w.to_bits() {
                         self.engine.edge_w[edge] = updated;
                         self.engine.syn.set_weight_keeping_delay(edge, updated);
@@ -855,12 +855,16 @@ impl C3ProductionGraph {
         let mut changed = 0u64;
         for (layer_idx, layer_trace) in trace.layers.iter().enumerate() {
             let source = layer_trace.source;
-            for state in 0..self.n_states {
+            for (state, &signal) in layer_signal[layer_idx]
+                .iter()
+                .enumerate()
+                .take(self.n_states)
+            {
                 if let Some(edge) =
                     edge_index_local(&self.engine.conn, source, self.output(layer_idx, state))
                 {
                     let w = self.engine.edge_w[edge];
-                    let updated = (w + eta * layer_signal[layer_idx][state] - lambda * w)
+                    let updated = (w + eta * signal - lambda * w)
                         .clamp(-IPC_DEFAULT_WEIGHT_BOUND, IPC_DEFAULT_WEIGHT_BOUND);
                     if updated.to_bits() != w.to_bits() {
                         self.engine.edge_w[edge] = updated;
