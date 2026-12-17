@@ -10,6 +10,7 @@ use binn_core::sparse::Csr;
 use binn_engine::{CellId, Engine};
 
 use crate::area::{ActivityLog, Area};
+use crate::predictive::{PredictiveHierarchy, SettlingStats};
 use crate::wta::{k_wta_in_place, soft_k_wta};
 
 /// Directed projection layer connecting source area `src` to destination area `dst`.
@@ -49,6 +50,7 @@ pub struct MultiAreaNetwork {
     pub areas: Vec<Area>,
     pub projections: Vec<InterAreaProjection>,
     pub activity_logs: Vec<ActivityLog>,
+    pub predictive: Option<PredictiveHierarchy>,
     dst_charge_scratch: Vec<f32>,
     scores_scratch: Vec<(CellId, f32)>,
 }
@@ -73,6 +75,7 @@ impl MultiAreaNetwork {
             areas,
             projections: Vec::new(),
             activity_logs,
+            predictive: None,
             dst_charge_scratch: Vec::with_capacity(cells_per_area),
             scores_scratch: Vec::with_capacity(cells_per_area),
         }
@@ -174,6 +177,53 @@ impl MultiAreaNetwork {
         self.activity_logs[dst_idx].record(dst_len, winners.len());
         winners
     }
+
+    /// Attach a [`PredictiveHierarchy`] matching this network's area count and
+    /// per-area cell counts.
+    pub fn attach_predictive_hierarchy(&mut self, hierarchy: PredictiveHierarchy) {
+        assert_eq!(
+            hierarchy.num_areas(),
+            self.areas.len(),
+            "predictive hierarchy area count must match MultiAreaNetwork"
+        );
+        for (i, area) in self.areas.iter().enumerate() {
+            assert_eq!(
+                hierarchy.area_sizes[i],
+                area.len(),
+                "predictive hierarchy area {i} size mismatch"
+            );
+        }
+        self.predictive = Some(hierarchy);
+    }
+
+    /// Run K-step variational predictive settling on the attached hierarchy and
+    /// project every area's settled value state into sparse k-WTA winners via
+    /// production [`k_wta_in_place`], recording activity into `activity_logs`.
+    pub fn predictive_settle_winners(
+        &mut self,
+        k_steps: usize,
+        alpha_x: f32,
+        clamp_input: Option<&[f32]>,
+        clamp_target: Option<&[f32]>,
+    ) -> (Vec<Vec<CellId>>, SettlingStats) {
+        let hierarchy = self
+            .predictive
+            .as_mut()
+            .expect("MultiAreaNetwork has no attached PredictiveHierarchy");
+        let stats = hierarchy.settle_inference(k_steps, alpha_x, clamp_input, clamp_target);
+        let mut all_winners = Vec::with_capacity(self.areas.len());
+        for (idx, area) in self.areas.iter().enumerate() {
+            let winners = hierarchy.project_area_to_winners(
+                idx,
+                area.cells.start,
+                area.effective_k(),
+                &mut self.scores_scratch,
+            );
+            self.activity_logs[idx].record(area.len(), winners.len());
+            all_winners.push(winners);
+        }
+        (all_winners, stats)
+    }
 }
 
 /// Options for [`MultiAreaNetwork::fused_inter_area_step`].
@@ -259,5 +309,34 @@ mod tests {
         assert_eq!(w2, vec![19, 23, 28]); // 16 + {3, 7, 12}
         assert_eq!(net.dst_charge_scratch.as_ptr(), charge_ptr_1);
         assert_eq!(net.scores_scratch.as_ptr(), scores_ptr_1);
+    }
+
+    #[test]
+    fn multi_area_network_predictive_settling_projects_kwta_winners_and_logs_activity() {
+        use crate::predictive::{PredictiveActivation, PredictiveMode};
+
+        let mut net = MultiAreaNetwork::new(3, 8, 2);
+        let mut hierarchy = PredictiveHierarchy::new_full_csr(
+            &[8, 8, 8],
+            0.3,
+            PredictiveActivation::Linear,
+            PredictiveMode::Discriminative,
+            13,
+        );
+        let input = [1.0, 0.5, -0.2, 0.0, 0.3, -0.1, 0.4, 0.2];
+        let target = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let _ = hierarchy.forward_initialize(&input);
+        net.attach_predictive_hierarchy(hierarchy);
+
+        let (winners, stats) = net.predictive_settle_winners(10, 0.1, Some(&input), Some(&target));
+        assert!(stats.energy_decreased);
+        assert_eq!(winners.len(), 3);
+        for (idx, w) in winners.iter().enumerate() {
+            assert_eq!(w.len(), 2);
+            assert_eq!(net.activity_logs[idx].samples().len(), 1);
+            for &id in w {
+                assert!(net.areas[idx].contains(id));
+            }
+        }
     }
 }

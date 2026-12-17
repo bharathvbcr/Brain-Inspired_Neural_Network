@@ -13,6 +13,7 @@ default = []
 accelerate = []
 
 [dependencies]
+binn-areas = { workspace = true }
 binn-core = { workspace = true }
 binn-engine = { workspace = true }
 

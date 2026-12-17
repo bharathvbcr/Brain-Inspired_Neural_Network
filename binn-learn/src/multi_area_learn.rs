@@ -13,6 +13,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
+use binn_areas::{PredictiveHierarchy, PredictiveMode, SettlingStats};
 use binn_core::sparse::Csr;
 use binn_core::Rng;
 
@@ -179,6 +180,212 @@ pub fn winners_to_activity(winners: &[u32], range_start: u32, len: usize) -> Vec
     act
 }
 
+/// Running telemetry for variational free-energy settling across training steps.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FreeEnergyTracker {
+    pub n_steps: u64,
+    pub n_energy_decreased: u64,
+    pub n_energy_non_decreased: u64,
+    pub sum_fe_before: f64,
+    pub sum_fe_after: f64,
+    pub sum_reduction_ratio: f64,
+    pub total_sparse_macs: u64,
+}
+
+impl FreeEnergyTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&mut self, stats: &SettlingStats, extra_macs: u64) {
+        self.n_steps += 1;
+        if stats.energy_decreased {
+            self.n_energy_decreased += 1;
+        } else {
+            self.n_energy_non_decreased += 1;
+        }
+        if stats.free_energy_before.is_finite() {
+            self.sum_fe_before += f64::from(stats.free_energy_before);
+        }
+        if stats.free_energy_after.is_finite() {
+            self.sum_fe_after += f64::from(stats.free_energy_after);
+        }
+        if stats.reduction_ratio.is_finite() {
+            self.sum_reduction_ratio += f64::from(stats.reduction_ratio);
+        }
+        self.total_sparse_macs = self
+            .total_sparse_macs
+            .saturating_add(stats.sparse_macs)
+            .saturating_add(extra_macs);
+    }
+
+    /// Mean post-settling / pre-settling free-energy ratio (`< 1.0` means decrease).
+    pub fn mean_reduction_ratio(&self) -> f32 {
+        if self.n_steps == 0 {
+            return 1.0;
+        }
+        (self.sum_reduction_ratio / self.n_steps as f64) as f32
+    }
+
+    /// Fraction of training steps where free energy failed to decrease.
+    pub fn non_decrease_fraction(&self) -> f32 {
+        if self.n_steps == 0 {
+            return 0.0;
+        }
+        self.n_energy_non_decreased as f32 / self.n_steps as f32
+    }
+
+    /// Mean sparse multiply-adds per training sample (settling + weight update).
+    pub fn mean_macs_per_sample(&self) -> f64 {
+        if self.n_steps == 0 {
+            return 0.0;
+        }
+        self.total_sparse_macs as f64 / self.n_steps as f64
+    }
+}
+
+/// Strictly local equilibrium Hebbian plasticity learner for
+/// [`PredictiveHierarchy`] (Rao & Ballard 1999; Whittington & Bogacz 2017).
+#[derive(Clone, Debug)]
+pub struct PredictiveCodingLearner {
+    pub eta_w: f32,
+    pub lambda: f32,
+    pub alpha_x: f32,
+    pub k_steps: usize,
+    pub tracker: FreeEnergyTracker,
+}
+
+impl PredictiveCodingLearner {
+    pub fn new(eta_w: f32, lambda: f32, alpha_x: f32, k_steps: usize) -> Self {
+        assert!(eta_w >= 0.0 && eta_w.is_finite());
+        assert!(lambda >= 0.0 && lambda.is_finite());
+        assert!(alpha_x > 0.0 && alpha_x.is_finite());
+        Self {
+            eta_w,
+            lambda,
+            alpha_x,
+            k_steps,
+            tracker: FreeEnergyTracker::new(),
+        }
+    }
+
+    /// Local top-down weight update at settled equilibrium:
+    ///
+    /// `W_td[l][i,j] <- W_td[l][i,j] + eta_w * e_l[i] * f(x_{l+1}[j]) - lambda * W_td[l][i,j]`
+    ///
+    /// Returns the number of sparse multiply-adds performed.
+    pub fn update_top_down_weights(
+        &self,
+        conn: &Csr,
+        w_td: &mut [f32],
+        e_lower: &[f32],
+        f_upper: &[f32],
+    ) -> u64 {
+        assert_eq!(w_td.len(), conn.nnz(), "w_td must align with td_conn nnz");
+        assert_eq!(e_lower.len(), conn.nrows());
+        let mut macs = 0u64;
+        for row in 0..conn.nrows() {
+            let start = conn.row_ptr[row] as usize;
+            let end = conn.row_ptr[row + 1] as usize;
+            let err = e_lower[row];
+            let scaled_err = self.eta_w * err;
+            for edge in start..end {
+                let col = conn.col[edge] as usize;
+                let pre = f_upper[col];
+                w_td[edge] += scaled_err * pre - self.lambda * w_td[edge];
+            }
+            macs += (end - start) as u64;
+        }
+        macs
+    }
+
+    /// Local feedforward encoder weight update at settled equilibrium:
+    ///
+    /// `W_ff[l][j,i] <- W_ff[l][j,i] + eta_w * e_{l+1}[j] * f(x_l[i]) - lambda * W_ff[l][j,i]`
+    ///
+    /// Returns the number of sparse multiply-adds performed.
+    pub fn update_feedforward_weights(
+        &self,
+        conn: &Csr,
+        w_ff: &mut [f32],
+        e_upper: &[f32],
+        f_lower: &[f32],
+    ) -> u64 {
+        assert_eq!(w_ff.len(), conn.nnz(), "w_ff must align with ff_conn nnz");
+        assert_eq!(e_upper.len(), conn.nrows());
+        let mut macs = 0u64;
+        for row in 0..conn.nrows() {
+            let start = conn.row_ptr[row] as usize;
+            let end = conn.row_ptr[row + 1] as usize;
+            let err = e_upper[row];
+            let scaled_err = self.eta_w * err;
+            for edge in start..end {
+                let col = conn.col[edge] as usize;
+                let pre = f_lower[col];
+                w_ff[edge] += scaled_err * pre - self.lambda * w_ff[edge];
+            }
+            macs += (end - start) as u64;
+        }
+        macs
+    }
+
+    /// Run K-step variational settling with input (`x_0`) and target (`x_D`)
+    /// clamped, then apply strictly local equilibrium Hebbian weight updates.
+    ///
+    /// No intermediate per-layer oracle targets are used; every weight update
+    /// uses only adjacent area error and activation nodes.
+    pub fn train_step(
+        &mut self,
+        hierarchy: &mut PredictiveHierarchy,
+        input: &[f32],
+        target: &[f32],
+    ) -> SettlingStats {
+        let init_macs = match hierarchy.mode {
+            PredictiveMode::Discriminative => hierarchy.forward_initialize(input),
+            PredictiveMode::TopDown => hierarchy.top_down_initialize(target),
+        };
+        let stats =
+            hierarchy.settle_inference(self.k_steps, self.alpha_x, Some(input), Some(target));
+
+        let n_areas = hierarchy.num_areas();
+        let f_vals: Vec<Vec<f32>> = hierarchy
+            .x
+            .iter()
+            .map(|layer| {
+                layer
+                    .iter()
+                    .map(|&v| hierarchy.activation.apply(v))
+                    .collect()
+            })
+            .collect();
+
+        let mut update_macs = init_macs;
+        for l in 0..n_areas - 1 {
+            match hierarchy.mode {
+                PredictiveMode::TopDown => {
+                    update_macs += self.update_top_down_weights(
+                        &hierarchy.td_conn[l],
+                        &mut hierarchy.w_td[l],
+                        &hierarchy.e[l],
+                        &f_vals[l + 1],
+                    );
+                }
+                PredictiveMode::Discriminative => {
+                    update_macs += self.update_feedforward_weights(
+                        &hierarchy.ff_conn[l],
+                        &mut hierarchy.w_ff[l],
+                        &hierarchy.e[l + 1],
+                        &f_vals[l],
+                    );
+                }
+            }
+        }
+
+        self.tracker.record(&stats, update_macs);
+        stats
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +497,100 @@ mod tests {
                 let ref_bits: Vec<u32> = ref_w.iter().map(|w| w.to_bits()).collect();
                 assert_eq!(fast_bits, ref_bits);
             }
+        }
+    }
+
+    #[test]
+    fn equilibrium_local_weight_updates_match_exact_backprop_on_3_layer_linear_probe() {
+        use binn_areas::{PredictiveActivation, PredictiveHierarchy, PredictiveMode};
+
+        // 3-layer linear probe: x_0 (dim 4) -> W_0 -> x_1 (dim 5) -> W_1 -> x_2 (dim 3).
+        let mut h = PredictiveHierarchy::new_full_csr(
+            &[4, 5, 3],
+            0.4,
+            PredictiveActivation::Linear,
+            PredictiveMode::Discriminative,
+            2026,
+        );
+        // Nudge precision beta on the output layer (Whittington & Bogacz 2017 Theorem 1).
+        let beta = 1e-3f32;
+        h.set_area_precision(2, beta);
+
+        let input = [0.7f32, -0.4, 0.9, -0.2];
+        let target = [1.0f32, -0.5, 0.25];
+
+        // Compute exact analytical backpropagation gradients for L = 0.5 * ||y - W_1 W_0 x_0||^2.
+        let _ = h.forward_initialize(&input);
+        let h1 = h.x[1].clone();
+        let y_hat = h.x[2].clone();
+        let err_out: Vec<f32> = target
+            .iter()
+            .zip(y_hat.iter())
+            .map(|(&y, &yh)| y - yh)
+            .collect();
+
+        // Exact -dL/dW_1[j, i] = err_out[j] * h1[i]
+        let mut exact_dw1 = vec![0.0f32; h.w_ff[1].len()];
+        for row in 0..h.ff_conn[1].nrows() {
+            let start = h.ff_conn[1].row_ptr[row] as usize;
+            let end = h.ff_conn[1].row_ptr[row + 1] as usize;
+            for edge in start..end {
+                let col = h.ff_conn[1].col[edge] as usize;
+                exact_dw1[edge] = err_out[row] * h1[col];
+            }
+        }
+        // Exact delta_1 = W_1^T * err_out, -dL/dW_0[j, i] = delta_1[j] * input[i]
+        let mut delta_1 = [0.0f32; 5];
+        for row in 0..h.ff_conn[1].nrows() {
+            let start = h.ff_conn[1].row_ptr[row] as usize;
+            let end = h.ff_conn[1].row_ptr[row + 1] as usize;
+            for edge in start..end {
+                let col = h.ff_conn[1].col[edge] as usize;
+                delta_1[col] += h.w_ff[1][edge] * err_out[row];
+            }
+        }
+        let mut exact_dw0 = vec![0.0f32; h.w_ff[0].len()];
+        for row in 0..h.ff_conn[0].nrows() {
+            let start = h.ff_conn[0].row_ptr[row] as usize;
+            let end = h.ff_conn[0].row_ptr[row + 1] as usize;
+            for edge in start..end {
+                let col = h.ff_conn[0].col[edge] as usize;
+                exact_dw0[edge] = delta_1[row] * input[col];
+            }
+        }
+
+        let w0_before = h.w_ff[0].clone();
+        let w1_before = h.w_ff[1].clone();
+
+        // Settle to equilibrium and apply strictly local Hebbian weight updates.
+        let eta_w = 1.0f32;
+        let mut learner = PredictiveCodingLearner::new(eta_w, 0.0, 0.25, 120);
+        let stats = learner.train_step(&mut h, &input, &target);
+        assert!(stats.energy_decreased);
+        assert!(learner.tracker.mean_macs_per_sample() > 0.0);
+
+        let pc_dw0: Vec<f32> = h.w_ff[0]
+            .iter()
+            .zip(w0_before.iter())
+            .map(|(&a, &b)| (a - b) / (eta_w * beta))
+            .collect();
+        let pc_dw1: Vec<f32> = h.w_ff[1]
+            .iter()
+            .zip(w1_before.iter())
+            .map(|(&a, &b)| (a - b) / (eta_w * beta))
+            .collect();
+
+        for (idx, (&pc, &bp)) in pc_dw0.iter().zip(exact_dw0.iter()).enumerate() {
+            assert!(
+                (pc - bp).abs() < 5e-3,
+                "layer 0 edge {idx}: pc={pc} vs exact_bp={bp}"
+            );
+        }
+        for (idx, (&pc, &bp)) in pc_dw1.iter().zip(exact_dw1.iter()).enumerate() {
+            assert!(
+                (pc - bp).abs() < 5e-3,
+                "layer 1 edge {idx}: pc={pc} vs exact_bp={bp}"
+            );
         }
     }
 }

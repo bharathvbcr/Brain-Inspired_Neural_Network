@@ -17,7 +17,10 @@ pub use assembly::{overlap, overlap_count, Assembly};
 pub use hub::Hub;
 pub use inhibitory::InhibitoryInterneuronArea;
 pub use multi_area::{InterAreaProjection, InterAreaStepOpts, MultiAreaNetwork};
-pub use predictive::PredictiveAreaProjection;
+pub use predictive::{
+    PredictiveActivation, PredictiveAreaProjection, PredictiveHierarchy, PredictiveMode,
+    SettlingStats,
+};
 pub use project::{associate, project, project_reference};
 pub use wiring::{intra_area_event_fraction, wire, AreaRole, Pos, WiringPrior};
 pub use wta::{

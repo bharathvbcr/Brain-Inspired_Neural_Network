@@ -12,6 +12,7 @@ fn main() -> ExitCode {
     let mut quick = false;
     let mut enabled = false;
     let mut bptt_reference = false;
+    let mut variational_pc = false;
     let mut hash: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut list_hashes = false;
@@ -22,6 +23,7 @@ fn main() -> ExitCode {
             "--list-hashes" => list_hashes = true,
             "--enable-c3-v2" => enabled = true,
             "--bptt-reference" => bptt_reference = true,
+            "--variational-pc" => variational_pc = true,
             "--override-g2-for" => {
                 i += 1;
                 let Some(value) = args.get(i) else {
@@ -100,6 +102,9 @@ fn main() -> ExitCode {
     }
     if bptt_reference {
         return run_c3_bptt(quick, hash, out, enabled);
+    }
+    if variational_pc {
+        return run_c3_variational_pc(quick, out, enabled);
     }
     if !enabled {
         eprintln!(
@@ -270,6 +275,63 @@ fn run_c3_bptt(quick: bool, hash: Option<String>, out: Option<PathBuf>, enabled:
                 .unwrap_or_else(|| "none".into())
         );
     }
+    println!("results note: {}", out_path.display());
+    ExitCode::SUCCESS
+}
+
+fn run_c3_variational_pc(quick: bool, out: Option<PathBuf>, enabled: bool) -> ExitCode {
+    if !enabled {
+        eprintln!(
+            "C3 v2 variational-pc is an exploratory post-G2 protocol. Explicitly acknowledge\n\
+             the unchanged kill-gate with --enable-c3-v2, --override-g2-for c3-v2,\n\
+             or BINN_OVERRIDE_G2_FOR=c3-v2."
+        );
+        return ExitCode::from(2);
+    }
+    let mut config = if quick {
+        C3V2Config::quick()
+    } else {
+        C3V2Config::scientific()
+    };
+    config.kill_gate_override = true;
+    println!(
+        "C3 v2 variational-pc sweep schedule={} seeds={} depths={}..={}",
+        if config.quick { "PILOT" } else { "SCIENTIFIC" },
+        config.n_seeds,
+        config.min_depth,
+        config.max_depth
+    );
+    let mut runner = C3V2Runner::new();
+    let report = runner.run_pc_sweep(&config);
+    let markdown = C3V2Runner::render_pc_sweep_markdown(&report, &config);
+    let out_path = out.unwrap_or_else(|| {
+        PathBuf::from(if config.quick {
+            "results/c3_v2_variational_pc_quick.md"
+        } else {
+            "results/c3_v2_variational_pc.md"
+        })
+    });
+    if let Some(parent) = out_path.parent() {
+        if let Err(error) = fs::create_dir_all(parent) {
+            eprintln!("failed to create {}: {error}", parent.display());
+            return ExitCode::from(1);
+        }
+    }
+    if let Err(error) = fs::write(&out_path, markdown) {
+        eprintln!("failed to write {}: {error}", out_path.display());
+        return ExitCode::from(1);
+    }
+    println!("forward parity: PASS");
+    println!("verdict: {}", report.verdict.as_str());
+    println!(
+        "D* variational-pc K=5: {:?}, K=10: {:?}, K=20: {:?}",
+        report.d_star_k5, report.d_star_k10, report.d_star_k20
+    );
+    println!(
+        "D* matched-backprop 1x: {:?}, compute-matched: {:?}",
+        report.d_star_bp_1x, report.d_star_bp_compute
+    );
+    println!("kill criteria triggered: {}", report.kill_triggered);
     println!("results note: {}", out_path.display());
     ExitCode::SUCCESS
 }

@@ -20,6 +20,7 @@ pub mod matched_rl_baseline;
 pub mod modulators;
 pub mod multi_area_learn;
 pub mod numerics;
+pub mod pc_matched_baseline;
 pub mod pruning;
 pub mod scan_training;
 pub mod shared_bptt;
@@ -32,7 +33,12 @@ pub mod shd_temporal;
 pub mod surrogate_lif_baseline;
 pub mod three_factor;
 
-pub use multi_area_learn::{winners_to_activity, MultiAreaLearner};
+pub use multi_area_learn::{
+    winners_to_activity, FreeEnergyTracker, MultiAreaLearner, PredictiveCodingLearner,
+};
+pub use pc_matched_baseline::{
+    MatchedChainBackprop, MatchedHubBackprop, PC_MATCHED_BACKPROP_LABEL,
+};
 
 pub use bptt_baseline::{
     BpttBaseline, GradientExample, GradientReferenceReport, REFERENCE_SEQUENCE_LEN,

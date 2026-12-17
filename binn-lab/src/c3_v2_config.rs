@@ -12,15 +12,17 @@ pub enum C3V2Arm {
     Rpe,
     Eprop,
     Dfa,
+    VariationalPc,
     MatchedGradient,
 }
 
 impl C3V2Arm {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Broadcast,
         Self::Rpe,
         Self::Eprop,
         Self::Dfa,
+        Self::VariationalPc,
         Self::MatchedGradient,
     ];
 
@@ -30,7 +32,35 @@ impl C3V2Arm {
             Self::Rpe => "rpe-three-factor",
             Self::Eprop => "eprop-postsynaptic",
             Self::Dfa => "dfa-fixed-feedback",
+            Self::VariationalPc => "variational-pc",
             Self::MatchedGradient => "matched-forward-oracle-gradient-reference",
+        }
+    }
+}
+
+/// Preregistered hyperparameter grid for K-step variational predictive coding
+/// and matched backpropagation baselines.
+pub const PC_ETA_W_GRID: [f32; 3] = [0.01, 0.03, 0.08];
+pub const PC_ALPHA_X_GRID: [f32; 3] = [0.05, 0.1, 0.2];
+pub const PC_K_STEPS_GRID: [usize; 3] = [5, 10, 20];
+pub const PC_LAMBDA_GRID: [f32; 2] = [0.0, 1e-4];
+
+/// Hyperparameter point for K-step variational predictive coding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PcHyperParams {
+    pub eta_w: f32,
+    pub alpha_x: f32,
+    pub k_steps: usize,
+    pub lambda: f32,
+}
+
+impl Default for PcHyperParams {
+    fn default() -> Self {
+        Self {
+            eta_w: 0.08,
+            alpha_x: 0.2,
+            k_steps: 20,
+            lambda: 0.0,
         }
     }
 }

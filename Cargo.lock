@@ -242,6 +242,7 @@ dependencies = [
 name = "binn-learn"
 version = "0.1.0"
 dependencies = [
+ "binn-areas",
  "binn-core",
  "binn-engine",
  "criterion",
