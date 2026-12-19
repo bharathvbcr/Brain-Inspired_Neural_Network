@@ -175,3 +175,11 @@ path = "experiments/shd_instrument.rs"
 [[bin]]
 name = "credit-depth-scaling"
 path = "experiments/credit_depth_scaling.rs"
+
+[[bin]]
+name = "local-credit-c3-v4"
+path = "experiments/local_credit_c3_v4.rs"
+
+[[bin]]
+name = "local-credit-c3-v4-1"
+path = "experiments/local_credit_c3_v4_1.rs"
