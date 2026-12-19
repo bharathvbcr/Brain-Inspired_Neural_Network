@@ -497,6 +497,7 @@ impl C3ProductionGraph {
                 self.learner.observe_spikes(&mut self.engine);
             }
             clear_eligibility(&mut self.engine);
+            self.learner.reset_pairing_state();
         }
 
         self.reset_dynamic_state(&trace.saved_cells);
@@ -814,5 +815,95 @@ mod tests {
         let seed = config.seeds()[0];
         let split = FrozenDepthSplit::new(&config, seed, 2);
         assert!(parity_probe(&config, seed, 2, &split).target_independent_forward);
+    }
+
+    #[test]
+    fn cross_trial_oracle_pulse_does_not_create_negative_eligibility_on_losing_outputs() {
+        let config = C3V2Config::quick();
+        let seed = config.seeds()[0];
+        let mut probe = C3ProductionGraph::new(&config, seed, 1);
+        let example2 = CreditDepthExample {
+            start: 0,
+            operations: vec![0],
+            target: true_transition(0, 0, config.n_states),
+        };
+        let winner2 = probe.forward(&example2).layers[0].predicted_next;
+
+        // Pick a Trial 1 example with a distinct source and a true_next that
+        // will be a losing output on Trial 2.
+        let example1 = (0..config.n_states)
+            .flat_map(|s| (0..config.n_operations).map(move |op| (s, op)))
+            .find_map(|(s, op)| {
+                let target = true_transition(s, op, config.n_states);
+                ((s, op) != (example2.start, example2.operations[0]) && target != winner2).then(
+                    || CreditDepthExample {
+                        start: s,
+                        operations: vec![op],
+                        target,
+                    },
+                )
+            })
+            .expect("distinct Trial 1 example whose oracle target loses Trial 2");
+
+        let mut graph = C3ProductionGraph::new(&config, seed, 1);
+        let trace1 = graph.forward(&example1);
+        let _ = graph.learn_and_finish(trace1, C3V2Arm::Eprop, true);
+
+        let trace2 = graph.forward(&example2);
+        assert_eq!(trace2.layers[0].predicted_next, winner2);
+        graph.learner.observe_spikes(&mut graph.engine);
+
+        let source2 = trace2.layers[0].source;
+        let oracle_output = graph.output(0, example1.target);
+        let oracle_edge =
+            edge_index_local(&graph.engine.conn, source2, oracle_output).expect("oracle edge");
+        assert_eq!(
+            graph.engine.syn.get(oracle_edge).unwrap().eligibility,
+            0.0,
+            "post-trial oracle spike leaked negative STDP eligibility into next trial"
+        );
+
+        for state in 0..config.n_states {
+            let edge = edge_index_local(&graph.engine.conn, source2, graph.output(0, state))
+                .expect("output edge");
+            let elig = graph.engine.syn.get(edge).unwrap().eligibility;
+            if state == winner2 {
+                assert!(
+                    elig > 0.0,
+                    "winning output should have positive eligibility"
+                );
+            } else {
+                assert_eq!(
+                    elig, 0.0,
+                    "losing output {state} should have 0.0 eligibility"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn postsynaptic_arms_at_depth_one_do_not_drop_below_chance() {
+        let mut config = C3V2Config::scientific();
+        config.kill_gate_override = true;
+        config.n_seeds = 4;
+        config.min_depth = 1;
+        config.max_depth = 1;
+        config.n_train = 400;
+        config.n_test = 200;
+        let mut runner = C3V2Runner::new();
+        let report = runner.run(&config);
+        for arm in [C3V2Arm::Eprop, C3V2Arm::Dfa] {
+            let result = report
+                .depth_results
+                .iter()
+                .find(|r| r.depth == 1 && r.arm == arm)
+                .expect("depth 1 arm result");
+            assert!(
+                result.mean_accuracy >= 0.25,
+                "{} dropped below 0.25 chance at depth 1: {:.4}",
+                arm.as_str(),
+                result.mean_accuracy
+            );
+        }
     }
 }
