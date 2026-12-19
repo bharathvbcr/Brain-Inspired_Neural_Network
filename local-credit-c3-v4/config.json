@@ -1,0 +1,46 @@
+{
+  "protocol": "local-credit-c3-v4",
+  "reference_preregistration_sha256": "5727f8354b5ee3b1a47ee76ce6efc5078d26deb9f710780e960c073c7dd4c1e5",
+  "task": "binn-data::credit_depth (non-abelian D4, n_states=4, n_ops=2)",
+  "architecture": {
+    "hidden_width": 32,
+    "residual_beta": 0.5,
+    "forward_param_formula": "2112*D + 132",
+    "dynamics": ["smooth"]
+  },
+  "depths": {
+    "smooth": [1, 2, 3, 4, 5, 6, 7, 8]
+  },
+  "arms": [
+    "bptt-terminal",
+    "ftp-2026",
+    "dfp-2026",
+    "dkp-pc-2026",
+    "dfa-fixed",
+    "mono-forward-2026",
+    "rpe-three-factor"
+  ],
+  "splits": {
+    "disjoint_from_depth": 4,
+    "train_fraction": 0.75,
+    "held_out_fraction": 0.25,
+    "zero_overlap_enforced": true
+  },
+  "training": {
+    "steps": 3000,
+    "batch_size": 16,
+    "momentum": 0.85,
+    "weight_decay": 0.001,
+    "grad_clip": 5.0
+  },
+  "lr_grid": [0.005, 0.015, 0.05, 0.15],
+  "validation_seeds": [9001, 9002, 9003],
+  "test_seeds": [101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112],
+  "statistics": {
+    "d_star_floor": 0.65,
+    "t_crit_n12": 2.200985,
+    "chance_accuracy": 0.25,
+    "kill_gate_d_star": 6,
+    "kill_gate_gap_closed_d6_pct": 80.0
+  }
+}
