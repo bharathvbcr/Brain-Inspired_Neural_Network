@@ -60,7 +60,9 @@ use binn_engine::{DEFAULT_TAU_M, THETA_REST, V_RESET};
 
 use crate::matched_deep_gradient::ModulatorScale;
 use crate::shd_attention::{attention_forward, AttentionConfig, AttentionParams};
-use crate::shd_eprop_baseline::{shd_out_scale, ShdArmReport, ShdExample};
+use crate::shd_eprop_baseline::{
+    shd_out_scale, ShdArmReport, ShdExample, SILENCE_FREE_INPUT_SCALE,
+};
 
 /// Stable arm labels.
 pub const SHD_ALIF_DFA_LABEL: &str = "SHD_ALIF_DFA";
@@ -368,7 +370,7 @@ impl ShdAlifArch {
         assert!(cfg.tau_a > 0.0, "adaptation tau must be positive");
 
         let mut rng = Rng::new(seed ^ 0x54D0_A11F_0000_00F1);
-        let in_scale = 0.35f32 / (ex.n_in as f32).sqrt();
+        let in_scale = SILENCE_FREE_INPUT_SCALE / (ex.n_in as f32).sqrt();
         let rec_scale = 0.3f32 / (cfg.hidden as f32).sqrt();
         let out_scale = shd_out_scale(cfg.hidden);
 
@@ -577,46 +579,49 @@ impl ShdAlifArch {
                     }
                 }
                 if self.adaptive {
-                    let is_last = t + 1 == t_len;
                     for i in 0..h {
                         let sg = ws.surr[i];
                         let decay_a = self.rho - sg * self.beta_a;
                         let row = i * n_in;
                         let eps_a_row = &mut ws.eps_a_in[row..row + n_in];
-                        if is_last {
-                            let e_in_row = &mut ws.e_in[row..row + n_in];
-                            for ((e_out, ea), &ev) in e_in_row
-                                .iter_mut()
-                                .zip(eps_a_row.iter_mut())
-                                .zip(&ws.eps_v_in)
-                            {
-                                let next_ea = sg * ev + decay_a * *ea;
-                                *ea = next_ea;
-                                *e_out = sg * (ev - self.beta_a * next_ea);
-                            }
-                        } else {
-                            for (ea, &ev) in eps_a_row.iter_mut().zip(&ws.eps_v_in) {
-                                *ea = sg * ev + decay_a * *ea;
-                            }
+                        let e_in_row = &mut ws.e_in[row..row + n_in];
+                        for ((e_out, ea), &ev) in e_in_row
+                            .iter_mut()
+                            .zip(eps_a_row.iter_mut())
+                            .zip(&ws.eps_v_in)
+                        {
+                            let next_ea = sg * ev + decay_a * *ea;
+                            *ea = next_ea;
+                            *e_out += sg * (ev - self.beta_a * next_ea);
                         }
                         if self.recurrent {
                             let rrow = i * h;
                             let eps_a_rrow = &mut ws.eps_a_rec[rrow..rrow + h];
-                            if is_last {
-                                let e_rec_rrow = &mut ws.e_rec[rrow..rrow + h];
-                                for ((e_out, ea), &ev) in e_rec_rrow
-                                    .iter_mut()
-                                    .zip(eps_a_rrow.iter_mut())
-                                    .zip(&ws.eps_v_rec)
-                                {
-                                    let next_ea = sg * ev + decay_a * *ea;
-                                    *ea = next_ea;
-                                    *e_out = sg * (ev - self.beta_a * next_ea);
-                                }
-                            } else {
-                                for (ea, &ev) in eps_a_rrow.iter_mut().zip(&ws.eps_v_rec) {
-                                    *ea = sg * ev + decay_a * *ea;
-                                }
+                            let e_rec_rrow = &mut ws.e_rec[rrow..rrow + h];
+                            for ((e_out, ea), &ev) in e_rec_rrow
+                                .iter_mut()
+                                .zip(eps_a_rrow.iter_mut())
+                                .zip(&ws.eps_v_rec)
+                            {
+                                let next_ea = sg * ev + decay_a * *ea;
+                                *ea = next_ea;
+                                *e_out += sg * (ev - self.beta_a * next_ea);
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0..h {
+                        let sg = ws.surr[i];
+                        let row = i * n_in;
+                        for (e_out, &ev) in ws.e_in[row..row + n_in].iter_mut().zip(&ws.eps_v_in) {
+                            *e_out += sg * ev;
+                        }
+                        if self.recurrent {
+                            let rrow = i * h;
+                            for (e_out, &ev) in
+                                ws.e_rec[rrow..rrow + h].iter_mut().zip(&ws.eps_v_rec)
+                            {
+                                *e_out += sg * ev;
                             }
                         }
                     }
@@ -624,22 +629,6 @@ impl ShdAlifArch {
             }
 
             ws.s_prev.copy_from_slice(&ws.s_now);
-        }
-
-        if want_elig && !self.adaptive && t_len > 0 {
-            for i in 0..h {
-                let sg = ws.surr[i];
-                let row = i * n_in;
-                for (e_out, &ev) in ws.e_in[row..row + n_in].iter_mut().zip(&ws.eps_v_in) {
-                    *e_out = sg * ev;
-                }
-                if self.recurrent {
-                    let rrow = i * h;
-                    for (e_out, &ev) in ws.e_rec[rrow..rrow + h].iter_mut().zip(&ws.eps_v_rec) {
-                        *e_out = sg * ev;
-                    }
-                }
-            }
         }
 
         // `features` is `rates` alone unless a frozen block is attached, in
@@ -1819,7 +1808,7 @@ mod tests {
                 let row = i * n_in;
                 for j in 0..n_in {
                     let pre = frames[base + j];
-                    e_in[row + j] = alif_eligibility_step(
+                    e_in[row + j] += alif_eligibility_step(
                         &mut epsilon_v_in[row + j],
                         &mut epsilon_a_in[row + j],
                         pre,
@@ -1833,7 +1822,7 @@ mod tests {
                 if arch.recurrent {
                     let rrow = i * h;
                     for k in 0..h {
-                        e_rec[rrow + k] = alif_eligibility_step(
+                        e_rec[rrow + k] += alif_eligibility_step(
                             &mut epsilon_v_rec[rrow + k],
                             &mut epsilon_a_rec[rrow + k],
                             s_prev[k],
@@ -1927,5 +1916,92 @@ mod tests {
             }
         }
         assert_eq!(runs_checked, 8 * 6);
+    }
+
+    /// Initialisation must leave hard-threshold hidden neurons actively spiking
+    /// on unit-amplitude sparse spike rasters before any training occurs.
+    #[test]
+    fn initial_hidden_firing_rate_exceeds_silence_floor() {
+        let (n_in, t, n_classes, hidden) = (64usize, 20usize, 4usize, 64usize);
+        let mut rng = Rng::new(0x54D0_A11F_1234);
+        let mut frames = vec![0.0f32; t * n_in];
+        for tt in 0..t {
+            for _ in 0..8 {
+                let ch = rng.gen_index(n_in);
+                frames[tt * n_in + ch] = 1.0;
+            }
+        }
+        let ex = ShdExample {
+            frames,
+            t,
+            n_in,
+            label: 0,
+        };
+        for &rec in &[false, true] {
+            for &ad in &[false, true] {
+                let c = cfg(hidden, n_classes).with_recurrent(rec).with_adaptive(ad);
+                let arch = ShdAlifArch::new(&ex, &c, 42);
+                let fwd = arch.forward(&ex.frames, false);
+                assert!(
+                    fwd.activity > 0.01,
+                    "initial hidden firing rate {:.6} <= 0.01 for rec={rec} ad={ad}",
+                    fwd.activity
+                );
+            }
+        }
+    }
+
+    /// A spike at t = 0 must accumulate into both `e_in` and `e_rec` over a
+    /// T > 1 rollout rather than being overwritten by a final-timestep-only write.
+    #[test]
+    fn early_spike_accumulates_into_input_and_recurrent_eligibility() {
+        let (n_in, t, h, n_classes) = (4usize, 6usize, 4usize, 2usize);
+        let mut frames = vec![0.0f32; t * n_in];
+        // Single input spike at t = 0 on channel 0; all subsequent timesteps silent.
+        frames[0] = 1.0;
+        let ex = ShdExample {
+            frames,
+            t,
+            n_in,
+            label: 0,
+        };
+        for &ad in &[false, true] {
+            let c = cfg(h, n_classes).with_recurrent(true).with_adaptive(ad);
+            let mut arch = ShdAlifArch::new(&ex, &c, 17);
+            // Force hidden neuron 0 to spike at t = 0 so s_prev[0] = 1.0 at t = 1.
+            arch.win[0] = THETA_REST + 1.0;
+            let fwd = arch.forward(&ex.frames, true);
+
+            // Input eligibility for channel 0 must be non-zero across all hidden units.
+            assert!(
+                fwd.e_in[0] != 0.0,
+                "e_in[0] was zero after t=0 spike (adaptive={ad})"
+            );
+            // Recurrent eligibility from neuron 0 (which spiked at t=0) to another
+            // neuron (e.g. neuron 1) must be non-zero after T > 1 rollout.
+            assert!(
+                fwd.e_rec[h] != 0.0,
+                "e_rec[1, 0] was zero after t=0 hidden spike (adaptive={ad})"
+            );
+
+            // Verify accumulation strictly exceeds a single-step (final-timestep-only)
+            // value: run a 1-step reference on the same final state or check against
+            // a single-timestep rollout on the same t=0 spike.
+            let ex_t1 = ShdExample {
+                frames: ex.frames[..n_in].to_vec(),
+                t: 1,
+                n_in,
+                label: 0,
+            };
+            let mut arch_t1 = arch.clone();
+            arch_t1.t = 1;
+            let fwd_t1 = arch_t1.forward(&ex_t1.frames, true);
+            assert!(
+                fwd.e_in[0].abs() > fwd_t1.e_in[0].abs(),
+                "expected full-sequence e_in accumulation ({}) to exceed t=0 only ({}) (adaptive={ad})",
+                fwd.e_in[0],
+                fwd_t1.e_in[0]
+            );
+        }
     }
 }
