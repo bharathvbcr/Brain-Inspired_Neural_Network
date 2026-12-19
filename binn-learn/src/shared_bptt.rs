@@ -431,14 +431,13 @@ impl SharedTemporalNet {
         (loss, gradients)
     }
 
-    /// Local random-feedback gradients on the exact same cached forward.
+    /// Online local random-feedback gradients on the exact same cached forward.
     ///
-    /// Readout gradients are exact. Hidden layers receive class error through
-    /// immutable feedback matrices and update local weights using a temporal
-    /// eligibility trace. The trace differentiates the layer's final
-    /// cumulative rate through membrane leak and soft reset while treating the
-    /// layer's input trajectory as fixed. This is a treatment, not a ceiling:
-    /// it does not transport derivatives between hidden layers.
+    /// Replaces time-invariant rate-error broadcast with an online leaky
+    /// readout (`tau_out = 10.0`, active for `t in [20, 40)` when `T >= 40`,
+    /// or `[T / 2, T)` for shorter sequences) and per-timestep fixed random
+    /// DFA broadcast `L_i(t) = (B * delta(t))_i`. Preserves zero weight
+    /// transport and O(1) temporal memory in sequence length.
     pub fn feedback_gradients(
         &self,
         example: &DenseTemporalExample,
@@ -447,31 +446,109 @@ impl SharedTemporalNet {
         assert_eq!(feedback.len(), self.layers.len());
         let forward = self.forward(example);
         let mut gradients = SharedGradients::zeros(self);
-        let mut delta = softmax(&forward.logits);
-        delta[example.label as usize] -= 1.0;
+        let last_layer = self.layers.len() - 1;
         let last_width = *self.widths.last().unwrap();
-        for class in 0..self.n_classes {
-            gradients.readout_bias[class] = delta[class];
-            for unit in 0..last_width {
-                gradients.readout[class * last_width + unit] =
-                    delta[class] * forward.final_rates[unit];
-            }
-        }
+        let kappa = (-1.0f32 / 10.0f32).exp();
+        let (t_start, t_end) = if self.timesteps >= 40 {
+            (20usize, 40usize)
+        } else {
+            (self.timesteps / 2, self.timesteps)
+        };
+        let active_steps = (t_end - t_start).max(1) as f32;
+
+        // O(1)-in-time streaming state for leaky readout and per-layer Bellec traces.
+        let mut y_leaky = vec![0.0f32; self.n_classes];
+        let mut z_filtered = vec![0.0f32; last_width];
+        let mut eps_in: Vec<Vec<f32>> = self
+            .layers
+            .iter()
+            .map(|layer| vec![0.0f32; layer.n_in])
+            .collect();
+        let mut eps_bias: Vec<f32> = vec![0.0f32; self.layers.len()];
+        let mut elig_w: Vec<Vec<f32>> = self
+            .layers
+            .iter()
+            .map(|layer| vec![0.0f32; layer.width * layer.n_in])
+            .collect();
+        let mut elig_b: Vec<Vec<f32>> = self
+            .layers
+            .iter()
+            .map(|layer| vec![0.0f32; layer.width])
+            .collect();
+
         for (layer_index, layer) in self.layers.iter().enumerate() {
             assert_eq!(feedback[layer_index].len(), layer.width * self.n_classes);
-            let cache = &forward.cache.layers[layer_index];
-            for unit in 0..layer.width {
-                let mut modulator = 0.0;
-                for class in 0..self.n_classes {
-                    modulator +=
-                        feedback[layer_index][unit * self.n_classes + class] * delta[class];
+        }
+
+        for t in 0..self.timesteps {
+            // Update leaky readout state using last hidden layer spikes.
+            let last_cache = &forward.cache.layers[last_layer];
+            for unit in 0..last_width {
+                let s = last_cache.spike[t * last_width + unit];
+                z_filtered[unit] = kappa * z_filtered[unit] + s;
+            }
+            let mut logits_t = vec![0.0f32; self.n_classes];
+            for class in 0..self.n_classes {
+                let mut cur = 0.0f32;
+                for unit in 0..last_width {
+                    cur += self.readout[class * last_width + unit]
+                        * last_cache.spike[t * last_width + unit];
                 }
-                let (weight_eligibility, bias_eligibility) =
-                    self.local_rate_eligibility(layer, cache, unit);
-                gradients.layer_bias[layer_index][unit] = modulator * bias_eligibility;
+                y_leaky[class] = kappa * y_leaky[class] + cur;
+                logits_t[class] = y_leaky[class] + self.readout_bias[class];
+            }
+
+            // Update Bellec filtered presynaptic traces and kappa-filtered eligibilities.
+            for (layer_index, layer) in self.layers.iter().enumerate() {
+                let cache = &forward.cache.layers[layer_index];
+                let eps = &mut eps_in[layer_index];
                 for input in 0..layer.n_in {
-                    gradients.layer_weights[layer_index][unit * layer.n_in + input] =
-                        modulator * weight_eligibility[input];
+                    eps[input] = self.alpha * eps[input] + cache.input[t * layer.n_in + input];
+                }
+                eps_bias[layer_index] = self.alpha * eps_bias[layer_index] + 1.0;
+                let ew = &mut elig_w[layer_index];
+                let eb = &mut elig_b[layer_index];
+                for unit in 0..layer.width {
+                    let spike = cache.spike[t * layer.width + unit];
+                    let surr = self.surrogate_beta * spike * (1.0 - spike);
+                    eb[unit] = kappa * eb[unit] + surr * eps_bias[layer_index];
+                    let row = unit * layer.n_in;
+                    for input in 0..layer.n_in {
+                        ew[row + input] = kappa * ew[row + input] + surr * eps[input];
+                    }
+                }
+            }
+
+            // Active readout window: compute per-timestep error delta(t) and broadcast L_i(t).
+            if t >= t_start && t < t_end {
+                let mut delta_t = softmax(&logits_t);
+                delta_t[example.label as usize] -= 1.0;
+                for d in &mut delta_t {
+                    *d /= active_steps;
+                }
+                for class in 0..self.n_classes {
+                    gradients.readout_bias[class] += delta_t[class];
+                    for unit in 0..last_width {
+                        gradients.readout[class * last_width + unit] +=
+                            delta_t[class] * z_filtered[unit];
+                    }
+                }
+                for (layer_index, layer) in self.layers.iter().enumerate() {
+                    let fb = &feedback[layer_index];
+                    let ew = &elig_w[layer_index];
+                    let eb = &elig_b[layer_index];
+                    for unit in 0..layer.width {
+                        let mut l_it = 0.0f32;
+                        for class in 0..self.n_classes {
+                            l_it += fb[unit * self.n_classes + class] * delta_t[class];
+                        }
+                        gradients.layer_bias[layer_index][unit] += l_it * eb[unit];
+                        let row = unit * layer.n_in;
+                        for input in 0..layer.n_in {
+                            gradients.layer_weights[layer_index][row + input] +=
+                                l_it * ew[row + input];
+                        }
+                    }
                 }
             }
         }
@@ -480,6 +557,7 @@ impl SharedTemporalNet {
 
     /// Derivative of one unit's final cumulative rate with respect to its
     /// incoming weights and bias, holding the cached input trajectory fixed.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn local_rate_eligibility(
         &self,
         layer: &Layer,

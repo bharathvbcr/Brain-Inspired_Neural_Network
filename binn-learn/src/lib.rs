@@ -11,6 +11,7 @@ pub mod credit;
 pub mod eligibility;
 pub mod eprop_baseline;
 pub mod input_rate_control;
+pub mod local_credit_temporal;
 pub mod matched_deep_gradient;
 pub mod matched_dfa_baseline;
 pub mod matched_eventprop_baseline;
