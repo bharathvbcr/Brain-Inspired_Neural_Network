@@ -17,7 +17,8 @@
 //! I_i[t] = Σ_j Win[i,j] x_j[t]
 //! U_i[t] = α U_i[t-1] + I_i[t]
 //! S_i[t] ≈ σ(U_i[t])                 (surrogate rate for learning)
-//! e_ij[t] = α·e_ij[t-1] + σ'(U_i[t]) · x_j[t]
+//! ε_j[t] = α·ε_j[t-1] + x_j[t]        (Bellec filtered presynaptic trace)
+//! e_ij[t] = e_ij[t-1] + σ'(U_i[t]) · ε_j[t]
 //! ΔW ∝ −η · δ · e                    (δ = y − ˆy from rate readout)
 //! ```
 
@@ -115,11 +116,15 @@ impl EpropReference {
     fn train_one(&mut self, x1: &[f32; T], x2: &[f32; T], y: f32) {
         let h = self.hidden;
         let mut u = vec![0.0f32; h];
+        let mut eps = [0.0f32; N_IN];
         let mut e = vec![0.0f32; h * N_IN];
         let mut rates = vec![0.0f32; h];
 
         for t in 0..T {
             let x = [x1[t], x2[t]];
+            for j in 0..N_IN {
+                eps[j] = self.alpha * eps[j] + x[j];
+            }
             for i in 0..h {
                 let cur = self.win[i * N_IN] * x[0] + self.win[i * N_IN + 1] * x[1];
                 u[i] = self.alpha * u[i] + cur;
@@ -128,7 +133,7 @@ impl EpropReference {
                 rates[i] += soft;
                 for j in 0..N_IN {
                     let idx = i * N_IN + j;
-                    e[idx] = self.alpha * e[idx] + surr * x[j];
+                    e[idx] += surr * eps[j];
                 }
             }
         }

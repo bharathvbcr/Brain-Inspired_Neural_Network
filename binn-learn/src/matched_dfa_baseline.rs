@@ -266,14 +266,24 @@ fn eligibility_in(arch: &MatchedArch, cache: &ForwardCache) -> Vec<f32> {
     let alpha = arch.alpha;
     let beta = arch.beta;
     let theta = THETA_REST;
+    let mut eps0 = [0.0f32; T];
+    let mut eps1 = [0.0f32; T];
+    let mut f0 = 0.0f32;
+    let mut f1 = 0.0f32;
+    for t in 0..T {
+        f0 = alpha * f0 + cache.x[t][0];
+        f1 = alpha * f1 + cache.x[t][1];
+        eps0[t] = f0;
+        eps1[t] = f1;
+    }
     let mut e_in = vec![0.0f32; h * N_IN];
     for i in 0..h {
         let mut ei0 = 0.0f32;
         let mut ei1 = 0.0f32;
         for t in 0..T {
             let surr = surrogate(cache.u[i][t] - theta, beta);
-            ei0 = alpha * ei0 + surr * cache.x[t][0];
-            ei1 = alpha * ei1 + surr * cache.x[t][1];
+            ei0 += surr * eps0[t];
+            ei1 += surr * eps1[t];
         }
         e_in[i * N_IN] = ei0;
         e_in[i * N_IN + 1] = ei1;

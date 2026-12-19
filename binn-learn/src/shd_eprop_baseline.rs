@@ -920,21 +920,14 @@ fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec
                 let Some(t0) = first_active else {
                     continue;
                 };
-                let f0 = frame_slice[t0 * n_in + j];
-                let s0 = &surr_log[t0 * h..(t0 + 1) * h];
-                for (a, &sg) in acc.iter_mut().zip(s0) {
-                    *a = sg * f0;
-                }
-                for t in (t0 + 1)..t_len {
-                    let f = frame_slice[t * n_in + j];
-                    if f == 0.0 {
-                        for a in &mut acc {
-                            *a *= arch.alpha;
-                        }
-                    } else {
+                acc.fill(0.0);
+                let mut eps = 0.0f32;
+                for t in t0..t_len {
+                    eps = arch.alpha * eps + frame_slice[t * n_in + j];
+                    if eps != 0.0 {
                         let st = &surr_log[t * h..(t + 1) * h];
                         for (a, &sg) in acc.iter_mut().zip(st) {
-                            *a = arch.alpha * *a + sg * f;
+                            *a += sg * eps;
                         }
                     }
                 }
@@ -943,22 +936,30 @@ fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec
                 }
             }
         } else {
+            let mut eps = vec![0.0f32; n_in];
             for t in 0..t_len {
                 let base = t * n_in;
+                for j in 0..n_in {
+                    eps[j] = arch.alpha * eps[j] + frame_slice[base + j];
+                }
                 let st = &surr_log[t * h..(t + 1) * h];
                 for (i, &sg) in st.iter().enumerate() {
                     for j in 0..n_in {
                         let idx = i * n_in + j;
-                        e_in[idx] = arch.alpha * e_in[idx] + sg * frame_slice[base + j];
+                        e_in[idx] += sg * eps[j];
                     }
                 }
             }
         }
     } else {
+        let mut eps = vec![0.0f32; n_in];
         for t in 0..t_len {
+            let base = t * n_in;
+            for j in 0..n_in {
+                eps[j] = arch.alpha * eps[j] + frames[base + j];
+            }
             for i in 0..h {
                 let mut cur = 0.0f32;
-                let base = t * n_in;
                 for j in 0..n_in {
                     cur += arch.win[i * n_in + j] * frames[base + j];
                 }
@@ -969,7 +970,7 @@ fn forward_with_elig(arch: &ShdArch, frames: &[f32]) -> (Vec<f32>, Vec<f32>, Vec
                 rates[i] += spike;
                 for j in 0..n_in {
                     let idx = i * n_in + j;
-                    e_in[idx] = arch.alpha * e_in[idx] + surr * frames[base + j];
+                    e_in[idx] += surr * eps[j];
                 }
             }
         }
@@ -1644,11 +1645,15 @@ mod tests {
         let theta = THETA_REST;
         let mut u = vec![0.0f32; h];
         let mut rates = vec![0.0f32; h];
+        let mut eps = vec![0.0f32; n_in];
         let mut e_in = vec![0.0f32; h * n_in];
         for t in 0..t_len {
+            let base = t * n_in;
+            for j in 0..n_in {
+                eps[j] = arch.alpha * eps[j] + frames[base + j];
+            }
             for i in 0..h {
                 let mut cur = 0.0f32;
-                let base = t * n_in;
                 for j in 0..n_in {
                     cur += arch.win[i * n_in + j] * frames[base + j];
                 }
@@ -1659,7 +1664,7 @@ mod tests {
                 rates[i] += spike;
                 for j in 0..n_in {
                     let idx = i * n_in + j;
-                    e_in[idx] = arch.alpha * e_in[idx] + surr * frames[base + j];
+                    e_in[idx] += surr * eps[j];
                 }
             }
         }
