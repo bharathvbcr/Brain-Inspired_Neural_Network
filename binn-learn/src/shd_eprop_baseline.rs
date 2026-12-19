@@ -90,7 +90,7 @@ struct ShdArch {
 ///
 /// `0.35` left it silent; see the note in [`ShdArch::new`] and
 /// `PREREG_2026-08-22_SILENT_INITIALISATION_REPAIR.md`.
-const SILENCE_FREE_INPUT_SCALE: f32 = 2.8;
+pub(crate) const SILENCE_FREE_INPUT_SCALE: f32 = 2.8;
 
 impl ShdArch {
     fn new(n_in: usize, t: usize, n_classes: usize, hidden: usize, beta: f32, seed: u64) -> Self {
