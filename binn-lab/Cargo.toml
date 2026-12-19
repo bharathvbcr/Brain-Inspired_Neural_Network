@@ -175,3 +175,7 @@ path = "experiments/shd_instrument.rs"
 [[bin]]
 name = "credit-depth-scaling"
 path = "experiments/credit_depth_scaling.rs"
+
+[[bin]]
+name = "c3-v4-topk"
+path = "experiments/c3_v4_topk.rs"
