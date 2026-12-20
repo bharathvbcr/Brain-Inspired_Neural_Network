@@ -49,7 +49,8 @@ pub use contrastive::ContrastiveWakeSleepLearner;
 pub use credit::{
     margin_weight, reinforce_term, CreditSignal, FixedRandomFeedback, LearnedReinforceFeedback,
     LearnedRpeCritic, MarginScaledCredit, MultiChannelComponents, MultiChannelNeuromodulator,
-    PostSynapticCredit, ReinforceFeedback, RunningMeanBaseline,
+    OperationConditionedKolenPollackFeedback, PostSynapticCredit, ReinforceFeedback,
+    RunningMeanBaseline, KP_SYNAPSE_CLAMP,
 };
 pub use eligibility::{
     decay, stdp, stdp_surrogate, DualEligibility, Eligibility, PlateauGatedEligibility,

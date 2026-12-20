@@ -1,8 +1,46 @@
 //! Area population + GC7 activity-sparsity log hooks (U06).
 
+use std::fmt;
 use std::ops::Range;
 
 use binn_engine::CellId;
+
+/// Minimum active-unit fraction numerator/denominator for compositional areas:
+/// `effective_k() * COMPOSITIONAL_SPARSITY_DENOM >= len()` (25% active floor).
+pub const COMPOSITIONAL_SPARSITY_DENOM: usize = 4;
+
+/// Error returned when a compositional [`Area`] violates the 25% active-unit
+/// k-WTA sparsity floor (`effective_k() * 4 < len()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompositionalSparsityError {
+    /// Population size `N`.
+    pub n: usize,
+    /// Requested WTA cap `k`.
+    pub k: usize,
+    /// Effective WTA cap `min(k, N)`.
+    pub effective_k: usize,
+    /// Minimum `k` required to satisfy the 25% compositional floor (`ceil(N / 4)`).
+    pub min_k: usize,
+}
+
+impl fmt::Display for CompositionalSparsityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "compositional area sparsity floor violated: effective_k={} / N={} ({:.2}%) < 25.00% (requires k >= {})",
+            self.effective_k,
+            self.n,
+            if self.n == 0 {
+                0.0
+            } else {
+                (self.effective_k as f64 / self.n as f64) * 100.0
+            },
+            self.min_k
+        )
+    }
+}
+
+impl std::error::Error for CompositionalSparsityError {}
 
 /// One recorded k-WTA cycle for an area (GC7 activity-sparsity field).
 #[derive(Clone, Debug, PartialEq)]
@@ -94,10 +132,17 @@ pub struct Area {
     pub activity: ActivityLog,
     /// Operating phase for contrastive wake-sleep.
     pub phase: Phase,
+    /// Whether this area is a compositional transition layer subject to the
+    /// 25% active-unit k-WTA sparsity floor (`effective_k() * 4 >= len()`).
+    pub compositional: bool,
 }
 
 impl Area {
     /// Area over `cells` with WTA cap `k`.
+    ///
+    /// Non-compositional by default so sensory/C1/C2 areas keep their existing
+    /// sparsity budgets unchanged. Use [`Self::new_compositional`] or
+    /// [`Self::try_new_compositional`] for compositional transition layers.
     ///
     /// # Panics
     ///
@@ -110,7 +155,67 @@ impl Area {
             k,
             activity: ActivityLog::new(),
             phase: Phase::Wake,
+            compositional: false,
         }
+    }
+
+    /// Minimum `k` required to satisfy the 25% compositional sparsity floor
+    /// for a population of size `n` (`ceil(n / 4)`, at least 1).
+    #[inline]
+    pub const fn min_compositional_k(n: usize) -> usize {
+        let min_k = n.div_ceil(COMPOSITIONAL_SPARSITY_DENOM);
+        if min_k == 0 {
+            1
+        } else {
+            min_k
+        }
+    }
+
+    /// Fallible constructor for a compositional [`Area`] that enforces the
+    /// 25% k-WTA sparsity floor (`effective_k() * 4 >= len()`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `cells` is empty or `k == 0`.
+    pub fn try_new_compositional(
+        cells: Range<CellId>,
+        k: usize,
+    ) -> Result<Self, CompositionalSparsityError> {
+        let mut area = Self::new(cells, k);
+        area.compositional = true;
+        area.validate_compositional_sparsity()?;
+        Ok(area)
+    }
+
+    /// Constructor for a compositional [`Area`] that enforces the 25% k-WTA
+    /// sparsity floor (`effective_k() * 4 >= len()`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `cells` is empty, `k == 0`, or `effective_k() * 4 < len()`.
+    pub fn new_compositional(cells: Range<CellId>, k: usize) -> Self {
+        Self::try_new_compositional(cells, k).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Validate that this area satisfies the compositional 25% active-unit
+    /// floor (`effective_k() * 4 >= len()`) when `self.compositional` is true.
+    ///
+    /// Non-compositional areas always return `Ok(())`.
+    pub fn validate_compositional_sparsity(&self) -> Result<(), CompositionalSparsityError> {
+        if !self.compositional {
+            return Ok(());
+        }
+        let n = self.len();
+        let eff_k = self.effective_k();
+        if eff_k.saturating_mul(COMPOSITIONAL_SPARSITY_DENOM) < n {
+            return Err(CompositionalSparsityError {
+                n,
+                k: self.k,
+                effective_k: eff_k,
+                min_k: Self::min_compositional_k(n),
+            });
+        }
+        Ok(())
     }
 
     /// Population size `N`.
@@ -142,5 +247,76 @@ impl Area {
         let n = self.len();
         let capped = winners.min(n);
         self.activity.record(n, capped);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compositional_area_accepts_25_percent_and_above() {
+        let area = Area::try_new_compositional(0..32, 8).expect("k=8, N=32 is 25%");
+        assert!(area.compositional);
+        assert_eq!(area.len(), 32);
+        assert_eq!(area.effective_k(), 8);
+        assert!(area.validate_compositional_sparsity().is_ok());
+
+        let denser = Area::new_compositional(0..32, 12);
+        assert_eq!(denser.effective_k(), 12);
+        assert!(denser.validate_compositional_sparsity().is_ok());
+
+        // Non-multiple of 4: ceil(5 / 4) = 2.
+        assert_eq!(Area::min_compositional_k(5), 2);
+        assert!(Area::try_new_compositional(0..5, 2).is_ok());
+    }
+
+    #[test]
+    fn compositional_area_rejects_below_25_percent() {
+        let err_k1 = Area::try_new_compositional(0..32, 1).unwrap_err();
+        assert_eq!(
+            err_k1,
+            CompositionalSparsityError {
+                n: 32,
+                k: 1,
+                effective_k: 1,
+                min_k: 8,
+            }
+        );
+
+        let err_k7 = Area::try_new_compositional(0..32, 7).unwrap_err();
+        assert_eq!(err_k7.min_k, 8);
+        assert_eq!(err_k7.effective_k, 7);
+
+        // Non-multiple of 4: k=1 of N=5 is 20% < 25%.
+        assert!(Area::try_new_compositional(0..5, 1).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "compositional area sparsity floor violated")]
+    fn new_compositional_panics_below_25_percent() {
+        let _ = Area::new_compositional(0..32, 1);
+    }
+
+    #[test]
+    fn non_compositional_area_preserves_ultra_sparse_settings() {
+        let sensory = Area::new(0..32, 1);
+        assert!(!sensory.compositional);
+        assert_eq!(sensory.effective_k(), 1);
+        assert!(sensory.validate_compositional_sparsity().is_ok());
+    }
+
+    #[test]
+    fn compositional_area_logs_deterministic_activity_sparsity() {
+        let mut area = Area::new_compositional(0..32, 8);
+        area.log_activity(8);
+        area.log_activity(8);
+        assert_eq!(area.activity.len(), 2);
+        assert!((area.activity.mean_activity_sparsity() - 0.25).abs() < 1e-6);
+        assert!(area
+            .activity
+            .samples()
+            .iter()
+            .all(|s| s.activity_sparsity >= 0.25));
     }
 }
