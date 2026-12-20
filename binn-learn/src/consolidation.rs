@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use binn_core::Rng;
 use binn_engine::Engine;
 
+use crate::credit::OpConditionedFeedback;
 use crate::eligibility::Eligibility;
 use crate::three_factor::ThreeFactor;
 use crate::CreditSignal;
@@ -34,6 +35,7 @@ pub enum ConsolidationMode {
     GenerativeReplay,
     OfflineLocal,
     SleepProvenance,
+    WakeSleepFeedbackAlignment,
 }
 
 impl ConsolidationMode {
@@ -44,6 +46,7 @@ impl ConsolidationMode {
             Self::GenerativeReplay => "generative-replay",
             Self::OfflineLocal => "offline-local-consolidation",
             Self::SleepProvenance => "sleep-provenance-consolidation",
+            Self::WakeSleepFeedbackAlignment => "wake-sleep-feedback-alignment",
         }
     }
 }
@@ -205,7 +208,9 @@ pub fn replay_schedule(
     let count = budget.max_items.min(budget.offline_updates);
     match mode {
         ConsolidationMode::NoSleep => Vec::new(),
-        ConsolidationMode::ExactReplay => exact.schedule(count, seed),
+        ConsolidationMode::ExactReplay | ConsolidationMode::WakeSleepFeedbackAlignment => {
+            exact.schedule(count, seed)
+        }
         ConsolidationMode::GenerativeReplay
         | ConsolidationMode::OfflineLocal
         | ConsolidationMode::SleepProvenance => generator.generate(count, seed),
@@ -740,51 +745,193 @@ pub struct SpikingSynapseEvent {
     pub modulator_gate: f32,
 }
 
+/// Local pre-synaptic activity, post-synaptic credit, and operation index
+/// captured during a wake episode for offline sleep-phase Kolen-Pollack
+/// feedback alignment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeedbackAlignmentObservation {
+    pub layer: usize,
+    pub operation: usize,
+    pub pre_activity: Vec<f32>,
+    pub post_credit: Vec<f32>,
+}
+
 /// Compressed episodic trace captured from [`Engine`] + [`ThreeFactor`] during wake.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpikingEpisodicTrace {
     pub episode_id: u64,
     pub task_id: usize,
     pub tick: u64,
+    pub source: ReplaySource,
     pub fired_cells: Vec<u32>,
     pub active_synapses: Vec<SpikingSynapseEvent>,
+    pub layer_observations: Vec<FeedbackAlignmentObservation>,
 }
 
 /// Spiking 3-factor / e-prop sleep consolidator operating directly on [`Engine`] CSR/CSC synapses.
 ///
 /// Couples [`ThreeFactor`] spike-timing eligibility traces with [`DecoupledConsolidationGate`],
-/// [`HomeostaticRenewal`], and [`ProvenanceTable`] surgical revocation on `engine.syn` and `engine.edge_w`.
+/// [`HomeostaticRenewal`], [`ProvenanceTable`] surgical revocation on `engine.syn` and `engine.edge_w`,
+/// and optional offline Kolen-Pollack alignment of [`OpConditionedFeedback`] matrices in
+/// [`ConsolidationMode::WakeSleepFeedbackAlignment`].
 #[derive(Clone, Debug)]
 pub struct SpikingSleepConsolidator {
+    pub mode: ConsolidationMode,
+    pub budget: ConsolidationBudget,
     pub gate: DecoupledConsolidationGate,
     pub homeostasis: HomeostaticRenewal,
     pub provenance: ProvenanceTable,
     pub eta_wake: f32,
     pub eta_sleep: f32,
+    feedback: Option<OpConditionedFeedback>,
+    episodic_buffer: Vec<SpikingEpisodicTrace>,
+    episodic_cursor: usize,
     next_episode_id: u64,
 }
 
 impl SpikingSleepConsolidator {
     pub fn new(num_cells: usize, eta_wake: f32, eta_sleep: f32) -> Self {
         Self {
+            mode: ConsolidationMode::SleepProvenance,
+            budget: ConsolidationBudget {
+                max_items: 64,
+                offline_updates: 16,
+            },
             gate: DecoupledConsolidationGate::default(),
             homeostasis: HomeostaticRenewal::new(num_cells),
             provenance: ProvenanceTable::new(),
             eta_wake,
             eta_sleep,
+            feedback: None,
+            episodic_buffer: Vec::new(),
+            episodic_cursor: 0,
             next_episode_id: 1,
+        }
+    }
+
+    /// Construct a spiking consolidator configured for decoupled wake-sleep
+    /// Kolen-Pollack feedback alignment (`ConsolidationMode::WakeSleepFeedbackAlignment`).
+    ///
+    /// During wake steps, forward `Engine` weights update while `feedback` stays
+    /// strictly frozen. During offline sleep replay, `feedback` aligns via local
+    /// Kolen-Pollack updates while forward `Engine` weights stay strictly frozen.
+    /// Memory is bounded by a fixed ring buffer of capacity `budget.max_items`.
+    pub fn new_wake_sleep_alignment(
+        num_cells: usize,
+        eta_wake: f32,
+        sleep_lr: f32,
+        feedback: OpConditionedFeedback,
+        budget: ConsolidationBudget,
+    ) -> Self {
+        Self {
+            mode: ConsolidationMode::WakeSleepFeedbackAlignment,
+            budget,
+            gate: DecoupledConsolidationGate::default(),
+            homeostasis: HomeostaticRenewal::new(num_cells),
+            provenance: ProvenanceTable::new(),
+            eta_wake,
+            eta_sleep: sleep_lr,
+            feedback: Some(feedback),
+            episodic_buffer: Vec::with_capacity(budget.max_items),
+            episodic_cursor: 0,
+            next_episode_id: 1,
+        }
+    }
+
+    /// Immutable access to the operation-conditioned feedback matrices (if configured).
+    #[inline]
+    pub fn feedback(&self) -> Option<&OpConditionedFeedback> {
+        self.feedback.as_ref()
+    }
+
+    /// Immutable view of the bounded episodic ring buffer.
+    #[inline]
+    pub fn buffered_traces(&self) -> &[SpikingEpisodicTrace] {
+        &self.episodic_buffer
+    }
+
+    /// Push a wake episodic trace into the fixed-capacity ring buffer bounded by
+    /// `self.budget.max_items`. Strictly rejects [`ReplaySource::Test`].
+    pub fn record_trace(&mut self, trace: SpikingEpisodicTrace) {
+        assert_ne!(
+            trace.source,
+            ReplaySource::Test,
+            "wake-sleep replay rejects test items"
+        );
+        if self.budget.max_items == 0 {
+            return;
+        }
+        if self.episodic_buffer.len() < self.budget.max_items {
+            self.episodic_buffer.push(trace);
+        } else {
+            let slot = self.episodic_cursor % self.budget.max_items;
+            self.episodic_buffer[slot] = trace;
+            self.episodic_cursor = self.episodic_cursor.wrapping_add(1);
         }
     }
 
     /// Absorbs newly emitted spikes via [`ThreeFactor::observe_spikes`], updates homeostatic
     /// firing-rate traces, applies gated wake plasticity on [`Engine`], records provenance,
     /// and returns a compressed [`SpikingEpisodicTrace`] for offline sleep replay.
+    ///
+    /// Keeps any configured [`OpConditionedFeedback`] strictly immutable during wake.
     pub fn capture_wake_episode<S: CreditSignal>(
         &mut self,
         engine: &mut Engine,
         learner: &mut ThreeFactor,
         signal: &S,
         task_id: usize,
+    ) -> SpikingEpisodicTrace {
+        self.capture_wake_episode_inner(
+            engine,
+            learner,
+            signal,
+            task_id,
+            ReplaySource::Train,
+            Vec::new(),
+            false,
+        )
+    }
+
+    /// Captures a wake episode with local operation-conditioned pre-post observations,
+    /// stores it in the bounded episodic ring buffer, and keeps feedback weights strictly frozen.
+    ///
+    /// Strictly rejects [`ReplaySource::Test`].
+    pub fn capture_wake_episode_with_observations<S: CreditSignal>(
+        &mut self,
+        engine: &mut Engine,
+        learner: &mut ThreeFactor,
+        signal: &S,
+        task_id: usize,
+        source: ReplaySource,
+        layer_observations: Vec<FeedbackAlignmentObservation>,
+    ) -> SpikingEpisodicTrace {
+        assert_ne!(
+            source,
+            ReplaySource::Test,
+            "wake-sleep replay rejects test items"
+        );
+        self.capture_wake_episode_inner(
+            engine,
+            learner,
+            signal,
+            task_id,
+            source,
+            layer_observations,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_wake_episode_inner<S: CreditSignal>(
+        &mut self,
+        engine: &mut Engine,
+        learner: &mut ThreeFactor,
+        signal: &S,
+        task_id: usize,
+        source: ReplaySource,
+        layer_observations: Vec<FeedbackAlignmentObservation>,
+        buffer_trace: bool,
     ) -> SpikingEpisodicTrace {
         let now = engine.time();
         learner.observe_spikes(engine);
@@ -847,22 +994,61 @@ impl SpikingSleepConsolidator {
         }
         let _ = num_syns;
         engine.syn.mark_edge_w_synced();
-        SpikingEpisodicTrace {
+        let trace = SpikingEpisodicTrace {
             episode_id: ep_id,
             task_id,
             tick: now,
+            source,
             fired_cells,
             active_synapses,
+            layer_observations,
+        };
+        if buffer_trace {
+            self.record_trace(trace.clone());
         }
+        trace
     }
 
-    /// Replays compressed [`SpikingEpisodicTrace`] episodes during offline sleep into
-    /// [`Engine`] synaptic weights using [`DecoupledConsolidationGate`] and [`HomeostaticRenewal`].
+    /// Replays compressed [`SpikingEpisodicTrace`] episodes during offline sleep.
+    ///
+    /// - In [`ConsolidationMode::WakeSleepFeedbackAlignment`], forward [`Engine`]
+    ///   weights are neither read nor mutated (zero weight copy, zero forward delta);
+    ///   only the local [`OpConditionedFeedback`] matrices `B_l^(op)` are aligned
+    ///   via Kolen-Pollack updates, and any [`ReplaySource::Test`] trace is rejected.
+    /// - In all other modes, replays forward synaptic updates into [`Engine`] using
+    ///   [`DecoupledConsolidationGate`] and [`HomeostaticRenewal`].
     pub fn consolidate_sleep_on_engine(
         &mut self,
         engine: &mut Engine,
         traces: &[SpikingEpisodicTrace],
     ) -> usize {
+        if self.mode == ConsolidationMode::WakeSleepFeedbackAlignment {
+            for trace in traces {
+                assert_ne!(
+                    trace.source,
+                    ReplaySource::Test,
+                    "wake-sleep replay rejects test items"
+                );
+            }
+            let Some(feedback) = self.feedback.as_mut() else {
+                return 0;
+            };
+            let sleep_lr = self.eta_sleep;
+            let mut updates = 0usize;
+            for trace in traces {
+                for obs in &trace.layer_observations {
+                    updates += feedback.sleep_kolen_pollack_update(
+                        obs.layer,
+                        obs.operation,
+                        &obs.pre_activity,
+                        &obs.post_credit,
+                        sleep_lr,
+                    );
+                }
+            }
+            return updates;
+        }
+
         let mut updates = 0usize;
         let syns = engine.syn.as_mut_slice_keeping_delays();
         let num_syns = syns.len();
@@ -909,6 +1095,26 @@ impl SpikingSleepConsolidator {
         }
         engine.syn.mark_edge_w_synced();
         updates
+    }
+
+    /// Deterministically sample up to `self.budget.offline_updates` traces from the
+    /// bounded episodic ring buffer and execute [`Self::consolidate_sleep_on_engine`].
+    pub fn consolidate_sleep_from_buffer(&mut self, engine: &mut Engine, seed: u64) -> usize {
+        let count = self.budget.offline_updates;
+        if self.episodic_buffer.is_empty() || count == 0 {
+            return 0;
+        }
+        let n = self.episodic_buffer.len();
+        let mut order: Vec<usize> = (0..n).collect();
+        let mut rng = Rng::new(seed ^ 0x51EE_4B50_0000_0001);
+        for i in 0..order.len() {
+            let j = i + rng.gen_index(order.len() - i);
+            order.swap(i, j);
+        }
+        let batch: Vec<SpikingEpisodicTrace> = (0..count)
+            .map(|i| self.episodic_buffer[order[i % n]].clone())
+            .collect();
+        self.consolidate_sleep_on_engine(engine, &batch)
     }
 
     /// Surgically revokes an episode from `engine.edge_w` and `engine.syn`.
@@ -1211,5 +1417,230 @@ mod tests {
             eng.syn.as_slice()[0].weight.to_bits(),
             eng.edge_w[0].to_bits()
         );
+    }
+
+    #[test]
+    fn wake_sleep_alignment_freezes_feedback_in_wake_and_forward_in_sleep() {
+        use crate::credit::PostSynapticCredit;
+        use binn_core::Csr;
+
+        let mut eng = Engine::with_cells(5);
+        let conn = Csr::from_parts(vec![0u32, 2, 4, 5, 6, 6], vec![2u32, 3, 2, 3, 4, 4]).unwrap();
+        let initial_w = vec![0.15f32; 6];
+        eng.set_connectivity(conn, initial_w.clone());
+
+        let mut tf = ThreeFactor::new(0.25, 0.0, 40.0);
+        let fb = OpConditionedFeedback::new(2, 2, 2, 2, 0xBEEF);
+        let budget = ConsolidationBudget {
+            max_items: 4,
+            offline_updates: 2,
+        };
+        let mut consolidator =
+            SpikingSleepConsolidator::new_wake_sleep_alignment(5, 0.25, 0.20, fb, budget);
+
+        // Snapshot feedback weights before wake.
+        let fb_before_wake = consolidator.feedback().unwrap().weights().to_vec();
+
+        // Wake trial: pre (0, 1) fire at t=10,11; post cell 2 fires at t=18.
+        eng.force_spike(0, 10);
+        eng.force_spike(1, 11);
+        let _ = eng.step_until(17);
+        eng.force_spike(2, 18);
+        let _ = eng.step_until(25);
+
+        let mut credit = PostSynapticCredit::zeros(5);
+        credit.set(2, 1.0);
+        let obs = vec![FeedbackAlignmentObservation {
+            layer: 1,
+            operation: 0,
+            pre_activity: vec![1.0, 0.0],
+            post_credit: vec![0.8, -0.4],
+        }];
+        let _trace = consolidator.capture_wake_episode_with_observations(
+            &mut eng,
+            &mut tf,
+            &credit,
+            0,
+            ReplaySource::Train,
+            obs,
+        );
+
+        // Wake MUST mutate forward Engine weights and produce ZERO delta on feedback weights.
+        assert_ne!(
+            eng.edge_w, initial_w,
+            "wake step should update forward Engine weights"
+        );
+        let fb_after_wake = consolidator.feedback().unwrap().weights();
+        assert_eq!(
+            fb_after_wake,
+            fb_before_wake.as_slice(),
+            "wake step must produce zero delta on feedback weights"
+        );
+
+        // Snapshot forward Engine weights before sleep.
+        let forward_before_sleep = eng.edge_w.clone();
+        let syn_before_sleep: Vec<f32> = eng.syn.as_slice().iter().map(|s| s.weight).collect();
+
+        // Sleep alignment replay from bounded buffer.
+        let sleep_updates = consolidator.consolidate_sleep_from_buffer(&mut eng, 0xCAFE);
+        assert!(
+            sleep_updates > 0,
+            "sleep replay must update feedback weights"
+        );
+
+        // Sleep alignment MUST produce ZERO delta on forward Engine weights.
+        assert_eq!(
+            eng.edge_w, forward_before_sleep,
+            "sleep feedback alignment must produce zero delta on engine.edge_w"
+        );
+        let syn_after_sleep: Vec<f32> = eng.syn.as_slice().iter().map(|s| s.weight).collect();
+        assert_eq!(
+            syn_after_sleep, syn_before_sleep,
+            "sleep feedback alignment must produce zero delta on engine.syn weights"
+        );
+        // Feedback weights MUST have aligned (changed) during sleep.
+        assert_ne!(
+            consolidator.feedback().unwrap().weights(),
+            fb_before_wake.as_slice()
+        );
+    }
+
+    #[test]
+    fn wake_sleep_alignment_uses_zero_forward_weight_copy() {
+        use binn_core::Csr;
+
+        let make_engine = |w: f32| {
+            let mut eng = Engine::with_cells(4);
+            let conn = Csr::from_parts(vec![0u32, 2, 2, 2, 2], vec![2u32, 3]).unwrap();
+            eng.set_connectivity(conn, vec![w, -w]);
+            eng
+        };
+
+        let mut eng_a = make_engine(0.1);
+        let mut eng_b = make_engine(3.5);
+        let budget = ConsolidationBudget {
+            max_items: 4,
+            offline_updates: 2,
+        };
+        let mut cons_a = SpikingSleepConsolidator::new_wake_sleep_alignment(
+            4,
+            0.1,
+            0.25,
+            OpConditionedFeedback::new(2, 2, 2, 2, 77),
+            budget,
+        );
+        let mut cons_b = SpikingSleepConsolidator::new_wake_sleep_alignment(
+            4,
+            0.1,
+            0.25,
+            OpConditionedFeedback::new(2, 2, 2, 2, 77),
+            budget,
+        );
+
+        let trace = SpikingEpisodicTrace {
+            episode_id: 1,
+            task_id: 0,
+            tick: 10,
+            source: ReplaySource::Train,
+            fired_cells: vec![0, 2],
+            active_synapses: Vec::new(),
+            layer_observations: vec![FeedbackAlignmentObservation {
+                layer: 1,
+                operation: 1,
+                pre_activity: vec![0.0, 1.0],
+                post_credit: vec![-0.5, 0.9],
+            }],
+        };
+        let updates_a =
+            cons_a.consolidate_sleep_on_engine(&mut eng_a, std::slice::from_ref(&trace));
+        let updates_b = cons_b.consolidate_sleep_on_engine(&mut eng_b, &[trace]);
+        assert_eq!(updates_a, updates_b);
+        assert!(updates_a > 0);
+        // Feedback alignment depends strictly on local trace observations, never on forward W.
+        assert_eq!(
+            cons_a.feedback().unwrap().weights(),
+            cons_b.feedback().unwrap().weights(),
+            "feedback update must not read or copy forward Engine weights"
+        );
+    }
+
+    #[test]
+    fn wake_sleep_ring_buffer_respects_consolidation_budget_capacity() {
+        let budget = ConsolidationBudget {
+            max_items: 3,
+            offline_updates: 2,
+        };
+        let mut consolidator = SpikingSleepConsolidator::new_wake_sleep_alignment(
+            4,
+            0.1,
+            0.2,
+            OpConditionedFeedback::new(1, 2, 2, 2, 11),
+            budget,
+        );
+        for ep in 1..=10u64 {
+            consolidator.record_trace(SpikingEpisodicTrace {
+                episode_id: ep,
+                task_id: 0,
+                tick: ep * 10,
+                source: ReplaySource::Train,
+                fired_cells: Vec::new(),
+                active_synapses: Vec::new(),
+                layer_observations: Vec::new(),
+            });
+            assert!(consolidator.buffered_traces().len() <= budget.max_items);
+        }
+        assert_eq!(consolidator.buffered_traces().len(), budget.max_items);
+    }
+
+    #[test]
+    #[should_panic(expected = "rejects test items")]
+    fn wake_sleep_record_trace_rejects_test_source() {
+        let budget = ConsolidationBudget {
+            max_items: 4,
+            offline_updates: 2,
+        };
+        let mut consolidator = SpikingSleepConsolidator::new_wake_sleep_alignment(
+            4,
+            0.1,
+            0.2,
+            OpConditionedFeedback::new(1, 2, 2, 2, 11),
+            budget,
+        );
+        consolidator.record_trace(SpikingEpisodicTrace {
+            episode_id: 1,
+            task_id: 0,
+            tick: 1,
+            source: ReplaySource::Test,
+            fired_cells: Vec::new(),
+            active_synapses: Vec::new(),
+            layer_observations: Vec::new(),
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "rejects test items")]
+    fn wake_sleep_consolidate_sleep_rejects_test_source() {
+        let mut eng = Engine::with_cells(4);
+        let budget = ConsolidationBudget {
+            max_items: 4,
+            offline_updates: 2,
+        };
+        let mut consolidator = SpikingSleepConsolidator::new_wake_sleep_alignment(
+            4,
+            0.1,
+            0.2,
+            OpConditionedFeedback::new(1, 2, 2, 2, 11),
+            budget,
+        );
+        let test_trace = SpikingEpisodicTrace {
+            episode_id: 1,
+            task_id: 0,
+            tick: 1,
+            source: ReplaySource::Test,
+            fired_cells: Vec::new(),
+            active_synapses: Vec::new(),
+            layer_observations: Vec::new(),
+        };
+        let _ = consolidator.consolidate_sleep_on_engine(&mut eng, &[test_trace]);
     }
 }
