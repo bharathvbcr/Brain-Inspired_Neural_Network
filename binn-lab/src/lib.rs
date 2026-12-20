@@ -2,6 +2,7 @@
 
 pub mod bounded_command;
 pub mod c2_config;
+pub mod c3_binary_spike_config;
 pub mod c3_bptt_config;
 pub mod c3_config;
 pub mod c3_v2_config;
@@ -32,6 +33,7 @@ pub mod rl_match_config;
 pub mod runner;
 pub mod runner_c2;
 pub mod runner_c3;
+pub mod runner_c3_binary_spike;
 pub mod runner_c3_bptt;
 pub mod runner_c3_v2;
 pub mod runner_credit;
@@ -53,6 +55,10 @@ pub mod timestamp;
 pub mod transfer_harness;
 
 pub use c2_config::{C2Config, C2_EXPERIMENT, C2_HASH_PREFIX, C2_PROTOCOL_VERSION};
+pub use c3_binary_spike_config::{
+    C3BinarySpikeArm, C3BinarySpikeConfig, C3_BINARY_SPIKE_HASH_PREFIX,
+    C3_BINARY_SPIKE_PROTOCOL_VERSION,
+};
 pub use c3_bptt_config::{C3BpttArm, C3BpttConfig, C3_BPTT_HASH_PREFIX, C3_BPTT_PROTOCOL_VERSION};
 pub use c3_config::{C3Config, C3_EXPERIMENT, C3_HASH_PREFIX, C3_PROTOCOL_VERSION};
 pub use c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_HASH_PREFIX, C3_V2_PROTOCOL_VERSION};
@@ -156,6 +162,10 @@ pub use runner_c2::{C2Report, C2Runner, C2SeedResult, GateG3Verdict, OverlapInte
 pub use runner_c3::{
     C3Report, C3Runner, C3Verdict, DepthResult, C3_GRADIENT_CREDIT_REFERENCE,
     C3_ORACLE_TEACHER_FORCED_REFERENCE,
+};
+pub use runner_c3_binary_spike::{
+    C3BinarySpikeArmResult, C3BinarySpikeDepthResult, C3BinarySpikeParityEvidence,
+    C3BinarySpikeReport, C3BinarySpikeRunner, C3BinarySpikeVerdict,
 };
 pub use runner_c3_bptt::{
     C3BpttArmResult, C3BpttDepthResult, C3BpttReport, C3BpttRunner, C3BpttVerdict,

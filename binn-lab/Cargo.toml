@@ -88,6 +88,10 @@ name = "c3-production"
 path = "experiments/c3_production.rs"
 
 [[bin]]
+name = "c3-binary-spike"
+path = "experiments/c3_binary_spike.rs"
+
+[[bin]]
 name = "track-b-rescue"
 path = "experiments/track_b_rescue.rs"
 

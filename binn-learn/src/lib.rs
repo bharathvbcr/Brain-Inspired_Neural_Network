@@ -11,6 +11,7 @@ pub mod credit;
 pub mod eligibility;
 pub mod eprop_baseline;
 pub mod input_rate_control;
+pub mod local_credit;
 pub mod matched_deep_gradient;
 pub mod matched_dfa_baseline;
 pub mod matched_eventprop_baseline;
@@ -59,6 +60,10 @@ pub use eprop_baseline::{EpropReference, DEFAULT_EPROP_BETA, EPROP_REFERENCE_LAB
 pub use input_rate_control::{
     hierarchical_bootstrap, EquivalenceSummary, InputRateClassifier, InputRateConfig,
     InputRateReport, PairedPredictions, INPUT_RATE_CONTROL_LABEL,
+};
+pub use local_credit::{
+    apply_local_credit_to_edges, local_superspike_surrogate, local_triangular_surrogate,
+    OpConditionedKolenPollack, SurrogateKind, LOCAL_CREDIT_CLAMP, LOCAL_WEIGHT_BOUND,
 };
 pub use matched_deep_gradient::{MatchedDeepGradient, ModulatorScale, MATCHED_DEEP_GRADIENT_LABEL};
 pub use matched_dfa_baseline::{
