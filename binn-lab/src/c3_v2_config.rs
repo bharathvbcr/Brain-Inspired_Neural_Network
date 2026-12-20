@@ -13,6 +13,7 @@ pub enum C3V2Arm {
     Eprop,
     Dfa,
     MatchedGradient,
+    WakeSleepFeedback,
 }
 
 impl C3V2Arm {
@@ -24,6 +25,15 @@ impl C3V2Arm {
         Self::MatchedGradient,
     ];
 
+    pub const ALL_WITH_WAKE_SLEEP: [Self; 6] = [
+        Self::Broadcast,
+        Self::Rpe,
+        Self::Eprop,
+        Self::Dfa,
+        Self::MatchedGradient,
+        Self::WakeSleepFeedback,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Broadcast => "broadcast-three-factor",
@@ -31,6 +41,7 @@ impl C3V2Arm {
             Self::Eprop => "eprop-postsynaptic",
             Self::Dfa => "dfa-fixed-feedback",
             Self::MatchedGradient => "matched-forward-oracle-gradient-reference",
+            Self::WakeSleepFeedback => "wake-sleep-feedback-alignment",
         }
     }
 }
@@ -53,6 +64,11 @@ pub struct C3V2Config {
     pub scientific_n_seeds: usize,
     pub quick: bool,
     pub kill_gate_override: bool,
+    pub include_wake_sleep: bool,
+    pub sleep_interval: usize,
+    pub sleep_replay_batches: usize,
+    pub sleep_lr_scale: f32,
+    pub sleep_buffer_capacity: usize,
 }
 
 impl C3V2Config {
@@ -74,6 +90,24 @@ impl C3V2Config {
             scientific_n_seeds: 20,
             quick: false,
             kill_gate_override: false,
+            include_wake_sleep: false,
+            sleep_interval: 10,
+            sleep_replay_batches: 2,
+            sleep_lr_scale: 2.5,
+            sleep_buffer_capacity: 64,
+        }
+    }
+
+    pub fn with_wake_sleep(mut self) -> Self {
+        self.include_wake_sleep = true;
+        self
+    }
+
+    pub fn active_arms(&self) -> Vec<C3V2Arm> {
+        if self.include_wake_sleep {
+            C3V2Arm::ALL_WITH_WAKE_SLEEP.to_vec()
+        } else {
+            C3V2Arm::ALL.to_vec()
         }
     }
 
@@ -128,6 +162,16 @@ impl C3V2Config {
         ] {
             mix(&mut h, word);
         }
+        if arm == C3V2Arm::WakeSleepFeedback {
+            for word in [
+                self.sleep_interval as u64,
+                self.sleep_replay_batches as u64,
+                u64::from(self.sleep_lr_scale.to_bits()),
+                self.sleep_buffer_capacity as u64,
+            ] {
+                mix(&mut h, word);
+            }
+        }
         h
     }
 
@@ -148,6 +192,13 @@ impl C3V2Config {
                 {
                     return Some((preset, arm));
                 }
+            }
+            let ws_preset = preset.with_wake_sleep();
+            if hash
+                .trim()
+                .eq_ignore_ascii_case(&ws_preset.hash_string_for_arm(C3V2Arm::WakeSleepFeedback))
+            {
+                return Some((ws_preset, C3V2Arm::WakeSleepFeedback));
             }
         }
         None
@@ -194,5 +245,25 @@ mod tests {
             .seeds()
             .iter()
             .all(|seed| !quick.seeds().contains(seed)));
+    }
+
+    #[test]
+    fn wake_sleep_opt_in_preserves_existing_arm_hashes_and_round_trips() {
+        for preset in C3V2Config::known_presets() {
+            let ws = preset.clone().with_wake_sleep();
+            for arm in C3V2Arm::ALL {
+                assert_eq!(
+                    preset.hash_for_arm(arm),
+                    ws.hash_for_arm(arm),
+                    "enabling wake-sleep must not alter existing arm hash for {}",
+                    arm.as_str()
+                );
+            }
+            let ws_hash = ws.hash_string_for_arm(C3V2Arm::WakeSleepFeedback);
+            assert!(ws_hash.starts_with(C3_V2_HASH_PREFIX));
+            let (decoded, decoded_arm) = C3V2Config::from_hash(&ws_hash).unwrap();
+            assert_eq!(decoded, ws);
+            assert_eq!(decoded_arm, C3V2Arm::WakeSleepFeedback);
+        }
     }
 }

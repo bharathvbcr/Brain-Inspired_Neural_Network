@@ -364,6 +364,260 @@ impl LearnedReinforceFeedback {
     }
 }
 
+/// Operation-conditioned per-layer feedback matrices `B_l^(op)` for decoupled
+/// wake-sleep Kolen-Pollack feedback alignment (Protocol v4.3).
+///
+/// During wake trials, `B_l^(op)` is strictly frozen and projects downstream
+/// errors into local per-cell [`PostSynapticCredit`] (implementing [`CreditSignal`]).
+/// During offline sleep replay, [`Self::sleep_kolen_pollack_update`] aligns
+/// `B_l^(op)` using only local pre-synaptic activity, post-synaptic credit,
+/// operation index, local weight decay, and symmetric weight clamping—with zero
+/// forward-to-backward weight copy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpConditionedFeedback {
+    n_layers: usize,
+    n_ops: usize,
+    n_in: usize,
+    n_out: usize,
+    weights: Vec<f32>,
+    weight_decay: f32,
+    weight_clamp: f32,
+}
+
+impl OpConditionedFeedback {
+    /// Deterministic seed mix for operation-conditioned feedback initialization.
+    pub const SEED_MIX: u64 = 0x004B_5046_4200_4333;
+    /// Default local weight decay applied during sleep-phase Kolen-Pollack updates.
+    pub const DEFAULT_WEIGHT_DECAY: f32 = 0.01;
+    /// Default symmetric weight clamp bound for `B_l^(op)` entries.
+    pub const DEFAULT_WEIGHT_CLAMP: f32 = 2.0;
+
+    /// Construct deterministic seeded feedback matrices `B_l^(op)` of shape
+    /// `[n_layers][n_ops][n_in][n_out]` initialized to `±1 / sqrt(n_out)`.
+    pub fn new(n_layers: usize, n_ops: usize, n_in: usize, n_out: usize, seed: u64) -> Self {
+        assert!(n_layers > 0, "OpConditionedFeedback requires n_layers > 0");
+        assert!(n_ops > 0, "OpConditionedFeedback requires n_ops > 0");
+        assert!(n_in > 0, "OpConditionedFeedback requires n_in > 0");
+        assert!(n_out > 0, "OpConditionedFeedback requires n_out > 0");
+        let mut rng = Rng::new(seed ^ Self::SEED_MIX);
+        let scale = 1.0 / (n_out as f32).sqrt();
+        let total = n_layers * n_ops * n_in * n_out;
+        let weights = (0..total)
+            .map(|_| if rng.next_f32() < 0.5 { -scale } else { scale })
+            .collect();
+        Self {
+            n_layers,
+            n_ops,
+            n_in,
+            n_out,
+            weights,
+            weight_decay: Self::DEFAULT_WEIGHT_DECAY,
+            weight_clamp: Self::DEFAULT_WEIGHT_CLAMP,
+        }
+    }
+
+    /// Configure local sleep-phase weight decay and symmetric clamp bound.
+    pub fn with_hyperparams(mut self, weight_decay: f32, weight_clamp: f32) -> Self {
+        assert!(
+            weight_decay.is_finite() && (0.0..1.0).contains(&weight_decay),
+            "weight_decay must be finite and in [0, 1)"
+        );
+        assert!(
+            weight_clamp.is_finite() && weight_clamp > 0.0,
+            "weight_clamp must be finite and positive"
+        );
+        self.weight_decay = weight_decay;
+        self.weight_clamp = weight_clamp;
+        self
+    }
+
+    #[inline]
+    pub fn n_layers(&self) -> usize {
+        self.n_layers
+    }
+
+    #[inline]
+    pub fn n_ops(&self) -> usize {
+        self.n_ops
+    }
+
+    #[inline]
+    pub fn n_in(&self) -> usize {
+        self.n_in
+    }
+
+    #[inline]
+    pub fn n_out(&self) -> usize {
+        self.n_out
+    }
+
+    #[inline]
+    pub fn weight_decay(&self) -> f32 {
+        self.weight_decay
+    }
+
+    #[inline]
+    pub fn weight_clamp(&self) -> f32 {
+        self.weight_clamp
+    }
+
+    /// Flat immutable view of all feedback weights (for immutability and determinism checks).
+    #[inline]
+    pub fn weights(&self) -> &[f32] {
+        &self.weights
+    }
+
+    #[inline]
+    fn matrix_offset(&self, layer: usize, op: usize) -> usize {
+        assert!(layer < self.n_layers, "feedback layer index out of range");
+        assert!(op < self.n_ops, "feedback operation index out of range");
+        (layer * self.n_ops + op) * self.n_in * self.n_out
+    }
+
+    /// Immutable slice for matrix `B_layer^(op)` in row-major `[n_in, n_out]` order.
+    #[inline]
+    pub fn matrix(&self, layer: usize, op: usize) -> &[f32] {
+        let start = self.matrix_offset(layer, op);
+        &self.weights[start..start + self.n_in * self.n_out]
+    }
+
+    /// Project a downstream error vector through frozen `B_layer^(op)` into upstream credit.
+    ///
+    /// `upstream[i] = sum_j B_layer^(op)[i, j] * downstream_credit[j]`.
+    pub fn project_layer(&self, layer: usize, op: usize, downstream_credit: &[f32]) -> Vec<f32> {
+        assert_eq!(
+            downstream_credit.len(),
+            self.n_out,
+            "downstream credit width mismatch"
+        );
+        assert!(
+            downstream_credit.iter().all(|x| x.is_finite()),
+            "downstream credit must be finite"
+        );
+        let mat = self.matrix(layer, op);
+        let mut upstream = vec![0.0f32; self.n_in];
+        for (i, slot) in upstream.iter_mut().enumerate() {
+            let row = &mat[i * self.n_out..(i + 1) * self.n_out];
+            *slot = row
+                .iter()
+                .zip(downstream_credit.iter())
+                .map(|(b, e)| b * e)
+                .sum();
+        }
+        upstream
+    }
+
+    /// Project a downstream error vector through frozen `B_layer^(op)` as a [`PostSynapticCredit`]
+    /// implementing [`CreditSignal`].
+    pub fn project_to_credit(
+        &self,
+        layer: usize,
+        op: usize,
+        downstream_credit: &[f32],
+    ) -> PostSynapticCredit {
+        PostSynapticCredit::from_values(self.project_layer(layer, op, downstream_credit))
+    }
+
+    /// Propagate a terminal error vector backward across a chain of square layers
+    /// (`n_in == n_out`) conditioned on each layer's operation index.
+    pub fn project_chain(&self, operations: &[usize], terminal_error: &[f32]) -> Vec<Vec<f32>> {
+        assert_eq!(
+            operations.len(),
+            self.n_layers,
+            "operations length must equal n_layers"
+        );
+        assert_eq!(
+            self.n_in, self.n_out,
+            "project_chain requires square layer dimensions (n_in == n_out)"
+        );
+        assert_eq!(
+            terminal_error.len(),
+            self.n_out,
+            "terminal error width mismatch"
+        );
+        assert!(
+            terminal_error.iter().all(|x| x.is_finite()),
+            "terminal error must be finite"
+        );
+        let mut layer_signals = vec![vec![0.0f32; self.n_out]; self.n_layers];
+        layer_signals[self.n_layers - 1] = terminal_error.to_vec();
+        for layer in (0..self.n_layers - 1).rev() {
+            let next_op = operations[layer + 1];
+            layer_signals[layer] =
+                self.project_layer(layer + 1, next_op, &layer_signals[layer + 1]);
+        }
+        layer_signals
+    }
+
+    /// Project a chain of operation-conditioned feedback credits directly into a
+    /// [`PostSynapticCredit`] (implementing [`CreditSignal`]) addressed by [`CellId`].
+    pub fn project_chain_into_cells(
+        &self,
+        operations: &[usize],
+        terminal_error: &[f32],
+        n_cells: usize,
+        output_cell: impl Fn(usize, usize) -> CellId,
+    ) -> (Vec<Vec<f32>>, PostSynapticCredit) {
+        let layer_signals = self.project_chain(operations, terminal_error);
+        let mut signal = PostSynapticCredit::zeros(n_cells);
+        for (layer, values) in layer_signals.iter().enumerate() {
+            for (state, &value) in values.iter().enumerate() {
+                signal.set(output_cell(layer, state), value);
+            }
+        }
+        (layer_signals, signal)
+    }
+
+    /// Sleep-only local Kolen-Pollack update for `B_layer^(op)`:
+    /// `B[i, j] <- clamp((1 - weight_decay) * B[i, j] + sleep_lr * pre[i] * post_credit[j], -clamp, clamp)`.
+    ///
+    /// Uses only local pre-synaptic activity, post-synaptic credit, and operation index
+    /// without reading forward weights or global gradient norms.
+    pub fn sleep_kolen_pollack_update(
+        &mut self,
+        layer: usize,
+        op: usize,
+        pre_activity: &[f32],
+        post_credit: &[f32],
+        sleep_lr: f32,
+    ) -> usize {
+        assert_eq!(pre_activity.len(), self.n_in, "pre_activity width mismatch");
+        assert_eq!(post_credit.len(), self.n_out, "post_credit width mismatch");
+        assert!(
+            sleep_lr.is_finite() && sleep_lr >= 0.0,
+            "sleep_lr must be finite and non-negative"
+        );
+        assert!(
+            pre_activity.iter().all(|x| x.is_finite()),
+            "pre_activity must be finite"
+        );
+        assert!(
+            post_credit.iter().all(|x| x.is_finite()),
+            "post_credit must be finite"
+        );
+
+        let start = self.matrix_offset(layer, op);
+        let n_out = self.n_out;
+        let retain = 1.0 - self.weight_decay;
+        let clamp = self.weight_clamp;
+        let mat = &mut self.weights[start..start + self.n_in * n_out];
+        let mut updated = 0usize;
+
+        for (i, &pre) in pre_activity.iter().enumerate() {
+            let row = &mut mat[i * n_out..(i + 1) * n_out];
+            for (b, &post) in row.iter_mut().zip(post_credit.iter()) {
+                let prev = *b;
+                let next = (prev * retain + sleep_lr * pre * post).clamp(-clamp, clamp);
+                if (next - prev).abs() > 1e-8 {
+                    updated += 1;
+                }
+                *b = next;
+            }
+        }
+        updated
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,5 +1147,63 @@ mod tests_extra {
         assert_eq!(margin_weight(5.0, 5.0, 0.0), 0.0);
         assert_eq!(margin_weight(5.0, 5.0, f32::NAN), 0.0);
         assert_eq!(margin_weight(f32::NAN, 5.0, sigma), 0.0);
+    }
+
+    #[test]
+    fn op_conditioned_feedback_is_deterministic_and_projects_via_credit_signal() {
+        let a = OpConditionedFeedback::new(3, 2, 4, 4, 42);
+        let b = OpConditionedFeedback::new(3, 2, 4, 4, 42);
+        let c = OpConditionedFeedback::new(3, 2, 4, 4, 43);
+        assert_eq!(a, b);
+        assert_ne!(a.weights(), c.weights());
+
+        let err = [0.75f32, -0.25, -0.25, -0.25];
+        let credit_op0 = a.project_to_credit(1, 0, &err);
+        let credit_op1 = a.project_to_credit(1, 1, &err);
+        assert!(credit_op0.is_guaranteed_finite());
+        assert_ne!(
+            credit_op0.values(),
+            credit_op1.values(),
+            "distinct operations must route through distinct B_l^(op) matrices"
+        );
+        for cell in 0..4u32 {
+            assert_eq!(
+                credit_op0.for_post(cell),
+                credit_op0.values()[cell as usize]
+            );
+        }
+        // Wake projection must not mutate feedback weights.
+        assert_eq!(a.weights(), b.weights());
+    }
+
+    #[test]
+    fn op_conditioned_feedback_sleep_kolen_pollack_aligns_decays_and_clamps() {
+        let mut fb = OpConditionedFeedback::new(2, 2, 3, 3, 99).with_hyperparams(0.05, 1.0);
+        let op1_before = fb.matrix(1, 1).to_vec();
+
+        // Repeatedly align B_1^(0) with a local outer product pre * post_credit.
+        let pre = [1.0f32, 0.0, 0.0];
+        let post = [0.0f32, 2.0, -2.0];
+        let mut total_updates = 0usize;
+        for _ in 0..40 {
+            total_updates += fb.sleep_kolen_pollack_update(1, 0, &pre, &post, 0.2);
+        }
+        assert!(total_updates > 0);
+        // Only B_1^(0) was updated; B_1^(1) must remain bit-identical.
+        assert_eq!(fb.matrix(1, 1), op1_before.as_slice());
+
+        let mat = fb.matrix(1, 0);
+        // Entry (0, 1) receives strong positive local product -> clamps at +1.0.
+        assert!((mat[1] - 1.0).abs() < 1e-6, "got {}", mat[1]);
+        // Entry (0, 2) receives strong negative local product -> clamps at -1.0.
+        assert!((mat[2] + 1.0).abs() < 1e-6, "got {}", mat[2]);
+        // Entries with zero pre activity decay toward zero under local weight decay.
+        assert!(
+            mat[3].abs() < 0.25,
+            "inactive row entry should decay toward zero, got {}",
+            mat[3]
+        );
+        // Every entry respects the symmetric clamp bound.
+        assert!(mat.iter().all(|&w| w.is_finite() && w.abs() <= 1.0));
     }
 }

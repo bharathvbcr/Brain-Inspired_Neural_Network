@@ -12,7 +12,9 @@ use binn_core::{Csr, Rng, Tick};
 use binn_data::{draw_example, true_transition, CreditDepthExample};
 use binn_engine::{Cell, CellId, Engine, K};
 use binn_learn::{
-    FixedRandomFeedback, Modulators, PostSynapticCredit, RunningMeanBaseline, ThreeFactor,
+    ConsolidationBudget, FeedbackAlignmentObservation, FixedRandomFeedback, Modulators,
+    OpConditionedFeedback, PostSynapticCredit, ReplaySource, RunningMeanBaseline,
+    SpikingEpisodicTrace, SpikingSleepConsolidator, ThreeFactor,
 };
 
 use crate::c3_v2_config::{C3V2Arm, C3V2Config, C3_V2_PROTOCOL_VERSION};
@@ -127,16 +129,18 @@ impl C3V2Runner {
             test_updates_absent: true,
         };
 
+        let arms = config.active_arms();
         for depth in config.min_depth..=config.max_depth {
-            let mut per_arm: BTreeMap<&'static str, Vec<f32>> = C3V2Arm::ALL
-                .into_iter()
+            let mut per_arm: BTreeMap<&'static str, Vec<f32>> = arms
+                .iter()
+                .copied()
                 .map(|arm| (arm.as_str(), Vec::with_capacity(config.n_seeds)))
                 .collect();
             for seed in config.seeds() {
                 let frozen = FrozenDepthSplit::new(config, seed, depth);
-                let probe = parity_probe(config, seed, depth, &frozen);
+                let probe = parity_probe(config, seed, depth, &frozen, &arms);
                 parity = and_parity(parity, probe);
-                for arm in C3V2Arm::ALL {
+                for &arm in &arms {
                     let outcome = run_arm(config, seed, depth, &frozen, arm);
                     parity.test_updates_absent &= outcome.test_weights_unchanged;
                     per_arm
@@ -145,7 +149,7 @@ impl C3V2Runner {
                         .push(outcome.accuracy);
                 }
             }
-            for arm in C3V2Arm::ALL {
+            for &arm in &arms {
                 let values = per_arm.remove(arm.as_str()).expect("arm values");
                 let (mean_accuracy, variance_accuracy) = mean_var(&values);
                 depth_results.push(C3V2DepthResult {
@@ -162,8 +166,9 @@ impl C3V2Runner {
             "C3 v2 forward-parity contract failed: {parity:?}"
         );
 
-        let arm_results = C3V2Arm::ALL
-            .into_iter()
+        let arm_results = arms
+            .iter()
+            .copied()
             .map(|arm| {
                 let d_star = depth_results
                     .iter()
@@ -324,6 +329,10 @@ struct C3ProductionGraph {
     learner: ThreeFactor,
     feedback: FixedRandomFeedback,
     baseline: RunningMeanBaseline,
+    wake_sleep: SpikingSleepConsolidator,
+    wake_steps: usize,
+    sleep_interval: usize,
+    seed: u64,
     depth: usize,
     n_states: usize,
     n_operations: usize,
@@ -359,10 +368,32 @@ impl C3ProductionGraph {
         let initial_weight_fingerprint = fingerprint_weights(&weights);
         let mut engine = Engine::with_cells(n_cells);
         engine.set_connectivity(conn, weights);
+        let op_feedback = OpConditionedFeedback::new(
+            depth,
+            config.n_operations,
+            config.n_states,
+            config.n_states,
+            seed ^ 0x51EE_C3F2,
+        );
+        let budget = ConsolidationBudget {
+            max_items: config.sleep_buffer_capacity,
+            offline_updates: config.sleep_replay_batches,
+        };
+        let wake_sleep = SpikingSleepConsolidator::new_wake_sleep_alignment(
+            n_cells,
+            config.eta,
+            config.eta * config.sleep_lr_scale,
+            op_feedback,
+            budget,
+        );
         Self {
             learner: ThreeFactor::new(config.eta, config.lambda, config.tau_e),
             feedback: FixedRandomFeedback::new(n_cells, config.n_states, seed ^ 0xDFA0_C3F2),
             baseline: RunningMeanBaseline::new(),
+            wake_sleep,
+            wake_steps: 0,
+            sleep_interval: config.sleep_interval,
+            seed,
             engine,
             depth,
             n_states: config.n_states,
@@ -418,6 +449,7 @@ impl C3ProductionGraph {
             layers.push(LayerTrace {
                 layer,
                 operation,
+                in_state: state,
                 source,
                 scores: scores.iter().map(|(_, score)| *score).collect(),
                 predicted_next,
@@ -470,6 +502,49 @@ impl C3ProductionGraph {
                     // Consume the shared forward spikes. Supervised target
                     // eligibility is constructed in the correction phase below.
                     self.learner.observe_spikes(&mut self.engine);
+                }
+                C3V2Arm::WakeSleepFeedback => {
+                    let (layer_signals, signal) = self.wake_sleep_credit(&trace);
+                    // Wake step: mutate only forward Engine weights while feedback B_l^(op) stays frozen.
+                    applications = self
+                        .learner
+                        .update_with_credit_counted(&mut self.engine, &signal);
+                    let layer_observations: Vec<FeedbackAlignmentObservation> = trace
+                        .layers
+                        .iter()
+                        .zip(layer_signals.iter())
+                        .map(|(layer_trace, post_signal)| {
+                            let mut pre_activity = vec![0.0f32; self.n_states];
+                            pre_activity[layer_trace.in_state] = 1.0;
+                            FeedbackAlignmentObservation {
+                                layer: layer_trace.layer,
+                                operation: layer_trace.operation,
+                                pre_activity,
+                                post_credit: post_signal.clone(),
+                            }
+                        })
+                        .collect();
+                    self.wake_steps = self.wake_steps.saturating_add(1);
+                    self.wake_sleep.record_trace(SpikingEpisodicTrace {
+                        episode_id: self.wake_steps as u64,
+                        task_id: trace.target,
+                        tick: self.engine.time(),
+                        source: ReplaySource::Train,
+                        fired_cells: Vec::new(),
+                        active_synapses: Vec::new(),
+                        layer_observations,
+                    });
+                    // Sleep phase: align B_l^(op) offline while keeping forward Engine weights frozen.
+                    if self.sleep_interval > 0
+                        && self.wake_steps.is_multiple_of(self.sleep_interval)
+                    {
+                        let sleep_seed = self.seed
+                            ^ (self.depth as u64).wrapping_mul(0x51EE_0001)
+                            ^ (self.wake_steps as u64);
+                        let _ = self
+                            .wake_sleep
+                            .consolidate_sleep_from_buffer(&mut self.engine, sleep_seed);
+                    }
                 }
             }
             clear_eligibility(&mut self.engine);
@@ -561,12 +636,28 @@ impl C3ProductionGraph {
         }
         signal
     }
+
+    fn wake_sleep_credit(&self, trace: &DepthTrace) -> (Vec<Vec<f32>>, PostSynapticCredit) {
+        let terminal = self.terminal_error(trace);
+        let operations: Vec<usize> = trace.layers.iter().map(|layer| layer.operation).collect();
+        let op_fb = self
+            .wake_sleep
+            .feedback()
+            .expect("wake-sleep consolidator must hold OpConditionedFeedback");
+        op_fb.project_chain_into_cells(
+            &operations,
+            &terminal,
+            self.engine.num_cells(),
+            |layer, state| self.output(layer, state),
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
 struct LayerTrace {
     layer: usize,
     operation: usize,
+    in_state: usize,
     source: CellId,
     scores: Vec<f32>,
     predicted_next: usize,
@@ -624,6 +715,10 @@ fn run_arm(
         let _ = graph.learn_and_finish(trace, arm, true);
     }
     let before_test = fingerprint_weights(&graph.engine.edge_w);
+    let before_fb = graph
+        .wake_sleep
+        .feedback()
+        .map(|fb| fingerprint_weights(fb.weights()));
     let mut correct = 0usize;
     for example in &split.test {
         let trace = graph.forward(example);
@@ -631,9 +726,13 @@ fn run_arm(
         let _ = graph.learn_and_finish(trace, arm, false);
     }
     let after_test = fingerprint_weights(&graph.engine.edge_w);
+    let after_fb = graph
+        .wake_sleep
+        .feedback()
+        .map(|fb| fingerprint_weights(fb.weights()));
     ArmOutcome {
         accuracy: correct as f32 / split.test.len().max(1) as f32,
-        test_weights_unchanged: before_test == after_test,
+        test_weights_unchanged: before_test == after_test && before_fb == after_fb,
     }
 }
 
@@ -642,11 +741,12 @@ fn parity_probe(
     seed: u64,
     depth: usize,
     split: &FrozenDepthSplit,
+    arms: &[C3V2Arm],
 ) -> C3V2ParityEvidence {
     let mut topologies = Vec::new();
     let mut weights = Vec::new();
     let mut signatures = Vec::new();
-    for _arm in C3V2Arm::ALL {
+    for &_arm in arms {
         let mut graph = C3ProductionGraph::new(config, seed, depth);
         topologies.push(graph.topology_fingerprint);
         weights.push(graph.initial_weight_fingerprint);
@@ -813,6 +913,55 @@ mod tests {
         let config = C3V2Config::quick();
         let seed = config.seeds()[0];
         let split = FrozenDepthSplit::new(&config, seed, 2);
-        assert!(parity_probe(&config, seed, 2, &split).target_independent_forward);
+        assert!(parity_probe(&config, seed, 2, &split, &C3V2Arm::ALL).target_independent_forward);
+    }
+
+    #[test]
+    fn wake_sleep_arm_is_deterministic_parity_checked_and_preserves_existing_arms() {
+        let mut base_config = C3V2Config::quick();
+        base_config.kill_gate_override = true;
+        base_config.n_seeds = 2;
+        base_config.max_depth = 3;
+        base_config.n_train = 80;
+        base_config.n_test = 40;
+
+        let ws_config = base_config.clone().with_wake_sleep();
+        let mut runner = C3V2Runner::new();
+        let base_report = runner.run(&base_config);
+        let ws_report_a = runner.run(&ws_config);
+        let ws_report_b = runner.run(&ws_config);
+
+        assert!(ws_report_a.parity.all_pass());
+        assert_eq!(
+            ws_report_a, ws_report_b,
+            "wake-sleep C3 v2 run must be deterministic"
+        );
+        assert_eq!(
+            ws_report_a.depth_results.len(),
+            3 * C3V2Arm::ALL_WITH_WAKE_SLEEP.len()
+        );
+        // Existing five arms must produce bit-identical hashes and depth accuracies.
+        for arm in C3V2Arm::ALL {
+            assert_eq!(base_report.arm_result(arm), ws_report_a.arm_result(arm));
+            let base_depths: Vec<_> = base_report
+                .depth_results
+                .iter()
+                .filter(|r| r.arm == arm)
+                .collect();
+            let ws_depths: Vec<_> = ws_report_a
+                .depth_results
+                .iter()
+                .filter(|r| r.arm == arm)
+                .collect();
+            assert_eq!(base_depths, ws_depths);
+        }
+        // Wake-sleep arm must be present and rendered in markdown.
+        let ws_arm = ws_report_a.arm_result(C3V2Arm::WakeSleepFeedback);
+        assert_eq!(
+            ws_arm.config_hash,
+            ws_config.hash_string_for_arm(C3V2Arm::WakeSleepFeedback)
+        );
+        let md = C3V2Runner::render_markdown(&ws_report_a, &ws_config);
+        assert!(md.contains(C3V2Arm::WakeSleepFeedback.as_str()));
     }
 }
