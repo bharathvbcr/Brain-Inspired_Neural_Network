@@ -17,6 +17,7 @@ pub mod guards;
 #[cfg(feature = "tables")]
 pub mod harvest;
 pub mod instrument_status;
+pub mod local_credit_c3;
 pub mod logging;
 pub mod mac_probe_config;
 pub mod match_config;
