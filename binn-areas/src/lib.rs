@@ -12,7 +12,10 @@ pub mod project;
 pub mod wiring;
 pub mod wta;
 
-pub use area::{ActivityLog, ActivitySample, Area, Phase};
+pub use area::{
+    ActivityLog, ActivitySample, Area, CompositionalSparsityError, Phase,
+    COMPOSITIONAL_SPARSITY_DENOM,
+};
 pub use assembly::{overlap, overlap_count, Assembly};
 pub use hub::Hub;
 pub use inhibitory::InhibitoryInterneuronArea;

@@ -895,3 +895,487 @@ mod tests_extra {
         assert_eq!(margin_weight(f32::NAN, 5.0, sigma), 0.0);
     }
 }
+
+/// Elementwise per-synapse clamp bound for Kolen-Pollack local feedback.
+///
+/// Strictly per-synapse: never computes an L2 or cross-layer norm.
+pub const KP_SYNAPSE_CLAMP: f32 = 5.0;
+
+/// Operation-conditioned Kolen-Pollack (1994) feedback alignment implementing
+/// [`CreditSignal`] with strictly per-synapse clamping (`clamp(-5.0, 5.0)`)
+/// and zero global norm coupling.
+///
+/// Each inter-layer transition `(layer -> layer + 1)` maintains a separate
+/// feedback weight table per discrete operation `op`. On each example:
+/// 1. [`Self::compute_credit`] routes terminal error down through the active
+///    operation's feedback weights, modulated by the STE soft weights of the
+///    next layer, clamping every postsynaptic credit elementwise to
+///    `[-KP_SYNAPSE_CLAMP, KP_SYNAPSE_CLAMP]`.
+/// 2. [`Self::update_feedback`] applies a strictly per-synapse Kolen-Pollack
+///    update (`lr_b * (pre * post_signal).clamp(-5.0, 5.0) - decay_b * b`)
+///    so feedback weights align with forward weights over training without
+///    weight transport and without any cross-synapse or cross-layer norm.
+///
+/// Memory is strictly `O(cells + synapses)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OperationConditionedKolenPollackFeedback {
+    depth: usize,
+    n_cells: usize,
+    n_operations: usize,
+    n_outputs: usize,
+    pub lr_b: f32,
+    pub decay_b: f32,
+    layer_cell_offsets: Vec<CellId>,
+    readout_cell_offset: CellId,
+    /// Hidden feedback weights indexed by `[layer][op][pre_i][post_j]`
+    /// for `layer in 0..(depth - 1)`.
+    b_hidden: Vec<f32>,
+    /// Readout feedback weights indexed by `[hidden_i][out_c]`.
+    b_readout: Vec<f32>,
+    /// Per-cell credit buffer addressed by `CellId` for [`CreditSignal`].
+    credit_buffer: Vec<f32>,
+    /// Per-layer credit scratch (`depth × n_cells`).
+    layer_deltas: Vec<Vec<f32>>,
+}
+
+impl OperationConditionedKolenPollackFeedback {
+    /// Seed mix for deterministic feedback initialization.
+    pub const SEED_MIX: u64 = 0x00C3_F3A1_4B9D_7125;
+
+    /// Construct a seeded operation-conditioned Kolen-Pollack feedback module.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        depth: usize,
+        n_cells: usize,
+        n_operations: usize,
+        n_outputs: usize,
+        lr_b: f32,
+        decay_b: f32,
+        layer_cell_offsets: Vec<CellId>,
+        readout_cell_offset: CellId,
+        total_cells: usize,
+        seed: u64,
+    ) -> Self {
+        assert!(depth >= 1, "Kolen-Pollack feedback requires depth >= 1");
+        assert!(n_cells >= 1, "Kolen-Pollack feedback requires n_cells >= 1");
+        assert!(
+            n_operations >= 1,
+            "Kolen-Pollack feedback requires n_operations >= 1"
+        );
+        assert!(
+            n_outputs >= 1,
+            "Kolen-Pollack feedback requires n_outputs >= 1"
+        );
+        assert!(
+            lr_b.is_finite() && lr_b >= 0.0,
+            "lr_b must be finite and non-negative"
+        );
+        assert!(
+            decay_b.is_finite() && decay_b >= 0.0,
+            "decay_b must be finite and non-negative"
+        );
+        assert_eq!(
+            layer_cell_offsets.len(),
+            depth,
+            "layer_cell_offsets length must equal depth"
+        );
+        for &offset in &layer_cell_offsets {
+            assert!(
+                (offset as usize) + n_cells <= total_cells,
+                "layer cell range exceeds total_cells"
+            );
+        }
+        assert!(
+            (readout_cell_offset as usize) + n_outputs <= total_cells,
+            "readout cell range exceeds total_cells"
+        );
+
+        let mut rng = Rng::new(seed ^ Self::SEED_MIX);
+        let hidden_transitions = depth.saturating_sub(1);
+        let hidden_scale = 1.0 / (n_cells as f32).sqrt();
+        let b_hidden = (0..hidden_transitions * n_operations * n_cells * n_cells)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * hidden_scale)
+            .collect();
+        let readout_scale = 1.0 / (n_outputs as f32).sqrt();
+        let b_readout = (0..n_cells * n_outputs)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * readout_scale)
+            .collect();
+
+        Self {
+            depth,
+            n_cells,
+            n_operations,
+            n_outputs,
+            lr_b,
+            decay_b,
+            layer_cell_offsets,
+            readout_cell_offset,
+            b_hidden,
+            b_readout,
+            credit_buffer: vec![0.0; total_cells],
+            layer_deltas: vec![vec![0.0; n_cells]; depth],
+        }
+    }
+
+    #[inline]
+    fn hidden_index(&self, layer: usize, op: usize, pre_i: usize, post_j: usize) -> usize {
+        ((layer * self.n_operations + op) * self.n_cells + pre_i) * self.n_cells + post_j
+    }
+
+    #[inline]
+    fn readout_index(&self, hidden_i: usize, out_c: usize) -> usize {
+        hidden_i * self.n_outputs + out_c
+    }
+
+    /// Borrow hidden feedback weights for inspection and determinism tests.
+    #[inline]
+    pub fn hidden_weights(&self) -> &[f32] {
+        &self.b_hidden
+    }
+
+    /// Borrow readout feedback weights for inspection and determinism tests.
+    #[inline]
+    pub fn readout_weights(&self) -> &[f32] {
+        &self.b_readout
+    }
+
+    /// Borrow the latest per-layer delta vector for `layer`.
+    #[inline]
+    pub fn layer_delta(&self, layer: usize) -> &[f32] {
+        &self.layer_deltas[layer]
+    }
+
+    /// True if every stored feedback weight and credit value is finite.
+    pub fn all_finite(&self) -> bool {
+        self.b_hidden.iter().all(|w| w.is_finite())
+            && self.b_readout.iter().all(|w| w.is_finite())
+            && self.credit_buffer.iter().all(|c| c.is_finite())
+    }
+
+    /// Compute operation-conditioned per-cell credit from `terminal_error` and
+    /// each layer's soft STE weights, populating `self` as a [`CreditSignal`].
+    ///
+    /// Every credit entry is clamped elementwise to
+    /// `[-KP_SYNAPSE_CLAMP, KP_SYNAPSE_CLAMP]` with zero global norm calls.
+    pub fn compute_credit(
+        &mut self,
+        operations: &[usize],
+        layer_ste_weights: &[&[f32]],
+        terminal_error: &[f32],
+    ) {
+        assert_eq!(operations.len(), self.depth, "operations length mismatch");
+        assert_eq!(
+            layer_ste_weights.len(),
+            self.depth,
+            "layer_ste_weights length mismatch"
+        );
+        assert_eq!(
+            terminal_error.len(),
+            self.n_outputs,
+            "terminal_error width mismatch"
+        );
+        assert!(
+            terminal_error.iter().all(|e| e.is_finite()),
+            "terminal_error must be finite"
+        );
+        for (layer, weights) in layer_ste_weights.iter().enumerate() {
+            assert_eq!(
+                weights.len(),
+                self.n_cells,
+                "layer {layer} STE weight width mismatch"
+            );
+            assert!(
+                weights.iter().all(|w| w.is_finite()),
+                "layer {layer} STE weights must be finite"
+            );
+        }
+
+        self.credit_buffer.fill(0.0);
+
+        // Readout cells receive clamped terminal error directly.
+        let ro_base = self.readout_cell_offset as usize;
+        for c in 0..self.n_outputs {
+            self.credit_buffer[ro_base + c] =
+                terminal_error[c].clamp(-KP_SYNAPSE_CLAMP, KP_SYNAPSE_CLAMP);
+        }
+
+        // Top hidden layer receives readout feedback projection.
+        let top = self.depth - 1;
+        let top_base = self.layer_cell_offsets[top] as usize;
+        for i in 0..self.n_cells {
+            let mut acc = 0.0f32;
+            for c in 0..self.n_outputs {
+                acc += self.b_readout[self.readout_index(i, c)] * terminal_error[c];
+            }
+            let delta = acc.clamp(-KP_SYNAPSE_CLAMP, KP_SYNAPSE_CLAMP);
+            self.layer_deltas[top][i] = delta;
+            self.credit_buffer[top_base + i] = delta;
+        }
+
+        // Lower hidden layers receive operation-conditioned feedback modulated
+        // by the downstream layer's STE soft weights.
+        for layer in (0..top).rev() {
+            let op = operations[layer + 1];
+            assert!(
+                op < self.n_operations,
+                "operation {op} out of range (n_operations={})",
+                self.n_operations
+            );
+            let layer_base = self.layer_cell_offsets[layer] as usize;
+            let next_ste = layer_ste_weights[layer + 1];
+            for i in 0..self.n_cells {
+                let mut acc = 0.0f32;
+                let row_start = self.hidden_index(layer, op, i, 0);
+                for j in 0..self.n_cells {
+                    let post_mod = (self.layer_deltas[layer + 1][j] * next_ste[j])
+                        .clamp(-KP_SYNAPSE_CLAMP, KP_SYNAPSE_CLAMP);
+                    acc += self.b_hidden[row_start + j] * post_mod;
+                }
+                let delta = acc.clamp(-KP_SYNAPSE_CLAMP, KP_SYNAPSE_CLAMP);
+                self.layer_deltas[layer][i] = delta;
+                self.credit_buffer[layer_base + i] = delta;
+            }
+        }
+    }
+
+    /// Update feedback weights via strictly per-synapse Kolen-Pollack
+    /// plasticity with elementwise `clamp(-5.0, 5.0)` and weight decay.
+    ///
+    /// Each synapse `(i, j)` updates purely from its own presynaptic activity,
+    /// its own postsynaptic credit signal, and its own current weight — zero
+    /// global norm reductions or cross-synapse coupling.
+    pub fn update_feedback(
+        &mut self,
+        operations: &[usize],
+        layer_activities: &[&[f32]],
+        layer_ste_weights: &[&[f32]],
+        terminal_error: &[f32],
+    ) {
+        assert_eq!(operations.len(), self.depth, "operations length mismatch");
+        assert_eq!(
+            layer_activities.len(),
+            self.depth,
+            "layer_activities length mismatch"
+        );
+        assert_eq!(
+            layer_ste_weights.len(),
+            self.depth,
+            "layer_ste_weights length mismatch"
+        );
+        assert_eq!(
+            terminal_error.len(),
+            self.n_outputs,
+            "terminal_error width mismatch"
+        );
+
+        // Readout feedback weights: each (hidden_i, out_c) updates independently.
+        let top = self.depth - 1;
+        let top_act = layer_activities[top];
+        assert_eq!(top_act.len(), self.n_cells);
+        for i in 0..self.n_cells {
+            let pre_i = top_act[i];
+            for c in 0..self.n_outputs {
+                let grad = (pre_i * terminal_error[c]).clamp(-KP_SYNAPSE_CLAMP, KP_SYNAPSE_CLAMP);
+                let idx = self.readout_index(i, c);
+                let w = self.b_readout[idx];
+                self.b_readout[idx] = w + self.lr_b * grad - self.decay_b * w;
+            }
+        }
+
+        // Hidden feedback weights: only the active operation `operations[layer + 1]`
+        // updates, strictly per-synapse (pre_i, post_j).
+        for layer in 0..top {
+            let op = operations[layer + 1];
+            assert!(op < self.n_operations, "operation {op} out of range");
+            let pre_act = layer_activities[layer];
+            let next_ste = layer_ste_weights[layer + 1];
+            assert_eq!(pre_act.len(), self.n_cells);
+            assert_eq!(next_ste.len(), self.n_cells);
+            for i in 0..self.n_cells {
+                let pre_i = pre_act[i];
+                let row_start = self.hidden_index(layer, op, i, 0);
+                for j in 0..self.n_cells {
+                    let post_signal = self.layer_deltas[layer + 1][j] * next_ste[j];
+                    let grad = (pre_i * post_signal).clamp(-KP_SYNAPSE_CLAMP, KP_SYNAPSE_CLAMP);
+                    let w = self.b_hidden[row_start + j];
+                    self.b_hidden[row_start + j] = w + self.lr_b * grad - self.decay_b * w;
+                }
+            }
+        }
+    }
+}
+
+impl CreditSignal for OperationConditionedKolenPollackFeedback {
+    #[inline]
+    fn for_post(&self, post: CellId) -> f32 {
+        self.credit_buffer
+            .get(post as usize)
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    #[inline]
+    fn is_guaranteed_finite(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod kolen_pollack_tests {
+    use super::*;
+
+    fn make_kp(seed: u64) -> OperationConditionedKolenPollackFeedback {
+        // depth=3, n_cells=4, n_operations=2, n_outputs=4
+        // layer offsets: 0, 4, 8; readout offset: 12; total_cells: 16
+        OperationConditionedKolenPollackFeedback::new(
+            3,
+            4,
+            2,
+            4,
+            0.05,
+            0.01,
+            vec![0, 4, 8],
+            12,
+            16,
+            seed,
+        )
+    }
+
+    #[test]
+    fn kp_feedback_updates_each_synapse_independently_without_global_norm() {
+        let mut base = make_kp(42);
+        let mut perturbed = make_kp(42);
+
+        let ops = [0, 1, 0];
+        let ste0 = [1.0, 0.5, 0.2, 0.1];
+        let ste1 = [0.8, 1.0, 0.3, 0.2];
+        let ste2 = [1.0, 0.6, 0.4, 0.1];
+        let ste: [&[f32]; 3] = [&ste0, &ste1, &ste2];
+        let err = [0.7, -0.2, -0.3, -0.2];
+
+        base.compute_credit(&ops, &ste, &err);
+        perturbed.compute_credit(&ops, &ste, &err);
+
+        let act0_base = [1.0, 0.0, 0.5, 0.25];
+        let act1_base = [0.5, 1.0, 0.0, 0.25];
+        let act2_base = [0.25, 0.5, 1.0, 0.0];
+
+        // Perturb ONLY cell 0 of layer 0 to a massive value (1e6) that hits
+        // the per-synapse clamp(-5.0, 5.0). If any global norm reduction
+        // existed across synapses or layers, other synapses would change.
+        let act0_pert = [1.0e6, 0.0, 0.5, 0.25];
+
+        base.update_feedback(&ops, &[&act0_base, &act1_base, &act2_base], &ste, &err);
+        perturbed.update_feedback(&ops, &[&act0_pert, &act1_base, &act2_base], &ste, &err);
+
+        // Readout weights must be bit-identical (zero cross-layer coupling).
+        assert_eq!(
+            base.readout_weights()
+                .iter()
+                .map(|w| w.to_bits())
+                .collect::<Vec<_>>(),
+            perturbed
+                .readout_weights()
+                .iter()
+                .map(|w| w.to_bits())
+                .collect::<Vec<_>>(),
+            "perturbing layer 0 activity altered readout feedback weights (global coupling)"
+        );
+
+        // In layer 0, op 1: synapses with pre_i != 0 must be bit-identical.
+        for pre_i in 1..4 {
+            for post_j in 0..4 {
+                let idx = base.hidden_index(0, 1, pre_i, post_j);
+                assert_eq!(
+                    base.hidden_weights()[idx].to_bits(),
+                    perturbed.hidden_weights()[idx].to_bits(),
+                    "synapse (pre={pre_i}, post={post_j}) was perturbed by pre=0 (global norm coupling)"
+                );
+            }
+        }
+
+        // Layer 1, op 0 must be bit-identical.
+        for pre_i in 0..4 {
+            for post_j in 0..4 {
+                let idx = base.hidden_index(1, 0, pre_i, post_j);
+                assert_eq!(
+                    base.hidden_weights()[idx].to_bits(),
+                    perturbed.hidden_weights()[idx].to_bits(),
+                    "layer 1 synapse (pre={pre_i}, post={post_j}) was perturbed by layer 0"
+                );
+            }
+        }
+
+        // Verify the perturbed synapse (pre=0) actually clamped at +-5.0 rather than exploding.
+        let mut init = make_kp(42);
+        init.compute_credit(&ops, &ste, &err);
+        for post_j in 0..4 {
+            let idx = base.hidden_index(0, 1, 0, post_j);
+            let w0 = init.hidden_weights()[idx];
+            let expected_sign = (init.layer_delta(1)[post_j] * ste1[post_j]).signum();
+            let expected = w0 + 0.05 * (expected_sign * KP_SYNAPSE_CLAMP) - 0.01 * w0;
+            if init.layer_delta(1)[post_j] != 0.0 {
+                assert!(
+                    (perturbed.hidden_weights()[idx] - expected).abs() < 1e-6,
+                    "per-synapse clamp(-5.0, 5.0) did not cap gradient cleanly"
+                );
+            }
+        }
+        assert!(perturbed.all_finite());
+    }
+
+    #[test]
+    fn kp_feedback_is_operation_conditioned() {
+        let mut kp_op0 = make_kp(99);
+        let mut kp_op1 = make_kp(99);
+        let ste_unit = [1.0; 4];
+        let ste: [&[f32]; 3] = [&ste_unit, &ste_unit, &ste_unit];
+        let err = [1.0, -0.5, 0.25, -0.75];
+
+        kp_op0.compute_credit(&[0, 0, 0], &ste, &err);
+        kp_op1.compute_credit(&[0, 1, 0], &ste, &err);
+
+        // Layer 0 credits must differ because layer 1 used op=0 vs op=1.
+        let c0: Vec<f32> = (0..4).map(|id| kp_op0.for_post(id)).collect();
+        let c1: Vec<f32> = (0..4).map(|id| kp_op1.for_post(id)).collect();
+        assert_ne!(c0, c1, "layer 0 credit must depend on operation at layer 1");
+
+        // Updating with op=0 at layer 1 must leave op=1 weights bit-identical.
+        let before_op1: Vec<u32> = (0..4)
+            .flat_map(|i| (0..4).map(move |j| (i, j)))
+            .map(|(i, j)| kp_op0.hidden_weights()[kp_op0.hidden_index(0, 1, i, j)].to_bits())
+            .collect();
+        let act = [1.0; 4];
+        kp_op0.update_feedback(&[0, 0, 0], &[&act, &act, &act], &ste, &err);
+        let after_op1: Vec<u32> = (0..4)
+            .flat_map(|i| (0..4).map(move |j| (i, j)))
+            .map(|(i, j)| kp_op0.hidden_weights()[kp_op0.hidden_index(0, 1, i, j)].to_bits())
+            .collect();
+        assert_eq!(
+            before_op1, after_op1,
+            "inactive operation feedback weights must not mutate"
+        );
+    }
+
+    #[test]
+    fn kp_feedback_is_deterministic_and_bounded() {
+        let mut a = make_kp(777);
+        let mut b = make_kp(777);
+        let ste_unit = [1.0; 4];
+        let ste: [&[f32]; 3] = [&ste_unit, &ste_unit, &ste_unit];
+        let err = [100.0, -100.0, 50.0, -50.0];
+
+        a.compute_credit(&[1, 0, 1], &ste, &err);
+        b.compute_credit(&[1, 0, 1], &ste, &err);
+        assert_eq!(a, b);
+        assert!(a.is_guaranteed_finite());
+        for id in 0..16u32 {
+            let c = a.for_post(id);
+            assert!(c.is_finite());
+            assert!(
+                (-KP_SYNAPSE_CLAMP..=KP_SYNAPSE_CLAMP).contains(&c),
+                "credit {c} for cell {id} exceeded clamp bound"
+            );
+        }
+    }
+}
