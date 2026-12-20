@@ -1427,6 +1427,28 @@ pub fn evaluate_kill_gate_verdict(
     }
 }
 
+/// Dynamic verdict for Protocol v4.2 guarding against degenerate gap-closed ratios
+/// when the BPTT reference itself collapses below `D_STAR_FLOOR` at depth 6.
+pub fn evaluate_kill_gate_verdict_v4_2(
+    arm: CreditArm,
+    d_star: usize,
+    gap_closed_d6: f32,
+    bptt_d6_mean: f32,
+) -> &'static str {
+    if arm.is_reference() {
+        if d_star >= 6 {
+            "REFERENCE"
+        } else {
+            "REFERENCE (COLLAPSED)"
+        }
+    } else if d_star >= 6 || (bptt_d6_mean >= D_STAR_FLOOR && gap_closed_d6 >= GAP_CLOSED_KILL_GATE)
+    {
+        "PASS"
+    } else {
+        "KILL"
+    }
+}
+
 /// Pure safe Rust SHA-256 (FIPS 180-4) so frozen config hashes require zero external crates.
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [

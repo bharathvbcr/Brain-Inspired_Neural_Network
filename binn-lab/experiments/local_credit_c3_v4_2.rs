@@ -15,9 +15,9 @@ use rayon::prelude::*;
 
 use binn_lab::guards::{Degeneracy, ReadoutAudit};
 use binn_lab::local_credit_c3::{
-    chance_to_bptt_gap_closed_pct, compute_d_star, evaluate_kill_gate_verdict, forward_param_count,
-    sha256_hex, summarize_seeds, train_and_eval_cell, CreditArm, DepthSummary, Dynamics,
-    TrainBudget, LR_GRID, TEST_SEEDS, V4_2_ARMS, V4_2_DYNAMICS, VAL_SEEDS,
+    chance_to_bptt_gap_closed_pct, compute_d_star, evaluate_kill_gate_verdict_v4_2,
+    forward_param_count, sha256_hex, summarize_seeds, train_and_eval_cell, CreditArm, DepthSummary,
+    Dynamics, TrainBudget, LR_GRID, TEST_SEEDS, V4_2_ARMS, V4_2_DYNAMICS, VAL_SEEDS,
 };
 
 const V4_2_MAX_DEPTH: usize = 6;
@@ -189,7 +189,7 @@ fn main() {
         for r in &runs {
             let d6 = r.depth_summaries[V4_2_MAX_DEPTH - 1].1;
             let gap = chance_to_bptt_gap_closed_pct(d6.mean, bptt_d6_mean);
-            let verdict = evaluate_kill_gate_verdict(r.arm, r.d_star, gap);
+            let verdict = evaluate_kill_gate_verdict_v4_2(r.arm, r.d_star, gap, bptt_d6_mean);
             md.push_str(&format!(
                 "| `{}` | {} | `{}` | {:.3} | {} | {:.4} ± {:.4} | {:.4} | {:.1}% | {} |\n",
                 dynamics.as_str(),
@@ -226,7 +226,7 @@ fn main() {
         for r in &runs {
             let d6 = r.depth_summaries[V4_2_MAX_DEPTH - 1].1;
             let gap = chance_to_bptt_gap_closed_pct(d6.mean, bptt_d6_mean);
-            let verdict = evaluate_kill_gate_verdict(r.arm, r.d_star, gap);
+            let verdict = evaluate_kill_gate_verdict_v4_2(r.arm, r.d_star, gap, bptt_d6_mean);
             md.push_str(&format!(
                 "| `{}` | {:.3} | {} | {} | {} | {:.4} ± {:.4} | {:.4} | {:.4} | {:.1}% | {}/{} | {} |\n",
                 r.arm.as_str(),
