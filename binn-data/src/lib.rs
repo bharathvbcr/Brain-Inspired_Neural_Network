@@ -17,8 +17,8 @@ pub mod transfer_bundle;
 
 pub use class_incremental::{ClassIncConfig, ClassIncExample, ClassIncrementalStream};
 pub use credit_depth::{
-    compose_target, draw_example, true_transition, CreditDepthConfig, CreditDepthExample,
-    CreditDepthTask,
+    compose_target, draw_example, draw_example_with_mapping, enumerate_examples_with_mapping,
+    true_transition, CreditDepthConfig, CreditDepthExample, CreditDepthMapping, CreditDepthTask,
 };
 pub use datasets::{CoincidenceTask, TemporalClassification};
 pub use decoder::{Decoder, LatencyDecoder, PopulationDecoder, Prediction, SpikeLog};
